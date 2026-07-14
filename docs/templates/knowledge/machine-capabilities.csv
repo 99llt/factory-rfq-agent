@@ -1,0 +1,2 @@
+record_key,machine_code,model,process,axis_count,x_travel_mm,y_travel_mm,z_travel_mm,accuracy_mm
+VMC850-01,VMC850-01,VMC850,milling,3,800,500,500,0.008

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
@@ -52,6 +53,9 @@ class FileArchive:
         self._scanner = scanner
         self._id_factory = id_factory
         self._max_size_bytes = max_size_bytes
+
+    def open_read(self, storage_key: str) -> AbstractContextManager[BinaryIO]:
+        return self._object_store.open_read(storage_key)
 
     def archive(
         self,

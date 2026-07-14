@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import (
     JSON,
     CheckConstraint,
+    Date,
     DateTime,
+    Float,
     ForeignKey,
     Index,
     Integer,
@@ -43,6 +45,37 @@ class UTCDateTime(TypeDecorator[datetime]):
         if value.tzinfo is None:
             return value.replace(tzinfo=UTC)
         return value.astimezone(UTC)
+
+
+class EmbeddingVector(TypeDecorator[list[float]]):
+    """Use pgvector in PostgreSQL while keeping lightweight SQLite tests portable."""
+
+    impl = JSON
+    cache_ok = True
+
+    def __init__(self, dimensions: int) -> None:
+        super().__init__()
+        self.dimensions = dimensions
+
+    def load_dialect_impl(self, dialect: Dialect):  # type: ignore[no-untyped-def]
+        if dialect.name == "postgresql":
+            try:
+                from pgvector.sqlalchemy import VECTOR  # type: ignore[import-not-found]
+            except ImportError as error:  # pragma: no cover - deployment dependency
+                raise RuntimeError("PostgreSQL knowledge storage requires pgvector.") from error
+            return dialect.type_descriptor(VECTOR(self.dimensions))
+        return dialect.type_descriptor(JSON())
+
+    def process_bind_param(
+        self,
+        value: list[float] | None,
+        dialect: Dialect,
+    ) -> list[float] | None:
+        if value is None:
+            return None
+        if dialect.name == "postgresql" and len(value) != self.dimensions:
+            raise ValueError(f"Embedding must have {self.dimensions} dimensions.")
+        return [float(item) for item in value]
 
 
 class Base(DeclarativeBase):
@@ -174,3 +207,282 @@ class ProcessEventRecord(Base):
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
+class KnowledgeDocumentRecord(Base):
+    __tablename__ = "knowledge_documents"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    title: Mapped[str] = mapped_column(String(512), nullable=False)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    notes: Mapped[str] = mapped_column(String(4000), nullable=False)
+    latest_version_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    active_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class KnowledgeDocumentVersionRecord(Base):
+    __tablename__ = "knowledge_document_versions"
+    __table_args__ = (
+        UniqueConstraint("document_id", "version", name="uq_knowledge_document_version"),
+        UniqueConstraint("sha256", name="uq_knowledge_document_sha256"),
+        Index("ix_knowledge_version_status", "status", "updated_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(64), nullable=False)
+    filename: Mapped[str] = mapped_column(String(1024), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(255), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(2048), nullable=False)
+    cloud_ai_allowed: Mapped[bool] = mapped_column(nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    disposition: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    fine_categories: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    parser_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    analyzer_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    prompt_version: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    embedding_model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    embedding_dimensions: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    factory_generic_confirmed: Mapped[bool] = mapped_column(nullable=False)
+    published_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    warnings: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    chunk_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    structured_fact_count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class KnowledgeProcessingJobRecord(Base):
+    __tablename__ = "knowledge_processing_jobs"
+    __table_args__ = (
+        UniqueConstraint("document_version_id", name="uq_knowledge_job_document_version"),
+        Index("ix_knowledge_job_status_created", "status", "created_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(String(2000), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class KnowledgeChunkRecord(Base):
+    __tablename__ = "knowledge_chunks"
+    __table_args__ = (
+        UniqueConstraint("document_version_id", "ordinal", name="uq_knowledge_chunk_ordinal"),
+        Index("ix_knowledge_chunk_document", "document_id", "document_version_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    ordinal: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(String, nullable=False)
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(EmbeddingVector(512), nullable=False)
+    review_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    reviewed_content: Mapped[str | None] = mapped_column(String, nullable=True)
+    review_action: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class StructuredFactCandidateRecord(Base):
+    __tablename__ = "structured_fact_candidates"
+    __table_args__ = (
+        Index("ix_fact_candidate_document_status", "document_version_id", "review_status"),
+        Index("ix_fact_candidate_key", "record_type", "record_key"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    record_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    record_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    review_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    conflict_record_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reviewed_payload: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    reviewed_record_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    review_action: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    reviewed_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class MaterialPriceRecord(Base):
+    __tablename__ = "material_prices"
+    __table_args__ = (
+        UniqueConstraint("record_key", "version", name="uq_material_price_key_version"),
+        Index("ix_material_price_lookup", "material_grade", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    material_grade: Mapped[str] = mapped_column(String(255), nullable=False)
+    form: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    specification: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    supplier: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    price_minor: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(3), nullable=False)
+    price_unit: Mapped[str] = mapped_column(String(64), nullable=False)
+    effective_from: Mapped[date | None] = mapped_column(Date, nullable=True)
+    effective_to: Mapped[date | None] = mapped_column(Date, nullable=True)
+    source_document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class MaterialRecord(Base):
+    __tablename__ = "materials"
+    __table_args__ = (
+        UniqueConstraint("record_key", "version", name="uq_material_key_version"),
+        Index("ix_material_lookup", "material_grade", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    material_grade: Mapped[str] = mapped_column(String(255), nullable=False)
+    standard: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    temper: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    form: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    specification: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    source_document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class MachineCapabilityRecord(Base):
+    __tablename__ = "machine_capabilities"
+    __table_args__ = (
+        UniqueConstraint("record_key", "version", name="uq_machine_capability_key_version"),
+        Index("ix_machine_capability_lookup", "machine_code", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    machine_code: Mapped[str] = mapped_column(String(255), nullable=False)
+    model: Mapped[str] = mapped_column(String(255), nullable=False)
+    process: Mapped[str] = mapped_column(String(255), nullable=False)
+    axis_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    x_travel_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    y_travel_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    z_travel_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    accuracy_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class ProcessCapabilityRecord(Base):
+    __tablename__ = "process_capabilities"
+    __table_args__ = (
+        UniqueConstraint("record_key", "version", name="uq_process_capability_key_version"),
+        Index("ix_process_capability_lookup", "process", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    capability_code: Mapped[str] = mapped_column(String(255), nullable=False)
+    process: Mapped[str] = mapped_column(String(255), nullable=False)
+    material_grade: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    min_dimension_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    max_dimension_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    tolerance_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    roughness_ra_um: Mapped[float | None] = mapped_column(Float, nullable=True)
+    source_document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class QualityBoundaryRecord(Base):
+    __tablename__ = "quality_boundaries"
+    __table_args__ = (
+        UniqueConstraint("record_key", "version", name="uq_quality_boundary_key_version"),
+        Index("ix_quality_boundary_lookup", "characteristic", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    record_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    boundary_code: Mapped[str] = mapped_column(String(255), nullable=False)
+    characteristic: Mapped[str] = mapped_column(String(255), nullable=False)
+    operator: Mapped[str] = mapped_column(String(32), nullable=False)
+    limit_value: Mapped[float] = mapped_column(Float, nullable=False)
+    upper_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    unit: Mapped[str] = mapped_column(String(64), nullable=False)
+    process: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    material_grade: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    decision: Mapped[str] = mapped_column(String(64), nullable=False)
+    source_document_id: Mapped[str] = mapped_column(
+        String(64), ForeignKey("knowledge_documents.id", ondelete="RESTRICT"), nullable=False
+    )
+    source_document_version_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("knowledge_document_versions.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    source: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)

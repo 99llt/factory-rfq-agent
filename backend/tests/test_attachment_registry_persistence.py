@@ -127,7 +127,7 @@ class AttachmentRegistryPersistenceTests(unittest.TestCase):
                         ).all()
                     )
                     head = connection.scalar(text("SELECT version_num FROM alembic_version"))
-                self.assertEqual(head, "0004_attachment_customer_binding")
+                self.assertEqual(head, "0005_knowledge_document_system")
                 self.assertEqual(rows["legacy-customer"], "customer-001")
                 self.assertEqual(
                     rows["legacy-staff"],

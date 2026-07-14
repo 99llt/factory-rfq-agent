@@ -20,7 +20,21 @@ from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.model import Actor
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
 from factory_rfq.files import AttachmentRegistry, ClamAVScanner, FileArchive, S3ObjectStore
-from factory_rfq.persistence import SqlAlchemyAttachmentRegistry, SqlAlchemyPersistence
+from factory_rfq.knowledge import (
+    DeepSeekKnowledgeAnalyzer,
+    DeepSeekKnowledgeAnswerer,
+    KnowledgeDocumentModule,
+    KnowledgeFileProcessor,
+    KnowledgeProcessingWorker,
+    KnowledgeSearchModule,
+    LocalBgeSmallZhEmbedder,
+    UniversalDocumentParser,
+)
+from factory_rfq.persistence import (
+    SqlAlchemyAttachmentRegistry,
+    SqlAlchemyKnowledgeRepository,
+    SqlAlchemyPersistence,
+)
 from factory_rfq.security import ActorAuthenticator, AuthenticationError, JwtActorAuthenticator
 
 
@@ -28,7 +42,7 @@ class ConfigurationError(ValueError):
     pass
 
 
-_SCHEMA_HEAD = "0004_attachment_customer_binding"
+_SCHEMA_HEAD = "0005_knowledge_document_system"
 _NON_PRODUCTION_QUOTE_DELIVERY_ACTOR_ID = "quote-delivery-adapter"
 _APPEND_ONLY_GUARDS = frozenset(
     {
@@ -67,6 +81,9 @@ class AppSettings:
     clamav_host: str = "127.0.0.1"
     clamav_port: int = 3310
     max_upload_size_bytes: int = 100 * 1024 * 1024
+    deepseek_api_key: str = ""
+    deepseek_base_url: str = "https://api.deepseek.com"
+    embedding_device: str | None = None
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, str]) -> AppSettings:
@@ -96,6 +113,12 @@ class AppSettings:
             max_upload_size_bytes=int(
                 values.get("FACTORY_MAX_UPLOAD_SIZE_BYTES", str(100 * 1024 * 1024))
             ),
+            deepseek_api_key=values.get("FACTORY_DEEPSEEK_API_KEY", ""),
+            deepseek_base_url=values.get(
+                "FACTORY_DEEPSEEK_BASE_URL",
+                "https://api.deepseek.com",
+            ),
+            embedding_device=values.get("FACTORY_EMBEDDING_DEVICE") or None,
         )
 
     @classmethod
@@ -156,6 +179,9 @@ class Runtime:
     authenticator: ActorAuthenticator
     file_archive: FileArchive | None
     attachment_registry: AttachmentRegistry
+    knowledge_documents: KnowledgeDocumentModule
+    knowledge_worker: KnowledgeProcessingWorker | None
+    knowledge_search: KnowledgeSearchModule | None
 
     def readiness(self) -> bool:
         try:
@@ -171,6 +197,16 @@ class Runtime:
                     "process_instances",
                     "process_events",
                     "archived_attachments",
+                    "knowledge_documents",
+                    "knowledge_document_versions",
+                    "knowledge_processing_jobs",
+                    "knowledge_chunks",
+                    "structured_fact_candidates",
+                    "materials",
+                    "material_prices",
+                    "machine_capabilities",
+                    "process_capabilities",
+                    "quality_boundaries",
                 )
                 if not all(schema.has_table(table) for table in required_tables):
                     return False
@@ -234,6 +270,49 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
     )
     file_archive = _build_file_archive(resolved)
     attachment_registry = SqlAlchemyAttachmentRegistry(sessions, clock=clock)
+    knowledge_repository = SqlAlchemyKnowledgeRepository(sessions)
+    embedder = LocalBgeSmallZhEmbedder(device=resolved.embedding_device)
+    knowledge_documents = KnowledgeDocumentModule(
+        repository=knowledge_repository,
+        clock=clock,
+        id_factory=lambda: str(uuid4()),
+        review_embedder=embedder,
+    )
+    analyzer = (
+        DeepSeekKnowledgeAnalyzer(
+            api_key=resolved.deepseek_api_key,
+            base_url=resolved.deepseek_base_url,
+        )
+        if resolved.deepseek_api_key
+        else None
+    )
+    knowledge_worker = (
+        KnowledgeProcessingWorker(
+            repository=knowledge_repository,
+            processor=KnowledgeFileProcessor(
+                files=file_archive,
+                parser=UniversalDocumentParser(),
+                analyzer=analyzer,
+                embedder=embedder,
+            ),
+            clock=clock,
+            id_factory=lambda: str(uuid4()),
+        )
+        if file_archive is not None
+        else None
+    )
+    knowledge_search = (
+        KnowledgeSearchModule(
+            repository=knowledge_repository,
+            embedder=embedder,
+            answerer=DeepSeekKnowledgeAnswerer(
+                api_key=resolved.deepseek_api_key,
+                base_url=resolved.deepseek_base_url,
+            ),
+        )
+        if resolved.deepseek_api_key
+        else None
+    )
     return Runtime(
         settings=resolved,
         engine=engine,
@@ -242,6 +321,9 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         authenticator=authenticator,
         file_archive=file_archive,
         attachment_registry=attachment_registry,
+        knowledge_documents=knowledge_documents,
+        knowledge_worker=knowledge_worker,
+        knowledge_search=knowledge_search,
     )
 
 

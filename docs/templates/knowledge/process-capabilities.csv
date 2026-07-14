@@ -1,0 +1,2 @@
+record_key,capability_code,process,material_grade,min_dimension_mm,max_dimension_mm,tolerance_mm,roughness_ra_um
+3-axis-milling|6061-T6,3-axis-milling-aluminum,3-axis-milling,6061-T6,1,750,0.05,1.6

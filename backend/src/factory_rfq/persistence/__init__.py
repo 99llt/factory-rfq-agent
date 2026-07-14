@@ -3,6 +3,7 @@
 from factory_rfq.application.ports import CommandIdConflict
 
 from .attachment_registry import SqlAlchemyAttachmentRegistry
+from .knowledge_repository import SqlAlchemyKnowledgeRepository
 from .models import Base
 from .persistence import SqlAlchemyPersistence
 from .process_records import ProcessSnapshot, ProcessVersionConflict
@@ -25,5 +26,6 @@ __all__ = [
     "ProcessVersionConflict",
     "SqlAlchemyPersistence",
     "SqlAlchemyAttachmentRegistry",
+    "SqlAlchemyKnowledgeRepository",
     "SqlAlchemyUnitOfWork",
 ]

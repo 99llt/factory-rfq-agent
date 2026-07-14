@@ -1,0 +1,2 @@
+record_key,boundary_code,characteristic,operator,limit_value,upper_value,unit,process,material_grade,decision
+flatness|manual-review|0.02mm,flatness-manual-review,flatness,less_than,0.02,,mm,milling,6061-T6,manual_review

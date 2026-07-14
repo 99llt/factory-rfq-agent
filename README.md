@@ -39,10 +39,35 @@ frontend/         # React/TypeScript 内部客服工作台
 CONTEXT.md        # 项目统一领域语言
 ```
 
+## 老板内测知识库
+
+知识资料接口首版不登录，只适合老板电脑或受信内网，不能直接暴露到公网。上传时先选工艺技术、质量规范、设备材料、报价商务、包装物流或其他大类；后台 Worker 再做格式清洗、DeepSeek 细分类、本地 BGE 向量化和结构化候选提取。所有 AI 结果必须审核后才能发布。
+
+PostgreSQL 会通过迁移启用 `pgvector`，知识向量固定使用 `BAAI/bge-small-zh-v1.5` 的 512 维输出。材料、材料价格、设备能力、工艺能力、质量边界写入独立台账；适合语义检索的段落进入 RAG。后台问答只读取已发布版本，没有足够证据时拒答并返回来源。
+
+主要接口位于 `/api/v1/knowledge`：
+
+- `POST /documents`：上传新资料；
+- `POST /documents/{id}/versions`：上传新版本；
+- `GET /documents/{id}/review`：查看 AI 草稿和冲突；
+- `POST /documents/{id}/publish`：逐条确认/修改/忽略 RAG 片段和结构化候选，并确认资料属于工厂通用知识后发布；
+- `POST /documents/{id}/retry`、`/deactivate`：重试失败任务或停用资料；
+- `POST /answers/preview`：测试带来源的 RAG 回答。
+
+安装知识处理依赖并启动任务 Worker：
+
+```powershell
+python -m pip install -e "backend[dev,knowledge]"
+$env:FACTORY_DEEPSEEK_API_KEY = "<从密钥系统注入>"
+factory-rfq-knowledge-worker
+```
+
+可用的五类台账导入示例在 [docs/templates/knowledge](docs/templates/knowledge)，完整设计见 [知识资料系统规格](docs/specs/knowledge-document-system.md)，行业格式依据见 [机加工资料格式调研](docs/research/machining-document-formats.md)。
+
 ## 本地运行
 
 ```powershell
-python -m pip install -e "backend[dev]"
+python -m pip install -e "backend[dev,knowledge]"
 $env:FACTORY_DATABASE_URL = "postgresql+psycopg://user:password@localhost/factory_rfq"
 python -m alembic -c backend/alembic.ini upgrade head
 python -m uvicorn factory_rfq.api.app:app --reload
@@ -75,6 +100,9 @@ FACTORY_S3_SECRET_ACCESS_KEY=<从密钥系统注入>
 FACTORY_CLAMAV_HOST=<clamd host>
 FACTORY_CLAMAV_PORT=3310
 FACTORY_MAX_UPLOAD_SIZE_BYTES=104857600
+FACTORY_DEEPSEEK_API_KEY=<从密钥系统注入，不要提交到仓库>
+FACTORY_DEEPSEEK_BASE_URL=https://api.deepseek.com
+FACTORY_EMBEDDING_DEVICE=<可选，例如 cpu 或 cuda>
 ```
 
-开发和测试环境未配置 `FACTORY_QUOTE_DELIVERY_ACTOR_ID` 时使用明确默认值 `quote-delivery-adapter`；生产环境缺少该变量会拒绝启动。不要把真实密钥提交到仓库。当前尚未接入工厂真实主数据、知识库后端、客服后台列表/任务接口和微信 Adapter；这些是下一阶段工作。
+开发和测试环境未配置 `FACTORY_QUOTE_DELIVERY_ACTOR_ID` 时使用明确默认值 `quote-delivery-adapter`；生产环境缺少该变量会拒绝启动。不要把真实密钥提交到仓库。当前尚未接入工厂真实主数据、客服后台列表/任务接口和微信 Adapter；这些是下一阶段工作。

@@ -22,7 +22,11 @@ flowchart LR
     ARCHIVE --> AV["ClamAV"]
     ARCHIVE --> REG["不可变附件回执登记"]
     REG --> PG
-    RAG["RAG/模型（非权威建议）"] -.证据化建议.-> HTTP
+    HTTP --> KMOD["KnowledgeDocumentModule（老板审核发布）"]
+    KMOD --> KWORK["PostgreSQL 异步任务"]
+    KWORK --> KAI["DeepSeek 分类 / 本地 BGE 向量"]
+    KMOD --> KPG["pgvector / 五类结构化台账"]
+    RAG["仅检索已发布资料的 RAG"] -.带来源回答.-> HTTP
 ```
 
 ## 模块职责
@@ -32,12 +36,13 @@ flowchart LR
 - `application/inquiry_module.py`：状态转换、角色权限、版本关联和审计不变量。
 - `application/durable_inquiry_module.py`：把领域命令、持久化 inbox、结果快照和 outbox 放在一个事务中。
 - `application/outbox_dispatcher.py`：按 at-least-once 语义投递消息；消费者必须按 `message_id` 幂等。
-- `application/ports.py`：持久化 Seam 的最小 Interface。
+- `application/ports.py`：询单核心持久化 Seam 的最小 Interface；独立知识模块的窄端口位于 `knowledge/ports.py`。
 - `persistence/`：SQLAlchemy Repository、事务边界、追加式审计、过程快照历史和迁移模型。
 - `security/`：JWT 验签并将可信 claims 翻译为领域 `Actor`；老板角色和报价送达渠道分别绑定不同的固定 subject。
 - `files/`：任意格式原件的隔离归档、哈希验证、病毒扫描、大小限制和不可变附件回执。每个回执绑定目标客户；询单接口只接收附件 ID，再由服务端按客户归属解析权威元数据。
 - `adapters/memory.py`：单元测试和快速冒烟使用的 Repository Adapter。
 - `api/app.py`：把 HTTP 输入翻译为领域命令，不持有业务规则。
+- `knowledge/`：资料解析、异步处理、老板审核发布、RAG 检索和五类主数据读接口；不依赖询单权限模型。
 - `frontend/`：内部客服工作台；将询单附件、RAG 知识资料和结构化工厂主数据明确分区。当前以 fixture 展示完整工作流，权威写操作仍必须接入 FastAPI 命令接口。
 
 ## 当前聚合模型
@@ -84,6 +89,13 @@ classDiagram
 - `archived_attachments`（已接受/拒绝的最终归档回执；数据库禁止更新和删除）
 - `process_instances`（过程实体当前快照）
 - `process_events`（过程实体追加式版本历史）
+- `knowledge_documents` / `knowledge_document_versions`（原件元数据与不可变版本）
+- `knowledge_processing_jobs`（PostgreSQL 可并发领取的异步任务）
+- `knowledge_chunks`（带来源、审核状态和 pgvector 向量的 RAG 片段）
+- `structured_fact_candidates`（AI 原始草稿与老板审核结果）
+- `materials` / `material_prices`（材料与价格版本台账）
+- `machine_capabilities` / `process_capabilities`（设备与工艺能力版本台账）
+- `quality_boundaries`（质量边界版本台账）
 
 `Inquiry` 当前以带版本的完整 JSON 快照持久化，审计历史独立追加保存。要求修订、文件处理、人工待办、计价运行、报价发送、客户决定和生产交接使用通用过程实例与事件表。后续在真实查询与报表需求明确后，再把 `InquiryItem`、报价行等读热点投影为独立关系表，避免过早固化错误字段。
 

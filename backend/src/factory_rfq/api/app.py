@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Annotated, Protocol
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -45,6 +46,22 @@ from factory_rfq.files import (
     InvalidArchiveRequest,
     ScannerUnavailable,
     resolve_upload_customer_ref,
+)
+from factory_rfq.knowledge import (
+    ArchivedKnowledgeFile,
+    CandidateDecision,
+    CandidateDecisionAction,
+    DuplicateKnowledgeFile,
+    IncompleteKnowledgeReview,
+    InvalidKnowledgeTransition,
+    KnowledgeCategory,
+    KnowledgeChunkDecision,
+    KnowledgeChunkDecisionAction,
+    KnowledgeDocumentModule,
+    KnowledgeDocumentNotFound,
+    KnowledgeProcessingWorker,
+    KnowledgeSearchModule,
+    UnresolvedStructuredConflict,
 )
 from factory_rfq.security import ActorAuthenticator, AuthenticationError
 
@@ -122,29 +139,72 @@ class ProductionReleaseRevocationPayload(BaseModel):
     evidence_ref: str = Field(min_length=1)
 
 
+class KnowledgeDecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_id: str = Field(min_length=1)
+    action: CandidateDecisionAction
+    payload: dict[str, object] | None = None
+    conflict_record_id: str | None = None
+
+
+class KnowledgeChunkDecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1)
+    action: KnowledgeChunkDecisionAction
+    content: str | None = None
+
+
+class KnowledgePublishPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decisions: list[KnowledgeDecisionPayload]
+    chunk_decisions: list[KnowledgeChunkDecisionPayload]
+    factory_generic_confirmed: bool
+
+
+class KnowledgeQuestionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    question: str = Field(min_length=1, max_length=4000)
+
+
 def create_app(
     module: InquiryModule | InquiryApplication | None = None,
     *,
     authenticator: ActorAuthenticator | None = None,
     file_archive: FileArchive | None = None,
     attachment_registry: AttachmentRegistry | None = None,
+    knowledge_module: KnowledgeDocumentModule | None = None,
+    knowledge_worker: KnowledgeProcessingWorker | None = None,
+    knowledge_search: KnowledgeSearchModule | None = None,
     readiness: Callable[[], bool] | None = None,
 ) -> FastAPI:
     owned_runtime: Runtime | None = None
     inquiry_module: InquiryApplication
     registry: AttachmentRegistry | None
+    knowledge_documents: KnowledgeDocumentModule | None
+    document_worker: KnowledgeProcessingWorker | None
+    search: KnowledgeSearchModule | None
     if module is None:
         owned_runtime = build_runtime()
         inquiry_module = owned_runtime.inquiries
         actor_authenticator = authenticator or owned_runtime.authenticator
         archive = file_archive or owned_runtime.file_archive
         registry = attachment_registry or owned_runtime.attachment_registry
+        knowledge_documents = knowledge_module or owned_runtime.knowledge_documents
+        document_worker = knowledge_worker or owned_runtime.knowledge_worker
+        search = knowledge_search or owned_runtime.knowledge_search
         readiness_check = readiness or owned_runtime.readiness
     else:
         inquiry_module = module
         actor_authenticator = authenticator or RejectingAuthenticator()
         archive = file_archive
         registry = attachment_registry
+        knowledge_documents = knowledge_module
+        document_worker = knowledge_worker
+        search = knowledge_search
         readiness_check = readiness or (lambda: True)
     api = FastAPI(
         title="Factory RFQ API",
@@ -152,6 +212,7 @@ def create_app(
         description="Authoritative inquiry, quotation and review core.",
     )
     api.state.runtime = owned_runtime
+    api.state.knowledge_worker = document_worker
 
     def authenticated_actor(
         authorization: Annotated[str | None, Header(alias="Authorization")] = None,
@@ -251,6 +312,149 @@ def create_app(
         if not readiness_check():
             raise HTTPException(status_code=503, detail="Service dependencies are not ready.")
         return {"status": "ok"}
+
+    @api.post(
+        "/api/v1/knowledge/documents",
+        status_code=status.HTTP_201_CREATED,
+        tags=["knowledge"],
+    )
+    def upload_knowledge_document(
+        category: Annotated[KnowledgeCategory, Form()],
+        title: Annotated[str, Form(min_length=1, max_length=512)],
+        file: UploadFile = File(...),
+        notes: Annotated[str, Form(max_length=4000)] = "",
+        cloud_ai_allowed: Annotated[bool, Form()] = True,
+    ) -> object:
+        if archive is None or knowledge_documents is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Knowledge file archive and document module must be configured.",
+            )
+        archived = _archive_knowledge_upload(archive, file)
+        try:
+            document = knowledge_documents.submit(
+                file=archived,
+                category=category,
+                title=title,
+                notes=notes,
+                cloud_ai_allowed=cloud_ai_allowed,
+            )
+        except DuplicateKnowledgeFile as error:
+            raise _knowledge_error(error, status.HTTP_409_CONFLICT) from error
+        return jsonable_encoder(document)
+
+    @api.post(
+        "/api/v1/knowledge/documents/{document_id}/versions",
+        status_code=status.HTTP_201_CREATED,
+        tags=["knowledge"],
+    )
+    def upload_knowledge_version(
+        document_id: str,
+        file: UploadFile = File(...),
+        notes: Annotated[str | None, Form(max_length=4000)] = None,
+        cloud_ai_allowed: Annotated[bool, Form()] = True,
+    ) -> object:
+        if archive is None or knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        archived = _archive_knowledge_upload(archive, file)
+        try:
+            document = knowledge_documents.add_version(
+                document_id,
+                file=archived,
+                notes=notes,
+                cloud_ai_allowed=cloud_ai_allowed,
+            )
+        except DuplicateKnowledgeFile as error:
+            raise _knowledge_error(error, status.HTTP_409_CONFLICT) from error
+        except InvalidKnowledgeTransition as error:
+            raise _knowledge_error(error, status.HTTP_404_NOT_FOUND) from error
+        return jsonable_encoder(document)
+
+    @api.get("/api/v1/knowledge/documents/{document_id}", tags=["knowledge"])
+    def get_knowledge_document(document_id: str) -> object:
+        if knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        try:
+            return jsonable_encoder(knowledge_documents.get(document_id))
+        except KnowledgeDocumentNotFound as error:
+            raise _knowledge_error(error, status.HTTP_404_NOT_FOUND) from error
+
+    @api.get("/api/v1/knowledge/documents/{document_id}/review", tags=["knowledge"])
+    def review_knowledge_document(document_id: str) -> object:
+        if knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        try:
+            return jsonable_encoder(knowledge_documents.review(document_id))
+        except KnowledgeDocumentNotFound as error:
+            raise _knowledge_error(error, status.HTTP_404_NOT_FOUND) from error
+
+    @api.post("/api/v1/knowledge/documents/{document_id}/publish", tags=["knowledge"])
+    def publish_knowledge_document(
+        document_id: str,
+        payload: KnowledgePublishPayload,
+    ) -> object:
+        if knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        decisions = tuple(
+            CandidateDecision(
+                candidate_id=item.candidate_id,
+                action=item.action,
+                payload=item.payload,
+                conflict_record_id=item.conflict_record_id,
+            )
+            for item in payload.decisions
+        )
+        chunk_decisions = tuple(
+            KnowledgeChunkDecision(
+                chunk_id=item.chunk_id,
+                action=item.action,
+                content=item.content,
+            )
+            for item in payload.chunk_decisions
+        )
+        try:
+            return jsonable_encoder(
+                knowledge_documents.publish(
+                    document_id,
+                    decisions=decisions,
+                    chunk_decisions=chunk_decisions,
+                    factory_generic_confirmed=payload.factory_generic_confirmed,
+                )
+            )
+        except (
+            IncompleteKnowledgeReview,
+            InvalidKnowledgeTransition,
+            UnresolvedStructuredConflict,
+            ValueError,
+        ) as error:
+            raise _knowledge_error(error, status.HTTP_409_CONFLICT) from error
+
+    @api.post("/api/v1/knowledge/documents/{document_id}/retry", tags=["knowledge"])
+    def retry_knowledge_document(document_id: str) -> object:
+        if knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        try:
+            return jsonable_encoder(knowledge_documents.retry(document_id))
+        except InvalidKnowledgeTransition as error:
+            raise _knowledge_error(error, status.HTTP_409_CONFLICT) from error
+
+    @api.post("/api/v1/knowledge/documents/{document_id}/deactivate", tags=["knowledge"])
+    def deactivate_knowledge_document(document_id: str) -> object:
+        if knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        try:
+            return jsonable_encoder(knowledge_documents.deactivate(document_id))
+        except InvalidKnowledgeTransition as error:
+            raise _knowledge_error(error, status.HTTP_409_CONFLICT) from error
+
+    @api.post("/api/v1/knowledge/answers/preview", tags=["knowledge"])
+    def preview_knowledge_answer(payload: KnowledgeQuestionPayload) -> object:
+        if search is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Knowledge answer preview is not configured.",
+            )
+        return jsonable_encoder(search.answer(payload.question))
 
     @api.post("/api/v1/inquiries", status_code=status.HTTP_201_CREATED, tags=["inquiries"])
     def receive_inquiry(
@@ -476,6 +680,49 @@ def _http_error(result: Rejected) -> HTTPException:
     return HTTPException(
         status_code=status_by_code.get(result.error.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
         detail={"code": result.error.code, "message": result.error.message},
+    )
+
+
+def _archive_knowledge_upload(archive: FileArchive, file: UploadFile) -> ArchivedKnowledgeFile:
+    digest = sha256()
+    while chunk := file.file.read(1024 * 1024):
+        digest.update(chunk)
+    file.file.seek(0)
+    try:
+        result = archive.archive(
+            file.file,
+            declared_sha256=digest.hexdigest(),
+            filename=file.filename or "unnamed",
+            media_type=file.content_type or "application/octet-stream",
+        )
+    except ArchiveSizeLimitExceeded as error:
+        raise HTTPException(status_code=413, detail=str(error)) from error
+    except InvalidArchiveRequest as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except ScannerUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    if result.status is ArchiveStatus.REJECTED:
+        raise HTTPException(status_code=422, detail=jsonable_encoder(result))
+    return ArchivedKnowledgeFile(
+        filename=result.filename,
+        media_type=result.media_type,
+        size_bytes=result.size_bytes,
+        sha256=result.sha256,
+        storage_key=result.storage_key,
+    )
+
+
+def _knowledge_error(error: Exception, status_code: int) -> HTTPException:
+    detail: dict[str, object] = {
+        "code": type(error).__name__,
+        "message": str(error),
+    }
+    current_conflict_record_id = getattr(error, "current_conflict_record_id", None)
+    if current_conflict_record_id is not None:
+        detail["current_conflict_record_id"] = current_conflict_record_id
+    return HTTPException(
+        status_code=status_code,
+        detail=detail,
     )
 
 

@@ -45,9 +45,11 @@ class UnresolvedStructuredConflict(ValueError):
         message: str,
         *,
         current_conflict_record_id: str | None = None,
+        candidate_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.current_conflict_record_id = current_conflict_record_id
+        self.candidate_id = candidate_id
 
 
 class KnowledgeDocumentModule:
@@ -100,6 +102,12 @@ class KnowledgeDocumentModule:
         if document is None:
             raise KnowledgeDocumentNotFound(document_id)
         return KnowledgeDocumentView.from_document(document)
+
+    def list_documents(self) -> tuple[KnowledgeDocumentView, ...]:
+        return tuple(
+            KnowledgeDocumentView.from_document(document)
+            for document in self._repository.list_documents()
+        )
 
     def add_version(
         self,

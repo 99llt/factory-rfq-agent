@@ -297,6 +297,7 @@ class KnowledgeDocumentModuleTests(unittest.TestCase):
             stale_review.exception.current_conflict_record_id,
             conflict.conflict_record_id,
         )
+        self.assertEqual(stale_review.exception.candidate_id, conflict.id)
 
         module.publish(
             replacement.id,

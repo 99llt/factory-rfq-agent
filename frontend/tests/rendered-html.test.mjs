@@ -32,3 +32,15 @@ test("keeps knowledge, customer files, and structured data separate", async () =
   assert.match(source, /结构化权威数据/);
   assert.match(source, /上传资料不等于立即进入 RAG/);
 });
+
+test("server-renders the no-login knowledge document workspace", async () => {
+  const response = await render("/knowledge");
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /<title>知识资料 · 智询台<\/title>/i);
+  assert.match(html, /工厂知识库/);
+  assert.match(html, /本地处理/);
+  assert.match(html, /DeepSeek 云端/);
+  assert.match(html, /上传资料/);
+  assert.match(html, /老板内测 · 无需登录/);
+});

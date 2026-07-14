@@ -848,6 +848,12 @@ def create_app(
             trial_presenter.snapshot(conversation_id=conversation.id)
         )
 
+    @api.get("/api/v1/knowledge/documents", tags=["knowledge"])
+    def list_knowledge_documents() -> object:
+        if knowledge_documents is None:
+            raise HTTPException(status_code=503, detail="Knowledge service is not configured.")
+        return jsonable_encoder(knowledge_documents.list_documents())
+
     @api.post(
         "/api/v1/knowledge/documents",
         status_code=status.HTTP_201_CREATED,
@@ -1318,6 +1324,9 @@ def _knowledge_error(error: Exception, status_code: int) -> HTTPException:
     current_conflict_record_id = getattr(error, "current_conflict_record_id", None)
     if current_conflict_record_id is not None:
         detail["current_conflict_record_id"] = current_conflict_record_id
+    candidate_id = getattr(error, "candidate_id", None)
+    if candidate_id is not None:
+        detail["candidate_id"] = candidate_id
     return HTTPException(
         status_code=status_code,
         detail=detail,

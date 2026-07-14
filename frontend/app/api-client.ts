@@ -23,7 +23,7 @@ export const backendCapabilities = {
   trialWorkspace: "ready",
   listInquiries: "planned",
   listWorkItems: "planned",
-  knowledgeDocuments: "planned",
+  knowledgeDocuments: "ready",
   factoryCatalog: "planned",
 } as const;
 

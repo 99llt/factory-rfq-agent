@@ -229,6 +229,27 @@ class KnowledgeApiTests(unittest.TestCase):
         self.assertEqual(retried.status_code, 200, retried.text)
         self.assertEqual(retried.json()["status"], "queued")
 
+    def test_uploaded_documents_can_be_listed_after_a_page_reload(self) -> None:
+        first = self.client.post(
+            "/api/v1/knowledge/documents",
+            data={"category": "quality_standard", "title": "来料检验规范"},
+            files={"file": ("incoming.md", "来料需要复检。".encode(), "text/markdown")},
+        )
+        second = self.client.post(
+            "/api/v1/knowledge/documents",
+            data={"category": "equipment_material", "title": "设备能力表"},
+            files={"file": ("machines.csv", b"machine,travel\nVMC-01,800", "text/csv")},
+        )
+
+        response = self.client.get("/api/v1/knowledge/documents")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(
+            [item["id"] for item in response.json()],
+            [second.json()["id"], first.json()["id"]],
+        )
+        self.assertEqual(response.json()[0]["status"], "queued")
+
 
 if __name__ == "__main__":
     unittest.main()

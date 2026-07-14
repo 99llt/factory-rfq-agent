@@ -25,6 +25,8 @@ class KnowledgeDocumentRepository(Protocol):
 
     def get(self, document_id: str) -> KnowledgeDocument | None: ...
 
+    def list_documents(self) -> tuple[KnowledgeDocument, ...]: ...
+
     def add_version(
         self,
         *,

@@ -49,12 +49,15 @@ PostgreSQL 会通过迁移启用 `pgvector`，知识向量固定使用 `BAAI/bge
 
 主要接口位于 `/api/v1/knowledge`：
 
+- `GET /documents`：读取数据库中的知识资料列表；
 - `POST /documents`：上传新资料；
 - `POST /documents/{id}/versions`：上传新版本；
 - `GET /documents/{id}/review`：查看 AI 草稿和冲突；
 - `POST /documents/{id}/publish`：逐条确认/修改/忽略 RAG 片段和结构化候选，并确认资料属于工厂通用知识后发布；
 - `POST /documents/{id}/retry`、`/deactivate`：重试失败任务或停用资料；
 - `POST /answers/preview`：测试带来源的 RAG 回答。
+
+前端启动后直接访问 `http://127.0.0.1:3000/knowledge`。网页支持上传资料、自动刷新处理状态、逐段审核 RAG、处理结构化台账冲突、发布/停用、上传新版本，以及带引用的问答验证。知识资料页面首版无需登录，仅限老板电脑或可信内网。
 
 安装知识处理依赖并启动任务 Worker：
 

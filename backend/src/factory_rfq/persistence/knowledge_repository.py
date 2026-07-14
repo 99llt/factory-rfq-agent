@@ -268,6 +268,36 @@ class SqlAlchemyKnowledgeRepository:
             raise AssertionError("Versioned knowledge document disappeared.")
         return loaded
 
+    def list_documents(self) -> tuple[KnowledgeDocument, ...]:
+        session = self._session_factory()
+        try:
+            statement = (
+                select(
+                    KnowledgeDocumentRecord,
+                    KnowledgeDocumentVersionRecord,
+                    KnowledgeProcessingJobRecord,
+                )
+                .join(
+                    KnowledgeDocumentVersionRecord,
+                    KnowledgeDocumentVersionRecord.id == KnowledgeDocumentRecord.latest_version_id,
+                )
+                .join(
+                    KnowledgeProcessingJobRecord,
+                    KnowledgeProcessingJobRecord.document_version_id
+                    == KnowledgeDocumentVersionRecord.id,
+                )
+                .order_by(
+                    KnowledgeDocumentVersionRecord.updated_at.desc(),
+                    KnowledgeDocumentRecord.id.desc(),
+                )
+            )
+            return tuple(
+                _knowledge_document_from_records(record, version, job)
+                for record, version, job in session.execute(statement).all()
+            )
+        finally:
+            session.close()
+
     def claim_next_job(self, *, at: datetime) -> ClaimedKnowledgeJob | None:
         session = self._session_factory()
         try:
@@ -627,6 +657,7 @@ class SqlAlchemyKnowledgeRepository:
                         raise UnresolvedStructuredConflict(
                             f"Candidate {fact.id} conflict changed after processing; review again.",
                             current_conflict_record_id=current_conflict_record_id,
+                            candidate_id=fact.id,
                         )
                     if (
                         current_conflict_record_id is not None
@@ -635,6 +666,7 @@ class SqlAlchemyKnowledgeRepository:
                         raise UnresolvedStructuredConflict(
                             f"Candidate {fact.id} conflicts with an active structured record.",
                             current_conflict_record_id=current_conflict_record_id,
+                            candidate_id=fact.id,
                         )
                     latest_version = _latest_record_version(
                         session,
@@ -644,7 +676,8 @@ class SqlAlchemyKnowledgeRepository:
                     if decision.action is CandidateDecisionAction.REPLACE:
                         if current_conflict_record_id is None:
                             raise UnresolvedStructuredConflict(
-                                f"Candidate {fact.id} has no record to replace."
+                                f"Candidate {fact.id} has no record to replace.",
+                                candidate_id=fact.id,
                             )
                         replaced = session.get(
                             _record_model(record_type),
@@ -652,7 +685,8 @@ class SqlAlchemyKnowledgeRepository:
                         )
                         if replaced is None or replaced.status != "active":
                             raise UnresolvedStructuredConflict(
-                                f"Candidate {fact.id} conflicts with a stale record."
+                                f"Candidate {fact.id} conflicts with a stale record.",
+                                candidate_id=fact.id,
                             )
                         replaced.status = "inactive"
                     session.add(
@@ -1021,6 +1055,42 @@ class SqlAlchemyKnowledgeRepository:
             )
         finally:
             session.close()
+
+
+def _knowledge_document_from_records(
+    record: KnowledgeDocumentRecord,
+    version: KnowledgeDocumentVersionRecord,
+    job: KnowledgeProcessingJobRecord,
+) -> KnowledgeDocument:
+    return KnowledgeDocument(
+        id=record.id,
+        version_id=version.id,
+        job_id=job.id,
+        title=record.title,
+        category=KnowledgeCategory(record.category),
+        notes=record.notes,
+        version=version.version,
+        status=KnowledgeDocumentStatus(version.status),
+        file=ArchivedKnowledgeFile(
+            filename=version.filename,
+            media_type=version.media_type,
+            size_bytes=version.size_bytes,
+            sha256=version.sha256,
+            storage_key=version.storage_key,
+        ),
+        cloud_ai_allowed=version.cloud_ai_allowed,
+        active_version=record.active_version,
+        created_at=record.created_at,
+        updated_at=version.updated_at,
+        fine_categories=tuple(version.fine_categories),
+        chunk_count=version.chunk_count,
+        structured_fact_count=version.structured_fact_count,
+        warnings=tuple(version.warnings),
+        embedding_model=version.embedding_model,
+        embedding_dimensions=version.embedding_dimensions,
+        factory_generic_confirmed=version.factory_generic_confirmed,
+        published_at=version.published_at,
+    )
 
 
 @dataclass(frozen=True, slots=True)

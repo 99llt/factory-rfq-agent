@@ -91,6 +91,7 @@ function Login({ gateway, ready }: { gateway: TrialConsoleGateway; ready: (sessi
 <p>仅开放给固定老板。访问令牌只保留在当前页面内存，关闭页面即清除。</p>
 <label>老板访问密码<input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
 </label>{error && <em role="alert">{error}</em>}<button disabled={!password || busy}>{busy ? "正在验证…" : "进入内部试运行"}</button>
+<a href="/knowledge" style={{ display: "block", marginTop: 12, color: "#1f6b52", fontSize: 10, fontWeight: 800, textAlign: "center", textDecoration: "none" }}>直接进入知识资料管理（无需登录）</a>
 </form>
 </div>;
 }

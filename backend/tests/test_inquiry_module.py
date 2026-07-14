@@ -133,6 +133,38 @@ class InquiryModuleTests(unittest.TestCase):
         self.assertEqual(view.audit_events[0].action, "receive_inquiry")
         self.assertEqual(view.audit_events[0].actor_id, "customer-001")
 
+    def test_confirmed_text_requirements_preserve_part_use_and_surface_treatment(self) -> None:
+        received = self.module.execute(
+            ReceiveInquiry(
+                customer_ref="trial-customer",
+                source_ref="trial:message-requirements",
+                message="需要加工一个设备支架，要求黑色阳极氧化",
+            ),
+            actor=Actor("trial-customer", ActorRole.CUSTOMER),
+            command_id="trial:message-requirements",
+        )
+
+        confirmed = self.module.execute(
+            ConfirmRequirements(
+                inquiry_id=received.inquiry.id,
+                requirements=RequirementSet(
+                    part_name_or_use="设备视觉支架",
+                    material="6061-T6",
+                    quantity=100,
+                    tolerance="±0.05 mm",
+                    surface_treatment="黑色阳极氧化",
+                    requested_delivery_date="2026-08-01",
+                ),
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="owner-confirm-text-requirements",
+            expected_version=received.inquiry.version,
+        )
+
+        self.assertIsInstance(confirmed, Applied)
+        self.assertEqual(confirmed.inquiry.requirements.part_name_or_use, "设备视觉支架")
+        self.assertEqual(confirmed.inquiry.requirements.surface_treatment, "黑色阳极氧化")
+
     def test_unknown_drawing_format_is_preserved_as_an_opaque_attachment(self) -> None:
         attachment = ArchivedAttachmentRef(
             id="attachment-001",

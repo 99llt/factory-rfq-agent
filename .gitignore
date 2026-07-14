@@ -28,6 +28,7 @@ secrets*.json
 backups/
 *.log
 /data/
+/.runtime/
 /dist/
 /build/
 node_modules/

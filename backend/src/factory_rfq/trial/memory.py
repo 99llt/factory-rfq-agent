@@ -1,0 +1,33 @@
+"""Thread-safe in-memory event store for tests and disposable trials."""
+
+from __future__ import annotations
+
+from threading import RLock
+
+from factory_rfq.trial.contracts import StoredTrialEvent
+
+
+class InMemoryTrialEventStore:
+    def __init__(self) -> None:
+        self._events: list[StoredTrialEvent] = []
+        self._lock = RLock()
+
+    def append(self, events: tuple[StoredTrialEvent, ...]) -> None:
+        with self._lock:
+            self._events.extend(events)
+
+    def read_all(self) -> tuple[StoredTrialEvent, ...]:
+        with self._lock:
+            return tuple(self._events)
+
+    def append_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+    ) -> bool:
+        with self._lock:
+            if len(self._events) != expected_revision:
+                return False
+            self._events.extend(events)
+            return True

@@ -1,5 +1,5 @@
-import { AdminConsole } from "./admin-console";
+import { TrialApp } from "./trial-app";
 
 export default function Home() {
-  return <AdminConsole />;
+  return <TrialApp />;
 }

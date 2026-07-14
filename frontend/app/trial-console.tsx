@@ -1,0 +1,312 @@
+"use client";
+
+import { FormEvent, useEffect, useState } from "react";
+import type {
+  AgentRun,
+  CandidateRequirement,
+  EvaluationMetrics,
+  EvaluationVerdict,
+  OwnerSession,
+  OwnerTask,
+  ReplayComparison,
+  RequirementField,
+  TrialConsoleGateway,
+  TrialInquiry,
+  TrialSnapshot,
+  TrialView,
+} from "./trial-contracts";
+
+export type * from "./trial-contracts";
+
+const METRICS: EvaluationMetrics = { extractionAccuracy: null, duplicateQuestionRate: null, missedHandoffRate: null, p95LatencyMs: null, estimatedCostCny: 0 };
+const EMPTY: TrialSnapshot = { inquiry: null, ownerTasks: [], runs: [], metrics: METRICS, workerState: "offline" };
+const FIELDS: Record<RequirementField, string> = { part_or_use: "零件名称或用途", material: "材料", quantity: "数量", tolerance: "关键尺寸 / 公差", surface_treatment: "表面处理", delivery: "期望交期" };
+const NAV: { key: TrialView; label: string }[] = [
+  { key: "conversation", label: "测试询盘" }, { key: "inquiry", label: "询单处理" },
+  { key: "owner", label: "老板待办" }, { key: "runs", label: "运行记录" },
+];
+const TAGS = [["wrong_extraction", "字段提取错误"], ["missed_conflict", "遗漏冲突"], ["repeated_question", "重复追问"], ["wrong_handoff", "转人工错误"], ["poor_wording", "回复不合适"]] as const;
+const id = () => globalThis.crypto?.randomUUID?.() ?? `trial-${Date.now()}`;
+const rate = (value: number | null) => value === null ? "—" : `${Math.round(value * 1000) / 10}%`;
+const verdictText = (v: EvaluationVerdict) => v === "correct" ? "正确" : v === "partial" ? "部分正确" : "错误";
+
+interface RunEvaluationInput {
+  verdict: EvaluationVerdict;
+  expectedAction: string | null;
+  expectedFields: RequirementField[];
+  expectedCandidates: { field: RequirementField; value: string }[];
+  issueTags: string[];
+  note: string;
+}
+
+function parseRequirementField(value: string): RequirementField {
+  const normalized = value.trim();
+  if (normalized === "part_name_or_use") return "part_or_use";
+  if (normalized === "requested_delivery_date") return "delivery";
+  if (Object.hasOwn(FIELDS, normalized)) return normalized as RequirementField;
+  throw new Error(`未知要求字段：${normalized}`);
+}
+
+function parseExpectedFields(value: string): RequirementField[] {
+  if (!value.trim()) return [];
+  return [...new Set(value.split(/[,，\s]+/u).filter(Boolean).map(parseRequirementField))];
+}
+
+function parseExpectedCandidates(value: string): { field: RequirementField; value: string }[] {
+  if (!value.trim()) return [];
+  return value.split(/\r?\n/u).filter((line) => line.trim()).map((line) => {
+    const separator = line.indexOf("=");
+    if (separator <= 0 || !line.slice(separator + 1).trim()) {
+      throw new Error(`候选值必须使用 field=value：${line}`);
+    }
+    return {
+      field: parseRequirementField(line.slice(0, separator)),
+      value: line.slice(separator + 1).trim(),
+    };
+  });
+}
+
+function Panel({ title, detail, children, aside }: { title: string; detail?: string; children: React.ReactNode; aside?: React.ReactNode }) {
+  return <section className="tc-panel">
+<header>
+<div>
+<h2>{title}</h2>{detail && <p>{detail}</p>}</div>{aside}</header>{children}</section>;
+}
+function Empty({ title, detail }: { title: string; detail: string }) { return <div className="tc-empty">
+<b>○</b>
+<strong>{title}</strong>
+<span>{detail}</span>
+</div> }
+function Badge({ children, tone = "neutral" }: { children: React.ReactNode; tone?: string }) { return <span className={`tc-badge tc-${tone}`}>{children}</span> }
+
+function Login({ gateway, ready }: { gateway: TrialConsoleGateway; ready: (session: OwnerSession) => void }) {
+  const [password, setPassword] = useState(""); const [error, setError] = useState(""); const [busy, setBusy] = useState(false);
+  const submit = async (event: FormEvent) => { event.preventDefault(); setBusy(true); setError(""); try { ready(await gateway.authenticate({ password })); } catch (e) { setError(e instanceof Error ? e.message : "登录失败"); } finally { setBusy(false); } };
+  return <div className="trial-console tc-login">
+<style>{CSS}</style>
+<form onSubmit={submit}>
+<i>询</i>
+<small>FACTORY RFQ · INTERNAL TRIAL</small>
+<h1>询单 Agent 试运行</h1>
+<p>仅开放给固定老板。访问令牌只保留在当前页面内存，关闭页面即清除。</p>
+<label>老板访问密码<input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} />
+</label>{error && <em role="alert">{error}</em>}<button disabled={!password || busy}>{busy ? "正在验证…" : "进入内部试运行"}</button>
+</form>
+</div>;
+}
+
+function Conversation({ inquiry, worker, busy, send, evaluate }: { inquiry: TrialInquiry | null; worker: TrialSnapshot["workerState"]; busy: boolean; send: (body: string) => void; evaluate: (runId: string, verdict: EvaluationVerdict) => void }) {
+  const [draft, setDraft] = useState("");
+  return <div className="tc-two">
+<Panel title="测试客户会话" detail={inquiry ? `${inquiry.id} · ${inquiry.customerLabel}` : "首条消息会创建测试询单"} aside={<Badge tone={worker}>{`Worker ${worker}`}</Badge>}>
+<div className="tc-chat">{!inquiry?.messages.length ? <Empty title="还没有测试询盘" detail="这里不使用演示数据；请在下方模仿客户发送真实文字。" /> : inquiry.messages.map((m) => <article className={`tc-msg tc-${m.sender}`} key={m.id}>
+<small>{m.sender === "customer" ? "测试客户" : m.sender === "agent" ? "询单 Agent" : "系统"} · {m.sentAt}</small>
+<p>{m.body}</p>{m.sender === "agent" && m.agentRunId && <div>{(["correct", "partial", "incorrect"] as const).map((v) => <button className={m.evaluation?.verdict === v ? "active" : ""} type="button" key={v} onClick={() => evaluate(m.agentRunId!, v)}>{verdictText(v)}</button>)}</div>}</article>)}</div>
+<form className="tc-compose" onSubmit={(e) => { e.preventDefault(); if (draft.trim()) { send(draft.trim()); setDraft(""); } }}>
+<label>模仿客户发送文字询盘<textarea rows={4} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="例如：想做 100 个铝合金支架，公差不太清楚……" />
+</label>
+<button disabled={busy || !draft.trim()}>发送到真实处理链路</button>
+</form>
+</Panel>
+<Panel title="当前处理链路" detail="前端不直接调用 Agent">
+<ol className="tc-chain">{["测试渠道接收", "Outbox 幂等排队", "Worker 领取", "Agent 理解与澄清", "发送政策门", "回复测试客户"].map((x, i) => <li key={x}>
+<b>{i + 1}</b>
+<span>{x}<small>{inquiry ? "查看节点记录确认" : "等待消息"}</small>
+</span>
+</li>)}</ol>
+<div className="tc-note">普通补问可自动发送；价格、交期承诺与生产放行必须找到老板批准证据。</div>
+</Panel>
+</div>;
+}
+
+function InquiryView({ inquiry, busy, confirm }: { inquiry: TrialInquiry | null; busy: boolean; confirm: (candidate: CandidateRequirement) => void }) {
+  return <div className="tc-stack">
+<div className="tc-stats">
+<div>询单<strong>{inquiry?.id ?? "未创建"}</strong>
+</div>
+<div>版本<strong>{inquiry ? `v${inquiry.version}` : "—"}</strong>
+</div>
+<div>累计澄清<strong>{inquiry?.clarificationAttempts ?? 0}</strong>
+</div>
+<div>缺失字段<strong>{inquiry?.missingFields.length ?? 6}</strong>
+</div>
+</div>
+<Panel title="候选要求" detail="每个值保留原话证据；老板确认后才写入正式要求。" aside={<Badge tone="warning">候选 ≠ 正式事实</Badge>}>
+<div className="tc-candidates">{(Object.keys(FIELDS) as RequirementField[]).map((field) => { const c = inquiry?.candidates.find((x) => x.field === field); return <article key={field}>
+<header>
+<div>
+<small>{FIELDS[field]}</small>
+<h3>{c?.value || "等待客户提供"}</h3>
+</div>
+<Badge tone={c?.status ?? "neutral"}>{c?.status ?? "未识别"}</Badge>
+</header>{c ? <>
+<p>置信度 {c.confidence === null ? "—" : `${Math.round(c.confidence * 100)}%`} · 候选 v{c.version}</p>{c.conflictingValues.length > 0 && <div className="tc-conflict">
+<b>冲突与版本</b>{c.conflictingValues.join(" ↔ ")}</div>}<details>
+<summary>原话证据 · {c.evidence.length}</summary>{c.evidence.map((e) => <blockquote key={e.messageId}>“{e.quote}”<small>{e.receivedAt}</small>
+</blockquote>)}</details>{c.status !== "confirmed" && <button disabled={busy} onClick={() => confirm(c)}>{c.status === "conflict" ? "确认此值为最终值" : "确认当前候选值"}</button>}</> : <p>将按该字段的小型澄清 Skill 引导客户。</p>}</article> })}</div>
+</Panel>
+<Panel title="冲突与版本" detail="客户修改说法时保留全部原值，不静默覆盖。">{!inquiry?.candidates.some((c) => c.status === "conflict") && <Empty title="当前没有待确认冲突" detail="发现数量、材料或交期前后矛盾时会在这里要求确认。" />}</Panel>
+</div>;
+}
+
+function OwnerView({ inquiry, tasks, busy, command }: { inquiry: TrialInquiry | null; tasks: OwnerTask[]; busy: boolean; command: (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => void }) {
+  const [amount, setAmount] = useState(""); const [note, setNote] = useState(""); const [checked, setChecked] = useState(false);
+  const open = tasks.filter((t) => t.state === "open");
+  return <div className="tc-stack">
+<Panel title="老板处理流程" detail="单用户全权限，但两次审核是独立节点。" aside={<Badge tone="violet">固定老板</Badge>}>
+<ol className="tc-flow">{["手工录入测试报价", "报价一审", "客户接受候选", "生产二审"].map((x, i) => <li key={x}>
+<b>{i + 1}</b>
+<span>{x}</span>
+</li>)}</ol>
+<div className="tc-note">未经审批不会发送价格或放行生产。报价一审与生产二审不能合并。</div>
+</Panel>
+<div className="tc-two">
+<Panel title="待处理事项" detail={`${open.length} 项真实状态机待办`}>{!open.length ? <Empty title="当前没有老板待办" detail="Agent 转人工、报价待审或生产二审会出现在这里。" /> : <div className="tc-tasks">{open.map((t) => <article key={t.id}>
+<Badge tone={t.kind}>{t.kind}</Badge>
+<time>{t.createdAt}</time>
+<h3>{t.title}</h3>
+<p>{t.reason}</p>
+<small>证据：{t.evidenceSummary}</small>{t.kind === "quote_review" && <button disabled={busy} onClick={() => command("review", { taskId: t.id, note })}>批准报价一审</button>}{t.kind === "customer_acceptance" && <button disabled={busy} onClick={() => command("accept", { taskId: t.id })}>确认客户接受</button>}{t.kind === "production_review" && <button disabled={busy || !checked} onClick={() => command("release", { taskId: t.id, note })}>批准生产二审</button>}</article>)}</div>}</Panel>
+<div className="tc-stack">
+<Panel title="手工录入测试报价" detail="首版不让模型编造价格">
+<form className="tc-form" onSubmit={(e) => { e.preventDefault(); command("quote", { amount, validDays: 7, note }); }}>
+<label>含税总价（CNY）<input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+</label>
+<label>说明<textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
+</label>
+<button disabled={!inquiry || !amount || busy}>保存测试报价草案</button>
+</form>
+</Panel>
+<Panel title="生产二审核对">
+<label className="tc-check">
+<input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />我已独立核对客户接受版本和生产前置条件</label>
+</Panel>
+</div>
+</div>
+</div>;
+}
+
+function RunsView({ runs, metrics, comparison, busy, evaluate, replay }: { runs: AgentRun[]; metrics: EvaluationMetrics; comparison: ReplayComparison | null; busy: boolean; evaluate: (runId: string, data: RunEvaluationInput) => void; replay: (runId: string) => void }) {
+  const [selected, setSelected] = useState<string | null>(null); const run = runs.find((x) => x.id === selected) ?? runs[0] ?? null;
+  const [verdict, setVerdict] = useState<EvaluationVerdict>("correct"); const [expected, setExpected] = useState(""); const [note, setNote] = useState(""); const [tags, setTags] = useState<string[]>([]);
+  const [expectedFields, setExpectedFields] = useState(""); const [expectedCandidates, setExpectedCandidates] = useState(""); const [validationError, setValidationError] = useState("");
+  return <div className="tc-stack">
+<div className="tc-metrics">{[["提取正确率", rate(metrics.extractionAccuracy)], ["重复追问率", rate(metrics.duplicateQuestionRate)], ["漏转人工率", rate(metrics.missedHandoffRate)], ["P95 响应", metrics.p95LatencyMs === null ? "—" : `${Math.round(metrics.p95LatencyMs / 1000)}s`], ["模型成本", `¥${metrics.estimatedCostCny.toFixed(2)}`]].map(([k, v]) => <div key={k}>
+<span>{k}</span>
+<strong>{v}</strong>
+</div>)}</div>
+<div className="tc-run-grid">
+<Panel title="AgentRun" detail={`${runs.length} 次运行`}>{!runs.length ? <Empty title="还没有运行记录" detail="每条客户消息会产生一次 AgentRun。" /> : <nav className="tc-run-list">{runs.map((r) => <button className={r.id === run?.id ? "active" : ""} key={r.id} onClick={() => setSelected(r.id)}>
+<Badge tone={r.status}>{r.status}</Badge>
+<strong>{r.actionLabel}</strong>
+<small>{r.inputTokens + r.outputTokens} Token · {r.durationMs} ms</small>
+</button>)}</nav>}</Panel>
+<Panel title="节点时间线" detail="业务说明默认可见，技术详情按需展开。">{!run ? <>
+<Empty title="等待第一条节点日志" detail="记录输入输出摘要、耗时、Token、Error 与 Evidence。" />
+<div className="tc-legend">业务说明 · 技术详情 · Token · Evidence · 逐条标注：正确 / 部分正确 / 错误</div>
+</> : <>
+<div className="tc-versions">模型 {run.versions.model} · Prompt {run.versions.prompt} · Skill {run.versions.skills} · 规则 {run.versions.rules} · 代码 {run.versions.code}</div>
+<ol className="tc-nodes">{run.nodes.map((n) => <li key={n.id}>
+<b>{n.sequence}</b>
+<article>
+<header>
+<strong>{n.nodeLabel}</strong>
+<span>{n.durationMs} ms · {n.inputTokens + n.outputTokens} Token</span>
+</header>
+<p>
+<em>业务说明</em>{n.businessSummary}</p>
+<details>
+<summary>技术详情</summary>
+<dl>
+<dt>输入</dt>
+<dd>{n.inputSummary || "无"}</dd>
+<dt>输出</dt>
+<dd>{n.outputSummary || "无"}</dd>
+<dt>模型 / Tool</dt>
+<dd>{n.model ?? "未调用模型"} / {n.toolName ?? "未调用 Tool"}</dd>
+<dt>Error</dt>
+<dd>{n.errorCode ? `${n.errorCode} · ${n.errorMessage}` : "无"}</dd>
+</dl>
+<h4>Evidence</h4>{!n.evidence.length ? <small>无外部证据</small> : n.evidence.map((e) => <blockquote key={e.reference}>{e.label} · <code>{e.reference}</code>{e.excerpt && <p>{e.excerpt}</p>}</blockquote>)}</details>
+</article>
+</li>)}</ol>
+<form className="tc-form tc-eval" onSubmit={(e) => { e.preventDefault(); try { evaluate(run.id, { verdict, expectedAction: expected || null, expectedFields: parseExpectedFields(expectedFields), expectedCandidates: parseExpectedCandidates(expectedCandidates), issueTags: tags, note }); setValidationError(""); } catch (error) { setValidationError(error instanceof Error ? error.message : "期望结果格式不正确"); } }}>
+<h3>逐条回复标注</h3>
+<div className="tc-verdicts">{(["correct", "partial", "incorrect"] as const).map((v) => <button className={verdict === v ? "active" : ""} type="button" key={v} onClick={() => setVerdict(v)}>{verdictText(v)}</button>)}</div>
+<label>期望动作<input value={expected} onChange={(e) => setExpected(e.target.value)} />
+</label>
+<label>期望字段（逗号分隔）<input value={expectedFields} onChange={(e) => setExpectedFields(e.target.value)} placeholder="material, quantity, delivery" />
+</label>
+<label>期望候选值（每行 field=value）<textarea rows={3} value={expectedCandidates} onChange={(e) => setExpectedCandidates(e.target.value)} placeholder={"material=6061-T6\nquantity=100"} />
+</label>
+{validationError && <em role="alert">{validationError}</em>}
+<fieldset>
+<legend>问题标签</legend>{TAGS.map(([v, label]) => <label key={v}>
+<input type="checkbox" checked={tags.includes(v)} onChange={() => setTags((x) => x.includes(v) ? x.filter((t) => t !== v) : [...x, v])} />{label}</label>)}</fieldset>
+<label>维护备注<textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} />
+</label>
+<button disabled={busy}>保存本条评价</button>
+</form>
+<div className="tc-replay">
+<div>
+<h3>Dry-run 一键重放</h3>
+<p>不改询单、不建待办、不发送消息。</p>
+</div>
+<button disabled={busy} onClick={() => replay(run.id)}>用当前版本重放</button>
+</div>
+</>}</Panel>
+</div>
+<Panel title="版本对比" detail="用人工标注判断修改后是改善还是退化。">{!comparison ? <Empty title="尚未生成重放对比" detail="执行 Dry-run 一键重放后显示差异。" /> : <div className="tc-compare">
+<strong>{comparison.baselineVersion} → {comparison.replayVersion}</strong>{comparison.dimensions.map((d) => <p key={d.label}>{d.label}：{d.baseline} → {d.current} <Badge tone={d.outcome}>{d.outcome}</Badge>
+</p>)}</div>}</Panel>
+</div>;
+}
+
+export function TrialConsole({ gateway, initialView = "conversation", initialSession, initialSnapshot }: { gateway: TrialConsoleGateway; initialView?: TrialView; initialSession?: OwnerSession; initialSnapshot?: TrialSnapshot }) {
+  const [view, setView] = useState(initialView); const [session, setSession] = useState<OwnerSession | null>(initialSession ?? null); const [data, setData] = useState(initialSnapshot ?? EMPTY);
+  const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [comparison, setComparison] = useState<ReplayComparison | null>(null);
+  useEffect(() => { if (!session) return; let active = true; void gateway.loadWorkspace(session.accessToken).then((x) => { if (active) setData(x); }).catch((e) => { if (active) setError(e instanceof Error ? e.message : "加载失败"); }); return () => { active = false; }; }, [gateway, session]);
+  if (!session) return <Login gateway={gateway} ready={setSession} />;
+  const exec = async (work: () => Promise<TrialSnapshot>, message: string) => { setBusy(true); setError(""); try { setData(await work()); setNotice(message); return true; } catch (e) { setError(e instanceof Error ? e.message : "操作失败"); return false; } finally { setBusy(false); } };
+  const current = data.inquiry; const requireInquiry = () => { if (!current) throw new Error("请先发送测试询盘"); return current; };
+  const evalRun = (runId: string, x: RunEvaluationInput) => { void exec(() => gateway.evaluateResponse(session.accessToken, { commandId: id(), runId, ...x }), "评价已保存"); };
+  const ownerCommand = (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => { const q = requireInquiry(); const base = { commandId: id(), inquiryId: q.id, expectedVersion: q.version }; const work = kind === "quote" ? () => gateway.submitManualQuote(session.accessToken, { ...base, amount: input.amount!, currency: "CNY", validDays: input.validDays!, note: input.note ?? "" }) : kind === "review" ? () => gateway.approveQuote(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }) : kind === "accept" ? () => gateway.confirmCustomerAcceptance(session.accessToken, { ...base, taskId: input.taskId! }) : () => gateway.approveProduction(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }); void exec(work, "老板操作已记录"); };
+  const content = view === "conversation" ? <Conversation inquiry={current} worker={data.workerState} busy={busy} send={(body) => { void exec(() => gateway.sendCustomerMessage(session.accessToken, { commandId: id(), conversationId: current?.conversationId ?? null, body }), "客户消息已进入处理链路"); }} evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })} /> : view === "inquiry" ? <InquiryView inquiry={current} busy={busy} confirm={(c) => { const q = requireInquiry(); void exec(() => gateway.confirmCandidate(session.accessToken, { commandId: id(), inquiryId: q.id, candidateId: c.id, expectedVersion: q.version }), "候选要求已确认"); }} /> : view === "owner" ? <OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /> : <RunsView runs={data.runs} metrics={data.metrics} comparison={comparison} busy={busy} evaluate={evalRun} replay={(runId) => { setBusy(true); void gateway.replayRun(session.accessToken, { commandId: id(), runId, mode: "dry-run", targetVersion: "current" }).then((x) => { setData(x.snapshot); setComparison(x.comparison); setNotice("重放完成，未产生业务副作用"); }).catch((e) => setError(e instanceof Error ? e.message : "重放失败")).finally(() => setBusy(false)); }} />;
+  const title = NAV.find((item) => item.key === view)!.label;
+  return <div className="trial-console tc-shell">
+<style>{CSS}</style>
+<aside className="tc-side">
+<div className="tc-brand">
+<i>询</i>
+<div>
+<strong>询单试运行</strong>
+<small>Factory RFQ Agent</small>
+</div>
+</div>
+<nav>{NAV.map((n) => <button className={view === n.key ? "active" : ""} key={n.key} onClick={() => setView(n.key)}>
+<strong>{n.label}</strong>
+</button>)}</nav>
+<div className="tc-worker">
+<b className={`tc-dot tc-${data.workerState}`} />Worker {data.workerState}<small>实时消息优先于重放</small>
+</div>
+</aside>
+<main>
+<header className="tc-head">
+<div>
+<small>内部试运行 · 单老板模式</small>
+<h1>{title}</h1>
+</div>
+<button onClick={() => { setSession(null); setData(EMPTY); }}>{session.ownerName} · 退出</button>
+</header>
+<nav className="tc-mobile">{NAV.map((n) => <button className={view === n.key ? "active" : ""} key={n.key} onClick={() => setView(n.key)}>{n.label}</button>)}</nav>
+<div className="tc-content">{error && <div className="tc-alert error" role="alert">{error}<button onClick={() => setError("")}>×</button>
+</div>}{notice && <div className="tc-alert" role="status">✓ {notice}<button onClick={() => setNotice("")}>×</button>
+</div>}{busy && <div className="tc-busy">正在等待服务端处理，不在浏览器伪造结果…</div>}{content}</div>
+</main>
+</div>;
+}
+
+const CSS = String.raw`
+.trial-console{--g:#1f6b52;--ink:#17231f;--muted:#697872;--line:#dfe7e3;--bg:#f3f6f4;color:var(--ink);font:14px Inter,"PingFang SC","Microsoft YaHei",sans-serif;box-sizing:border-box}.trial-console *{box-sizing:border-box}.trial-console button,.trial-console input,.trial-console textarea{font:inherit}.trial-console button{cursor:pointer}.trial-console button:disabled{cursor:not-allowed;opacity:.5}.tc-shell{min-height:100vh;background:var(--bg)}.tc-side{position:fixed;inset:0 auto 0 0;width:230px;padding:24px 15px;display:flex;flex-direction:column;color:#eef7f3;background:linear-gradient(160deg,#173f34,#102c25)}.tc-brand{display:flex;gap:11px;align-items:center;margin:0 7px 28px}.tc-brand i,.tc-login i{display:grid;width:38px;height:38px;place-items:center;border-radius:10px;color:#fff;background:#2c8063;font-style:normal;font-weight:800}.tc-brand strong,.tc-brand small,.tc-side nav strong,.tc-side nav small{display:block}.tc-brand small,.tc-side nav small{margin-top:3px;color:#91a8a0;font-size:10px}.tc-side nav{display:grid;gap:7px}.tc-side nav button{padding:11px;border:1px solid transparent;border-radius:9px;color:#d8e4df;text-align:left;background:transparent}.tc-side nav button.active,.tc-side nav button:hover{border-color:#ffffff14;background:#ffffff12}.tc-worker{margin-top:auto;padding:13px;border:1px solid #ffffff17;border-radius:9px;font-size:11px}.tc-worker small{display:block;margin:5px 0 0 13px;color:#8da29a}.tc-dot{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:#e17b71}.tc-dot.tc-online{background:#55ce91}.tc-dot.tc-busy{background:#eeb95d}.tc-shell>main{margin-left:230px}.tc-head{min-height:104px;padding:21px 28px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);background:#ffffffd9}.tc-head small{color:var(--g);font-size:10px;font-weight:800}.tc-head h1{margin:6px 0 3px;font-size:24px}.tc-head p{margin:0;color:var(--muted);font-size:11px}.tc-head>button{padding:10px;border:1px solid var(--line);border-radius:8px;background:#fff}.tc-content{max-width:1450px;margin:auto;padding:20px 24px 40px}.tc-mobile{display:none}.tc-stack{display:grid;gap:15px}.tc-two{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:15px;align-items:start}.tc-panel{min-width:0;border:1px solid var(--line);border-radius:11px;background:#fff;overflow:hidden}.tc-panel>header{min-height:62px;padding:14px 17px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}.tc-panel h2{margin:0;font-size:14px}.tc-panel header p{margin:4px 0 0;color:#89968f;font-size:9px}.tc-badge{display:inline-block;padding:4px 7px;border:1px solid #d8e1dd;border-radius:15px;color:#607069;background:#f5f7f6;font-size:8px;font-weight:800}.tc-success,.tc-online,.tc-confirmed,.tc-improved,.tc-completed{color:#216b4d;border-color:#c8e2d6;background:#edf7f2}.tc-warning,.tc-candidate,.tc-unknown,.tc-running,.tc-busy{color:#8a601f;border-color:#e8d9b8;background:#fbf5e8}.tc-danger,.tc-conflict,.tc-failed,.tc-regressed,.tc-production_review{color:#983f37;border-color:#e8c9c6;background:#fbefee}.tc-violet,.tc-quote_review{color:#675199;border-color:#ded6ee;background:#f4f1fa}.tc-empty{min-height:185px;padding:26px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#85928c;text-align:center}.tc-empty b{font-size:22px}.tc-empty strong{margin:8px 0 5px;font-size:12px}.tc-empty span{max-width:360px;font-size:9px;line-height:1.6}.tc-alert,.tc-busy{margin-bottom:10px;padding:10px 12px;border:1px solid #cce3d8;border-radius:8px;color:#226a4f;background:#eef8f3;font-size:10px}.tc-alert.error{color:#923e37;border-color:#e8cac7;background:#fbeeed}.tc-alert button{float:right;border:0;background:transparent}.tc-busy{color:#536d63;border-color:#d8e4df;background:#f5f8f7}.tc-chat{min-height:410px;padding:15px;display:flex;flex-direction:column;gap:10px}.tc-msg{max-width:78%;padding:10px 12px;border:1px solid var(--line);border-radius:5px 12px 12px;background:#f7f9f8}.tc-msg.tc-customer{align-self:flex-end;border-radius:12px 5px 12px;background:#eaf4f0}.tc-msg small{color:#89968f;font-size:8px}.tc-msg p{margin:6px 0;line-height:1.65}.tc-msg button{margin-right:4px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff;font-size:8px}.tc-msg button.active{color:var(--g);border-color:#9fc8b8}.tc-compose,.tc-form{padding:14px;display:grid;gap:10px;border-top:1px solid var(--line)}.tc-compose label,.tc-form label{display:grid;gap:5px;font-size:9px;font-weight:700}.tc-compose textarea,.tc-form input,.tc-form textarea{width:100%;padding:9px;border:1px solid #d2ddd8;border-radius:7px;resize:vertical}.tc-compose button,.tc-form>button,.tc-candidates article>button,.tc-tasks article>button,.tc-replay button{min-height:38px;padding:8px 12px;border:1px solid var(--g);border-radius:7px;color:#fff;background:var(--g);font-size:10px;font-weight:800}.tc-chain{list-style:none;margin:0;padding:11px 17px}.tc-chain li{display:flex;gap:10px;align-items:center;padding:8px 0}.tc-chain li>b,.tc-flow li>b{display:grid;width:26px;height:26px;place-items:center;border-radius:8px;color:var(--g);background:#eaf4f0;font-size:9px}.tc-chain span{font-size:10px}.tc-chain small{display:block;color:#89968f;font-size:8px}.tc-note{margin:0 14px 14px;padding:10px;border-radius:7px;color:#805b22;background:#faf4e7;font-size:9px;line-height:1.6}.tc-stats,.tc-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-stats>div,.tc-metrics>div{padding:14px;border:1px solid var(--line);border-radius:9px;color:var(--muted);background:#fff;font-size:9px}.tc-stats strong,.tc-metrics strong{display:block;margin-top:6px;color:var(--ink);font-size:16px}.tc-candidates{padding:13px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.tc-candidates>article,.tc-tasks>article{padding:12px;border:1px solid var(--line);border-radius:8px;background:#fbfcfb}.tc-candidates article>header{display:flex;justify-content:space-between;gap:8px}.tc-candidates h3{margin:4px 0;font-size:11px}.tc-candidates p,.tc-candidates summary,.tc-candidates blockquote{font-size:8px;line-height:1.55}.tc-candidates details{margin:8px 0}.tc-candidates blockquote{margin:6px 0;padding:7px;border-left:2px solid #7eb09e;background:#f0f6f3}.tc-candidates blockquote small{display:block;color:#88958f}.tc-conflict{padding:7px;border-radius:6px;color:#8f4039;background:#faeceb;font-size:8px}.tc-flow{list-style:none;margin:0;padding:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-flow li{display:flex;gap:8px;align-items:center;font-size:9px}.tc-tasks{padding:13px;display:grid;gap:9px}.tc-tasks time{float:right;color:#89968f;font-size:8px}.tc-tasks h3{margin:9px 0 4px;font-size:11px}.tc-tasks p,.tc-tasks small{display:block;color:var(--muted);font-size:9px}.tc-tasks button{width:100%;margin-top:9px}.tc-check{display:flex;padding:15px;gap:8px;font-size:9px}.tc-metrics{grid-template-columns:repeat(5,1fr)}.tc-run-grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:15px;align-items:start}.tc-run-list{display:grid}.tc-run-list>button{padding:10px;border:0;border-bottom:1px solid var(--line);text-align:left;background:#fff}.tc-run-list>button.active{box-shadow:inset 3px 0 var(--g);background:#eef6f3}.tc-run-list strong,.tc-run-list small{display:block;margin-top:5px;font-size:9px}.tc-run-list small{color:#89968f}.tc-legend,.tc-versions{padding:9px 13px;color:#607069;background:#f2f6f4;font-size:8px}.tc-nodes{list-style:none;margin:0;padding:13px}.tc-nodes>li{display:grid;grid-template-columns:24px 1fr;gap:8px;margin-bottom:10px}.tc-nodes>li>b{display:grid;width:24px;height:24px;place-items:center;border-radius:50%;color:#fff;background:var(--g);font-size:8px}.tc-nodes article{padding:10px;border:1px solid var(--line);border-radius:8px}.tc-nodes header{display:flex;justify-content:space-between;font-size:9px}.tc-nodes header span{color:#89968f}.tc-nodes p{font-size:9px}.tc-nodes p em{margin-right:7px;color:var(--g);font-style:normal;font-weight:800}.tc-nodes details,.tc-nodes summary{font-size:8px}.tc-nodes dl{display:grid;grid-template-columns:80px 1fr;gap:5px}.tc-nodes dd{margin:0}.tc-nodes h4{margin:8px 0 4px}.tc-nodes blockquote{margin:4px 0;padding:6px;border-left:2px solid #82b09f;background:#f2f6f4}.tc-eval{margin:0 13px 13px;border:1px solid var(--line);border-radius:8px}.tc-verdicts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.tc-verdicts button{padding:7px;border:1px solid var(--line);border-radius:6px;background:#fff}.tc-verdicts button.active{color:var(--g);border-color:#8fbca9;background:#eaf5f0}.tc-eval fieldset{border:1px solid var(--line);border-radius:6px;font-size:8px}.tc-eval fieldset label{display:inline-flex;margin:4px 10px 4px 0}.tc-replay{margin:0 13px 13px;padding:11px;display:flex;align-items:center;justify-content:space-between;border:1px dashed #9ab9ad;border-radius:8px}.tc-replay h3,.tc-replay p{margin:0}.tc-replay p{margin-top:3px;color:var(--muted);font-size:8px}.tc-compare{padding:14px}.tc-compare p{font-size:9px}.tc-login{min-height:100vh;display:grid;place-items:center;padding:20px;background:linear-gradient(145deg,#eff6f3,#dcebe5)}.tc-login form{width:min(420px,100%);padding:30px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:0 20px 60px #153c2e20}.tc-login small{display:block;margin:18px 0 5px;color:var(--g);font-size:9px}.tc-login h1{margin:6px 0}.tc-login p{color:var(--muted);font-size:11px;line-height:1.6}.tc-login label{display:grid;gap:6px;font-size:9px;font-weight:800}.tc-login input{padding:10px;border:1px solid #cad8d2;border-radius:7px}.tc-login em{display:block;margin-top:8px;color:#963f37}.tc-login button{width:100%;margin-top:12px;padding:11px;border:0;border-radius:7px;color:#fff;background:var(--g)}
+@media(max-width:1000px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:220px 1fr}}@media(max-width:760px){.tc-side{display:none}.tc-shell>main{margin-left:0}.tc-head{padding:16px}.tc-head p{font-size:9px}.tc-mobile{position:sticky;top:0;z-index:5;padding:6px;display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:#fff}.tc-mobile button{padding:9px 3px;border:0;border-radius:6px;background:#fff;font-size:9px}.tc-mobile button.active{color:var(--g);background:#eaf4f0}.tc-content{padding:10px}.tc-run-grid{grid-template-columns:1fr}}@media(max-width:540px){.tc-head>button{font-size:9px}.tc-stats,.tc-metrics{grid-template-columns:1fr 1fr}.tc-candidates,.tc-flow{grid-template-columns:1fr}.tc-msg{max-width:92%}.tc-panel>header{align-items:flex-start}.tc-replay{align-items:flex-start;flex-direction:column;gap:9px}}
+`;

@@ -1,0 +1,705 @@
+from __future__ import annotations
+
+import unittest
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from factory_rfq.trial.contracts import (
+    AgentRunSpec,
+    CandidateRequirementInput,
+    CompleteAgentRun,
+    ConfirmCandidate,
+    CustomerIntent,
+    EvaluationVerdict,
+    MessageSafety,
+    NodeObservation,
+    NodeStatus,
+    ReceiveCustomerMessage,
+    ReplayOutput,
+    ResponseEvaluationInput,
+    TrialAgentAction,
+)
+from factory_rfq.trial.jsonl import JsonlTrialEventStore, TrialEventLogCorrupted
+from factory_rfq.trial.memory import InMemoryTrialEventStore
+from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
+
+NOW = datetime(2026, 7, 14, 9, 0, tzinfo=UTC)
+
+
+class SequenceIds:
+    def __init__(self) -> None:
+        self._next = 0
+
+    def __call__(self) -> str:
+        self._next += 1
+        return f"id-{self._next:03d}"
+
+
+class CapturingReplayRunner:
+    def __init__(self, output: ReplayOutput) -> None:
+        self.output = output
+        self.inputs = []
+
+    def run(self, replay_input):  # type: ignore[no-untyped-def]
+        self.inputs.append(replay_input)
+        return self.output
+
+
+class TrialWorkspaceTests(unittest.TestCase):
+    def make_workspace(self) -> TrialWorkspace:
+        return TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=SequenceIds(),
+        )
+
+    def receive(
+        self,
+        workspace: TrialWorkspace,
+        *,
+        source_message_id: str,
+        text: str,
+        at: datetime = NOW,
+        safety: MessageSafety = MessageSafety.NORMAL,
+    ):
+        return workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id=source_message_id,
+                customer_ref="customer-A",
+                redacted_text=text,
+                received_at=at,
+                safety=safety,
+            )
+        )
+
+    def test_public_channel_to_worker_interface_preserves_only_recent_four_turns(self) -> None:
+        workspace = self.make_workspace()
+
+        for index in range(5):
+            receipt = self.receive(
+                workspace,
+                source_message_id=f"source-{index}",
+                text=f"客户消息 {index}",
+                at=NOW + timedelta(minutes=index),
+            )
+            work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+            self.assertIsNotNone(work)
+            assert work is not None
+            run = workspace.begin_agent_run(
+                AgentRunSpec(
+                    work_item_id=work.id,
+                    model_name="deepseek-v4-pro",
+                    prompt_version="prompt-v1",
+                    skill_versions=("clarify-material-v1",),
+                    rule_version="rules-v1",
+                    code_version="abc123",
+                    started_at=NOW,
+                )
+            )
+            workspace.record_node(
+                NodeObservation(
+                    run_id=run.id,
+                    name="generate_reply",
+                    status=NodeStatus.SUCCEEDED,
+                    duration_ms=12,
+                    input_summary=(("message_kind", "customer_text"),),
+                    output_summary=(("action", "reply"),),
+                    evidence_refs=(f"message:{receipt.message_id}",),
+                    observed_at=NOW,
+                )
+            )
+            workspace.complete_agent_run(
+                CompleteAgentRun(
+                    run_id=run.id,
+                    action=TrialAgentAction.REPLY,
+                    redacted_response_text=f"客服回复 {index}",
+                    candidates=(),
+                    requested_fields=(),
+                    guided_fields=(),
+                    completed_at=NOW,
+                )
+            )
+
+        context = workspace.context_for_agent(receipt.conversation_id)
+
+        self.assertEqual(len(context.recent_turns), 4)
+        self.assertEqual(context.recent_turns[0].customer_text, "客户消息 1")
+        self.assertEqual(context.recent_turns[-1].agent_response_text, "客服回复 4")
+        self.assertNotIn("客户消息 0", repr(context))
+
+    def test_candidate_requirement_keeps_history_and_marks_conflicting_values(self) -> None:
+        workspace = self.make_workspace()
+        first = self.receive(
+            workspace,
+            source_message_id="source-1",
+            text="先做 100 件",
+        )
+        response_one = self._complete_next(
+            workspace,
+            source_message_id="source-1",
+            candidates=(
+                CandidateRequirementInput(
+                    field="quantity",
+                    value="100",
+                    source_message_id=first.message_id,
+                ),
+            ),
+        )
+        second = self.receive(
+            workspace,
+            source_message_id="source-2",
+            text="改成 200 件",
+            at=NOW + timedelta(minutes=1),
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-2",
+            candidates=(
+                CandidateRequirementInput(
+                    field="quantity",
+                    value="200",
+                    source_message_id=second.message_id,
+                ),
+            ),
+        )
+
+        view = workspace.view_conversation(first.conversation_id)
+        quantity = next(item for item in view.requirements if item.field == "quantity")
+
+        self.assertTrue(quantity.has_conflict)
+        self.assertEqual([entry.value for entry in quantity.history], ["100", "200"])
+        self.assertEqual(quantity.current_value, None)
+        self.assertEqual(view.responses[0].id, response_one.id)
+
+    def test_response_limits_questions_and_disallows_repeated_guidance_for_one_field(self) -> None:
+        workspace = self.make_workspace()
+        self.receive(workspace, source_message_id="source-1", text="材料我不知道")
+
+        with self.assertRaisesRegex(ValueError, "at most three"):
+            self._complete_next(
+                workspace,
+                source_message_id="source-1",
+                requested_fields=("material", "quantity", "tolerance", "delivery"),
+            )
+
+        # The rejected completion leaves the claimed work available to the same worker/run.
+        run_id = workspace.list_runs()[0].id
+        workspace.complete_agent_run(
+            CompleteAgentRun(
+                run_id=run_id,
+                action=TrialAgentAction.REQUEST_INFORMATION,
+                redacted_response_text="零件用在哪里？",
+                candidates=(),
+                requested_fields=("material",),
+                guided_fields=("material",),
+                completed_at=NOW,
+            )
+        )
+        self.receive(
+            workspace,
+            source_message_id="source-2",
+            text="我还是不知道",
+            at=NOW + timedelta(minutes=1),
+        )
+
+        with self.assertRaisesRegex(ValueError, "already been guided"):
+            self._complete_next(
+                workspace,
+                source_message_id="source-2",
+                requested_fields=("material",),
+                guided_fields=("material",),
+            )
+
+    def test_owner_confirms_one_existing_candidate_without_losing_conflict_history(self) -> None:
+        workspace = self.make_workspace()
+        first = self.receive(workspace, source_message_id="source-1", text="先做 100 件")
+        self._complete_next(
+            workspace,
+            source_message_id="source-1",
+            candidates=(CandidateRequirementInput("quantity", "100", first.message_id),),
+        )
+        second = self.receive(
+            workspace,
+            source_message_id="source-2",
+            text="改成 200 件",
+            at=NOW + timedelta(minutes=1),
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-2",
+            candidates=(CandidateRequirementInput("quantity", "200", second.message_id),),
+        )
+
+        requirement = workspace.confirm_candidate(
+            ConfirmCandidate(
+                conversation_id=first.conversation_id,
+                field="quantity",
+                value="200",
+                source_message_id=second.message_id,
+                confirmed_at=NOW + timedelta(minutes=2),
+            )
+        )
+
+        self.assertEqual(requirement.current_value, "200")
+        self.assertTrue(requirement.current_value_confirmed)
+        self.assertFalse(requirement.has_conflict)
+        self.assertEqual([entry.value for entry in requirement.history], ["100", "200"])
+        with self.assertRaisesRegex(ValueError, "already exist"):
+            workspace.confirm_candidate(
+                ConfirmCandidate(
+                    conversation_id=first.conversation_id,
+                    field="quantity",
+                    value="300",
+                    confirmed_at=NOW,
+                )
+            )
+
+    def test_conversation_can_link_once_to_authoritative_inquiry_without_calling_it(self) -> None:
+        workspace = self.make_workspace()
+        receipt = self.receive(workspace, source_message_id="source-1", text="做一个支架")
+
+        linked = workspace.link_inquiry(receipt.conversation_id, "inquiry-001")
+
+        self.assertEqual(linked.inquiry_id, "inquiry-001")
+        self.assertEqual(
+            workspace.context_for_agent(receipt.conversation_id).inquiry_id,
+            "inquiry-001",
+        )
+        workspace.link_inquiry(receipt.conversation_id, "inquiry-001")
+        with self.assertRaisesRegex(ValueError, "cannot be rebound"):
+            workspace.link_inquiry(receipt.conversation_id, "inquiry-other")
+
+    def test_price_negotiation_is_observed_and_creates_non_authoritative_owner_task(self) -> None:
+        workspace = self.make_workspace()
+        receipt = self.receive(
+            workspace,
+            source_message_id="source-1",
+            text="价格太高，能不能降价",
+        )
+
+        response = self._complete_next(
+            workspace,
+            source_message_id="source-1",
+            customer_intent=CustomerIntent.PRICE_NEGOTIATION,
+        )
+
+        view = workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(response.customer_intent, CustomerIntent.PRICE_NEGOTIATION)
+        self.assertEqual(len(view.owner_tasks), 1)
+        self.assertEqual(view.owner_tasks[0].kind.value, "price_negotiation")
+        self.assertEqual(workspace.list_owner_tasks(), view.owner_tasks)
+
+    def test_failed_run_keeps_nodes_and_can_be_explicitly_retried(self) -> None:
+        workspace = self.make_workspace()
+        self.receive(workspace, source_message_id="source-1", text="做一个支架")
+        work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        assert work is not None
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+        workspace.record_node(
+            NodeObservation(
+                run_id=run.id,
+                name="model_call",
+                status=NodeStatus.FAILED,
+                duration_ms=500,
+                input_summary=(("mode", "normal"),),
+                output_summary=(),
+                evidence_refs=(),
+                observed_at=NOW,
+                error_code="ModelTimeout",
+            )
+        )
+
+        failed = workspace.fail_agent_run(
+            run.id,
+            error_code="ModelTimeout",
+            failed_at=NOW + timedelta(seconds=1),
+        )
+
+        self.assertEqual(failed.status.value, "failed")
+        self.assertEqual(workspace.view_run(run.id).nodes[0].error_code, "ModelTimeout")
+        with self.assertRaisesRegex(ValueError, "compact type/code"):
+            workspace.fail_agent_run(
+                run.id,
+                error_code="Model timeout included a raw exception message",
+                failed_at=NOW,
+            )
+        retried = workspace.retry_work(work.id, requested_at=NOW + timedelta(seconds=2))
+        self.assertEqual(retried.status.value, "pending")
+        self.assertEqual(
+            workspace.claim_next(worker_id="worker-two", claimed_at=NOW).id,
+            work.id,
+        )
+
+    def test_agent_nodes_are_ordered_and_reject_secrets_or_hidden_reasoning(self) -> None:
+        workspace = self.make_workspace()
+        self.receive(workspace, source_message_id="source-1", text="需要加工一个支架")
+        work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        assert work is not None
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+        workspace.record_node(
+            NodeObservation(
+                run_id=run.id,
+                name="extract_candidates",
+                status=NodeStatus.SUCCEEDED,
+                duration_ms=8,
+                input_summary=(("message_count", "1"),),
+                output_summary=(("candidate_count", "0"),),
+                evidence_refs=("message:id-002",),
+                observed_at=NOW,
+                input_tokens=16,
+                output_tokens=7,
+                estimated_cost_micros=3,
+            )
+        )
+
+        for forbidden in ("api_key", "chain_of_thought", "hidden_reasoning"):
+            with self.subTest(forbidden=forbidden), self.assertRaises(ValueError):
+                workspace.record_node(
+                    NodeObservation(
+                        run_id=run.id,
+                        name="unsafe",
+                        status=NodeStatus.SUCCEEDED,
+                        duration_ms=1,
+                        input_summary=((forbidden, "must-not-be-saved"),),
+                        output_summary=(),
+                        evidence_refs=(),
+                        observed_at=NOW,
+                    )
+                )
+
+        view = workspace.view_run(run.id)
+        self.assertEqual(view.nodes[0].sequence, 1)
+        self.assertEqual(view.total_input_tokens, 16)
+        self.assertEqual(view.total_output_tokens, 7)
+        self.assertEqual(view.estimated_cost_micros, 3)
+        self.assertNotIn("must-not-be-saved", repr(view))
+
+    def test_each_agent_response_can_be_evaluated_independently(self) -> None:
+        workspace = self.make_workspace()
+        receipt = self.receive(workspace, source_message_id="source-1", text="做 10 件")
+        response = self._complete_next(workspace, source_message_id="source-1")
+
+        evaluation = workspace.evaluate_response(
+            ResponseEvaluationInput(
+                command_id="evaluation-1",
+                response_id=response.id,
+                verdict=EvaluationVerdict.PARTIAL,
+                expected_action=TrialAgentAction.REQUEST_INFORMATION,
+                expected_fields=("material",),
+                issue_tags=("missing_question",),
+                note="还应该询问材料",
+                evaluated_at=NOW,
+            )
+        )
+
+        view = workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(evaluation.response_id, response.id)
+        self.assertEqual(view.evaluations, (evaluation,))
+
+        repeated = workspace.evaluate_response(
+            ResponseEvaluationInput(
+                command_id="evaluation-1",
+                response_id=response.id,
+                verdict=EvaluationVerdict.PARTIAL,
+                expected_action=TrialAgentAction.REQUEST_INFORMATION,
+                expected_fields=("material",),
+                issue_tags=("missing_question",),
+                note="还应该询问材料",
+                evaluated_at=NOW,
+            )
+        )
+        self.assertEqual(repeated, evaluation)
+        self.assertEqual(
+            len(workspace.view_conversation(receipt.conversation_id).evaluations),
+            1,
+        )
+
+    def test_replay_uses_annotations_but_has_no_messages_queue_or_storage_side_effects(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = TrialWorkspace(event_store=store, id_factory=SequenceIds())
+        receipt = self.receive(workspace, source_message_id="source-1", text="做 10 件")
+        response = self._complete_next(workspace, source_message_id="source-1")
+        workspace.evaluate_response(
+            ResponseEvaluationInput(
+                command_id="evaluation-replay-1",
+                response_id=response.id,
+                verdict=EvaluationVerdict.INCORRECT,
+                expected_action=TrialAgentAction.REQUEST_INFORMATION,
+                expected_fields=("material", "tolerance"),
+                issue_tags=("wrong_action",),
+                note="应继续补问",
+                evaluated_at=NOW,
+            )
+        )
+        before = store.read_all()
+        runner = CapturingReplayRunner(
+            ReplayOutput(
+                action=TrialAgentAction.REQUEST_INFORMATION,
+                extracted_fields=("quantity",),
+                requested_fields=("material", "tolerance"),
+                redacted_response_text="请补充材料和公差",
+            )
+        )
+
+        report = workspace.replay(receipt.conversation_id, runner=runner)
+
+        self.assertTrue(runner.inputs[0].dry_run)
+        self.assertEqual(len(runner.inputs[0].turns), 1)
+        self.assertEqual(report.evaluated_responses, 1)
+        self.assertEqual(report.action_matches, 1)
+        self.assertEqual(report.requested_fields_matches, 1)
+        self.assertEqual(store.read_all(), before)
+        self.assertIsNone(workspace.claim_next(worker_id="worker-two", claimed_at=NOW))
+
+    def test_targeted_replay_receives_historical_guidance_negotiation_and_conflicts(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        first = self.receive(workspace, source_message_id="source-r1", text="先做100件")
+        first_response = self._complete_next(
+            workspace,
+            source_message_id="source-r1",
+            candidates=(CandidateRequirementInput("quantity", "100", first.message_id),),
+            requested_fields=("material",),
+            guided_fields=("material",),
+            customer_intent=CustomerIntent.PRICE_NEGOTIATION,
+        )
+        second = self.receive(
+            workspace,
+            source_message_id="source-r2",
+            text="数量改成200件",
+            at=NOW + timedelta(minutes=1),
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-r2",
+            candidates=(CandidateRequirementInput("quantity", "200", second.message_id),),
+        )
+        self.receive(
+            workspace,
+            source_message_id="source-r3",
+            text="继续",
+            at=NOW + timedelta(minutes=2),
+        )
+        target = self._complete_next(workspace, source_message_id="source-r3")
+        for command_id, response in (
+            ("evaluation-first", first_response),
+            ("evaluation-target", target),
+        ):
+            workspace.evaluate_response(
+                ResponseEvaluationInput(
+                    command_id=command_id,
+                    response_id=response.id,
+                    verdict=EvaluationVerdict.PARTIAL,
+                    expected_action=None,
+                    expected_fields=(),
+                    issue_tags=(),
+                    note="",
+                    evaluated_at=NOW,
+                )
+            )
+        runner = CapturingReplayRunner(
+            ReplayOutput(
+                action=TrialAgentAction.REPLY,
+                extracted_fields=(),
+                requested_fields=(),
+                redacted_response_text="已收到",
+            )
+        )
+
+        report = workspace.replay(
+            first.conversation_id,
+            runner=runner,
+            target_response_id=target.id,
+        )
+
+        self.assertEqual(report.evaluated_responses, 1)
+        self.assertEqual(len(runner.inputs), 1)
+        replay_input = runner.inputs[0]
+        self.assertEqual(replay_input.guided_fields, ("material",))
+        self.assertEqual(replay_input.price_negotiation_attempts, 1)
+        quantity = next(item for item in replay_input.requirements if item.field == "quantity")
+        self.assertEqual([entry.value for entry in quantity.history], ["100", "200"])
+
+    def test_abuse_or_spam_closes_session_and_normal_business_message_opens_a_new_one(self) -> None:
+        workspace = self.make_workspace()
+        first = self.receive(workspace, source_message_id="source-1", text="先问个价格")
+        abusive = self.receive(
+            workspace,
+            source_message_id="source-2",
+            text="[已脱敏辱骂]",
+            at=NOW + timedelta(seconds=1),
+            safety=MessageSafety.ABUSIVE,
+        )
+
+        self.assertFalse(abusive.accepted_for_processing)
+        self.assertEqual(abusive.conversation_id, first.conversation_id)
+        self.assertEqual(workspace.view_conversation(first.conversation_id).status.value, "closed")
+        self.assertIsNone(workspace.claim_next(worker_id="worker-one", claimed_at=NOW))
+
+        reopened = self.receive(
+            workspace,
+            source_message_id="source-3",
+            text="恢复正常，想加工 20 件",
+            at=NOW + timedelta(minutes=2),
+        )
+        self.assertNotEqual(reopened.conversation_id, first.conversation_id)
+        self.assertEqual(reopened.reopened_from_conversation_id, first.conversation_id)
+        self.assertTrue(reopened.accepted_for_processing)
+
+        # Three equal messages in the configured window are deterministic high-confidence spam.
+        self.receive(
+            workspace, source_message_id="source-4", text="催一下", at=NOW + timedelta(minutes=3)
+        )
+        self.receive(
+            workspace,
+            source_message_id="source-5",
+            text="催一下",
+            at=NOW + timedelta(minutes=3, seconds=1),
+        )
+        spam = self.receive(
+            workspace,
+            source_message_id="source-6",
+            text="催一下",
+            at=NOW + timedelta(minutes=3, seconds=2),
+        )
+        self.assertFalse(spam.accepted_for_processing)
+        self.assertEqual(spam.closed_reason, "spam")
+
+    def test_jsonl_store_reopens_complete_append_only_workspace_state(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "trial-events.jsonl"
+            first_workspace = TrialWorkspace(
+                event_store=JsonlTrialEventStore(path),
+                id_factory=SequenceIds(),
+            )
+            receipt = self.receive(
+                first_workspace,
+                source_message_id="source-jsonl",
+                text="材料是 6061，数量 50",
+            )
+
+            second_workspace = TrialWorkspace(
+                event_store=JsonlTrialEventStore(path),
+                id_factory=SequenceIds(),
+            )
+            view = second_workspace.view_conversation(receipt.conversation_id)
+
+            self.assertEqual(view.messages[0].redacted_text, "材料是 6061，数量 50")
+            self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 3)
+            self.assertNotIn("api_key", path.read_text(encoding="utf-8"))
+
+    def test_two_jsonl_store_instances_cannot_claim_the_same_work_twice(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "trial-events.jsonl"
+            first = TrialWorkspace(
+                event_store=JsonlTrialEventStore(path),
+                id_factory=SequenceIds(),
+            )
+            second = TrialWorkspace(
+                event_store=JsonlTrialEventStore(path),
+                id_factory=SequenceIds(),
+            )
+            self.receive(first, source_message_id="source-1", text="做一个支架")
+
+            claimed = first.claim_next(worker_id="worker-one", claimed_at=NOW)
+            duplicate = second.claim_next(worker_id="worker-two", claimed_at=NOW)
+
+            self.assertIsNotNone(claimed)
+            self.assertIsNone(duplicate)
+
+    def test_source_message_id_rejects_different_content_instead_of_silent_dedupe(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        self.receive(workspace, source_message_id="same-source", text="数量 100 件")
+
+        with self.assertRaises(TrialIdempotencyConflict):
+            self.receive(workspace, source_message_id="same-source", text="数量改成 200 件")
+
+    def test_partial_jsonl_record_fails_closed(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "trial-events.jsonl"
+            path.write_text('{"kind":"partial"', encoding="utf-8")
+
+            with self.assertRaises(TrialEventLogCorrupted):
+                JsonlTrialEventStore(path).read_all()
+
+    def _complete_next(
+        self,
+        workspace: TrialWorkspace,
+        *,
+        source_message_id: str,
+        candidates: tuple[CandidateRequirementInput, ...] = (),
+        requested_fields: tuple[str, ...] = (),
+        guided_fields: tuple[str, ...] = (),
+        customer_intent: CustomerIntent | None = None,
+    ):
+        work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        self.assertIsNotNone(work, source_message_id)
+        assert work is not None
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+        workspace.record_node(
+            NodeObservation(
+                run_id=run.id,
+                name="outcome",
+                status=NodeStatus.SUCCEEDED,
+                duration_ms=10,
+                input_summary=(("source_message_id", source_message_id),),
+                output_summary=(("candidate_count", str(len(candidates))),),
+                evidence_refs=(f"message:{work.message_id}",),
+                observed_at=NOW,
+            )
+        )
+        return workspace.complete_agent_run(
+            CompleteAgentRun(
+                run_id=run.id,
+                action=(
+                    TrialAgentAction.REQUEST_INFORMATION
+                    if requested_fields
+                    else TrialAgentAction.REPLY
+                ),
+                redacted_response_text="已收到",
+                candidates=candidates,
+                requested_fields=requested_fields,
+                guided_fields=guided_fields,
+                completed_at=NOW,
+                customer_intent=customer_intent,
+            )
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -61,10 +61,12 @@ def inquiry_to_snapshot(inquiry: Inquiry) -> dict[str, Any]:
         None
         if inquiry.requirements is None
         else {
+            "part_name_or_use": inquiry.requirements.part_name_or_use,
             "material": inquiry.requirements.material,
             "quantity": inquiry.requirements.quantity,
             "process": inquiry.requirements.process,
             "tolerance": inquiry.requirements.tolerance,
+            "surface_treatment": inquiry.requirements.surface_treatment,
             "requested_delivery_date": inquiry.requirements.requested_delivery_date,
         }
     )

@@ -4,6 +4,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 from sqlalchemy import Engine, create_engine, inspect, text
@@ -11,9 +12,19 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import sessionmaker
 
-from factory_rfq.agent.contracts import AgentApplication, AgentTriggerKind
-from factory_rfq.agent.main import InquiryAgent
+from factory_rfq.agent.contracts import (
+    AgentApplication,
+    AgentTriggerKind,
+    ConversationApplication,
+)
+from factory_rfq.agent.main import ConversationAgent, InquiryAgent
+from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
 from factory_rfq.agent.skills.requirement_intake import RequirementIntakeSkill
+from factory_rfq.agent.tools.deepseek import (
+    DeepSeekConfig,
+    DeepSeekConversationModel,
+    LocalRuleConversationModel,
+)
 from factory_rfq.agent.tools.inquiry_context import InquiryViewContextTool
 from factory_rfq.application.durable_inquiry_module import DurableInquiryModule
 from factory_rfq.application.inquiry_module import InquiryModule
@@ -35,7 +46,21 @@ from factory_rfq.persistence import (
     SqlAlchemyKnowledgeRepository,
     SqlAlchemyPersistence,
 )
-from factory_rfq.security import ActorAuthenticator, AuthenticationError, JwtActorAuthenticator
+from factory_rfq.security import (
+    ActorAuthenticator,
+    AuthenticationError,
+    JwtActorAuthenticator,
+    OwnerSessionManager,
+)
+from factory_rfq.trial.flow import (
+    ConversationReplayRunner,
+    InboundMessagePolicy,
+    TrialOwnerOperations,
+    TrialWorker,
+    TrialWorkerVersions,
+)
+from factory_rfq.trial.jsonl import JsonlTrialEventStore
+from factory_rfq.trial.workspace import TrialWorkspace
 
 
 class ConfigurationError(ValueError):
@@ -66,6 +91,8 @@ class AppSettings:
     environment: str = "development"
     database_url: str = "sqlite+pysqlite:///./factory-rfq.db"
     owner_actor_id: str = "owner-001"
+    owner_password: str = ""
+    owner_session_key: str = ""
     quote_delivery_actor_id: str = ""
     jwt_key: str = ""
     jwt_algorithms: tuple[str, ...] = ("RS256",)
@@ -83,7 +110,15 @@ class AppSettings:
     max_upload_size_bytes: int = 100 * 1024 * 1024
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
+    deepseek_model: str = "deepseek-v4-pro"
     embedding_device: str | None = None
+    trial_event_path: str = "./data/trial-events.jsonl"
+    trial_code_version: str = "development"
+    trial_worker_id: str = ""
+    cors_origins: tuple[str, ...] = (
+        "http://127.0.0.1:3000",
+        "http://localhost:3000",
+    )
 
     @classmethod
     def from_mapping(cls, values: Mapping[str, str]) -> AppSettings:
@@ -96,6 +131,8 @@ class AppSettings:
             environment=values.get("FACTORY_ENVIRONMENT", "development"),
             database_url=values.get("FACTORY_DATABASE_URL", "sqlite+pysqlite:///./factory-rfq.db"),
             owner_actor_id=values.get("FACTORY_OWNER_ACTOR_ID", "owner-001"),
+            owner_password=values.get("FACTORY_OWNER_PASSWORD", ""),
+            owner_session_key=values.get("FACTORY_OWNER_SESSION_KEY", ""),
             quote_delivery_actor_id=values.get("FACTORY_QUOTE_DELIVERY_ACTOR_ID", ""),
             jwt_key=values.get("FACTORY_JWT_KEY", "").replace("\\n", "\n"),
             jwt_algorithms=algorithms,
@@ -118,7 +155,22 @@ class AppSettings:
                 "FACTORY_DEEPSEEK_BASE_URL",
                 "https://api.deepseek.com",
             ),
+            deepseek_model=values.get("FACTORY_DEEPSEEK_MODEL", "deepseek-v4-pro"),
             embedding_device=values.get("FACTORY_EMBEDDING_DEVICE") or None,
+            trial_event_path=values.get(
+                "FACTORY_TRIAL_EVENT_PATH",
+                "./data/trial-events.jsonl",
+            ),
+            trial_code_version=values.get("FACTORY_TRIAL_CODE_VERSION", "development"),
+            trial_worker_id=values.get("FACTORY_TRIAL_WORKER_ID", ""),
+            cors_origins=tuple(
+                origin.strip()
+                for origin in values.get(
+                    "FACTORY_CORS_ORIGINS",
+                    "http://127.0.0.1:3000,http://localhost:3000",
+                ).split(",")
+                if origin.strip()
+            ),
         )
 
     @classmethod
@@ -143,6 +195,18 @@ class AppSettings:
             raise ConfigurationError("At least one signed JWT algorithm is required.")
         if self.max_upload_size_bytes < 1:
             raise ConfigurationError("FACTORY_MAX_UPLOAD_SIZE_BYTES must be positive.")
+        if bool(self.owner_password) != bool(self.owner_session_key):
+            raise ConfigurationError(
+                "FACTORY_OWNER_PASSWORD and FACTORY_OWNER_SESSION_KEY must be configured together."
+            )
+        if "*" in self.cors_origins:
+            raise ConfigurationError("FACTORY_CORS_ORIGINS must list explicit origins.")
+        if not self.deepseek_model.strip():
+            raise ConfigurationError("FACTORY_DEEPSEEK_MODEL must not be empty.")
+        if not self.trial_event_path.strip():
+            raise ConfigurationError("FACTORY_TRIAL_EVENT_PATH must not be empty.")
+        if not self.trial_code_version.strip():
+            raise ConfigurationError("FACTORY_TRIAL_CODE_VERSION must not be empty.")
         if self.environment.lower() == "production":
             missing = [
                 name
@@ -176,7 +240,13 @@ class Runtime:
     engine: Engine
     inquiries: DurableInquiryModule
     agent: AgentApplication
+    conversation_agent: ConversationApplication
+    trial_workspace: TrialWorkspace
+    trial_owner_operations: TrialOwnerOperations
+    trial_worker: TrialWorker
+    trial_replay_runner: ConversationReplayRunner
     authenticator: ActorAuthenticator
+    owner_sessions: OwnerSessionManager | None
     file_archive: FileArchive | None
     attachment_registry: AttachmentRegistry
     knowledge_documents: KnowledgeDocumentModule
@@ -257,8 +327,65 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             AgentTriggerKind.INQUIRY_CHANGED: intake_skill,
         },
     )
+    conversation_model = (
+        DeepSeekConversationModel(
+            config=DeepSeekConfig(
+                api_key=resolved.deepseek_api_key,
+                base_url=resolved.deepseek_base_url,
+                model_id=resolved.deepseek_model,
+            )
+        )
+        if resolved.deepseek_api_key
+        else LocalRuleConversationModel()
+    )
+    conversation_skill = ConversationIntakeSkill(model=conversation_model)
+    conversation_agent = ConversationAgent(skill=conversation_skill)
+    trial_workspace = TrialWorkspace(
+        event_store=JsonlTrialEventStore(Path(resolved.trial_event_path)),
+        id_factory=lambda: str(uuid4()),
+    )
+    inbound_policy = InboundMessagePolicy()
+    trial_worker = TrialWorker(
+        workspace=trial_workspace,
+        inquiries=inquiries,
+        agent=conversation_agent,
+        clock=clock,
+        versions=TrialWorkerVersions(
+            model=conversation_model.model_id,
+            prompt=conversation_skill.prompt_version,
+            skills=(conversation_skill.skill_id,),
+            rules=conversation_agent.policy_version,
+            code=resolved.trial_code_version,
+        ),
+        worker_id=resolved.trial_worker_id.strip() or f"trial-worker-pid-{os.getpid()}",
+        inbound_policy=inbound_policy,
+    )
+    trial_owner_operations = TrialOwnerOperations(
+        workspace=trial_workspace,
+        inquiries=inquiries,
+        clock=clock,
+        owner_actor_id=resolved.owner_actor_id,
+        quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
+    )
+    trial_replay_runner = ConversationReplayRunner(
+        agent=conversation_agent,
+        clock=clock,
+        inbound_policy=inbound_policy,
+    )
+    owner_sessions = (
+        OwnerSessionManager(
+            owner_id=resolved.owner_actor_id,
+            password=resolved.owner_password,
+            signing_key=resolved.owner_session_key,
+            clock=clock,
+        )
+        if resolved.owner_password and resolved.owner_session_key
+        else None
+    )
     authenticator: ActorAuthenticator = (
-        JwtActorAuthenticator(
+        owner_sessions
+        if owner_sessions is not None
+        else JwtActorAuthenticator(
             key=resolved.jwt_key,
             algorithms=resolved.jwt_algorithms,
             issuer=resolved.jwt_issuer,
@@ -318,7 +445,13 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         engine=engine,
         inquiries=inquiries,
         agent=agent,
+        conversation_agent=conversation_agent,
+        trial_workspace=trial_workspace,
+        trial_owner_operations=trial_owner_operations,
+        trial_worker=trial_worker,
+        trial_replay_runner=trial_replay_runner,
         authenticator=authenticator,
+        owner_sessions=owner_sessions,
         file_archive=file_archive,
         attachment_registry=attachment_registry,
         knowledge_documents=knowledge_documents,

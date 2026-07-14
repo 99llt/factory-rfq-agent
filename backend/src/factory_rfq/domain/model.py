@@ -76,6 +76,8 @@ class RequirementSet:
     process: str | None = None
     tolerance: str | None = None
     requested_delivery_date: str | None = None
+    part_name_or_use: str | None = None
+    surface_treatment: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -13,17 +13,16 @@ async function render(path = "/") {
   );
 }
 
-test("server-renders the factory customer-service console", async () => {
+test("server-renders the fixed-owner RFQ trial console", async () => {
   const response = await render();
   assert.equal(response.status, 200);
   assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
   const html = await response.text();
   assert.match(html, /<title>智询台 · 工厂询单客服后台<\/title>/i);
-  assert.match(html, /内部试运行/);
-  assert.match(html, /询单中心/);
-  assert.match(html, /RAG 知识库/);
-  assert.match(html, /工厂主数据/);
-  assert.match(html, /Manual-only/);
+  assert.match(html, /询单 Agent 试运行/);
+  assert.match(html, /FACTORY RFQ · INTERNAL TRIAL/);
+  assert.match(html, /仅开放给固定老板/);
+  assert.doesNotMatch(html, /RAG 知识库|工厂主数据|Manual-only/);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape|react-loading-skeleton/i);
 });
 

@@ -1,0 +1,298 @@
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from uuid import uuid4
+
+from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import sessionmaker
+
+from factory_rfq.agent.contracts import AgentApplication, AgentTriggerKind
+from factory_rfq.agent.main import InquiryAgent
+from factory_rfq.agent.skills.requirement_intake import RequirementIntakeSkill
+from factory_rfq.agent.tools.inquiry_context import InquiryViewContextTool
+from factory_rfq.application.durable_inquiry_module import DurableInquiryModule
+from factory_rfq.application.inquiry_module import InquiryModule
+from factory_rfq.domain.model import Actor
+from factory_rfq.domain.risk import ManualOnlyRiskPolicy
+from factory_rfq.files import AttachmentRegistry, ClamAVScanner, FileArchive, S3ObjectStore
+from factory_rfq.persistence import SqlAlchemyAttachmentRegistry, SqlAlchemyPersistence
+from factory_rfq.security import ActorAuthenticator, AuthenticationError, JwtActorAuthenticator
+
+
+class ConfigurationError(ValueError):
+    pass
+
+
+_SCHEMA_HEAD = "0004_attachment_customer_binding"
+_NON_PRODUCTION_QUOTE_DELIVERY_ACTOR_ID = "quote-delivery-adapter"
+_APPEND_ONLY_GUARDS = frozenset(
+    {
+        ("audit_events", "audit_events_no_update"),
+        ("audit_events", "audit_events_no_delete"),
+        ("process_events", "process_events_no_update"),
+        ("process_events", "process_events_no_delete"),
+        ("archived_attachments", "archived_attachments_no_update"),
+        ("archived_attachments", "archived_attachments_no_delete"),
+    }
+)
+
+
+class RejectingAuthenticator:
+    def authenticate(self, bearer_token: str) -> Actor:
+        raise AuthenticationError("No identity provider is configured.")
+
+
+@dataclass(frozen=True, slots=True)
+class AppSettings:
+    environment: str = "development"
+    database_url: str = "sqlite+pysqlite:///./factory-rfq.db"
+    owner_actor_id: str = "owner-001"
+    quote_delivery_actor_id: str = ""
+    jwt_key: str = ""
+    jwt_algorithms: tuple[str, ...] = ("RS256",)
+    jwt_issuer: str = ""
+    jwt_audience: str = ""
+    s3_bucket: str = ""
+    s3_prefix: str = "factory-rfq"
+    s3_endpoint_url: str | None = None
+    s3_region: str | None = None
+    s3_access_key_id: str | None = None
+    s3_secret_access_key: str | None = None
+    s3_use_ssl: bool = True
+    clamav_host: str = "127.0.0.1"
+    clamav_port: int = 3310
+    max_upload_size_bytes: int = 100 * 1024 * 1024
+
+    @classmethod
+    def from_mapping(cls, values: Mapping[str, str]) -> AppSettings:
+        algorithms = tuple(
+            algorithm.strip()
+            for algorithm in values.get("FACTORY_JWT_ALGORITHMS", "RS256").split(",")
+            if algorithm.strip()
+        )
+        return cls(
+            environment=values.get("FACTORY_ENVIRONMENT", "development"),
+            database_url=values.get("FACTORY_DATABASE_URL", "sqlite+pysqlite:///./factory-rfq.db"),
+            owner_actor_id=values.get("FACTORY_OWNER_ACTOR_ID", "owner-001"),
+            quote_delivery_actor_id=values.get("FACTORY_QUOTE_DELIVERY_ACTOR_ID", ""),
+            jwt_key=values.get("FACTORY_JWT_KEY", "").replace("\\n", "\n"),
+            jwt_algorithms=algorithms,
+            jwt_issuer=values.get("FACTORY_JWT_ISSUER", ""),
+            jwt_audience=values.get("FACTORY_JWT_AUDIENCE", ""),
+            s3_bucket=values.get("FACTORY_S3_BUCKET", ""),
+            s3_prefix=values.get("FACTORY_S3_PREFIX", "factory-rfq"),
+            s3_endpoint_url=values.get("FACTORY_S3_ENDPOINT_URL") or None,
+            s3_region=values.get("FACTORY_S3_REGION") or None,
+            s3_access_key_id=values.get("FACTORY_S3_ACCESS_KEY_ID") or None,
+            s3_secret_access_key=values.get("FACTORY_S3_SECRET_ACCESS_KEY") or None,
+            s3_use_ssl=_parse_bool(values.get("FACTORY_S3_USE_SSL", "true")),
+            clamav_host=values.get("FACTORY_CLAMAV_HOST", "127.0.0.1"),
+            clamav_port=int(values.get("FACTORY_CLAMAV_PORT", "3310")),
+            max_upload_size_bytes=int(
+                values.get("FACTORY_MAX_UPLOAD_SIZE_BYTES", str(100 * 1024 * 1024))
+            ),
+        )
+
+    @classmethod
+    def from_environment(cls) -> AppSettings:
+        return cls.from_mapping(os.environ)
+
+    @property
+    def effective_quote_delivery_actor_id(self) -> str:
+        configured = self.quote_delivery_actor_id.strip()
+        if configured:
+            return configured
+        if self.environment.lower() != "production":
+            return _NON_PRODUCTION_QUOTE_DELIVERY_ACTOR_ID
+        raise ConfigurationError(
+            "FACTORY_QUOTE_DELIVERY_ACTOR_ID must be configured in production."
+        )
+
+    def validate(self) -> None:
+        if not self.owner_actor_id.strip():
+            raise ConfigurationError("FACTORY_OWNER_ACTOR_ID must not be empty.")
+        if not self.jwt_algorithms or any(item.lower() == "none" for item in self.jwt_algorithms):
+            raise ConfigurationError("At least one signed JWT algorithm is required.")
+        if self.max_upload_size_bytes < 1:
+            raise ConfigurationError("FACTORY_MAX_UPLOAD_SIZE_BYTES must be positive.")
+        if self.environment.lower() == "production":
+            missing = [
+                name
+                for name, value in (
+                    ("FACTORY_JWT_KEY", self.jwt_key),
+                    ("FACTORY_JWT_ISSUER", self.jwt_issuer),
+                    ("FACTORY_JWT_AUDIENCE", self.jwt_audience),
+                    ("FACTORY_S3_BUCKET", self.s3_bucket),
+                    (
+                        "FACTORY_QUOTE_DELIVERY_ACTOR_ID",
+                        self.quote_delivery_actor_id,
+                    ),
+                )
+                if not value.strip()
+            ]
+            if not self.database_url.startswith(("postgresql://", "postgresql+psycopg://")):
+                missing.append("PostgreSQL FACTORY_DATABASE_URL")
+            if missing:
+                raise ConfigurationError(
+                    "Production configuration is incomplete: " + ", ".join(missing)
+                )
+        if self.effective_quote_delivery_actor_id == self.owner_actor_id:
+            raise ConfigurationError(
+                "FACTORY_QUOTE_DELIVERY_ACTOR_ID must identify a dedicated non-owner subject."
+            )
+
+
+@dataclass(slots=True)
+class Runtime:
+    settings: AppSettings
+    engine: Engine
+    inquiries: DurableInquiryModule
+    agent: AgentApplication
+    authenticator: ActorAuthenticator
+    file_archive: FileArchive | None
+    attachment_registry: AttachmentRegistry
+
+    def readiness(self) -> bool:
+        try:
+            with self.engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+                schema = inspect(connection)
+                required_tables = (
+                    "alembic_version",
+                    "inquiries",
+                    "audit_events",
+                    "command_inbox",
+                    "outbox_events",
+                    "process_instances",
+                    "process_events",
+                    "archived_attachments",
+                )
+                if not all(schema.has_table(table) for table in required_tables):
+                    return False
+                version = connection.scalar(text("SELECT version_num FROM alembic_version"))
+                if version != _SCHEMA_HEAD:
+                    return False
+                return _database_append_only_guards(connection) >= _APPEND_ONLY_GUARDS
+        except SQLAlchemyError:
+            return False
+
+    def close(self) -> None:
+        self.engine.dispose()
+
+
+def build_runtime(settings: AppSettings | None = None) -> Runtime:
+    resolved = settings or AppSettings.from_environment()
+    resolved.validate()
+    engine_options: dict[str, object] = {"pool_pre_ping": True}
+    if resolved.database_url.startswith("sqlite"):
+        engine_options["connect_args"] = {"check_same_thread": False}
+    engine = create_engine(resolved.database_url, **engine_options)
+    sessions = sessionmaker(bind=engine, expire_on_commit=False)
+    persistence = SqlAlchemyPersistence(sessions)
+
+    def clock() -> datetime:
+        return datetime.now(UTC)
+
+    core = InquiryModule(
+        repository=persistence,
+        clock=clock,
+        id_factory=lambda: str(uuid4()),
+        owner_actor_id=resolved.owner_actor_id,
+        quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
+        remember_command_results=False,
+        risk_policy=ManualOnlyRiskPolicy(),
+    )
+    inquiries = DurableInquiryModule(
+        core=core,
+        persistence=persistence,
+        clock=clock,
+        event_id_factory=lambda: str(uuid4()),
+    )
+    intake_skill = RequirementIntakeSkill()
+    agent = InquiryAgent(
+        context_reader=InquiryViewContextTool(inquiries),
+        routes={
+            AgentTriggerKind.INQUIRY_RECEIVED: intake_skill,
+            AgentTriggerKind.INQUIRY_CHANGED: intake_skill,
+        },
+    )
+    authenticator: ActorAuthenticator = (
+        JwtActorAuthenticator(
+            key=resolved.jwt_key,
+            algorithms=resolved.jwt_algorithms,
+            issuer=resolved.jwt_issuer,
+            audience=resolved.jwt_audience,
+            owner_subject=resolved.owner_actor_id,
+        )
+        if resolved.jwt_key and resolved.jwt_issuer and resolved.jwt_audience
+        else RejectingAuthenticator()
+    )
+    file_archive = _build_file_archive(resolved)
+    attachment_registry = SqlAlchemyAttachmentRegistry(sessions, clock=clock)
+    return Runtime(
+        settings=resolved,
+        engine=engine,
+        inquiries=inquiries,
+        agent=agent,
+        authenticator=authenticator,
+        file_archive=file_archive,
+        attachment_registry=attachment_registry,
+    )
+
+
+def _build_file_archive(settings: AppSettings) -> FileArchive | None:
+    if not settings.s3_bucket:
+        return None
+    object_store = S3ObjectStore.from_boto3(
+        bucket=settings.s3_bucket,
+        prefix=settings.s3_prefix,
+        endpoint_url=settings.s3_endpoint_url,
+        region_name=settings.s3_region,
+        access_key_id=settings.s3_access_key_id,
+        secret_access_key=settings.s3_secret_access_key,
+        use_ssl=settings.s3_use_ssl,
+    )
+    return FileArchive(
+        object_store=object_store,
+        scanner=ClamAVScanner(host=settings.clamav_host, port=settings.clamav_port),
+        id_factory=lambda: str(uuid4()),
+        max_size_bytes=settings.max_upload_size_bytes,
+    )
+
+
+def _parse_bool(value: str) -> bool:
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ConfigurationError(f"Invalid boolean value: {value}")
+
+
+def _database_append_only_guards(connection: Connection) -> frozenset[tuple[str, str]]:
+    dialect = connection.dialect.name
+    if dialect == "sqlite":
+        rows = connection.execute(
+            text("SELECT tbl_name, name FROM sqlite_master WHERE type = 'trigger'")
+        )
+    elif dialect == "postgresql":
+        rows = connection.execute(
+            text(
+                """
+                SELECT relation.relname, trigger.tgname
+                FROM pg_trigger AS trigger
+                JOIN pg_class AS relation ON relation.oid = trigger.tgrelid
+                JOIN pg_namespace AS namespace ON namespace.oid = relation.relnamespace
+                WHERE NOT trigger.tgisinternal
+                  AND namespace.nspname = current_schema()
+                """
+            )
+        )
+    else:
+        return frozenset()
+    return frozenset((str(table), str(trigger)) for table, trigger in rows)

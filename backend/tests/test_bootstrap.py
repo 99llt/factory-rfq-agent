@@ -1,0 +1,220 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import text
+
+from factory_rfq.agent.contracts import AgentAction, AgentTrigger, AgentTriggerKind
+from factory_rfq.bootstrap import AppSettings, ConfigurationError, build_runtime
+from factory_rfq.domain.commands import AssessRisk, ConfirmRequirements, ReceiveInquiry
+from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, RequirementSet
+from factory_rfq.persistence import Base
+
+
+class BootstrapTests(unittest.TestCase):
+    def test_runtime_composes_the_agent_from_separate_skill_and_tool_layers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "agent-runtime.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+            )
+            self._upgrade_database(settings.database_url)
+            runtime = build_runtime(settings)
+            try:
+                created = runtime.inquiries.execute(
+                    ReceiveInquiry(
+                        customer_ref="customer-001",
+                        source_ref="channel:message-agent-001",
+                        message="请按附件报价",
+                    ),
+                    actor=Actor("customer-001", ActorRole.CUSTOMER),
+                    command_id="channel:message-agent-001",
+                )
+                incomplete = runtime.inquiries.execute(
+                    ConfirmRequirements(
+                        inquiry_id=created.inquiry.id,
+                        requirements=RequirementSet(quantity=20),
+                        missing_fields=("material", "tolerance"),
+                    ),
+                    actor=Actor("staff-001", ActorRole.STAFF),
+                    command_id="requirements-agent-001",
+                    expected_version=created.inquiry.version,
+                )
+
+                for kind in AgentTriggerKind:
+                    outcome = runtime.agent.handle(
+                        AgentTrigger(
+                            trigger_id=f"outbox-agent-{kind.value}",
+                            kind=kind,
+                            inquiry_id=incomplete.inquiry.id,
+                            inquiry_version=incomplete.inquiry.version,
+                        )
+                    )
+
+                    self.assertEqual(outcome.action, AgentAction.REQUEST_INFORMATION)
+                    self.assertEqual(outcome.skill_id, "requirement-intake-v1")
+                    self.assertEqual(outcome.required_fields, ("material", "tolerance"))
+            finally:
+                runtime.close()
+
+    def test_production_requires_a_dedicated_quote_delivery_actor(self) -> None:
+        settings = AppSettings(
+            environment="production",
+            database_url="postgresql+psycopg://factory:secret@db/factory_rfq",
+            owner_actor_id="owner-001",
+            jwt_key="public-key",
+            jwt_algorithms=("RS256",),
+            jwt_issuer="https://identity.factory.example",
+            jwt_audience="factory-rfq",
+            s3_bucket="factory-rfq",
+        )
+
+        with self.assertRaisesRegex(ConfigurationError, "FACTORY_QUOTE_DELIVERY_ACTOR_ID"):
+            settings.validate()
+
+    def test_nonproduction_uses_an_explicit_safe_quote_delivery_default(self) -> None:
+        settings = AppSettings(environment="test", owner_actor_id="owner-001")
+
+        settings.validate()
+
+        self.assertEqual(
+            settings.effective_quote_delivery_actor_id,
+            "quote-delivery-adapter",
+        )
+
+    def test_production_configuration_requires_postgresql_and_identity_settings(self) -> None:
+        settings = AppSettings(
+            environment="production",
+            database_url="sqlite+pysqlite:///factory.db",
+            owner_actor_id="owner-001",
+            jwt_key="",
+            jwt_algorithms=("RS256",),
+            jwt_issuer="",
+            jwt_audience="",
+        )
+
+        with self.assertRaises(ConfigurationError):
+            settings.validate()
+
+    def test_two_runtime_instances_share_the_same_durable_database(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "factory-rfq.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+                jwt_key="test-secret",
+                jwt_algorithms=("HS256",),
+                jwt_issuer="https://identity.factory.test",
+                jwt_audience="factory-rfq",
+            )
+            first = build_runtime(settings)
+            second = build_runtime(settings)
+            try:
+                self.assertFalse(first.readiness())
+                self._upgrade_database(settings.database_url)
+                self.assertTrue(first.readiness())
+                self.assertTrue(second.readiness())
+                created = first.inquiries.execute(
+                    ReceiveInquiry(
+                        customer_ref="customer-001",
+                        source_ref="api:message-001",
+                        message="请按图报价",
+                    ),
+                    actor=Actor("customer-001", ActorRole.CUSTOMER),
+                    command_id="api:message-001",
+                )
+                self.assertIsInstance(created, Applied)
+                self.assertEqual(second.inquiries.get(created.inquiry.id), created.inquiry)
+                completed = first.inquiries.execute(
+                    ConfirmRequirements(
+                        inquiry_id=created.inquiry.id,
+                        requirements=RequirementSet(
+                            material="6061-T6",
+                            quantity=100,
+                            process="3-axis-milling",
+                            tolerance="±0.05mm",
+                            requested_delivery_date="2026-08-01",
+                        ),
+                    ),
+                    actor=Actor("staff-001", ActorRole.STAFF),
+                    command_id="requirements-001",
+                    expected_version=created.inquiry.version,
+                )
+                assessed = first.inquiries.execute(
+                    AssessRisk(inquiry_id=created.inquiry.id),
+                    actor=Actor("risk-system", ActorRole.SYSTEM),
+                    command_id="risk-001",
+                    expected_version=completed.inquiry.version,
+                )
+                self.assertEqual(assessed.inquiry.status, InquiryStatus.MANUAL_HANDLING)
+                self.assertIn(
+                    "factory_catalog_not_configured",
+                    assessed.inquiry.risk_assessment.reasons,
+                )
+            finally:
+                first.close()
+                second.close()
+
+    def test_create_all_without_migration_guards_is_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "unsafe-create-all.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+            )
+            runtime = build_runtime(settings)
+            try:
+                Base.metadata.create_all(runtime.engine)
+
+                self.assertFalse(runtime.readiness())
+            finally:
+                runtime.close()
+
+    def test_trigger_with_expected_name_on_wrong_table_is_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "misplaced-trigger.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+            )
+            self._upgrade_database(settings.database_url)
+            runtime = build_runtime(settings)
+            try:
+                self.assertTrue(runtime.readiness())
+                with runtime.engine.begin() as connection:
+                    connection.execute(text("DROP TRIGGER audit_events_no_update"))
+                    connection.execute(
+                        text(
+                            """
+                            CREATE TRIGGER audit_events_no_update
+                            BEFORE UPDATE ON inquiries
+                            BEGIN
+                                SELECT RAISE(ABORT, 'misplaced guard');
+                            END
+                            """
+                        )
+                    )
+
+                self.assertFalse(runtime.readiness())
+            finally:
+                runtime.close()
+
+    @staticmethod
+    def _upgrade_database(database_url: str) -> None:
+        backend_dir = Path(__file__).resolve().parents[1]
+        config = Config(str(backend_dir / "alembic.ini"))
+        config.set_main_option("sqlalchemy.url", database_url)
+        command.upgrade(config, "head")
+
+
+if __name__ == "__main__":
+    unittest.main()

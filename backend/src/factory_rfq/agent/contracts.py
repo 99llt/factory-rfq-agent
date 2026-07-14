@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from typing import Literal, Protocol, TypeAlias
 
@@ -34,6 +36,10 @@ class AgentNodeName(StrEnum):
     MODEL_REQUESTED = "model_requested"
     MODEL_COMPLETED = "model_completed"
     MODEL_RESPONSE_VALIDATED = "model_response_validated"
+    FACTORY_TOOL_ROUTE_EVALUATED = "factory_tool_route_evaluated"
+    FACTORY_TOOL_REQUESTED = "factory_tool_requested"
+    FACTORY_TOOL_COMPLETED = "factory_tool_completed"
+    FACTORY_TOOL_RESULT_VALIDATED = "factory_tool_result_validated"
     SEND_POLICY_EVALUATED = "send_policy_evaluated"
     CONVERSATION_OUTCOME_PRODUCED = "conversation_outcome_produced"
 
@@ -122,6 +128,49 @@ class SendPolicyDisposition(StrEnum):
     AUTO_SEND = "auto_send"
     HUMAN_APPROVAL_REQUIRED = "human_approval_required"
     SUPPRESSED = "suppressed"
+
+
+class FactoryQueryKind(StrEnum):
+    """Closed set of read-only factory queries an Agent may request."""
+
+    MATERIAL = "material"
+    MATERIAL_PRICE = "material_price"
+    MACHINE = "machine"
+    PROCESS_CAPABILITY = "process_capability"
+    QUALITY_BOUNDARY = "quality_boundary"
+    KNOWLEDGE = "knowledge"
+    COST = "cost"
+    CAPACITY = "capacity"
+    DELIVERY = "delivery"
+    AUTO_QUOTE_READINESS = "auto_quote_readiness"
+
+
+class FactoryDataStatus(StrEnum):
+    AVAILABLE = "available"
+    NOT_FOUND = "not_found"
+    AMBIGUOUS = "ambiguous"
+    UNAVAILABLE = "unavailable"
+    STALE = "stale"
+    REFUSED = "refused"
+    FAILED = "failed"
+
+
+_REFERENCE_QUERY_KINDS = frozenset(
+    {
+        FactoryQueryKind.MATERIAL,
+        FactoryQueryKind.MATERIAL_PRICE,
+        FactoryQueryKind.MACHINE,
+        FactoryQueryKind.PROCESS_CAPABILITY,
+        FactoryQueryKind.QUALITY_BOUNDARY,
+    }
+)
+_SERVICE_QUERY_KINDS = frozenset(
+    {
+        FactoryQueryKind.COST,
+        FactoryQueryKind.CAPACITY,
+        FactoryQueryKind.DELIVERY,
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -311,6 +360,7 @@ class ConversationTurn:
     inquiry_id: str
     message_id: str
     message_text: str
+    inquiry_version: int = 1
     history: tuple[ConversationMessage, ...] = ()
     candidates: tuple[CandidateRequirement, ...] = ()
     clarification_attempts: tuple[ClarificationAttempt, ...] = ()
@@ -327,6 +377,8 @@ class ConversationTurn:
         ):
             if not value.strip():
                 raise ValueError(f"Conversation {label} must not be empty.")
+        if self.inquiry_version < 1:
+            raise ValueError("Conversation inquiry version must be positive.")
         if self.price_negotiation_attempts < 0:
             raise ValueError("Price-negotiation attempts must not be negative.")
 
@@ -360,6 +412,14 @@ class ConversationModelCompletion:
 
 
 @dataclass(frozen=True, slots=True)
+class ConversationSkillAttempt:
+    """One typed model completion presented to a pure conversation skill."""
+
+    request: ConversationModelRequest
+    completion: ConversationModelCompletion
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationSkillDecision:
     action: ConversationAction
     customer_intent: CustomerIntent
@@ -369,15 +429,163 @@ class ConversationSkillDecision:
     questions: tuple[str, ...]
     draft_response: str | None
     reason_codes: tuple[str, ...]
-    model_id: str
-    token_usage: ModelTokenUsage
-    model_mode: ModelMode
-    model_call_count: int
-    format_retry_used: bool = False
-    model_error_code: str | None = None
-    validation_error_code: str | None = None
-    degraded_mode: bool = False
-    thinking_review_used: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class FactoryRoutingRequest:
+    inquiry_id: str
+    inquiry_version: int
+    message_id: str
+    message_text: str
+    candidates: tuple[CandidateRequirement, ...]
+    conflicts: tuple[RequirementConflict, ...]
+    risk_signals: tuple[ConversationRiskSignal, ...]
+    as_of: datetime
+
+    def __post_init__(self) -> None:
+        _validate_factory_request_identity(self.inquiry_id, self.inquiry_version)
+        if not self.message_id.strip() or not self.message_text.strip():
+            raise ValueError("Factory routing message identity and text must not be empty.")
+        _validate_factory_as_of(self.as_of)
+
+
+@dataclass(frozen=True, slots=True)
+class ReferenceLookupRequest:
+    inquiry_id: str
+    inquiry_version: int
+    kind: FactoryQueryKind
+    lookup_key: str
+    as_of: datetime
+
+    def __post_init__(self) -> None:
+        _validate_factory_request_identity(self.inquiry_id, self.inquiry_version)
+        if self.kind not in _REFERENCE_QUERY_KINDS:
+            raise ValueError("Reference lookup kind must select structured factory data.")
+        if not self.lookup_key.strip():
+            raise ValueError("Reference lookup key must not be empty.")
+        _validate_factory_as_of(self.as_of)
+
+
+@dataclass(frozen=True, slots=True)
+class KnowledgeLookupRequest:
+    inquiry_id: str
+    inquiry_version: int
+    question: str
+
+    def __post_init__(self) -> None:
+        _validate_factory_request_identity(self.inquiry_id, self.inquiry_version)
+        if not self.question.strip():
+            raise ValueError("Knowledge question must not be empty.")
+
+
+@dataclass(frozen=True, slots=True)
+class ServiceAvailabilityRequest:
+    inquiry_id: str
+    inquiry_version: int
+    kind: FactoryQueryKind
+    as_of: datetime
+
+    def __post_init__(self) -> None:
+        _validate_factory_request_identity(self.inquiry_id, self.inquiry_version)
+        if self.kind not in _SERVICE_QUERY_KINDS:
+            raise ValueError("Service availability kind must be cost, capacity, or delivery.")
+        _validate_factory_as_of(self.as_of)
+
+
+@dataclass(frozen=True, slots=True)
+class AutoQuoteReadinessRequest:
+    inquiry_id: str
+    inquiry_version: int
+    material_code: str
+    quantity: int
+    process: str
+    tolerance_mm: Decimal
+    estimated_machine_minutes: int
+    inspection_level: str
+    feature_codes: frozenset[str]
+    requires_certificate: bool
+    as_of: datetime
+
+    def __post_init__(self) -> None:
+        _validate_factory_request_identity(self.inquiry_id, self.inquiry_version)
+        if not self.material_code.strip() or not self.process.strip():
+            raise ValueError("Auto-quote material and process must not be empty.")
+        if self.quantity < 1:
+            raise ValueError("Auto-quote quantity must be positive.")
+        if self.tolerance_mm <= 0:
+            raise ValueError("Auto-quote tolerance must be positive.")
+        if self.estimated_machine_minutes < 0:
+            raise ValueError("Estimated machine minutes must not be negative.")
+        if not self.inspection_level.strip():
+            raise ValueError("Inspection level must not be empty.")
+        if any(not item.strip() for item in self.feature_codes):
+            raise ValueError("Feature codes must not contain empty values.")
+        _validate_factory_as_of(self.as_of)
+
+
+FactoryInquiryRequest: TypeAlias = (
+    ReferenceLookupRequest
+    | KnowledgeLookupRequest
+    | ServiceAvailabilityRequest
+    | AutoQuoteReadinessRequest
+)
+
+
+@dataclass(frozen=True, slots=True)
+class FactoryInquiryResult:
+    """Compact, privacy-safe result returned by a read-only factory tool."""
+
+    inquiry_id: str
+    inquiry_version: int
+    query_kind: FactoryQueryKind
+    status: FactoryDataStatus
+    reason_codes: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    record_count: int = 0
+    answer: str | None = None
+    auto_quote_allowed: bool | None = None
+    blocker_codes: tuple[str, ...] = ()
+    versions: tuple[tuple[str, str], ...] = ()
+    truncated: bool = False
+
+    def __post_init__(self) -> None:
+        _validate_factory_request_identity(self.inquiry_id, self.inquiry_version)
+        if not isinstance(self.query_kind, FactoryQueryKind):
+            raise TypeError("Factory result query kind must be a FactoryQueryKind.")
+        if not isinstance(self.status, FactoryDataStatus):
+            raise TypeError("Factory result status must be a FactoryDataStatus.")
+        if self.record_count < 0:
+            raise ValueError("Factory result record count must not be negative.")
+        if any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Factory result reason codes must not be empty.")
+        if any(not item.strip() for item in self.evidence_refs):
+            raise ValueError("Factory result evidence references must not be empty.")
+        if any(not item.strip() for item in self.blocker_codes):
+            raise ValueError("Factory result blocker codes must not be empty.")
+        if any(not name.strip() or not value.strip() for name, value in self.versions):
+            raise ValueError("Factory result versions must have non-empty names and values.")
+        if self.answer is not None:
+            if self.query_kind is not FactoryQueryKind.KNOWLEDGE:
+                raise ValueError("Only a knowledge result may contain an answer.")
+            if not self.answer.strip():
+                raise ValueError("Knowledge answer must not be empty.")
+        if (
+            self.auto_quote_allowed is not None
+            and self.query_kind is not FactoryQueryKind.AUTO_QUOTE_READINESS
+        ):
+            raise ValueError("Only an auto-quote readiness result may allow auto quote.")
+
+
+def _validate_factory_request_identity(inquiry_id: str, inquiry_version: int) -> None:
+    if not inquiry_id.strip():
+        raise ValueError("Factory inquiry id must not be empty.")
+    if inquiry_version < 1:
+        raise ValueError("Factory inquiry version must be positive.")
+
+
+def _validate_factory_as_of(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Factory query time must include a timezone.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,10 +643,27 @@ class ConversationSkill(Protocol):
     @property
     def prompt_version(self) -> str: ...
 
-    @property
-    def model_id(self) -> str: ...
+    def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision: ...
 
-    def evaluate(self, request: ConversationModelRequest) -> ConversationSkillDecision: ...
+
+class FactoryInquiryTool(Protocol):
+    @property
+    def tool_id(self) -> str: ...
+
+    def execute(self, request: FactoryInquiryRequest) -> FactoryInquiryResult: ...
+
+
+class FactoryInquiryRoutingSkill(Protocol):
+    @property
+    def skill_id(self) -> str: ...
+
+    def plan(self, request: FactoryRoutingRequest) -> FactoryInquiryRequest | None: ...
+
+    def apply(
+        self,
+        decision: ConversationSkillDecision,
+        result: FactoryInquiryResult,
+    ) -> ConversationSkillDecision: ...
 
 
 class AgentApplication(Protocol):

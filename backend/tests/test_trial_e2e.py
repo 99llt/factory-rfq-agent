@@ -4,17 +4,21 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 
 from fastapi.testclient import TestClient
 
 from factory_rfq.adapters.memory import InMemoryInquiryRepository
 from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
+from factory_rfq.agent.skills.factory_inquiry_routing import FactoryInquiryRoutingSkill
 from factory_rfq.agent.tools.deepseek import LocalRuleConversationModel
+from factory_rfq.agent.tools.factory_inquiry import LiveFactoryInquiryTool
 from factory_rfq.api.app import create_app
 from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.model import Actor, ActorRole
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
+from factory_rfq.knowledge import ReferenceDataModule
 from factory_rfq.trial.flow import (
     ConversationReplayRunner,
     InboundMessagePolicy,
@@ -51,6 +55,23 @@ class OwnerAuthenticator:
         return Actor(id="owner-001", role=ActorRole.OWNER)
 
 
+class EmptyReferenceData:
+    def materials(self, *, material_grade: str) -> tuple[object, ...]:
+        return ()
+
+    def material_prices(self, *, material_grade: str) -> tuple[object, ...]:
+        return ()
+
+    def machines(self, *, machine_code: str) -> tuple[object, ...]:
+        return ()
+
+    def process_capabilities(self, *, process: str) -> tuple[object, ...]:
+        return ()
+
+    def quality_boundaries(self, *, characteristic: str) -> tuple[object, ...]:
+        return ()
+
+
 class TrialTracerBulletTests(unittest.TestCase):
     def test_http_queue_and_separate_worker_share_one_observable_text_loop(self) -> None:
         with TemporaryDirectory() as directory:
@@ -72,8 +93,17 @@ class TrialTracerBulletTests(unittest.TestCase):
                 risk_policy=ManualOnlyRiskPolicy(),
             )
             model = LocalRuleConversationModel()
-            skill = ConversationIntakeSkill(model=model)
-            agent = ConversationAgent(skill=skill)
+            skill = ConversationIntakeSkill()
+            factory_routing = FactoryInquiryRoutingSkill()
+            agent = ConversationAgent(
+                model=model,
+                skill=skill,
+                factory_tool=LiveFactoryInquiryTool(
+                    reference_data=cast(ReferenceDataModule, EmptyReferenceData())
+                ),
+                factory_routing=factory_routing,
+                clock=clock,
+            )
             policy = InboundMessagePolicy()
             worker = TrialWorker(
                 workspace=worker_workspace,
@@ -83,7 +113,7 @@ class TrialTracerBulletTests(unittest.TestCase):
                 versions=TrialWorkerVersions(
                     model=model.model_id,
                     prompt=skill.prompt_version,
-                    skills=(skill.skill_id,),
+                    skills=(skill.skill_id, factory_routing.skill_id),
                     rules=agent.policy_version,
                     code="e2e-test",
                 ),
@@ -151,6 +181,10 @@ class TrialTracerBulletTests(unittest.TestCase):
                     "model_requested",
                     "model_completed",
                     "model_response_validated",
+                    "factory_tool_route_evaluated",
+                    "factory_tool_requested",
+                    "factory_tool_completed",
+                    "factory_tool_result_validated",
                     "send_policy_evaluated",
                     "conversation_outcome_produced",
                     "test_channel_response_committed",

@@ -124,3 +124,5 @@ factory_rfq/bootstrap.py    # 唯一组合根
 允许的依赖方向是 `bootstrap -> main/skills/tools -> contracts`。`skills` 与 `tools` 互不可见，二者都不能依赖 `main`；tools 通过注入的读接口访问核心，不得反向依赖 bootstrap、API 或持久化实现；`domain`、`application`、`persistence`、`files`、`security` 和 `adapters` 不能反向依赖 Agent。上述规则由覆盖标准库、第三方包和项目内模块的 AST 架构测试持续检查。
 
 Agent 的公开 Interface 只有 `handle(trigger) -> outcome`。触发类型与 skill 在顶层 `bootstrap.py` 通过 typed route 显式绑定，启动时检查是否完整，运行时不扫描或猜测 skill。当前实现使用询单 ID 和版本读取最小上下文：工具返回其他询单的上下文时 fail-closed；版本漂移直接返回 `SUPERSEDED`；缺失字段形成 `REQUEST_INFORMATION`；其他路径在 manual-only 阶段转人工。具体 skill 与 tool 只在组合根装配，因此替换解析模型、RAG 或渠道 Adapter 不需要修改 skill 或 main。
+
+文字询盘 Agent 的实际调用顺序是：`ConversationAgent` 调用模型并逐次记录 Token/重试 → 纯 `ConversationIntakeSkill` 解释结构化结果 → 纯 `FactoryInquiryRoutingSkill` 最多授权一个精确只读查询 → `LiveFactoryInquiryTool` 读取已发布结构化台账或受控 RAG → `ConversationAgent` 校验询单 ID、版本和证据 → 发送政策决定自动补问、形成带证据的老板审核草案或转老板。Skill 不持有模型或数据库，Tool 不决定客户动作，Main 不包含工厂查询实现。每次 Tool 使用都会追加 route/request/completed/validated 四个节点；零命中、多条冲突、价格过期、Provider 未配置和执行失败是互相独立的状态。当前 RAG 没有可验证的文档类别过滤元数据，因此即使答案有引用也只形成老板审核草案，不自动发给客户。

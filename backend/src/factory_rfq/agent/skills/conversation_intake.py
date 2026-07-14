@@ -4,21 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import replace
 from typing import cast
 
 from factory_rfq.agent.contracts import (
     CandidateRequirement,
     ConversationAction,
-    ConversationModel,
-    ConversationModelCompletion,
-    ConversationModelRequest,
+    ConversationSkillAttempt,
     ConversationSkillDecision,
     CustomerIntent,
     ModelFormatError,
-    ModelMode,
-    ModelTokenUsage,
-    ModelUnavailableError,
     NegotiationDetails,
     RequirementConflict,
     RequirementField,
@@ -26,109 +20,14 @@ from factory_rfq.agent.contracts import (
 
 
 class ConversationIntakeSkill:
-    """Turns a minimized customer message into a small, typed proposal."""
+    """Purely interprets one typed model attempt as an intake proposal."""
 
     skill_id = "conversation-intake-v1"
     prompt_version = "conversation-intake-prompt-v1"
 
-    def __init__(self, *, model: ConversationModel) -> None:
-        self._model = model
-
-    @property
-    def model_id(self) -> str:
-        return self._model.model_id
-
-    def evaluate(self, request: ConversationModelRequest) -> ConversationSkillDecision:
-        try:
-            completion = self._model.complete(request)
-        except ModelUnavailableError:
-            return self._safe_handoff(
-                reason_code="model_unavailable",
-                token_usage=ModelTokenUsage(),
-                model_mode=ModelMode.STANDARD,
-                model_call_count=1,
-                model_error_code=ModelUnavailableError.__name__,
-            )
-        try:
-            first_decision = self._interpret(
-                completion=completion,
-                request=request,
-                token_usage=completion.token_usage,
-                model_mode=ModelMode.STANDARD,
-                model_call_count=1,
-                format_retry_used=False,
-                thinking_review_used=False,
-            )
-        except ModelFormatError:
-            return self._thinking_review(
-                request=request,
-                first_completion=completion,
-                format_retry_used=True,
-            )
-        if _needs_thinking_review(first_decision):
-            return self._thinking_review(
-                request=request,
-                first_completion=completion,
-                format_retry_used=False,
-            )
-        return first_decision
-
-    def _thinking_review(
-        self,
-        *,
-        request: ConversationModelRequest,
-        first_completion: ConversationModelCompletion,
-        format_retry_used: bool,
-    ) -> ConversationSkillDecision:
-        retry_request = replace(request, thinking=True)
-        try:
-            retry_completion = self._model.complete(retry_request)
-        except ModelUnavailableError:
-            return self._safe_handoff(
-                reason_code="model_unavailable",
-                token_usage=first_completion.token_usage,
-                model_mode=ModelMode.THINKING,
-                model_call_count=2,
-                model_error_code=ModelUnavailableError.__name__,
-                format_retry_used=format_retry_used,
-                thinking_review_used=True,
-            )
-        combined_usage = _add_usage(
-            first_completion.token_usage,
-            retry_completion.token_usage,
-        )
-        try:
-            return self._interpret(
-                completion=retry_completion,
-                request=retry_request,
-                token_usage=combined_usage,
-                model_mode=ModelMode.THINKING,
-                model_call_count=2,
-                format_retry_used=format_retry_used,
-                thinking_review_used=True,
-            )
-        except ModelFormatError:
-            return self._safe_handoff(
-                reason_code="model_format_invalid",
-                token_usage=combined_usage,
-                model_mode=ModelMode.THINKING,
-                model_call_count=2,
-                validation_error_code=ModelFormatError.__name__,
-                format_retry_used=format_retry_used,
-                thinking_review_used=True,
-            )
-
-    def _interpret(
-        self,
-        *,
-        completion: ConversationModelCompletion,
-        request: ConversationModelRequest,
-        token_usage: ModelTokenUsage,
-        model_mode: ModelMode,
-        model_call_count: int,
-        format_retry_used: bool,
-        thinking_review_used: bool,
-    ) -> ConversationSkillDecision:
+    def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision:
+        request = attempt.request
+        completion = attempt.completion
         payload = _json_object(completion.content)
         action = _action(payload.get("action"))
         customer_intent = request.required_intent or _customer_intent(
@@ -218,44 +117,6 @@ class ConversationIntakeSkill:
             questions=questions,
             draft_response=draft_response,
             reason_codes=reason_codes,
-            model_id=completion.model_id,
-            token_usage=token_usage,
-            model_mode=model_mode,
-            model_call_count=model_call_count,
-            format_retry_used=format_retry_used,
-            degraded_mode=completion.degraded_mode,
-            thinking_review_used=thinking_review_used,
-        )
-
-    def _safe_handoff(
-        self,
-        *,
-        reason_code: str,
-        token_usage: ModelTokenUsage,
-        model_mode: ModelMode,
-        model_call_count: int,
-        model_error_code: str | None = None,
-        validation_error_code: str | None = None,
-        format_retry_used: bool = False,
-        thinking_review_used: bool = False,
-    ) -> ConversationSkillDecision:
-        return ConversationSkillDecision(
-            action=ConversationAction.HANDOFF,
-            customer_intent=CustomerIntent.INQUIRY_INFORMATION,
-            candidate_requirements=(),
-            conflicts=(),
-            negotiation_details=NegotiationDetails(),
-            questions=(),
-            draft_response="已转人工处理，请稍候。",
-            reason_codes=(reason_code,),
-            model_id=self.model_id,
-            token_usage=token_usage,
-            model_mode=model_mode,
-            model_call_count=model_call_count,
-            format_retry_used=format_retry_used,
-            model_error_code=model_error_code,
-            validation_error_code=validation_error_code,
-            thinking_review_used=thinking_review_used,
         )
 
 
@@ -312,7 +173,7 @@ def _action(value: object) -> ConversationAction:
     except ValueError as error:
         raise ModelFormatError("Model response action is unsupported.") from error
     if action is ConversationAction.CLOSE_SESSION:
-        raise ModelFormatError("The model cannot close a customer session.")
+        raise ModelFormatError("The model cannot select an orchestration-only action.")
     return action
 
 
@@ -452,18 +313,3 @@ def _conflict_question(conflict: RequirementConflict) -> str:
 
 def _unique_questions(questions: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(questions))
-
-
-def _add_usage(first: ModelTokenUsage, second: ModelTokenUsage) -> ModelTokenUsage:
-    return ModelTokenUsage(
-        input_tokens=first.input_tokens + second.input_tokens,
-        output_tokens=first.output_tokens + second.output_tokens,
-    )
-
-
-def _needs_thinking_review(decision: ConversationSkillDecision) -> bool:
-    return any(
-        reason in {"ambiguous_intent", "low_confidence"}
-        or reason.startswith("conflicting_requirement:")
-        for reason in decision.reason_codes
-    )

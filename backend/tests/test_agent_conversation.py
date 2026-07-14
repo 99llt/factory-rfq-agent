@@ -10,6 +10,7 @@ from factory_rfq.agent.contracts import (
     ClarificationAttempt,
     ConversationAction,
     ConversationMessage,
+    ConversationModel,
     ConversationModelCompletion,
     ConversationModelRequest,
     ConversationRiskSignal,
@@ -72,6 +73,13 @@ def completion(content: str) -> ConversationModelCompletion:
     )
 
 
+def conversation_agent(model: ConversationModel) -> ConversationAgent:
+    return ConversationAgent(
+        model=model,
+        skill=ConversationIntakeSkill(),
+    )
+
+
 class ConversationAgentTests(unittest.TestCase):
     def test_agent_minimizes_customer_data_and_limits_the_model_context(self) -> None:
         model = StubConversationModel(
@@ -101,7 +109,7 @@ class ConversationAgentTests(unittest.TestCase):
             )
             for index in range(1, 7)
         )
-        agent = ConversationAgent(skill=ConversationIntakeSkill(model=model))
+        agent = conversation_agent(model)
 
         outcome = agent.handle(
             ConversationTurn(
@@ -174,7 +182,7 @@ class ConversationAgentTests(unittest.TestCase):
             )
         )
 
-        ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-four-turns",
                 inquiry_id="inquiry-001",
@@ -206,7 +214,7 @@ class ConversationAgentTests(unittest.TestCase):
                 }"""
             )
         )
-        agent = ConversationAgent(skill=ConversationIntakeSkill(model=model))
+        agent = conversation_agent(model)
 
         outcome = agent.handle(
             ConversationTurn(
@@ -232,7 +240,7 @@ class ConversationAgentTests(unittest.TestCase):
             with self.subTest(signal=signal):
                 model = StubConversationModel()
                 observer = RecordingObserver()
-                agent = ConversationAgent(skill=ConversationIntakeSkill(model=model))
+                agent = conversation_agent(model)
 
                 outcome = agent.handle(
                     ConversationTurn(
@@ -265,7 +273,7 @@ class ConversationAgentTests(unittest.TestCase):
         }"""
 
         first_model = StubConversationModel(completion(unknown_material))
-        first = ConversationAgent(skill=ConversationIntakeSkill(model=first_model)).handle(
+        first = conversation_agent(first_model).handle(
             ConversationTurn(
                 run_id="run-unknown-first",
                 inquiry_id="inquiry-001",
@@ -279,7 +287,7 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertIn("guided_clarification:material", first.reason_codes)
 
         second_model = StubConversationModel(completion(unknown_material))
-        second = ConversationAgent(skill=ConversationIntakeSkill(model=second_model)).handle(
+        second = conversation_agent(second_model).handle(
             ConversationTurn(
                 run_id="run-unknown-second",
                 inquiry_id="inquiry-001",
@@ -309,7 +317,7 @@ class ConversationAgentTests(unittest.TestCase):
             completion(conflicting_quantity),
         )
 
-        outcome = ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        outcome = conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-conflict",
                 inquiry_id="inquiry-001",
@@ -346,13 +354,15 @@ class ConversationAgentTests(unittest.TestCase):
             ),
         )
 
-        outcome = ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        observer = RecordingObserver()
+        outcome = conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-format-retry",
                 inquiry_id="inquiry-001",
                 message_id="message-format-retry",
                 message_text="想做一个零件。",
-            )
+            ),
+            observer=observer,
         )
 
         self.assertEqual([request.thinking for request in model.requests], [False, True])
@@ -362,6 +372,24 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.model_call_count, 2)
         self.assertEqual(outcome.token_usage.total_tokens, 300)
         self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        model_nodes = [
+            event
+            for event in observer.events
+            if event.node in {AgentNodeName.MODEL_REQUESTED, AgentNodeName.MODEL_COMPLETED}
+        ]
+        self.assertEqual(
+            [event.node for event in model_nodes],
+            [
+                AgentNodeName.MODEL_REQUESTED,
+                AgentNodeName.MODEL_COMPLETED,
+                AgentNodeName.MODEL_REQUESTED,
+                AgentNodeName.MODEL_COMPLETED,
+            ],
+        )
+        self.assertEqual(
+            [dict(event.input_facts).get("attempt") for event in model_nodes[::2]],
+            ["1", "2"],
+        )
 
     def test_explicitly_ambiguous_result_gets_one_thinking_review(self) -> None:
         model = StubConversationModel(
@@ -387,7 +415,7 @@ class ConversationAgentTests(unittest.TestCase):
             ),
         )
 
-        outcome = ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        outcome = conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-ambiguous",
                 inquiry_id="inquiry-001",
@@ -421,9 +449,7 @@ class ConversationAgentTests(unittest.TestCase):
         for model, expected_reason, call_count in cases:
             with self.subTest(expected_reason=expected_reason):
                 observer = RecordingObserver()
-                outcome = ConversationAgent(
-                    skill=ConversationIntakeSkill(model=model)
-                ).handle(
+                outcome = conversation_agent(model).handle(
                     ConversationTurn(
                         run_id=f"run-{expected_reason}",
                         inquiry_id="inquiry-001",
@@ -456,9 +482,7 @@ class ConversationAgentTests(unittest.TestCase):
                 "reason_codes": ["customer_requests_lower_price"]
             }"""
         )
-        first = ConversationAgent(
-            skill=ConversationIntakeSkill(model=StubConversationModel(missing_conditions))
-        ).handle(
+        first = conversation_agent(StubConversationModel(missing_conditions)).handle(
             ConversationTurn(
                 run_id="run-negotiation-first",
                 inquiry_id="inquiry-001",
@@ -489,9 +513,7 @@ class ConversationAgentTests(unittest.TestCase):
                 "reason_codes": ["negotiation_conditions_collected"]
             }"""
         )
-        second = ConversationAgent(
-            skill=ConversationIntakeSkill(model=StubConversationModel(supplied_conditions))
-        ).handle(
+        second = conversation_agent(StubConversationModel(supplied_conditions)).handle(
             ConversationTurn(
                 run_id="run-negotiation-second",
                 inquiry_id="inquiry-001",
@@ -534,7 +556,7 @@ class ConversationAgentTests(unittest.TestCase):
             )
         )
 
-        outcome = ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        outcome = conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-price-signal",
                 inquiry_id="inquiry-001",
@@ -553,7 +575,7 @@ class ConversationAgentTests(unittest.TestCase):
         self,
     ) -> None:
         model = StubConversationModel()
-        outcome = ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        outcome = conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-injection",
                 inquiry_id="inquiry-001",
@@ -587,7 +609,7 @@ class ConversationAgentTests(unittest.TestCase):
             )
         )
 
-        outcome = ConversationAgent(skill=ConversationIntakeSkill(model=model)).handle(
+        outcome = conversation_agent(model).handle(
             ConversationTurn(
                 run_id="run-high-requirement",
                 inquiry_id="inquiry-001",
@@ -652,9 +674,7 @@ class ConversationAgentTests(unittest.TestCase):
         self,
     ) -> None:
         observer = RecordingObserver()
-        outcome = ConversationAgent(
-            skill=ConversationIntakeSkill(model=LocalRuleConversationModel())
-        ).handle(
+        outcome = conversation_agent(LocalRuleConversationModel()).handle(
             ConversationTurn(
                 run_id="run-local",
                 inquiry_id="inquiry-001",
@@ -672,9 +692,7 @@ class ConversationAgentTests(unittest.TestCase):
     def test_explicit_unknown_is_guided_once_even_when_the_model_omits_unknown_candidate(
         self,
     ) -> None:
-        first = ConversationAgent(
-            skill=ConversationIntakeSkill(model=LocalRuleConversationModel())
-        ).handle(
+        first = conversation_agent(LocalRuleConversationModel()).handle(
             ConversationTurn(
                 run_id="run-local-unknown-first",
                 inquiry_id="inquiry-001",
@@ -683,9 +701,7 @@ class ConversationAgentTests(unittest.TestCase):
             )
         )
 
-        second = ConversationAgent(
-            skill=ConversationIntakeSkill(model=LocalRuleConversationModel())
-        ).handle(
+        second = conversation_agent(LocalRuleConversationModel()).handle(
             ConversationTurn(
                 run_id="run-local-unknown-second",
                 inquiry_id="inquiry-001",
@@ -718,9 +734,7 @@ class ConversationAgentTests(unittest.TestCase):
             )
         )
 
-        outcome = ConversationAgent(
-            skill=ConversationIntakeSkill(model=hallucinating_model)
-        ).handle(
+        outcome = conversation_agent(hallucinating_model).handle(
             ConversationTurn(
                 run_id="run-explicit-unknown-wins",
                 inquiry_id="inquiry-001",

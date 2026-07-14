@@ -291,7 +291,13 @@ class TrialWorker:
                 ),
                 evidence_refs=(f"inquiry:{inquiry.id}",),
             )
-            turn = self._turn_for(work.conversation_id, work.message_id, run.id, inquiry.id)
+            turn = self._turn_for(
+                work.conversation_id,
+                work.message_id,
+                run.id,
+                inquiry.id,
+                inquiry.version,
+            )
             self._record_worker_node(
                 run.id,
                 "conversation_context_assembled",
@@ -397,6 +403,7 @@ class TrialWorker:
         message_id: str,
         run_id: str,
         inquiry_id: str,
+        inquiry_version: int,
     ) -> ConversationTurn:
         context = self._workspace.context_for_agent(conversation_id)
         negotiation_attempts = sum(
@@ -407,6 +414,7 @@ class TrialWorker:
         return _assemble_conversation_turn(
             run_id=run_id,
             inquiry_id=inquiry_id,
+            inquiry_version=inquiry_version,
             message_id=message_id,
             turns=context.recent_turns,
             requirements=context.requirements,
@@ -679,6 +687,7 @@ class ConversationReplayRunner:
         turn = _assemble_conversation_turn(
             run_id=f"dry-run:{replay_input.target_response_id}",
             inquiry_id=f"trial-replay:{replay_input.conversation_id}",
+            inquiry_version=1,
             message_id=current.customer_message_id,
             turns=replay_input.turns[-4:],
             requirements=replay_input.requirements,
@@ -709,6 +718,7 @@ def _assemble_conversation_turn(
     *,
     run_id: str,
     inquiry_id: str,
+    inquiry_version: int,
     message_id: str,
     turns: tuple[TrialConversationTurn, ...],
     requirements: tuple[TrialCandidateRequirement, ...],
@@ -762,6 +772,7 @@ def _assemble_conversation_turn(
     return ConversationTurn(
         run_id=run_id,
         inquiry_id=inquiry_id,
+        inquiry_version=inquiry_version,
         message_id=message_id,
         message_text=current.customer_text,
         history=tuple(history[-8:]),

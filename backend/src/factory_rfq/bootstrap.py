@@ -19,12 +19,14 @@ from factory_rfq.agent.contracts import (
 )
 from factory_rfq.agent.main import ConversationAgent, InquiryAgent
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
+from factory_rfq.agent.skills.factory_inquiry_routing import FactoryInquiryRoutingSkill
 from factory_rfq.agent.skills.requirement_intake import RequirementIntakeSkill
 from factory_rfq.agent.tools.deepseek import (
     DeepSeekConfig,
     DeepSeekConversationModel,
     LocalRuleConversationModel,
 )
+from factory_rfq.agent.tools.factory_inquiry import LiveFactoryInquiryTool
 from factory_rfq.agent.tools.inquiry_context import InquiryViewContextTool
 from factory_rfq.application.durable_inquiry_module import DurableInquiryModule
 from factory_rfq.application.inquiry_module import InquiryModule
@@ -39,6 +41,7 @@ from factory_rfq.knowledge import (
     KnowledgeProcessingWorker,
     KnowledgeSearchModule,
     LocalBgeSmallZhEmbedder,
+    ReferenceDataModule,
     UniversalDocumentParser,
 )
 from factory_rfq.persistence import (
@@ -327,6 +330,27 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             AgentTriggerKind.INQUIRY_CHANGED: intake_skill,
         },
     )
+    knowledge_repository = SqlAlchemyKnowledgeRepository(sessions)
+    reference_data = ReferenceDataModule(knowledge_repository)
+    embedder = LocalBgeSmallZhEmbedder(device=resolved.embedding_device)
+    knowledge_search = (
+        KnowledgeSearchModule(
+            repository=knowledge_repository,
+            embedder=embedder,
+            answerer=DeepSeekKnowledgeAnswerer(
+                api_key=resolved.deepseek_api_key,
+                base_url=resolved.deepseek_base_url,
+            ),
+        )
+        if resolved.deepseek_api_key
+        else None
+    )
+    factory_tool = LiveFactoryInquiryTool(
+        reference_data=reference_data,
+        knowledge_search=knowledge_search,
+        catalog_provider=None,
+    )
+    factory_routing = FactoryInquiryRoutingSkill()
     conversation_model = (
         DeepSeekConversationModel(
             config=DeepSeekConfig(
@@ -338,8 +362,14 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         if resolved.deepseek_api_key
         else LocalRuleConversationModel()
     )
-    conversation_skill = ConversationIntakeSkill(model=conversation_model)
-    conversation_agent = ConversationAgent(skill=conversation_skill)
+    conversation_skill = ConversationIntakeSkill()
+    conversation_agent = ConversationAgent(
+        model=conversation_model,
+        skill=conversation_skill,
+        factory_tool=factory_tool,
+        factory_routing=factory_routing,
+        clock=clock,
+    )
     trial_workspace = TrialWorkspace(
         event_store=JsonlTrialEventStore(Path(resolved.trial_event_path)),
         id_factory=lambda: str(uuid4()),
@@ -353,7 +383,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         versions=TrialWorkerVersions(
             model=conversation_model.model_id,
             prompt=conversation_skill.prompt_version,
-            skills=(conversation_skill.skill_id,),
+            skills=(conversation_skill.skill_id, factory_routing.skill_id),
             rules=conversation_agent.policy_version,
             code=resolved.trial_code_version,
         ),
@@ -397,8 +427,6 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
     )
     file_archive = _build_file_archive(resolved)
     attachment_registry = SqlAlchemyAttachmentRegistry(sessions, clock=clock)
-    knowledge_repository = SqlAlchemyKnowledgeRepository(sessions)
-    embedder = LocalBgeSmallZhEmbedder(device=resolved.embedding_device)
     knowledge_documents = KnowledgeDocumentModule(
         repository=knowledge_repository,
         clock=clock,
@@ -426,18 +454,6 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             id_factory=lambda: str(uuid4()),
         )
         if file_archive is not None
-        else None
-    )
-    knowledge_search = (
-        KnowledgeSearchModule(
-            repository=knowledge_repository,
-            embedder=embedder,
-            answerer=DeepSeekKnowledgeAnswerer(
-                api_key=resolved.deepseek_api_key,
-                base_url=resolved.deepseek_base_url,
-            ),
-        )
-        if resolved.deepseek_api_key
         else None
     )
     return Runtime(

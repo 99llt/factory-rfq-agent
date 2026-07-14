@@ -133,6 +133,35 @@ class AgentArchitectureTests(unittest.TestCase):
                 f"tool has a forbidden dependency: {path}",
             )
 
+    def test_conversation_skill_is_pure_and_has_no_model_dependency(self) -> None:
+        path = AGENT_ROOT / "skills" / "conversation_intake.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported_contracts = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom)
+            and node.module == "factory_rfq.agent.contracts"
+            for alias in node.names
+        }
+        called_attributes = {
+            node.func.attr
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+        }
+        skill_class = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == "ConversationIntakeSkill"
+        )
+        methods = {
+            node.name for node in skill_class.body if isinstance(node, ast.FunctionDef)
+        }
+
+        self.assertNotIn("ConversationModel", imported_contracts)
+        self.assertNotIn("complete", called_attributes)
+        self.assertNotIn("__init__", methods)
+        self.assertEqual(methods, {"evaluate"})
+
     def test_every_agent_python_file_belongs_to_a_known_layer(self) -> None:
         classified = {
             AGENT_ROOT / "__init__.py",

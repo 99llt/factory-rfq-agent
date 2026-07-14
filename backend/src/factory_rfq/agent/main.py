@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from time import perf_counter_ns
 
 from factory_rfq.agent.contracts import (
@@ -21,19 +23,35 @@ from factory_rfq.agent.contracts import (
     CandidateRequirement,
     ConversationAction,
     ConversationMessage,
+    ConversationModel,
+    ConversationModelCompletion,
     ConversationModelRequest,
     ConversationOutcome,
     ConversationRiskSignal,
     ConversationRole,
     ConversationSkill,
+    ConversationSkillAttempt,
     ConversationSkillDecision,
     ConversationTurn,
     CustomerIntent,
+    FactoryDataStatus,
+    FactoryInquiryRequest,
+    FactoryInquiryResult,
+    FactoryInquiryRoutingSkill,
+    FactoryInquiryTool,
+    FactoryQueryKind,
+    FactoryRoutingRequest,
     InquiryContextReader,
+    KnowledgeLookupRequest,
+    ModelFormatError,
     ModelMode,
     ModelTokenUsage,
+    ModelUnavailableError,
+    NegotiationDetails,
+    ReferenceLookupRequest,
     RequirementField,
     SendPolicyDisposition,
+    ServiceAvailabilityRequest,
 )
 
 
@@ -209,13 +227,39 @@ class InquiryAgent:
         return outcome
 
 
+@dataclass(frozen=True, slots=True)
+class _ConversationEvaluation:
+    decision: ConversationSkillDecision
+    model_id: str
+    token_usage: ModelTokenUsage
+    model_mode: ModelMode
+    model_call_count: int
+    format_retry_used: bool = False
+    model_error_code: str | None = None
+    validation_error_code: str | None = None
+    degraded_mode: bool = False
+    thinking_review_used: bool = False
+
+
 class ConversationAgent:
     """Runs one minimized customer turn through understanding and send policy."""
 
     policy_version = "conversation-send-policy-v1"
 
-    def __init__(self, *, skill: ConversationSkill) -> None:
+    def __init__(
+        self,
+        *,
+        model: ConversationModel,
+        skill: ConversationSkill,
+        factory_tool: FactoryInquiryTool | None = None,
+        factory_routing: FactoryInquiryRoutingSkill | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._model = model
         self._skill = skill
+        self._factory_tool = factory_tool
+        self._factory_routing = factory_routing
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     def handle(
         self,
@@ -353,40 +397,13 @@ class ConversationAgent:
                 ("pii_minimized", "true"),
             ),
         )
-        trace.record(
-            AgentNodeName.MODEL_REQUESTED,
-            input_facts=(
-                ("model_id", self._skill.model_id),
-                ("prompt_version", self._skill.prompt_version),
-                ("thinking", "false"),
-            ),
-        )
-
-        skill_started = perf_counter_ns()
-        decision = self._skill.evaluate(request)
-        trace.record(
-            AgentNodeName.MODEL_COMPLETED,
-            status=(
-                AgentNodeStatus.FAILED
-                if decision.model_error_code is not None
-                else AgentNodeStatus.SUCCEEDED
-            ),
-            duration_ms=_elapsed_ms(skill_started),
-            output_facts=(
-                ("model_id", decision.model_id),
-                ("model_mode", decision.model_mode.value),
-                ("model_call_count", str(decision.model_call_count)),
-                ("degraded_mode", str(decision.degraded_mode).lower()),
-                ("input_tokens", str(decision.token_usage.input_tokens)),
-                ("output_tokens", str(decision.token_usage.output_tokens)),
-            ),
-            error_code=decision.model_error_code,
-        )
+        evaluation = self._evaluate(request, trace=trace)
+        decision = evaluation.decision
         trace.record(
             AgentNodeName.MODEL_RESPONSE_VALIDATED,
             status=(
                 AgentNodeStatus.FAILED
-                if decision.validation_error_code is not None
+                if evaluation.validation_error_code is not None
                 else AgentNodeStatus.SUCCEEDED
             ),
             output_facts=(
@@ -395,11 +412,65 @@ class ConversationAgent:
                 ("candidate_count", str(len(decision.candidate_requirements))),
                 ("conflict_count", str(len(decision.conflicts))),
                 ("question_count", str(len(decision.questions))),
-                ("format_retry_used", str(decision.format_retry_used).lower()),
-                ("thinking_review_used", str(decision.thinking_review_used).lower()),
+                ("model_call_count", str(evaluation.model_call_count)),
+                ("total_input_tokens", str(evaluation.token_usage.input_tokens)),
+                ("total_output_tokens", str(evaluation.token_usage.output_tokens)),
+                ("format_retry_used", str(evaluation.format_retry_used).lower()),
+                (
+                    "thinking_review_used",
+                    str(evaluation.thinking_review_used).lower(),
+                ),
             ),
-            error_code=decision.validation_error_code,
+            error_code=evaluation.validation_error_code,
         )
+
+        factory_route_started = perf_counter_ns()
+        factory_request = (
+            self._factory_routing.plan(
+                FactoryRoutingRequest(
+                    inquiry_id=turn.inquiry_id,
+                    inquiry_version=turn.inquiry_version,
+                    message_id=turn.message_id,
+                    message_text=request.message_text,
+                    candidates=(*request.candidates, *decision.candidate_requirements),
+                    conflicts=decision.conflicts,
+                    risk_signals=turn.risk_signals,
+                    as_of=self._clock(),
+                )
+            )
+            if self._factory_tool is not None and self._factory_routing is not None
+            else None
+        )
+        trace.record(
+            AgentNodeName.FACTORY_TOOL_ROUTE_EVALUATED,
+            duration_ms=_elapsed_ms(factory_route_started),
+            input_facts=(
+                ("tool_configured", str(self._factory_tool is not None).lower()),
+                ("routing_configured", str(self._factory_routing is not None).lower()),
+                (
+                    "routing_skill_id",
+                    self._factory_routing.skill_id
+                    if self._factory_routing is not None
+                    else "none",
+                ),
+                ("candidate_count", str(len(decision.candidate_requirements))),
+            ),
+            output_facts=(
+                ("tool_required", str(factory_request is not None).lower()),
+                (
+                    "query_kind",
+                    _factory_query_kind(factory_request).value
+                    if factory_request is not None
+                    else "none",
+                ),
+            ),
+        )
+        if factory_request is not None and self._factory_tool is not None:
+            decision = self._execute_factory_tool(
+                request=factory_request,
+                decision=decision,
+                trace=trace,
+            )
 
         action, disposition, draft_response, reason_codes = _apply_send_policy(decision)
         high_requirement_signals = tuple(
@@ -445,16 +516,16 @@ class ConversationAgent:
             draft_response=draft_response,
             reason_codes=reason_codes,
             send_policy=disposition,
-            model_id=decision.model_id,
-            model_mode=decision.model_mode,
-            token_usage=decision.token_usage,
+            model_id=evaluation.model_id,
+            model_mode=evaluation.model_mode,
+            token_usage=evaluation.token_usage,
             prompt_version=self._skill.prompt_version,
             skill_version=self._skill.skill_id,
             policy_version=self.policy_version,
-            model_call_count=decision.model_call_count,
-            format_retry_used=decision.format_retry_used,
-            degraded_mode=decision.degraded_mode,
-            thinking_review_used=decision.thinking_review_used,
+            model_call_count=evaluation.model_call_count,
+            format_retry_used=evaluation.format_retry_used,
+            degraded_mode=evaluation.degraded_mode,
+            thinking_review_used=evaluation.thinking_review_used,
         )
         trace.record(
             AgentNodeName.CONVERSATION_OUTCOME_PRODUCED,
@@ -465,6 +536,363 @@ class ConversationAgent:
             ),
         )
         return outcome
+
+    def _execute_factory_tool(
+        self,
+        *,
+        request: FactoryInquiryRequest,
+        decision: ConversationSkillDecision,
+        trace: _Trace,
+    ) -> ConversationSkillDecision:
+        assert self._factory_tool is not None
+        query_kind = _factory_query_kind(request)
+        trace.record(
+            AgentNodeName.FACTORY_TOOL_REQUESTED,
+            input_facts=(
+                ("tool_id", self._factory_tool.tool_id),
+                ("query_kind", query_kind.value),
+                ("inquiry_version", str(request.inquiry_version)),
+            ),
+        )
+        started = perf_counter_ns()
+        try:
+            result = self._factory_tool.execute(request)
+        except Exception:  # adapter boundary: expose only a stable safe failure code
+            result = FactoryInquiryResult(
+                inquiry_id=request.inquiry_id,
+                inquiry_version=request.inquiry_version,
+                query_kind=query_kind,
+                status=FactoryDataStatus.FAILED,
+                reason_codes=("factory_tool_execution_failed",),
+            )
+        validation_started = perf_counter_ns()
+        validation_error = _factory_result_validation_error(request, result)
+        result_is_safe = validation_error is None
+        failed = result_is_safe and result.status is FactoryDataStatus.FAILED
+        trace.record(
+            AgentNodeName.FACTORY_TOOL_COMPLETED,
+            status=AgentNodeStatus.FAILED if failed else AgentNodeStatus.SUCCEEDED,
+            duration_ms=_elapsed_ms(started),
+            output_facts=(
+                ("tool_id", self._factory_tool.tool_id),
+                ("query_kind", query_kind.value),
+                ("status", result.status.value if result_is_safe else "contract_rejected"),
+                ("record_count", str(result.record_count) if result_is_safe else "0"),
+                (
+                    "reason_codes",
+                    _joined(result.reason_codes)
+                    if result_is_safe
+                    else validation_error or "factory_tool_contract_rejected",
+                ),
+                (
+                    "evidence_count",
+                    str(len(result.evidence_refs)) if result_is_safe else "0",
+                ),
+                (
+                    "blocker_codes",
+                    _joined(result.blocker_codes) if result_is_safe else "none",
+                ),
+                (
+                    "auto_quote_allowed",
+                    "unknown"
+                    if not result_is_safe or result.auto_quote_allowed is None
+                    else str(result.auto_quote_allowed).lower(),
+                ),
+                (
+                    "versions",
+                    _joined_versions(result.versions) if result_is_safe else "none",
+                ),
+                (
+                    "truncated",
+                    str(result.truncated).lower() if result_is_safe else "false",
+                ),
+            ),
+            evidence_refs=result.evidence_refs if result_is_safe else (),
+            error_code=(
+                result.reason_codes[0]
+                if failed and result.reason_codes
+                else "factory_tool_failed"
+                if failed
+                else None
+            ),
+        )
+        trace.record(
+            AgentNodeName.FACTORY_TOOL_RESULT_VALIDATED,
+            status=(
+                AgentNodeStatus.FAILED
+                if validation_error is not None
+                else AgentNodeStatus.SUCCEEDED
+            ),
+            duration_ms=_elapsed_ms(validation_started),
+            output_facts=(
+                ("query_kind", query_kind.value),
+                ("status", result.status.value if result_is_safe else "contract_rejected"),
+                ("result_valid", str(validation_error is None).lower()),
+            ),
+            evidence_refs=result.evidence_refs if validation_error is None else (),
+            error_code=validation_error,
+        )
+        if validation_error is not None:
+            return replace(
+                decision,
+                action=ConversationAction.HANDOFF,
+                questions=(),
+                draft_response="该项工厂资料需要负责人确认，请稍候。",
+                reason_codes=(*decision.reason_codes, validation_error),
+            )
+        assert self._factory_routing is not None
+        return self._factory_routing.apply(decision, result)
+
+    def _evaluate(
+        self,
+        request: ConversationModelRequest,
+        *,
+        trace: _Trace,
+    ) -> _ConversationEvaluation:
+        first_completion = self._complete_model(
+            request,
+            trace=trace,
+            attempt=1,
+            mode=ModelMode.STANDARD,
+        )
+        if first_completion is None:
+            return _safe_evaluation(
+                model_id=self._model.model_id,
+                reason_code="model_unavailable",
+                token_usage=ModelTokenUsage(),
+                model_mode=ModelMode.STANDARD,
+                model_call_count=1,
+                model_error_code=ModelUnavailableError.__name__,
+            )
+
+        try:
+            first_decision = self._skill.evaluate(
+                ConversationSkillAttempt(
+                    request=request,
+                    completion=first_completion,
+                )
+            )
+        except ModelFormatError:
+            return self._thinking_review(
+                request=request,
+                first_completion=first_completion,
+                format_retry_used=True,
+                trace=trace,
+            )
+        if _needs_thinking_review(first_decision):
+            return self._thinking_review(
+                request=request,
+                first_completion=first_completion,
+                format_retry_used=False,
+                trace=trace,
+            )
+        return _ConversationEvaluation(
+            decision=first_decision,
+            model_id=first_completion.model_id,
+            token_usage=first_completion.token_usage,
+            model_mode=ModelMode.STANDARD,
+            model_call_count=1,
+            degraded_mode=first_completion.degraded_mode,
+        )
+
+    def _thinking_review(
+        self,
+        *,
+        request: ConversationModelRequest,
+        first_completion: ConversationModelCompletion,
+        format_retry_used: bool,
+        trace: _Trace,
+    ) -> _ConversationEvaluation:
+        retry_request = replace(request, thinking=True)
+        retry_completion = self._complete_model(
+            retry_request,
+            trace=trace,
+            attempt=2,
+            mode=ModelMode.THINKING,
+        )
+        if retry_completion is None:
+            return _safe_evaluation(
+                model_id=self._model.model_id,
+                reason_code="model_unavailable",
+                token_usage=first_completion.token_usage,
+                model_mode=ModelMode.THINKING,
+                model_call_count=2,
+                model_error_code=ModelUnavailableError.__name__,
+                format_retry_used=format_retry_used,
+                thinking_review_used=True,
+            )
+        combined_usage = _add_usage(
+            first_completion.token_usage,
+            retry_completion.token_usage,
+        )
+        try:
+            retry_decision = self._skill.evaluate(
+                ConversationSkillAttempt(
+                    request=retry_request,
+                    completion=retry_completion,
+                )
+            )
+        except ModelFormatError:
+            return _safe_evaluation(
+                model_id=self._model.model_id,
+                reason_code="model_format_invalid",
+                token_usage=combined_usage,
+                model_mode=ModelMode.THINKING,
+                model_call_count=2,
+                validation_error_code=ModelFormatError.__name__,
+                format_retry_used=format_retry_used,
+                thinking_review_used=True,
+            )
+        return _ConversationEvaluation(
+            decision=retry_decision,
+            model_id=retry_completion.model_id,
+            token_usage=combined_usage,
+            model_mode=ModelMode.THINKING,
+            model_call_count=2,
+            format_retry_used=format_retry_used,
+            degraded_mode=retry_completion.degraded_mode,
+            thinking_review_used=True,
+        )
+
+    def _complete_model(
+        self,
+        request: ConversationModelRequest,
+        *,
+        trace: _Trace,
+        attempt: int,
+        mode: ModelMode,
+    ) -> ConversationModelCompletion | None:
+        trace.record(
+            AgentNodeName.MODEL_REQUESTED,
+            input_facts=(
+                ("model_id", self._model.model_id),
+                ("prompt_version", self._skill.prompt_version),
+                ("attempt", str(attempt)),
+                ("model_mode", mode.value),
+                ("thinking", str(request.thinking).lower()),
+            ),
+        )
+        started = perf_counter_ns()
+        try:
+            completion = self._model.complete(request)
+        except ModelUnavailableError:
+            trace.record(
+                AgentNodeName.MODEL_COMPLETED,
+                status=AgentNodeStatus.FAILED,
+                duration_ms=_elapsed_ms(started),
+                output_facts=(
+                    ("model_id", self._model.model_id),
+                    ("model_mode", mode.value),
+                    ("attempt", str(attempt)),
+                    ("degraded_mode", "false"),
+                    ("input_tokens", "0"),
+                    ("output_tokens", "0"),
+                ),
+                error_code=ModelUnavailableError.__name__,
+            )
+            return None
+        trace.record(
+            AgentNodeName.MODEL_COMPLETED,
+            duration_ms=_elapsed_ms(started),
+            output_facts=(
+                ("model_id", completion.model_id),
+                ("model_mode", mode.value),
+                ("attempt", str(attempt)),
+                ("degraded_mode", str(completion.degraded_mode).lower()),
+                ("input_tokens", str(completion.token_usage.input_tokens)),
+                ("output_tokens", str(completion.token_usage.output_tokens)),
+            ),
+        )
+        return completion
+
+
+def _safe_evaluation(
+    *,
+    model_id: str,
+    reason_code: str,
+    token_usage: ModelTokenUsage,
+    model_mode: ModelMode,
+    model_call_count: int,
+    model_error_code: str | None = None,
+    validation_error_code: str | None = None,
+    format_retry_used: bool = False,
+    thinking_review_used: bool = False,
+) -> _ConversationEvaluation:
+    return _ConversationEvaluation(
+        decision=ConversationSkillDecision(
+            action=ConversationAction.HANDOFF,
+            customer_intent=CustomerIntent.INQUIRY_INFORMATION,
+            candidate_requirements=(),
+            conflicts=(),
+            negotiation_details=NegotiationDetails(),
+            questions=(),
+            draft_response="已转人工处理，请稍候。",
+            reason_codes=(reason_code,),
+        ),
+        model_id=model_id,
+        token_usage=token_usage,
+        model_mode=model_mode,
+        model_call_count=model_call_count,
+        format_retry_used=format_retry_used,
+        model_error_code=model_error_code,
+        validation_error_code=validation_error_code,
+        thinking_review_used=thinking_review_used,
+    )
+
+
+def _add_usage(first: ModelTokenUsage, second: ModelTokenUsage) -> ModelTokenUsage:
+    return ModelTokenUsage(
+        input_tokens=first.input_tokens + second.input_tokens,
+        output_tokens=first.output_tokens + second.output_tokens,
+    )
+
+
+def _needs_thinking_review(decision: ConversationSkillDecision) -> bool:
+    return any(
+        reason in {"ambiguous_intent", "low_confidence"}
+        or reason.startswith("conflicting_requirement:")
+        for reason in decision.reason_codes
+    )
+
+
+def _factory_query_kind(request: FactoryInquiryRequest) -> FactoryQueryKind:
+    if isinstance(request, KnowledgeLookupRequest):
+        return FactoryQueryKind.KNOWLEDGE
+    if isinstance(request, ReferenceLookupRequest | ServiceAvailabilityRequest):
+        return request.kind
+    return FactoryQueryKind.AUTO_QUOTE_READINESS
+
+
+def _factory_result_validation_error(
+    request: FactoryInquiryRequest,
+    result: FactoryInquiryResult,
+) -> str | None:
+    if (
+        result.inquiry_id != request.inquiry_id
+        or result.inquiry_version != request.inquiry_version
+    ):
+        return "factory_tool_context_mismatch"
+    if result.query_kind is not _factory_query_kind(request):
+        return "factory_tool_query_mismatch"
+    if result.status is FactoryDataStatus.AVAILABLE:
+        if result.record_count < 1:
+            return "factory_tool_record_count_invalid"
+        if not result.evidence_refs:
+            return "factory_tool_evidence_missing"
+        if result.query_kind is FactoryQueryKind.KNOWLEDGE and result.answer is None:
+            return "factory_tool_answer_missing"
+    if result.status is FactoryDataStatus.AMBIGUOUS and result.record_count < 2:
+        return "factory_tool_record_count_invalid"
+    if result.status is FactoryDataStatus.STALE and result.record_count < 1:
+        return "factory_tool_record_count_invalid"
+    if result.status in {
+        FactoryDataStatus.AMBIGUOUS,
+        FactoryDataStatus.STALE,
+    } and not result.evidence_refs:
+        return "factory_tool_evidence_missing"
+    if result.status is FactoryDataStatus.NOT_FOUND and result.record_count != 0:
+        return "factory_tool_record_count_invalid"
+    return None
 
 
 class _Trace:
@@ -662,6 +1090,10 @@ def _apply_send_policy(
 
 def _joined_fields(values: tuple[RequirementField, ...]) -> str:
     return ",".join(value.value for value in values) or "none"
+
+
+def _joined_versions(values: tuple[tuple[str, str], ...]) -> str:
+    return ",".join(f"{name}:{version}" for name, version in values) or "none"
 
 
 def _joined_risks(values: tuple[ConversationRiskSignal, ...]) -> str:

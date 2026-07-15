@@ -49,6 +49,7 @@ from factory_rfq.agent.contracts import (
     ModelTokenUsage,
     ModelUnavailableError,
     NegotiationDetails,
+    RequirementConflict,
     RequirementField,
     SendPolicyDisposition,
     factory_query_kind,
@@ -289,6 +290,43 @@ class ConversationAgent:
             input_facts=(("risk_signal_count", str(len(turn.risk_signals))),),
             output_facts=(("risk_signals", _joined_risks(turn.risk_signals)),),
         )
+        trace.record(
+            AgentNodeName.DRAWING_CONTEXT_VALIDATED,
+            input_facts=(("analysis_count", str(len(turn.drawing_analyses))),),
+            output_facts=(
+                (
+                    "fact_count",
+                    str(sum(len(analysis.facts) for analysis in turn.drawing_analyses)),
+                ),
+                (
+                    "review_required",
+                    str(
+                        any(
+                            analysis.requires_owner_review
+                            for analysis in turn.drawing_analyses
+                        )
+                    ).lower(),
+                ),
+                (
+                    "blocker_codes",
+                    _joined(
+                        tuple(
+                            code
+                            for analysis in turn.drawing_analyses
+                            for code in analysis.blocker_codes
+                        )
+                    ),
+                ),
+            ),
+            evidence_refs=tuple(
+                fact.evidence_ref
+                for analysis in turn.drawing_analyses
+                for fact in analysis.facts
+            ),
+        )
+        drawing_review_required = any(
+            analysis.requires_owner_review for analysis in turn.drawing_analyses
+        )
         closing_signal = next(
             (
                 signal
@@ -401,7 +439,7 @@ class ConversationAgent:
             ),
         )
         evaluation = self._evaluate(request, trace=trace)
-        decision = evaluation.decision
+        decision = _merge_drawing_candidates(evaluation.decision, turn)
         trace.record(
             AgentNodeName.MODEL_RESPONSE_VALIDATED,
             status=(
@@ -441,7 +479,11 @@ class ConversationAgent:
                     as_of=self._clock(),
                 )
             )
-            if self._factory_tool is not None and self._factory_routing is not None
+            if (
+                not drawing_review_required
+                and self._factory_tool is not None
+                and self._factory_routing is not None
+            )
             else ()
         )
         factory_request = next(iter(factory_requests), None)
@@ -493,6 +535,19 @@ class ConversationAgent:
             )
 
         action, disposition, draft_response, reason_codes = _apply_send_policy(decision)
+        if drawing_review_required:
+            action = ConversationAction.HANDOFF
+            disposition = SendPolicyDisposition.AUTO_SEND
+            draft_response = "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+            reason_codes = (
+                *reason_codes,
+                "drawing_requires_owner_review",
+                *tuple(
+                    f"drawing:{code}"
+                    for analysis in turn.drawing_analyses
+                    for code in analysis.blocker_codes
+                ),
+            )
         high_requirement_signals = tuple(
             signal
             for signal in turn.risk_signals
@@ -1082,14 +1137,27 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
         )
         for message in _recent_four_turn_messages(turn.history)
     )
-    candidates = tuple(
+    message_candidates = tuple(
         CandidateRequirement(
             field=candidate.field,
             value=_minimize_text(candidate.value),
             source_message_id=candidate.source_message_id,
+            evidence_ref=candidate.evidence_ref,
         )
         for candidate in turn.candidates
     )
+    drawing_candidates = tuple(
+        CandidateRequirement(
+            field=fact.requirement_field,
+            value=_minimize_text(fact.value),
+            source_message_id=turn.message_id,
+            evidence_ref=fact.evidence_ref,
+        )
+        for analysis in turn.drawing_analyses
+        for fact in analysis.facts
+        if fact.requirement_field is not None
+    )
+    candidates = _unique_candidates((*message_candidates, *drawing_candidates))
     known_fields = {
         candidate.field for candidate in candidates if candidate.value.lower() != "unknown"
     }
@@ -1110,6 +1178,62 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
         ),
         thinking=False,
     )
+
+
+def _merge_drawing_candidates(
+    decision: ConversationSkillDecision,
+    turn: ConversationTurn,
+) -> ConversationSkillDecision:
+    drawing_candidates = tuple(
+        CandidateRequirement(
+            field=fact.requirement_field,
+            value=fact.value,
+            source_message_id=turn.message_id,
+            evidence_ref=fact.evidence_ref,
+        )
+        for analysis in turn.drawing_analyses
+        for fact in analysis.facts
+        if fact.requirement_field is not None
+    )
+    if not drawing_candidates:
+        return decision
+    candidates = _unique_candidates((*decision.candidate_requirements, *drawing_candidates))
+    values_by_field: dict[RequirementField, list[str]] = {}
+    for candidate in candidates:
+        values = values_by_field.setdefault(candidate.field, [])
+        if candidate.value not in values:
+            values.append(candidate.value)
+    drawing_conflicts = tuple(
+        RequirementConflict(field=field, values=tuple(values))
+        for field, values in values_by_field.items()
+        if len(values) > 1
+    )
+    conflicts = tuple(
+        {
+            (conflict.field, conflict.values): conflict
+            for conflict in (*decision.conflicts, *drawing_conflicts)
+        }.values()
+    )
+    return replace(
+        decision,
+        candidate_requirements=candidates,
+        conflicts=conflicts,
+        reason_codes=(*decision.reason_codes, "drawing_candidates_added"),
+    )
+
+
+def _unique_candidates(
+    candidates: tuple[CandidateRequirement, ...],
+) -> tuple[CandidateRequirement, ...]:
+    unique: dict[tuple[RequirementField, str], CandidateRequirement] = {}
+    for candidate in candidates:
+        key = (candidate.field, candidate.value.casefold())
+        existing = unique.get(key)
+        if existing is None or (
+            existing.evidence_ref is None and candidate.evidence_ref is not None
+        ):
+            unique[key] = candidate
+    return tuple(unique.values())
 
 
 def _recent_four_turn_messages(

@@ -36,6 +36,7 @@ from factory_rfq.domain.model import (
     RequirementSet,
     ReviewDecision,
 )
+from factory_rfq.drawing import DrawingAnalysisRequest, DrawingAnalysisResult
 from factory_rfq.files import (
     ArchiveSizeLimitExceeded,
     ArchiveStatus,
@@ -99,6 +100,10 @@ class InquiryApplication(Protocol):
 
 class OwnerSessionIssuer(Protocol):
     def create(self, password: str) -> str: ...
+
+
+class DrawingUnderstanding(Protocol):
+    def analyze(self, request: DrawingAnalysisRequest) -> DrawingAnalysisResult: ...
 
 
 class CommandContext(BaseModel):
@@ -205,6 +210,17 @@ class TrialMessagePayload(BaseModel):
 
     conversation_id: str | None = None
     body: str = Field(min_length=1, max_length=20_000)
+    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
+
+
+class DrawingAnalysisPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_id: str = Field(min_length=1)
+    customer_ref: str = Field(min_length=1)
+    inquiry_id: str | None = Field(default=None, min_length=1)
+    inquiry_version: int | None = Field(default=None, ge=1)
+    cloud_processing_allowed: bool = False
 
 
 class TrialInquiryMutationPayload(BaseModel):
@@ -251,6 +267,7 @@ def create_app(
     authenticator: ActorAuthenticator | None = None,
     file_archive: FileArchive | None = None,
     attachment_registry: AttachmentRegistry | None = None,
+    drawing_understanding: DrawingUnderstanding | None = None,
     knowledge_module: KnowledgeDocumentModule | None = None,
     knowledge_worker: KnowledgeProcessingWorker | None = None,
     knowledge_search: KnowledgeSearchModule | None = None,
@@ -274,12 +291,14 @@ def create_app(
     owner_operations: TrialOwnerOperations | None
     replay_runner: ReplayRunner | None
     required_trial_owner_id: str | None
+    drawing_analyzer: DrawingUnderstanding | None
     if module is None:
         owned_runtime = build_runtime()
         inquiry_module = owned_runtime.inquiries
         actor_authenticator = authenticator or owned_runtime.authenticator
         archive = file_archive or owned_runtime.file_archive
         registry = attachment_registry or owned_runtime.attachment_registry
+        drawing_analyzer = drawing_understanding or owned_runtime.drawing_understanding
         knowledge_documents = knowledge_module or owned_runtime.knowledge_documents
         document_worker = knowledge_worker or owned_runtime.knowledge_worker
         search = knowledge_search or owned_runtime.knowledge_search
@@ -297,6 +316,7 @@ def create_app(
         actor_authenticator = authenticator or RejectingAuthenticator()
         archive = file_archive
         registry = attachment_registry
+        drawing_analyzer = drawing_understanding
         knowledge_documents = knowledge_module
         document_worker = knowledge_worker
         search = knowledge_search
@@ -452,6 +472,53 @@ def create_app(
             raise HTTPException(status_code=422, detail=jsonable_encoder(result))
         return jsonable_encoder(result)
 
+    @api.post("/api/v1/drawing-analyses", tags=["drawings"])
+    def analyze_drawing(
+        payload: DrawingAnalysisPayload,
+        context: CommandContext = Depends(authenticated_owner_command),
+    ) -> object:
+        if drawing_analyzer is None or registry is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Drawing understanding and attachment registry must be configured.",
+            )
+        try:
+            attachment = registry.resolve_accepted(
+                (payload.attachment_id,),
+                actor=context.actor,
+                customer_ref=payload.customer_ref,
+            )[0]
+        except AttachmentForbidden as error:
+            raise _attachment_error(error, status.HTTP_403_FORBIDDEN) from error
+        except (AttachmentNotFound, AttachmentNotAccepted) as error:
+            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
+        except AttachmentRegistrationConflict as error:
+            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
+        result = drawing_analyzer.analyze(
+            DrawingAnalysisRequest(
+                attachment_id=attachment.id,
+                filename=attachment.filename,
+                media_type=attachment.media_type,
+                size_bytes=attachment.size_bytes,
+                sha256=attachment.sha256,
+                storage_key=attachment.storage_key,
+                inquiry_id=payload.inquiry_id,
+                inquiry_version=payload.inquiry_version,
+                cloud_processing_allowed=payload.cloud_processing_allowed,
+            )
+        )
+        if (
+            result.attachment_id != attachment.id
+            or result.attachment_sha256 != attachment.sha256
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Drawing analyzer returned a mismatched attachment identity.",
+            )
+        encoded = jsonable_encoder(result)
+        encoded["requires_owner_review"] = result.requires_owner_review
+        return encoded
+
     @api.get("/health", tags=["system"])
     def health() -> object:
         if not readiness_check():
@@ -505,6 +572,8 @@ def create_app(
                 continue
             if (
                 duplicate.redacted_text != prepared.redacted_text
+                or tuple(item.id for item in duplicate.attachments)
+                != tuple(payload.attachment_ids)
                 or (
                     payload.conversation_id is not None
                     and payload.conversation_id != conversation.id
@@ -543,6 +612,27 @@ def create_app(
                         "message": "The requested conversation is not the current conversation.",
                     },
                 )
+        if payload.attachment_ids and registry is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Attachment registry is required for trial drawing messages.",
+            )
+        try:
+            attachments = (
+                registry.resolve_accepted(
+                    tuple(payload.attachment_ids),
+                    actor=context.actor,
+                    customer_ref=customer_ref,
+                )
+                if registry is not None
+                else ()
+            )
+        except AttachmentForbidden as error:
+            raise _attachment_error(error, status.HTTP_403_FORBIDDEN) from error
+        except (AttachmentNotFound, AttachmentNotAccepted) as error:
+            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
+        except AttachmentRegistrationConflict as error:
+            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
         try:
             receipt = trial_space.receive_customer_message(
                 ReceiveCustomerMessage(
@@ -551,6 +641,7 @@ def create_app(
                     redacted_text=prepared.redacted_text,
                     received_at=datetime.now(UTC),
                     safety=prepared.safety,
+                    attachments=attachments,
                 )
             )
         except TrialIdempotencyConflict as error:

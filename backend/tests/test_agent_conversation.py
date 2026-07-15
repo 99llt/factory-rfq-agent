@@ -17,6 +17,8 @@ from factory_rfq.agent.contracts import (
     ConversationRole,
     ConversationTurn,
     CustomerIntent,
+    DrawingAnalysisContext,
+    DrawingFactCandidate,
     ModelMode,
     ModelTokenUsage,
     ModelUnavailableError,
@@ -81,6 +83,62 @@ def conversation_agent(model: ConversationModel) -> ConversationAgent:
 
 
 class ConversationAgentTests(unittest.TestCase):
+    def test_verified_drawing_candidates_are_minimized_and_forced_to_owner_review(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充数量。"],
+                    "draft_response": "请补充数量。",
+                    "reason_codes": ["missing_quantity"]
+                }"""
+            )
+        )
+        observer = RecordingObserver()
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-001",
+                        attachment_sha256="a" * 64,
+                        disposition="analyzed",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="material",
+                                value="6061-T6",
+                                requirement_field=RequirementField.MATERIAL,
+                                confidence=0.98,
+                                evidence_ref=f"drawing:{'a' * 64}:page:1:line:2",
+                            ),
+                        ),
+                        blocker_codes=(),
+                        parser_version="pdf-v1",
+                    ),
+                ),
+            ),
+            observer=observer,
+        )
+
+        self.assertEqual(model.requests[0].candidates[0].field, RequirementField.MATERIAL)
+        self.assertEqual(model.requests[0].candidates[0].value, "6061-T6")
+        self.assertIn(
+            (RequirementField.MATERIAL, "6061-T6"),
+            {(item.field, item.value) for item in outcome.candidate_requirements},
+        )
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
+        self.assertIn(
+            AgentNodeName.DRAWING_CONTEXT_VALIDATED,
+            {event.node for event in observer.events},
+        )
+
     def test_agent_minimizes_customer_data_and_limits_the_model_context(self) -> None:
         model = StubConversationModel(
             completion(

@@ -7,6 +7,7 @@ from itertools import count
 from factory_rfq.adapters.memory import InMemoryInquiryRepository
 from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.commands import (
+    AppendInquiryAttachments,
     AssessRisk,
     ConfirmRequirements,
     CreateQuoteDraft,
@@ -132,6 +133,57 @@ class InquiryModuleTests(unittest.TestCase):
         self.assertEqual(len(view.audit_events), 1)
         self.assertEqual(view.audit_events[0].action, "receive_inquiry")
         self.assertEqual(view.audit_events[0].actor_id, "customer-001")
+
+    def test_new_drawing_invalidates_a_previous_risk_assessment(self) -> None:
+        received = self.module.execute(
+            ReceiveInquiry("customer-001", "api:append-drawing", "普通铝件 100 件"),
+            actor=Actor("customer-001", ActorRole.CUSTOMER),
+            command_id="api:append-drawing",
+        )
+        confirmed = self.module.execute(
+            ConfirmRequirements(
+                inquiry_id=received.inquiry.id,
+                requirements=RequirementSet(
+                    material="6061-T6",
+                    quantity=100,
+                    process="3-axis-milling",
+                    tolerance="±0.05mm",
+                    requested_delivery_date="2026-08-01",
+                ),
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="owner-confirm-before-drawing",
+            expected_version=received.inquiry.version,
+        )
+        assessed = self.module.execute(
+            AssessRisk(inquiry_id=received.inquiry.id),
+            actor=Actor("rules-v1", ActorRole.SYSTEM),
+            command_id="assess-before-drawing",
+            expected_version=confirmed.inquiry.version,
+        )
+        attachment = ArchivedAttachmentRef(
+            id="attachment-late-001",
+            filename="late-drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=1_024,
+            sha256="b" * 64,
+            storage_key="accepted/attachment-late-001",
+        )
+
+        appended = self.module.execute(
+            AppendInquiryAttachments(
+                inquiry_id=received.inquiry.id,
+                attachments=(attachment,),
+            ),
+            actor=Actor("customer-001", ActorRole.CUSTOMER),
+            command_id="customer-adds-late-drawing",
+            expected_version=assessed.inquiry.version,
+        )
+
+        self.assertIsInstance(appended, Applied)
+        self.assertEqual(appended.inquiry.status, InquiryStatus.INFORMATION_PENDING)
+        self.assertIsNone(appended.inquiry.risk_assessment)
+        self.assertIn("drawing_review", appended.inquiry.missing_fields)
 
     def test_confirmed_text_requirements_preserve_part_use_and_surface_treatment(self) -> None:
         received = self.module.execute(

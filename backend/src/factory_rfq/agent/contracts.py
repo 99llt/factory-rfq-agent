@@ -36,6 +36,7 @@ class AgentNodeName(StrEnum):
     MODEL_REQUESTED = "model_requested"
     MODEL_COMPLETED = "model_completed"
     MODEL_RESPONSE_VALIDATED = "model_response_validated"
+    DRAWING_CONTEXT_VALIDATED = "drawing_context_validated"
     FACTORY_TOOL_ROUTE_EVALUATED = "factory_tool_route_evaluated"
     FACTORY_TOOL_REQUESTED = "factory_tool_requested"
     FACTORY_TOOL_COMPLETED = "factory_tool_completed"
@@ -399,12 +400,15 @@ class CandidateRequirement:
     field: RequirementField
     value: str
     source_message_id: str
+    evidence_ref: str | None = None
 
     def __post_init__(self) -> None:
         if not self.value.strip():
             raise ValueError("Candidate requirement value must not be empty.")
         if not self.source_message_id.strip():
             raise ValueError("Candidate requirement source must not be empty.")
+        if self.evidence_ref is not None and not self.evidence_ref.strip():
+            raise ValueError("Candidate requirement evidence ref must not be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,6 +447,54 @@ class NegotiationDetails:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingFactCandidate:
+    """Small verified drawing fact; raw OCR and file bytes never cross this seam."""
+
+    kind: str
+    value: str
+    requirement_field: RequirementField | None
+    confidence: float
+    evidence_ref: str
+    requires_owner_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        if not self.kind.strip() or not self.value.strip() or not self.evidence_ref.strip():
+            raise ValueError("Drawing fact candidates require kind, value, and evidence.")
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("Drawing fact confidence must be between zero and one.")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingAnalysisContext:
+    attachment_id: str
+    attachment_sha256: str
+    disposition: str
+    facts: tuple[DrawingFactCandidate, ...]
+    blocker_codes: tuple[str, ...]
+    parser_version: str
+
+    def __post_init__(self) -> None:
+        if not self.attachment_id.strip() or not self.disposition.strip():
+            raise ValueError("Drawing analysis context requires identity and disposition.")
+        if len(self.attachment_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in self.attachment_sha256
+        ):
+            raise ValueError("Drawing analysis context sha256 must be lowercase hexadecimal.")
+        if not self.parser_version.strip():
+            raise ValueError("Drawing analysis context parser version must not be empty.")
+        if any(not code.strip() for code in self.blocker_codes):
+            raise ValueError("Drawing analysis blocker codes must not be empty.")
+
+    @property
+    def requires_owner_review(self) -> bool:
+        return (
+            self.disposition != "analyzed"
+            or bool(self.blocker_codes)
+            or any(fact.requires_owner_confirmation for fact in self.facts)
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationTurn:
     """One untrusted customer turn presented at the Conversation Agent seam."""
 
@@ -457,6 +509,7 @@ class ConversationTurn:
     risk_signals: tuple[ConversationRiskSignal, ...] = ()
     price_negotiation_attempts: int = 0
     negotiation_details: NegotiationDetails = NegotiationDetails()
+    drawing_analyses: tuple[DrawingAnalysisContext, ...] = ()
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -471,6 +524,9 @@ class ConversationTurn:
             raise ValueError("Conversation inquiry version must be positive.")
         if self.price_negotiation_attempts < 0:
             raise ValueError("Price-negotiation attempts must not be negative.")
+        attachment_ids = tuple(item.attachment_id for item in self.drawing_analyses)
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError("Conversation drawing analyses must be unique per attachment.")
 
 
 @dataclass(frozen=True, slots=True)

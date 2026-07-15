@@ -6,6 +6,7 @@ from threading import RLock
 
 from factory_rfq.application.ports import InquiryRepository, RepositoryVersionConflict
 from factory_rfq.domain.commands import (
+    AppendInquiryAttachments,
     AssessRisk,
     ConfirmRequirements,
     CreateQuoteDraft,
@@ -195,6 +196,8 @@ class InquiryModule:
             return Rejected(CommandError("inquiry_not_found", "Inquiry does not exist."), None)
         if isinstance(command, ConfirmRequirements):
             return self._confirm_requirements(inquiry, command, actor)
+        if isinstance(command, AppendInquiryAttachments):
+            return self._append_inquiry_attachments(inquiry, command, actor)
         if isinstance(command, AssessRisk):
             return self._assess_risk(inquiry, command, actor)
         if isinstance(command, CreateQuoteDraft):
@@ -274,8 +277,13 @@ class InquiryModule:
                 ActorRole.OWNER,
                 ActorRole.SYSTEM,
             }
-        elif isinstance(command, ConfirmRequirements | AssessRisk | CreateQuoteDraft):
+        elif isinstance(
+            command,
+            AppendInquiryAttachments | ConfirmRequirements | AssessRisk | CreateQuoteDraft,
+        ):
             allowed = {ActorRole.STAFF, ActorRole.OWNER, ActorRole.SYSTEM}
+            if isinstance(command, AppendInquiryAttachments):
+                allowed = {*allowed, ActorRole.CUSTOMER}
         elif isinstance(command, SubmitQuoteDraft):
             allowed = {ActorRole.STAFF, ActorRole.OWNER}
         elif isinstance(command, DecideQuoteReview | DecideProductionReview):
@@ -289,6 +297,59 @@ class InquiryModule:
         else:
             return False
         return actor.role in allowed
+
+    def _append_inquiry_attachments(
+        self,
+        inquiry: Inquiry,
+        command: AppendInquiryAttachments,
+        actor: Actor,
+    ) -> Applied | Rejected:
+        if actor.role is ActorRole.CUSTOMER and actor.id != inquiry.customer_ref:
+            return self._reject(
+                inquiry,
+                actor,
+                "append_inquiry_attachments",
+                "actor_forbidden",
+            )
+        if inquiry.status not in {
+            InquiryStatus.RECEIVED,
+            InquiryStatus.INFORMATION_PENDING,
+            InquiryStatus.READY_FOR_ASSESSMENT,
+            InquiryStatus.AUTO_QUOTE_CANDIDATE,
+            InquiryStatus.MANUAL_HANDLING,
+        }:
+            return self._reject(
+                inquiry,
+                actor,
+                "append_inquiry_attachments",
+                "requirement_revision_required",
+            )
+        existing_by_id = {item.id: item for item in inquiry.attachments}
+        for attachment in command.attachments:
+            existing = existing_by_id.get(attachment.id)
+            if existing is not None and existing != attachment:
+                return self._reject(
+                    inquiry,
+                    actor,
+                    "append_inquiry_attachments",
+                    "attachment_identity_conflict",
+                )
+        existing_hashes = {item.sha256 for item in inquiry.attachments}
+        additions = tuple(
+            item
+            for item in command.attachments
+            if item.id not in existing_by_id and item.sha256 not in existing_hashes
+        )
+        if not additions:
+            return Applied(self._to_view(inquiry))
+        inquiry.attachments = (*inquiry.attachments, *additions)
+        inquiry.risk_assessment = None
+        inquiry.status = InquiryStatus.INFORMATION_PENDING
+        inquiry.missing_fields = tuple(
+            dict.fromkeys((*inquiry.missing_fields, "drawing_review"))
+        )
+        self._apply(inquiry, actor, "append_inquiry_attachments", self._clock())
+        return Applied(self._to_view(inquiry))
 
     def _remember(
         self,

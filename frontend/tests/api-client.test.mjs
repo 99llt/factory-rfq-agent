@@ -72,6 +72,25 @@ const backendSnapshot = {
         ],
       },
     ],
+    drawing_analyses: [
+      {
+        message_id: "message-00",
+        attachment_id: "attachment-01",
+        attachment_sha256: "a".repeat(64),
+        disposition: "review_required",
+        facts: [
+          {
+            kind: "material",
+            value: "6061-T6",
+            confidence: 0.93,
+            evidence_ref: `drawing:${"a".repeat(64)}:page:1:line:8`,
+            requires_owner_confirmation: true,
+          },
+        ],
+        blocker_codes: ["drawing_requires_owner_review"],
+        parser_version: "universal-drawing-v1+pypdf",
+      },
+    ],
   },
   owner_tasks: [
     {
@@ -160,6 +179,9 @@ test("owner can authenticate and load a snake_case workspace through the gateway
   assert.deepEqual(snapshot.inquiry.missingFields, ["part_or_use", "delivery"]);
   assert.equal(snapshot.inquiry.candidates[0].field, "part_or_use");
   assert.equal(snapshot.inquiry.candidates[0].evidence[0].messageId, "message-00");
+  assert.equal(snapshot.inquiry.drawingAnalyses[0].attachmentId, "attachment-01");
+  assert.equal(snapshot.inquiry.drawingAnalyses[0].facts[0].value, "6061-T6");
+  assert.match(snapshot.inquiry.drawingAnalyses[0].facts[0].evidenceReference, /^drawing:/);
   assert.equal(snapshot.runs[0].nodes[0].businessSummary, "识别候选要求");
   assert.equal(snapshot.metrics.p95LatencyMs, 1800);
 });
@@ -190,6 +212,7 @@ test("commands use their REST routes, snake_case payloads, and Idempotency-Key",
     commandId: "command-message",
     conversationId: "conversation-01",
     body: "我要询价",
+    attachmentIds: ["attachment-01", "attachment-02"],
   });
   await gateway.confirmCandidate("token", {
     commandId: "command-candidate",
@@ -262,6 +285,7 @@ test("commands use their REST routes, snake_case payloads, and Idempotency-Key",
   assert.deepEqual(JSON.parse(calls[0].init.body), {
     conversation_id: "conversation-01",
     body: "我要询价",
+    attachment_ids: ["attachment-01", "attachment-02"],
   });
   assert.deepEqual(JSON.parse(calls[2].init.body), {
     inquiry_id: "inquiry-01",
@@ -349,10 +373,93 @@ test("message submission waits for the independent Worker and clears its polling
     commandId: "command-message",
     conversationId: "conversation-01",
     body: "继续处理",
+    attachmentIds: [],
   });
   await new Promise((resolve) => setTimeout(resolve, 8));
 
   assert.equal(result.runs[0].status, "completed");
   assert.equal(calls.length, 3, "polling must stop after the Worker run reaches a terminal state");
   assert.equal(new URL(calls[2]).pathname, "/api/v1/trial/workspace");
+});
+
+test("browser uploads the original drawing with SHA-256 before requesting typed analysis", async () => {
+  const { createTrialConsoleGateway } = await loadApiClient();
+  const calls = [];
+  const responses = [
+    {
+      id: "attachment-01",
+      filename: "drawing.pdf",
+      media_type: "application/pdf",
+      size_bytes: 5,
+      sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      storage_key: "accepted/attachment-01",
+      status: "accepted",
+      rejection_reason: null,
+      threat: null,
+    },
+    {
+      attachment_id: "attachment-01",
+      attachment_sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+      disposition: "review_required",
+      facts: [{
+        kind: "material",
+        value: "6061-T6",
+        confidence: 0.98,
+        requires_owner_confirmation: true,
+        evidence: {
+          attachment_id: "attachment-01",
+          attachment_sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+          page: 1,
+          line: 3,
+          text: "材料：6061-T6",
+          kind: "pdf_text",
+          normalized_bbox: null,
+        },
+      }],
+      blocker_codes: ["critical_facts_require_owner_review"],
+      warnings: ["drawing_text_is_untrusted"],
+      parser_version: "drawing-parser-v1",
+      pages_processed: 1,
+      requires_owner_review: true,
+    },
+  ];
+  const gateway = createTrialConsoleGateway({
+    baseUrl: "http://factory.test",
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), init });
+      return jsonResponse(responses.shift());
+    },
+  });
+  const file = new File(["hello"], "drawing.pdf", { type: "application/pdf" });
+
+  const attachment = await gateway.uploadAttachment("owner-token", {
+    file,
+    customerRef: "trial-customer",
+  });
+  const analysis = await gateway.analyzeDrawing("owner-token", {
+    commandId: "drawing-analysis-01",
+    attachmentId: attachment.id,
+    customerRef: "trial-customer",
+  });
+
+  assert.equal(new URL(calls[0].url).pathname, "/api/v1/attachments");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer owner-token");
+  assert.equal(
+    calls[0].init.headers["X-Content-SHA256"],
+    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+  );
+  assert.equal(calls[0].init.headers["X-Customer-Ref"], "trial-customer");
+  assert.ok(calls[0].init.body instanceof FormData);
+  assert.equal(calls[0].init.body.get("file").name, "drawing.pdf");
+  assert.equal(new URL(calls[1].url).pathname, "/api/v1/drawing-analyses");
+  assert.equal(calls[1].init.headers["Idempotency-Key"], "drawing-analysis-01");
+  assert.deepEqual(JSON.parse(calls[1].init.body), {
+    attachment_id: "attachment-01",
+    customer_ref: "trial-customer",
+  });
+  assert.equal(analysis.disposition, "review_required");
+  assert.equal(analysis.facts[0].kind, "material");
+  assert.equal(analysis.facts[0].page, 1);
+  assert.equal(analysis.facts[0].evidenceText, "材料：6061-T6");
+  assert.deepEqual(analysis.blockerCodes, ["critical_facts_require_owner_review"]);
 });

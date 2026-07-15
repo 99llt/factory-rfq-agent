@@ -26,10 +26,13 @@ from factory_rfq.agent.contracts import (
     ConversationRiskSignal,
     ConversationRole,
     ConversationTurn,
+    DrawingAnalysisContext,
+    DrawingFactCandidate,
     RequirementField,
     SendPolicyDisposition,
 )
 from factory_rfq.domain.commands import (
+    AppendInquiryAttachments,
     AssessRisk,
     ConfirmRequirements,
     CreateQuoteDraft,
@@ -51,11 +54,18 @@ from factory_rfq.domain.model import (
     RequirementSet,
     ReviewDecision,
 )
+from factory_rfq.drawing import (
+    DrawingAnalysisRequest,
+    DrawingAnalysisResult,
+    DrawingFactKind,
+)
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
     CompleteAgentRun,
     ConfirmCandidate,
+    DrawingAnalysisSnapshot,
+    DrawingFactSnapshot,
     MessageSafety,
     NodeObservation,
     NodeStatus,
@@ -90,6 +100,10 @@ class InquiryApplication(Protocol):
     ) -> Applied | Rejected: ...
 
     def get(self, inquiry_id: str) -> InquiryView: ...
+
+
+class DrawingUnderstanding(Protocol):
+    def analyze(self, request: DrawingAnalysisRequest) -> DrawingAnalysisResult: ...
 
 
 class TrialFlowError(RuntimeError):
@@ -234,6 +248,7 @@ class TrialWorker:
         versions: TrialWorkerVersions,
         worker_id: str,
         inbound_policy: InboundMessagePolicy | None = None,
+        drawing_understanding: DrawingUnderstanding | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -244,6 +259,7 @@ class TrialWorker:
         self._versions = versions
         self._worker_id = worker_id
         self._inbound_policy = inbound_policy or InboundMessagePolicy()
+        self._drawing_understanding = drawing_understanding
         self._last_heartbeat_at: datetime | None = None
 
     def run_once(self) -> ProcessedTrialWork | None:
@@ -291,12 +307,19 @@ class TrialWorker:
                 ),
                 evidence_refs=(f"inquiry:{inquiry.id}",),
             )
+            drawing_analyses = self._analyze_drawings(
+                conversation_id=work.conversation_id,
+                message_id=work.message_id,
+                inquiry=inquiry,
+                run_id=run.id,
+            )
             turn = self._turn_for(
                 work.conversation_id,
                 work.message_id,
                 run.id,
                 inquiry.id,
                 inquiry.version,
+                drawing_analyses=drawing_analyses,
             )
             self._record_worker_node(
                 run.id,
@@ -381,14 +404,35 @@ class TrialWorker:
 
     def _ensure_inquiry(self, conversation_id: str, message_id: str) -> InquiryView:
         conversation = self._workspace.view_conversation(conversation_id)
-        if conversation.inquiry_id is not None:
-            return self._inquiries.get(conversation.inquiry_id)
         message = next(item for item in conversation.messages if item.id == message_id)
+        if conversation.inquiry_id is not None:
+            inquiry = self._inquiries.get(conversation.inquiry_id)
+            existing_ids = {item.id for item in inquiry.attachments}
+            existing_hashes = {item.sha256 for item in inquiry.attachments}
+            additions = tuple(
+                item
+                for item in message.attachments
+                if item.id not in existing_ids and item.sha256 not in existing_hashes
+            )
+            if not additions:
+                return inquiry
+            return _applied(
+                self._inquiries.execute(
+                    AppendInquiryAttachments(
+                        inquiry_id=inquiry.id,
+                        attachments=additions,
+                    ),
+                    actor=Actor(id=conversation.customer_ref, role=ActorRole.CUSTOMER),
+                    command_id=f"trial-append-attachments:{message.id}",
+                    expected_version=inquiry.version,
+                )
+            )
         result = self._inquiries.execute(
             ReceiveInquiry(
                 customer_ref=conversation.customer_ref,
                 source_ref=f"trial:{conversation.id}",
                 message=message.redacted_text,
+                attachments=message.attachments,
             ),
             actor=Actor(id=conversation.customer_ref, role=ActorRole.CUSTOMER),
             command_id=f"trial-receive:{conversation.id}",
@@ -404,6 +448,8 @@ class TrialWorker:
         run_id: str,
         inquiry_id: str,
         inquiry_version: int,
+        *,
+        drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
     ) -> ConversationTurn:
         context = self._workspace.context_for_agent(conversation_id)
         negotiation_attempts = sum(
@@ -421,7 +467,93 @@ class TrialWorker:
             guided_fields=context.guided_fields,
             price_negotiation_attempts=negotiation_attempts,
             inbound_policy=self._inbound_policy,
+            drawing_analyses=drawing_analyses,
         )
+
+    def _analyze_drawings(
+        self,
+        *,
+        conversation_id: str,
+        message_id: str,
+        inquiry: InquiryView,
+        run_id: str,
+    ) -> tuple[DrawingAnalysisContext, ...]:
+        conversation = self._workspace.view_conversation(conversation_id)
+        message = next(item for item in conversation.messages if item.id == message_id)
+        frozen = {
+            item.attachment_id: item
+            for item in self._workspace.drawing_analyses_for_message(message_id)
+        }
+        contexts: list[DrawingAnalysisContext] = []
+        for attachment in message.attachments:
+            snapshot = frozen.get(attachment.id)
+            if snapshot is not None:
+                context = _drawing_context_from_snapshot(snapshot)
+            elif self._drawing_understanding is None:
+                context = DrawingAnalysisContext(
+                    attachment_id=attachment.id,
+                    attachment_sha256=attachment.sha256,
+                    disposition="failed",
+                    facts=(),
+                    blocker_codes=("drawing_analyzer_unavailable",),
+                    parser_version="none",
+                )
+            else:
+                request = DrawingAnalysisRequest(
+                    attachment_id=attachment.id,
+                    filename=attachment.filename,
+                    media_type=attachment.media_type,
+                    size_bytes=attachment.size_bytes,
+                    sha256=attachment.sha256,
+                    storage_key=attachment.storage_key,
+                    inquiry_id=inquiry.id,
+                    inquiry_version=inquiry.version,
+                )
+                result = self._drawing_understanding.analyze(request)
+                context = _drawing_context(attachment.id, attachment.sha256, result)
+            if snapshot is None:
+                snapshot = self._workspace.record_drawing_analysis(
+                    message_id=message_id,
+                    analysis=_drawing_snapshot(context),
+                    recorded_at=self._clock(),
+                )
+            contexts.append(context)
+            self._record_worker_node(
+                run_id,
+                "drawing_analysis_completed",
+                output_summary=(
+                    ("attachment_id", attachment.id),
+                    ("disposition", context.disposition),
+                    ("fact_count", str(len(context.facts))),
+                    (
+                        "fact_kinds",
+                        ",".join(fact.kind for fact in context.facts) or "none",
+                    ),
+                    ("blocker_count", str(len(context.blocker_codes))),
+                    (
+                        "blocker_codes",
+                        ",".join(context.blocker_codes) or "none",
+                    ),
+                    (
+                        "review_required",
+                        str(context.requires_owner_review).lower(),
+                    ),
+                    ("parser_version", context.parser_version),
+                    *tuple(
+                        (
+                            f"fact_{index}",
+                            f"{fact.kind}:confidence={fact.confidence:.2f}:"
+                            f"review={str(fact.requires_owner_confirmation).lower()}",
+                        )
+                        for index, fact in enumerate(context.facts[:20], start=1)
+                    ),
+                ),
+                evidence_refs=(
+                    tuple(fact.evidence_ref for fact in context.facts)
+                    or (f"attachment:{attachment.id}:sha256:{attachment.sha256}",)
+                ),
+            )
+        return tuple(contexts)
 
 
 class TrialOwnerOperations:
@@ -694,6 +826,10 @@ class ConversationReplayRunner:
             guided_fields=replay_input.guided_fields,
             price_negotiation_attempts=replay_input.price_negotiation_attempts,
             inbound_policy=self._inbound_policy,
+            drawing_analyses=tuple(
+                _drawing_context_from_snapshot(item)
+                for item in replay_input.drawing_analyses
+            ),
         )
         outcome = self._agent.handle(turn)
         completion = _completion_from_outcome(
@@ -725,6 +861,7 @@ def _assemble_conversation_turn(
     guided_fields: tuple[str, ...],
     price_negotiation_attempts: int,
     inbound_policy: InboundMessagePolicy,
+    drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
 ) -> ConversationTurn:
     """Build identical Agent context for live processing and dry-run replay."""
 
@@ -754,15 +891,22 @@ def _assemble_conversation_turn(
             field = RequirementField(requirement.field)
         except ValueError:
             continue
-        distinct: list[tuple[str, str]] = []
+        distinct: list[tuple[str, str, str | None]] = []
         for entry in reversed(requirement.history):
-            if all(value != entry.value for value, _ in distinct):
-                distinct.append((entry.value, entry.source_message_id))
+            if all(value != entry.value for value, _, _ in distinct):
+                distinct.append(
+                    (entry.value, entry.source_message_id, entry.evidence_ref)
+                )
             if len(distinct) == 2:
                 break
         candidates.extend(
-            CandidateRequirement(field=field, value=value, source_message_id=source_id)
-            for value, source_id in reversed(distinct)
+            CandidateRequirement(
+                field=field,
+                value=value,
+                source_message_id=source_id,
+                evidence_ref=evidence_ref,
+            )
+            for value, source_id, evidence_ref in reversed(distinct)
         )
     clarification_attempts = tuple(
         ClarificationAttempt(field=RequirementField(field), attempts=1)
@@ -780,6 +924,103 @@ def _assemble_conversation_turn(
         clarification_attempts=clarification_attempts,
         risk_signals=inbound_policy.agent_risk_signals(current.customer_text),
         price_negotiation_attempts=price_negotiation_attempts,
+        drawing_analyses=drawing_analyses,
+    )
+
+
+_DRAWING_REQUIREMENT_FIELDS: dict[DrawingFactKind, RequirementField] = {
+    DrawingFactKind.PART_NAME: RequirementField.PART_NAME_OR_USE,
+    DrawingFactKind.MATERIAL: RequirementField.MATERIAL,
+    DrawingFactKind.GENERAL_TOLERANCE: RequirementField.TOLERANCE,
+    DrawingFactKind.SURFACE_TREATMENT: RequirementField.SURFACE_TREATMENT,
+}
+
+
+def _drawing_context(
+    attachment_id: str,
+    attachment_sha256: str,
+    result: DrawingAnalysisResult,
+) -> DrawingAnalysisContext:
+    if (
+        result.attachment_id != attachment_id
+        or result.attachment_sha256 != attachment_sha256
+    ):
+        return DrawingAnalysisContext(
+            attachment_id=attachment_id,
+            attachment_sha256=attachment_sha256,
+            disposition="failed",
+            facts=(),
+            blocker_codes=("drawing_analysis_identity_mismatch",),
+            parser_version="none",
+        )
+    return DrawingAnalysisContext(
+        attachment_id=attachment_id,
+        attachment_sha256=attachment_sha256,
+        disposition=result.disposition.value,
+        facts=tuple(
+            DrawingFactCandidate(
+                kind=fact.kind.value,
+                value=fact.value,
+                requirement_field=_DRAWING_REQUIREMENT_FIELDS.get(fact.kind),
+                confidence=fact.confidence,
+                evidence_ref=fact.evidence.ref,
+                requires_owner_confirmation=fact.requires_owner_confirmation,
+            )
+            for fact in result.facts
+        ),
+        blocker_codes=result.blocker_codes,
+        parser_version=result.parser_version,
+    )
+
+
+def _drawing_snapshot(context: DrawingAnalysisContext) -> DrawingAnalysisSnapshot:
+    return DrawingAnalysisSnapshot(
+        attachment_id=context.attachment_id,
+        attachment_sha256=context.attachment_sha256,
+        disposition=context.disposition,
+        facts=tuple(
+            DrawingFactSnapshot(
+                kind=fact.kind,
+                value=fact.value,
+                confidence=fact.confidence,
+                evidence_ref=fact.evidence_ref,
+                requires_owner_confirmation=fact.requires_owner_confirmation,
+            )
+            for fact in context.facts
+        ),
+        blocker_codes=context.blocker_codes,
+        parser_version=context.parser_version,
+    )
+
+
+def _drawing_context_from_snapshot(
+    snapshot: DrawingAnalysisSnapshot,
+) -> DrawingAnalysisContext:
+    facts: list[DrawingFactCandidate] = []
+    for fact in snapshot.facts:
+        try:
+            kind = DrawingFactKind(fact.kind)
+        except ValueError:
+            requirement_field = None
+        else:
+            requirement_field = _DRAWING_REQUIREMENT_FIELDS.get(kind)
+        facts.append(
+            DrawingFactCandidate(
+                kind=fact.kind,
+                value=fact.value,
+                requirement_field=requirement_field,
+                confidence=fact.confidence,
+                evidence_ref=fact.evidence_ref,
+                requires_owner_confirmation=fact.requires_owner_confirmation,
+            )
+        )
+    return DrawingAnalysisContext(
+        attachment_id=snapshot.attachment_id,
+        attachment_sha256=snapshot.attachment_sha256,
+        disposition=snapshot.disposition,
+        facts=tuple(facts),
+        blocker_codes=snapshot.blocker_codes,
+        parser_version=snapshot.parser_version,
     )
 
 
@@ -863,7 +1104,8 @@ def _completion_from_outcome(
             CandidateRequirementInput(
                 field=candidate.field.value,
                 value=candidate.value,
-                source_message_id=message_id,
+                source_message_id=candidate.source_message_id,
+                evidence_ref=candidate.evidence_ref,
             )
             for candidate in candidates
         ),

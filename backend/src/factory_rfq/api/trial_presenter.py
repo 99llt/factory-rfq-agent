@@ -35,9 +35,11 @@ class InquiryReader(Protocol):
 _NODE_LABELS = {
     "work_claimed": "Worker 领取任务",
     "authoritative_inquiry_linked": "关联正式询单",
+    "drawing_analysis_completed": "图纸解析与证据提取",
     "conversation_context_assembled": "组装会话上下文",
     "customer_message_received": "接收客户消息",
     "input_risk_evaluated": "输入风险检查",
+    "drawing_context_validated": "校验图纸候选上下文",
     "model_input_minimized": "最小化模型上下文",
     "model_requested": "请求模型",
     "model_completed": "模型完成",
@@ -55,9 +57,16 @@ _NODE_LABELS = {
 _NODE_BUSINESS_SUMMARIES = {
     "work_claimed": "专用 Worker 已幂等领取本条消息，没有在浏览器内直接运行 Agent。",
     "authoritative_inquiry_linked": "测试会话已关联真实询单状态机，后续写入仍受业务门禁约束。",
+    "drawing_analysis_completed": (
+        "读取已归档图纸，记录候选字段、阻塞原因和可追溯证据，不直接写入报价。"
+    ),
     "conversation_context_assembled": "汇总最近四轮消息、候选历史和澄清次数供本次判断。",
     "customer_message_received": "客户原话已进入受控试运行链路并完成幂等接收。",
     "input_risk_evaluated": "检查辱骂、刷屏、提示词注入和议价风险。",
+    "drawing_context_validated": (
+        "只把经过身份校验的压缩图纸候选交给 Agent，"
+        "原图和完整 OCR 文本不会进入对话模型。"
+    ),
     "model_input_minimized": "仅保留完成本次判断需要的脱敏上下文。",
     "model_requested": "将受控结构化任务交给指定模型。",
     "model_completed": "模型返回候选，不直接写入正式要求或承诺。",
@@ -251,6 +260,7 @@ class TrialPresenter:
                 evidence.append(
                     {
                         "message_id": entry.source_message_id,
+                        "drawing_evidence_ref": entry.evidence_ref,
                         "quote": source.redacted_text if source is not None else entry.value,
                         "received_at": (
                             source.received_at.isoformat()
@@ -271,6 +281,28 @@ class TrialPresenter:
                     "evidence": evidence,
                 }
             )
+        drawing_analyses = [
+            {
+                "message_id": message.id,
+                "attachment_id": analysis.attachment_id,
+                "attachment_sha256": analysis.attachment_sha256,
+                "disposition": analysis.disposition,
+                "facts": [
+                    {
+                        "kind": fact.kind,
+                        "value": fact.value,
+                        "confidence": fact.confidence,
+                        "evidence_ref": fact.evidence_ref,
+                        "requires_owner_confirmation": fact.requires_owner_confirmation,
+                    }
+                    for fact in analysis.facts
+                ],
+                "blocker_codes": list(analysis.blocker_codes),
+                "parser_version": analysis.parser_version,
+            }
+            for message in conversation.messages
+            for analysis in self._workspace.drawing_analyses_for_message(message.id)
+        ]
         missing_fields = (
             list(inquiry.missing_fields)
             if inquiry is not None
@@ -301,6 +333,7 @@ class TrialPresenter:
             "missing_fields": missing_fields,
             "messages": [entry for _, entry in timeline],
             "candidates": candidates,
+            "drawing_analyses": drawing_analyses,
         }
 
     def _present_owner_tasks(

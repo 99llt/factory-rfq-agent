@@ -20,6 +20,19 @@ class ReceiveInquiry:
 
 
 @dataclass(frozen=True, slots=True)
+class AppendInquiryAttachments:
+    inquiry_id: str
+    attachments: tuple[ArchivedAttachmentRef, ...]
+
+    def __post_init__(self) -> None:
+        if not self.inquiry_id.strip() or not self.attachments:
+            raise ValueError("Appending inquiry attachments requires an inquiry and files.")
+        attachment_ids = tuple(item.id for item in self.attachments)
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError("Appended inquiry attachments must not be duplicated.")
+
+
+@dataclass(frozen=True, slots=True)
 class ConfirmRequirements:
     inquiry_id: str
     requirements: RequirementSet
@@ -85,6 +98,7 @@ class RevokeProductionRelease:
 
 InquiryCommand: TypeAlias = (
     ReceiveInquiry
+    | AppendInquiryAttachments
     | ConfirmRequirements
     | AssessRisk
     | CreateQuoteDraft

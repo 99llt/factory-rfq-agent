@@ -1,6 +1,8 @@
 import type {
   AgentRun,
   CandidateRequirement,
+  DrawingAnalysis,
+  DrawingDisposition,
   EvidenceReference,
   NodeObservation,
   OwnerSession,
@@ -9,10 +11,12 @@ import type {
   RequirementEvidence,
   RequirementField,
   ResponseEvaluation,
+  StoredDrawingAnalysis,
   TrialConsoleGateway,
   TrialInquiry,
   TrialMessage,
   TrialSnapshot,
+  UploadedAttachment,
 } from "./trial-contracts";
 
 export const backendCapabilities = {
@@ -20,6 +24,7 @@ export const backendCapabilities = {
   getInquiry: "ready",
   inquiryCommands: "ready",
   uploadInquiryAttachment: "ready",
+  drawingAnalysis: "ready",
   trialWorkspace: "ready",
   listInquiries: "planned",
   listWorkItems: "planned",
@@ -49,6 +54,7 @@ interface BackendRequirementEvidence {
   message_id: string;
   quote: string;
   received_at: string;
+  drawing_evidence_ref?: string | null;
 }
 
 interface BackendCandidateRequirement {
@@ -80,6 +86,25 @@ interface BackendTrialInquiry {
   missing_fields: string[];
   messages: BackendTrialMessage[];
   candidates: BackendCandidateRequirement[];
+  drawing_analyses?: BackendStoredDrawingAnalysis[];
+}
+
+interface BackendStoredDrawingFact {
+  kind: string;
+  value: string;
+  confidence: number;
+  evidence_ref: string;
+  requires_owner_confirmation: boolean;
+}
+
+interface BackendStoredDrawingAnalysis {
+  message_id: string;
+  attachment_id: string;
+  attachment_sha256: string;
+  disposition: DrawingDisposition;
+  facts: BackendStoredDrawingFact[];
+  blocker_codes: string[];
+  parser_version: string;
 }
 
 interface BackendOwnerTask {
@@ -163,6 +188,43 @@ interface BackendReplayResult {
   comparison: BackendReplayComparison;
 }
 
+interface BackendArchiveResult {
+  id: string;
+  filename: string;
+  media_type: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+interface BackendDrawingEvidence {
+  attachment_id: string;
+  attachment_sha256: string;
+  page: number;
+  text: string;
+  kind: string;
+  line: number | null;
+}
+
+interface BackendDrawingFact {
+  kind: string;
+  value: string;
+  confidence: number;
+  evidence: BackendDrawingEvidence;
+  requires_owner_confirmation: boolean;
+}
+
+interface BackendDrawingAnalysis {
+  attachment_id: string;
+  attachment_sha256: string;
+  disposition: DrawingDisposition;
+  facts: BackendDrawingFact[];
+  blocker_codes: string[];
+  warnings: string[];
+  parser_version: string;
+  pages_processed: number;
+  requires_owner_review: boolean;
+}
+
 export class FactoryApiError extends Error {
   constructor(
     message: string,
@@ -235,6 +297,7 @@ function requirementField(value: string): RequirementField {
   if (
     value === "material"
     || value === "quantity"
+    || value === "process"
     || value === "tolerance"
     || value === "surface_treatment"
   ) {
@@ -254,6 +317,7 @@ function mapEvidence(value: BackendRequirementEvidence): RequirementEvidence {
     messageId: value.message_id,
     quote: value.quote,
     receivedAt: value.received_at,
+    drawingReference: value.drawing_evidence_ref ?? null,
   };
 }
 
@@ -281,6 +345,24 @@ function mapMessage(value: BackendTrialMessage): TrialMessage {
   };
 }
 
+function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDrawingAnalysis {
+  return {
+    messageId: value.message_id,
+    attachmentId: value.attachment_id,
+    attachmentSha256: value.attachment_sha256,
+    disposition: value.disposition,
+    facts: value.facts.map((fact) => ({
+      kind: fact.kind,
+      value: fact.value,
+      confidence: fact.confidence,
+      evidenceReference: fact.evidence_ref,
+      requiresOwnerConfirmation: fact.requires_owner_confirmation,
+    })),
+    blockerCodes: value.blocker_codes,
+    parserVersion: value.parser_version,
+  };
+}
+
 function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
   return {
     id: value.id,
@@ -288,9 +370,12 @@ function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
     customerLabel: value.customer_label,
     version: value.version,
     clarificationAttempts: value.clarification_attempts,
-    missingFields: value.missing_fields.map(requirementField),
+    missingFields: value.missing_fields.flatMap((field) => (
+      field === "drawing_review" ? [] : [requirementField(field)]
+    )),
     messages: value.messages.map(mapMessage),
     candidates: value.candidates.map(mapCandidate),
+    drawingAnalyses: (value.drawing_analyses ?? []).map(mapStoredDrawingAnalysis),
   };
 }
 
@@ -390,6 +475,52 @@ function jsonBody(value: unknown): string {
   return JSON.stringify(value);
 }
 
+async function fileSha256(file: File): Promise<string> {
+  if (!globalThis.crypto?.subtle) {
+    throw new FactoryApiError("当前浏览器无法计算文件 SHA-256，请更换现代浏览器后重试。", 0);
+  }
+  let digest: ArrayBuffer;
+  try {
+    digest = await globalThis.crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+  } catch {
+    throw new FactoryApiError(`无法读取“${file.name}”并计算 SHA-256。`, 0);
+  }
+  return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+function mapAttachment(value: BackendArchiveResult): UploadedAttachment {
+  return {
+    id: value.id,
+    filename: value.filename,
+    mediaType: value.media_type,
+    sizeBytes: value.size_bytes,
+    sha256: value.sha256,
+  };
+}
+
+function mapDrawingAnalysis(value: BackendDrawingAnalysis): DrawingAnalysis {
+  return {
+    attachmentId: value.attachment_id,
+    attachmentSha256: value.attachment_sha256,
+    disposition: value.disposition,
+    facts: value.facts.map((fact) => ({
+      kind: fact.kind,
+      value: fact.value,
+      confidence: fact.confidence,
+      page: fact.evidence.page,
+      evidenceText: fact.evidence.text,
+      evidenceKind: fact.evidence.kind,
+      evidenceReference: `drawing:${fact.evidence.attachment_sha256}:page:${fact.evidence.page}:line:${fact.evidence.line ?? 1}`,
+      requiresOwnerConfirmation: fact.requires_owner_confirmation,
+    })),
+    blockerCodes: value.blocker_codes,
+    warnings: value.warnings,
+    parserVersion: value.parser_version,
+    pagesProcessed: value.pages_processed,
+    requiresOwnerReview: value.requires_owner_review,
+  };
+}
+
 export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialConsoleGateway {
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? configuredApiBase);
   const fetcher: Fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
@@ -471,13 +602,50 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
       return loadWorkspace(token);
     },
 
+    async uploadAttachment(token, input) {
+      const digest = await fileSha256(input.file);
+      const form = new FormData();
+      form.append("file", input.file, input.file.name);
+      const attachment = await requestJson<BackendArchiveResult>(
+        fetcher,
+        `${baseUrl}/api/v1/attachments`,
+        {
+          method: "POST",
+          headers: {
+            ...authHeaders(token),
+            "X-Content-SHA256": digest,
+            "X-Customer-Ref": input.customerRef,
+          },
+          body: form,
+        },
+      );
+      return mapAttachment(attachment);
+    },
+
+    async analyzeDrawing(token, input) {
+      const result = await requestJson<BackendDrawingAnalysis>(
+        fetcher,
+        `${baseUrl}/api/v1/drawing-analyses`,
+        {
+          method: "POST",
+          headers: commandHeaders(token, input.commandId),
+          body: jsonBody({
+            attachment_id: input.attachmentId,
+            customer_ref: input.customerRef,
+          }),
+        },
+      );
+      return mapDrawingAnalysis(result);
+    },
+
     async sendCustomerMessage(token, input) {
       const beforeRunIds = new Set(latestSnapshot?.runs.map((run) => run.id) ?? []);
       const snapshot = await mutation("/messages", token, input.commandId, {
         conversation_id: input.conversationId,
         body: input.body,
+        attachment_ids: input.attachmentIds,
       });
-      return waitForWorker(token, beforeRunIds, snapshot);
+      return waitForWorker(token, beforeRunIds, snapshot).catch(() => snapshot);
     },
 
     confirmCandidate(token, input) {

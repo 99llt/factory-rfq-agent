@@ -6,6 +6,7 @@ export type RequirementField =
   | "part_or_use"
   | "material"
   | "quantity"
+  | "process"
   | "tolerance"
   | "surface_treatment"
   | "delivery";
@@ -19,6 +20,7 @@ export interface RequirementEvidence {
   messageId: string;
   quote: string;
   receivedAt: string;
+  drawingReference: string | null;
 }
 
 export interface CandidateRequirement {
@@ -54,6 +56,7 @@ export interface TrialInquiry {
   missingFields: RequirementField[];
   messages: TrialMessage[];
   candidates: CandidateRequirement[];
+  drawingAnalyses: StoredDrawingAnalysis[];
 }
 
 export type OwnerTaskKind =
@@ -156,10 +159,64 @@ export interface ReplayResult {
   comparison: ReplayComparison;
 }
 
+export interface UploadedAttachment {
+  id: string;
+  filename: string;
+  mediaType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export type DrawingDisposition = "analyzed" | "review_required" | "unsupported" | "failed";
+
+export interface DrawingFact {
+  kind: string;
+  value: string;
+  confidence: number;
+  page: number;
+  evidenceText: string;
+  evidenceKind: string;
+  evidenceReference: string;
+  requiresOwnerConfirmation: boolean;
+}
+
+export interface DrawingAnalysis {
+  attachmentId: string;
+  attachmentSha256: string;
+  disposition: DrawingDisposition;
+  facts: DrawingFact[];
+  blockerCodes: string[];
+  warnings: string[];
+  parserVersion: string;
+  pagesProcessed: number;
+  requiresOwnerReview: boolean;
+}
+
+/** Compact, append-only drawing result returned with a persisted inquiry snapshot. */
+export interface StoredDrawingFact {
+  kind: string;
+  value: string;
+  confidence: number;
+  evidenceReference: string;
+  requiresOwnerConfirmation: boolean;
+}
+
+export interface StoredDrawingAnalysis {
+  messageId: string;
+  attachmentId: string;
+  attachmentSha256: string;
+  disposition: DrawingDisposition;
+  facts: StoredDrawingFact[];
+  blockerCodes: string[];
+  parserVersion: string;
+}
+
 export interface TrialConsoleGateway {
   authenticate(input: { password: string }): Promise<OwnerSession>;
   loadWorkspace(token: string): Promise<TrialSnapshot>;
-  sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string }): Promise<TrialSnapshot>;
+  uploadAttachment(token: string, input: { file: File; customerRef: string }): Promise<UploadedAttachment>;
+  analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
+  sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
   confirmCandidate(token: string, input: { commandId: string; inquiryId: string; candidateId: string; expectedVersion: number }): Promise<TrialSnapshot>;
   submitManualQuote(token: string, input: { commandId: string; inquiryId: string; expectedVersion: number; amount: string; currency: "CNY"; validDays: number; note: string }): Promise<TrialSnapshot>;
   approveQuote(token: string, input: { commandId: string; inquiryId: string; taskId: string; expectedVersion: number; note: string }): Promise<TrialSnapshot>;

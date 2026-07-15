@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from typing import cast
 from uuid import uuid4
 
+from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.contracts import (
     AgentNode,
     AgentResponse,
@@ -27,6 +28,8 @@ from factory_rfq.trial.contracts import (
     ConversationView,
     CustomerIntent,
     CustomerMessage,
+    DrawingAnalysisSnapshot,
+    DrawingFactSnapshot,
     EvaluationVerdict,
     MessageReceipt,
     MessageSafety,
@@ -102,6 +105,9 @@ class _State:
     evaluation_id_by_command: dict[str, str] = field(default_factory=dict)
     owner_tasks: dict[str, OwnerTask] = field(default_factory=dict)
     worker_heartbeats: dict[str, WorkerHeartbeat] = field(default_factory=dict)
+    drawing_analyses_by_message: dict[
+        str, dict[str, DrawingAnalysisSnapshot]
+    ] = field(default_factory=dict)
 
 
 class TrialWorkspace:
@@ -163,6 +169,7 @@ class TrialWorkspace:
                 if (
                     original.redacted_text != command.redacted_text
                     or original_conversation.customer_ref != command.customer_ref
+                    or original.attachments != command.attachments
                 ):
                     raise TrialIdempotencyConflict(
                         "source_message_id was already used with different content"
@@ -213,6 +220,17 @@ class TrialWorkspace:
                         "source_message_id": command.source_message_id,
                         "redacted_text": command.redacted_text,
                         "accepted": accepted,
+                        "attachments": [
+                            {
+                                "id": attachment.id,
+                                "filename": attachment.filename,
+                                "media_type": attachment.media_type,
+                                "size_bytes": attachment.size_bytes,
+                                "sha256": attachment.sha256,
+                                "storage_key": attachment.storage_key,
+                            }
+                            for attachment in command.attachments
+                        ],
                     },
                 )
             )
@@ -280,6 +298,76 @@ class TrialWorkspace:
             if self._commit(state, (event,)):
                 return self.view_conversation(conversation_id)
         raise TrialConcurrencyError("Could not link the inquiry after 20 retries.")
+
+    def record_drawing_analysis(
+        self,
+        *,
+        message_id: str,
+        analysis: DrawingAnalysisSnapshot,
+        recorded_at: datetime,
+    ) -> DrawingAnalysisSnapshot:
+        """Freeze one normalized analysis once so retries and replays use identical input."""
+
+        _require_aware("recorded_at", recorded_at)
+        for _ in range(20):
+            state = self._load()
+            message = state.messages.get(message_id)
+            if message is None:
+                raise KeyError(message_id)
+            attachment = next(
+                (item for item in message.attachments if item.id == analysis.attachment_id),
+                None,
+            )
+            if attachment is None or attachment.sha256 != analysis.attachment_sha256:
+                raise ValueError("drawing analysis must match an attachment on its message")
+            existing = state.drawing_analyses_by_message.get(message_id, {}).get(
+                analysis.attachment_id
+            )
+            if existing is not None:
+                if existing == analysis:
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "a frozen drawing analysis cannot be replaced with different content"
+                )
+            event = _event(
+                "drawing_analysis_recorded",
+                recorded_at,
+                {
+                    "message_id": message_id,
+                    "attachment_id": analysis.attachment_id,
+                    "attachment_sha256": analysis.attachment_sha256,
+                    "disposition": analysis.disposition,
+                    "facts": [
+                        {
+                            "kind": fact.kind,
+                            "value": fact.value,
+                            "confidence": str(fact.confidence),
+                            "evidence_ref": fact.evidence_ref,
+                            "requires_owner_confirmation": fact.requires_owner_confirmation,
+                        }
+                        for fact in analysis.facts
+                    ],
+                    "blocker_codes": list(analysis.blocker_codes),
+                    "parser_version": analysis.parser_version,
+                },
+            )
+            if self._commit(state, (event,)):
+                return analysis
+        raise TrialConcurrencyError("Could not record drawing analysis after 20 retries.")
+
+    def drawing_analyses_for_message(
+        self, message_id: str
+    ) -> tuple[DrawingAnalysisSnapshot, ...]:
+        state = self._load()
+        message = state.messages.get(message_id)
+        if message is None:
+            raise KeyError(message_id)
+        by_attachment = state.drawing_analyses_by_message.get(message_id, {})
+        return tuple(
+            by_attachment[attachment.id]
+            for attachment in message.attachments
+            if attachment.id in by_attachment
+        )
 
     def claim_next(self, *, worker_id: str, claimed_at: datetime) -> WorkItem | None:
         if not worker_id.strip():
@@ -426,6 +514,7 @@ class TrialWorkspace:
                     "value": candidate.value,
                     "source_message_id": candidate.source_message_id,
                     "confirmed": candidate.confirmed,
+                    "evidence_ref": candidate.evidence_ref,
                 }
                 for candidate in command.candidates
             ]
@@ -713,6 +802,9 @@ class TrialWorkspace:
                     allowed_response_ids=frozenset(preceding_response_ids),
                 ),
                 reference_evaluation=evaluation,
+                drawing_analyses=tuple(
+                    state.drawing_analyses_by_message.get(response.message_id, {}).values()
+                ),
                 guided_fields=tuple(
                     sorted(
                         {
@@ -819,10 +911,17 @@ class TrialWorkspace:
                 redacted_text=_text(payload, "redacted_text"),
                 received_at=event.occurred_at,
                 accepted_for_processing=_boolean(payload, "accepted"),
+                attachments=_attachments(payload),
             )
             state.messages[message.id] = message
             state.message_id_by_source[message.source_message_id] = message.id
             state.conversations[message.conversation_id].message_ids.append(message.id)
+        elif event.kind == "drawing_analysis_recorded":
+            analysis = _drawing_analysis(payload)
+            message_id = _text(payload, "message_id")
+            state.drawing_analyses_by_message.setdefault(message_id, {})[
+                analysis.attachment_id
+            ] = analysis
         elif event.kind == "conversation_closed":
             conversation = state.conversations[_text(payload, "conversation_id")]
             conversation.status = ConversationStatus.CLOSED
@@ -925,6 +1024,7 @@ class TrialWorkspace:
                     response_id=response.id,
                     confirmed=_boolean(item, "confirmed"),
                     recorded_at=event.occurred_at,
+                    evidence_ref=_optional_text(item, "evidence_ref"),
                 )
                 field_name = _text(item, "field")
                 state.candidate_records.setdefault(response.conversation_id, {}).setdefault(
@@ -1343,6 +1443,45 @@ def _object_list(payload: dict[str, object], key: str) -> tuple[dict[str, object
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
         raise ValueError(f"trial event field {key} must be an object list")
     return tuple(cast(list[dict[str, object]], value))
+
+
+def _attachments(payload: dict[str, object]) -> tuple[ArchivedAttachmentRef, ...]:
+    if "attachments" not in payload:  # backward-compatible JSONL replay
+        return ()
+    return tuple(
+        ArchivedAttachmentRef(
+            id=_text(item, "id"),
+            filename=_text(item, "filename"),
+            media_type=_text(item, "media_type"),
+            size_bytes=_integer(item, "size_bytes"),
+            sha256=_text(item, "sha256"),
+            storage_key=_text(item, "storage_key"),
+        )
+        for item in _object_list(payload, "attachments")
+    )
+
+
+def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
+    facts = tuple(
+        DrawingFactSnapshot(
+            kind=_text(item, "kind"),
+            value=_text(item, "value"),
+            confidence=float(_text(item, "confidence")),
+            evidence_ref=_text(item, "evidence_ref"),
+            requires_owner_confirmation=_boolean(
+                item, "requires_owner_confirmation"
+            ),
+        )
+        for item in _object_list(payload, "facts")
+    )
+    return DrawingAnalysisSnapshot(
+        attachment_id=_text(payload, "attachment_id"),
+        attachment_sha256=_text(payload, "attachment_sha256"),
+        disposition=_text(payload, "disposition"),
+        facts=facts,
+        blocker_codes=_strings(payload, "blocker_codes"),
+        parser_version=_text(payload, "parser_version"),
+    )
 
 
 def _optional_enum(

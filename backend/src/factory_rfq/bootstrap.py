@@ -41,7 +41,21 @@ from factory_rfq.application.durable_inquiry_module import DurableInquiryModule
 from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.model import Actor
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
-from factory_rfq.files import AttachmentRegistry, ClamAVScanner, FileArchive, S3ObjectStore
+from factory_rfq.drawing import (
+    DrawingUnderstandingApplication,
+    UniversalDrawingParser,
+    WindowsMediaOcrAdapter,
+)
+from factory_rfq.files import (
+    AttachmentRegistry,
+    ClamAVScanner,
+    FileArchive,
+    LocalObjectStore,
+    ObjectStore,
+    S3ObjectStore,
+    Scanner,
+    WindowsDefenderScanner,
+)
 from factory_rfq.knowledge import (
     DeepSeekKnowledgeAnalyzer,
     DeepSeekKnowledgeAnswerer,
@@ -117,6 +131,7 @@ class AppSettings:
     s3_access_key_id: str | None = None
     s3_secret_access_key: str | None = None
     s3_use_ssl: bool = True
+    local_archive_path: str = "./data/trial-attachments"
     clamav_host: str = "127.0.0.1"
     clamav_port: int = 3310
     max_upload_size_bytes: int = 100 * 1024 * 1024
@@ -157,6 +172,10 @@ class AppSettings:
             s3_access_key_id=values.get("FACTORY_S3_ACCESS_KEY_ID") or None,
             s3_secret_access_key=values.get("FACTORY_S3_SECRET_ACCESS_KEY") or None,
             s3_use_ssl=_parse_bool(values.get("FACTORY_S3_USE_SSL", "true")),
+            local_archive_path=values.get(
+                "FACTORY_LOCAL_ARCHIVE_PATH",
+                "./data/trial-attachments",
+            ),
             clamav_host=values.get("FACTORY_CLAMAV_HOST", "127.0.0.1"),
             clamav_port=int(values.get("FACTORY_CLAMAV_PORT", "3310")),
             max_upload_size_bytes=int(
@@ -207,6 +226,8 @@ class AppSettings:
             raise ConfigurationError("At least one signed JWT algorithm is required.")
         if self.max_upload_size_bytes < 1:
             raise ConfigurationError("FACTORY_MAX_UPLOAD_SIZE_BYTES must be positive.")
+        if not self.local_archive_path.strip():
+            raise ConfigurationError("FACTORY_LOCAL_ARCHIVE_PATH must not be empty.")
         if bool(self.owner_password) != bool(self.owner_session_key):
             raise ConfigurationError(
                 "FACTORY_OWNER_PASSWORD and FACTORY_OWNER_SESSION_KEY must be configured together."
@@ -261,6 +282,7 @@ class Runtime:
     owner_sessions: OwnerSessionManager | None
     file_archive: FileArchive | None
     attachment_registry: AttachmentRegistry
+    drawing_understanding: DrawingUnderstandingApplication | None
     knowledge_documents: KnowledgeDocumentModule
     knowledge_worker: KnowledgeProcessingWorker | None
     knowledge_search: KnowledgeSearchModule | None
@@ -396,6 +418,17 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         planning_loop=planning_loop,
         clock=clock,
     )
+    file_archive = _build_file_archive(resolved)
+    drawing_understanding = (
+        DrawingUnderstandingApplication(
+            files=file_archive,
+            parser=UniversalDrawingParser(
+                ocr=WindowsMediaOcrAdapter() if os.name == "nt" else None
+            ),
+        )
+        if file_archive is not None
+        else None
+    )
     trial_workspace = TrialWorkspace(
         event_store=JsonlTrialEventStore(Path(resolved.trial_event_path)),
         id_factory=lambda: str(uuid4()),
@@ -422,6 +455,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         ),
         worker_id=resolved.trial_worker_id.strip() or f"trial-worker-pid-{os.getpid()}",
         inbound_policy=inbound_policy,
+        drawing_understanding=drawing_understanding,
     )
     trial_owner_operations = TrialOwnerOperations(
         workspace=trial_workspace,
@@ -458,7 +492,6 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         if resolved.jwt_key and resolved.jwt_issuer and resolved.jwt_audience
         else RejectingAuthenticator()
     )
-    file_archive = _build_file_archive(resolved)
     attachment_registry = SqlAlchemyAttachmentRegistry(sessions, clock=clock)
     knowledge_documents = KnowledgeDocumentModule(
         repository=knowledge_repository,
@@ -503,6 +536,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         owner_sessions=owner_sessions,
         file_archive=file_archive,
         attachment_registry=attachment_registry,
+        drawing_understanding=drawing_understanding,
         knowledge_documents=knowledge_documents,
         knowledge_worker=knowledge_worker,
         knowledge_search=knowledge_search,
@@ -510,20 +544,31 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
 
 
 def _build_file_archive(settings: AppSettings) -> FileArchive | None:
-    if not settings.s3_bucket:
+    object_store: ObjectStore
+    scanner: Scanner
+    if settings.s3_bucket:
+        object_store = S3ObjectStore.from_boto3(
+            bucket=settings.s3_bucket,
+            prefix=settings.s3_prefix,
+            endpoint_url=settings.s3_endpoint_url,
+            region_name=settings.s3_region,
+            access_key_id=settings.s3_access_key_id,
+            secret_access_key=settings.s3_secret_access_key,
+            use_ssl=settings.s3_use_ssl,
+        )
+        scanner = ClamAVScanner(host=settings.clamav_host, port=settings.clamav_port)
+    elif settings.environment.lower() != "production":
+        object_store = LocalObjectStore(Path(settings.local_archive_path))
+        scanner = (
+            WindowsDefenderScanner()
+            if os.name == "nt"
+            else ClamAVScanner(host=settings.clamav_host, port=settings.clamav_port)
+        )
+    else:
         return None
-    object_store = S3ObjectStore.from_boto3(
-        bucket=settings.s3_bucket,
-        prefix=settings.s3_prefix,
-        endpoint_url=settings.s3_endpoint_url,
-        region_name=settings.s3_region,
-        access_key_id=settings.s3_access_key_id,
-        secret_access_key=settings.s3_secret_access_key,
-        use_ssl=settings.s3_use_ssl,
-    )
     return FileArchive(
         object_store=object_store,
-        scanner=ClamAVScanner(host=settings.clamav_host, port=settings.clamav_port),
+        scanner=scanner,
         id_factory=lambda: str(uuid4()),
         max_size_bytes=settings.max_upload_size_bytes,
     )

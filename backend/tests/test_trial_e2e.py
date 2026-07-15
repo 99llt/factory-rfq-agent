@@ -177,6 +177,7 @@ class TrialTracerBulletTests(unittest.TestCase):
                     "conversation_context_assembled",
                     "customer_message_received",
                     "input_risk_evaluated",
+                    "drawing_context_validated",
                     "model_input_minimized",
                     "model_requested",
                     "model_completed",

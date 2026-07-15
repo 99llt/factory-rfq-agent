@@ -4,23 +4,27 @@ import { FormEvent, useEffect, useState } from "react";
 import type {
   AgentRun,
   CandidateRequirement,
+  DrawingAnalysis,
+  DrawingDisposition,
   EvaluationMetrics,
   EvaluationVerdict,
   OwnerSession,
   OwnerTask,
   ReplayComparison,
   RequirementField,
+  StoredDrawingAnalysis,
   TrialConsoleGateway,
   TrialInquiry,
   TrialSnapshot,
   TrialView,
+  UploadedAttachment,
 } from "./trial-contracts";
 
 export type * from "./trial-contracts";
 
 const METRICS: EvaluationMetrics = { extractionAccuracy: null, duplicateQuestionRate: null, missedHandoffRate: null, p95LatencyMs: null, estimatedCostCny: 0 };
 const EMPTY: TrialSnapshot = { inquiry: null, ownerTasks: [], runs: [], metrics: METRICS, workerState: "offline" };
-const FIELDS: Record<RequirementField, string> = { part_or_use: "零件名称或用途", material: "材料", quantity: "数量", tolerance: "关键尺寸 / 公差", surface_treatment: "表面处理", delivery: "期望交期" };
+const FIELDS: Record<RequirementField, string> = { part_or_use: "零件名称或用途", material: "材料", quantity: "数量", process: "建议工艺", tolerance: "关键尺寸 / 公差", surface_treatment: "表面处理", delivery: "期望交期" };
 const NAV: { key: TrialView; label: string }[] = [
   { key: "conversation", label: "测试询盘" }, { key: "inquiry", label: "询单处理" },
   { key: "owner", label: "老板待办" }, { key: "runs", label: "运行记录" },
@@ -29,6 +33,52 @@ const TAGS = [["wrong_extraction", "字段提取错误"], ["missed_conflict", "�
 const id = () => globalThis.crypto?.randomUUID?.() ?? `trial-${Date.now()}`;
 const rate = (value: number | null) => value === null ? "—" : `${Math.round(value * 1000) / 10}%`;
 const verdictText = (v: EvaluationVerdict) => v === "correct" ? "正确" : v === "partial" ? "部分正确" : "错误";
+const DRAWING_DISPOSITIONS: Record<DrawingDisposition, string> = {
+  analyzed: "已解析",
+  review_required: "需要老板复核",
+  unsupported: "格式暂不支持",
+  failed: "解析失败",
+};
+const DRAWING_FACTS: Record<string, string> = {
+  drawing_number: "图号",
+  revision: "版本",
+  part_name: "零件名称",
+  material: "材料",
+  declared_unit: "单位",
+  general_tolerance: "一般公差",
+  dimensional_tolerance: "尺寸公差",
+  geometric_tolerance: "形位公差",
+  surface_roughness: "表面粗糙度",
+  thread: "螺纹",
+  surface_treatment: "表面处理",
+  heat_treatment: "热处理",
+  inspection_requirement: "检验要求",
+  technical_note: "技术备注",
+};
+
+type DrawingUploadStatus = "selected" | "uploading" | "analyzing" | "ready" | "error";
+
+interface DrawingUploadItem {
+  key: string;
+  analysisCommandId: string;
+  file: File;
+  status: DrawingUploadStatus;
+  attachment: UploadedAttachment | null;
+  analysis: DrawingAnalysis | null;
+  error: string | null;
+}
+
+const drawingStatusText = (status: DrawingUploadStatus) => ({
+  selected: "等待上传",
+  uploading: "校验并上传中",
+  analyzing: "图纸分析中",
+  ready: "分析完成",
+  error: "处理失败",
+})[status];
+const drawingDispositionTone = (value: DrawingDisposition) => value === "analyzed" ? "success" : value === "review_required" ? "warning" : "danger";
+const fileKey = (file: File) => `${file.name}:${file.size}:${file.lastModified}:${file.type}`;
+const formatFileSize = (bytes: number) => bytes < 1024 * 1024 ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+const MAX_DRAWINGS_PER_MESSAGE = 5;
 
 interface RunEvaluationInput {
   verdict: EvaluationVerdict;
@@ -96,17 +146,127 @@ function Login({ gateway, ready }: { gateway: TrialConsoleGateway; ready: (sessi
 </div>;
 }
 
-function Conversation({ inquiry, worker, busy, send, evaluate }: { inquiry: TrialInquiry | null; worker: TrialSnapshot["workerState"]; busy: boolean; send: (body: string) => void; evaluate: (runId: string, verdict: EvaluationVerdict) => void }) {
+function DrawingAnalysisView({ analysis }: { analysis: DrawingAnalysis }) {
+  return <div className="tc-drawing-result">
+<div className="tc-drawing-result-head">
+<Badge tone={drawingDispositionTone(analysis.disposition)}>{DRAWING_DISPOSITIONS[analysis.disposition]}</Badge>
+<small>{analysis.disposition} · {analysis.pagesProcessed} 页 · {analysis.parserVersion}</small>
+</div>
+{analysis.requiresOwnerReview && <p className="tc-drawing-review">该结果只能作为候选信息，关键要求需要老板复核。</p>}
+{analysis.facts.length > 0 ? <div className="tc-drawing-facts">{analysis.facts.map((fact, index) => <article key={`${fact.evidenceReference}:${fact.kind}:${index}`}>
+<header><strong>{DRAWING_FACTS[fact.kind] ?? fact.kind}</strong><span>{Math.round(fact.confidence * 100)}%</span></header>
+<b>{fact.value}</b>
+<small>{fact.kind} · 第 {fact.page} 页 · {fact.evidenceKind}{fact.requiresOwnerConfirmation ? " · 待老板确认" : ""}</small>
+<blockquote>{fact.evidenceText}</blockquote>
+<code>{fact.evidenceReference}</code>
+</article>)}</div> : <p className="tc-drawing-empty">没有提取出可安全展示的加工要求。</p>}
+{analysis.blockerCodes.length > 0 && <div className="tc-drawing-codes danger"><strong>阻断原因</strong>{analysis.blockerCodes.map((code) => <code key={code}>{code}</code>)}</div>}
+{analysis.warnings.length > 0 && <div className="tc-drawing-codes warning"><strong>警告</strong>{analysis.warnings.map((warning) => <code key={warning}>{warning}</code>)}</div>}
+</div>;
+}
+
+function StoredDrawingAnalysisView({ analysis }: { analysis: StoredDrawingAnalysis }) {
+  return <article className="tc-drawing-item">
+<header>
+<div><strong>附件 {analysis.attachmentId}</strong><small>消息 {analysis.messageId} · SHA-256 {analysis.attachmentSha256}</small></div>
+<Badge tone={drawingDispositionTone(analysis.disposition)}>{DRAWING_DISPOSITIONS[analysis.disposition]}</Badge>
+</header>
+<div className="tc-drawing-result">
+<div className="tc-drawing-result-head"><small>{analysis.disposition} · {analysis.parserVersion}</small></div>
+{analysis.facts.length > 0 ? <div className="tc-drawing-facts">{analysis.facts.map((fact, index) => <article key={`${fact.evidenceReference}:${fact.kind}:${index}`}>
+<header><strong>{DRAWING_FACTS[fact.kind] ?? fact.kind}</strong><span>{Math.round(fact.confidence * 100)}%</span></header>
+<b>{fact.value}</b>
+<small>{fact.kind}{fact.requiresOwnerConfirmation ? " · 待老板确认" : ""}</small>
+<code>{fact.evidenceReference}</code>
+</article>)}</div> : <p className="tc-drawing-empty">没有提取出可安全展示的加工要求。</p>}
+{analysis.blockerCodes.length > 0 && <div className="tc-drawing-codes danger"><strong>阻断原因</strong>{analysis.blockerCodes.map((code) => <code key={code}>{code}</code>)}</div>}
+</div>
+</article>;
+}
+
+function Conversation({ inquiry, worker, busy, send, uploadAttachment, analyzeDrawing, evaluate }: {
+  inquiry: TrialInquiry | null;
+  worker: TrialSnapshot["workerState"];
+  busy: boolean;
+  send: (body: string, attachmentIds: string[], commandId: string) => Promise<boolean>;
+  uploadAttachment: (file: File) => Promise<UploadedAttachment>;
+  analyzeDrawing: (attachmentId: string, commandId: string) => Promise<DrawingAnalysis>;
+  evaluate: (runId: string, verdict: EvaluationVerdict) => void;
+}) {
   const [draft, setDraft] = useState("");
+  const [messageCommandId, setMessageCommandId] = useState(id);
+  const [drawings, setDrawings] = useState<DrawingUploadItem[]>([]);
+  const [drawingBusy, setDrawingBusy] = useState(false);
+  const [drawingSelectionError, setDrawingSelectionError] = useState("");
+  const updateDrawing = (key: string, change: Partial<DrawingUploadItem>) => {
+    setDrawings((current) => current.map((item) => item.key === key ? { ...item, ...change } : item));
+  };
+  const selectDrawings = (files: FileList | null) => {
+    if (!files?.length) return;
+    const known = new Set(drawings.map((item) => item.key));
+    const added = Array.from(files).flatMap((file) => {
+      const key = fileKey(file);
+      if (known.has(key)) return [];
+      known.add(key);
+      return [{ key, analysisCommandId: id(), file, status: "selected" as const, attachment: null, analysis: null, error: null }];
+    });
+    const available = Math.max(0, MAX_DRAWINGS_PER_MESSAGE - drawings.length);
+    setDrawingSelectionError(added.length > available ? `每条询盘最多处理 ${MAX_DRAWINGS_PER_MESSAGE} 份附件，请分次发送。` : "");
+    setDrawings([...drawings, ...added.slice(0, available)]);
+  };
+  const processDrawings = async () => {
+    const pending = drawings.filter((item) => item.status === "selected" || item.status === "error");
+    if (!pending.length) return;
+    setDrawingBusy(true);
+    for (const item of pending) {
+      let attachment = item.attachment;
+      try {
+        if (attachment === null) {
+          updateDrawing(item.key, { status: "uploading", error: null });
+          attachment = await uploadAttachment(item.file);
+          updateDrawing(item.key, { attachment });
+        }
+        updateDrawing(item.key, { status: "analyzing", error: null });
+        const analysis = await analyzeDrawing(attachment.id, item.analysisCommandId);
+        updateDrawing(item.key, { status: "ready", attachment, analysis, error: null });
+      } catch (error) {
+        updateDrawing(item.key, {
+          status: "error",
+          attachment,
+          analysis: null,
+          error: `图纸上传或分析失败：${error instanceof Error ? error.message : "未知错误"}`,
+        });
+      }
+    }
+    setDrawingBusy(false);
+  };
+  const drawingsReady = drawings.every((item) => item.status === "ready");
+  const attachmentIds = drawings.flatMap((item) => item.attachment && item.status === "ready" ? [item.attachment.id] : []);
   return <div className="tc-two">
 <Panel title="测试客户会话" detail={inquiry ? `${inquiry.id} · ${inquiry.customerLabel}` : "首条消息会创建测试询单"} aside={<Badge tone={worker}>{`Worker ${worker}`}</Badge>}>
 <div className="tc-chat">{!inquiry?.messages.length ? <Empty title="还没有测试询盘" detail="这里不使用演示数据；请在下方模仿客户发送真实文字。" /> : inquiry.messages.map((m) => <article className={`tc-msg tc-${m.sender}`} key={m.id}>
 <small>{m.sender === "customer" ? "测试客户" : m.sender === "agent" ? "询单 Agent" : "系统"} · {m.sentAt}</small>
 <p>{m.body}</p>{m.sender === "agent" && m.agentRunId && <div>{(["correct", "partial", "incorrect"] as const).map((v) => <button className={m.evaluation?.verdict === v ? "active" : ""} type="button" key={v} onClick={() => evaluate(m.agentRunId!, v)}>{verdictText(v)}</button>)}</div>}</article>)}</div>
-<form className="tc-compose" onSubmit={(e) => { e.preventDefault(); if (draft.trim()) { send(draft.trim()); setDraft(""); } }}>
+<form className="tc-compose" onSubmit={(e) => { e.preventDefault(); if (!draft.trim() || !drawingsReady) return; void send(draft.trim(), attachmentIds, messageCommandId).then((sent) => { if (sent) { setDraft(""); setDrawings([]); setDrawingSelectionError(""); setMessageCommandId(id()); } }); }}>
 <label>模仿客户发送文字询盘<textarea rows={4} value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="例如：想做 100 个铝合金支架，公差不太清楚……" />
 </label>
-<button disabled={busy || !draft.trim()}>发送到真实处理链路</button>
+<label className="tc-drawing-picker">选择客户图纸
+<input type="file" multiple onChange={(event) => { selectDrawings(event.currentTarget.files); event.currentTarget.value = ""; }} />
+<small>支持多选，每条最多 5 份。原文件直接上传归档，浏览器只计算 SHA-256，不转成 Base64，也不由前端发送给 DeepSeek。</small>
+</label>
+{drawingSelectionError && <p className="tc-drawing-error" role="alert">{drawingSelectionError}</p>}
+{drawings.length > 0 && <div className="tc-drawing-list">{drawings.map((item) => <article key={item.key} className="tc-drawing-item">
+<header>
+<div><strong>{item.file.name}</strong><small>{formatFileSize(item.file.size)} · {item.file.type || "未知媒体类型"}</small></div>
+<div><Badge tone={item.status === "ready" ? "success" : item.status === "error" ? "danger" : "warning"}>{drawingStatusText(item.status)}</Badge>
+<button type="button" disabled={drawingBusy} onClick={() => setDrawings((current) => current.filter((candidate) => candidate.key !== item.key))}>移除</button></div>
+</header>
+{item.error && <p className="tc-drawing-error" role="alert">{item.error}</p>}
+{item.analysis && <DrawingAnalysisView analysis={item.analysis} />}
+</article>)}</div>}
+<button type="button" disabled={drawingBusy || busy || !drawings.some((item) => item.status === "selected" || item.status === "error")} onClick={() => { void processDrawings(); }}>{drawingBusy ? "正在逐个上传并分析…" : "上传并分析图纸"}</button>
+{drawings.length > 0 && !drawingsReady && <small className="tc-drawing-hint">请先完成全部图纸的上传与分析，失败项可重试或移除。</small>}
+<button disabled={busy || drawingBusy || !draft.trim() || !drawingsReady}>发送到真实处理链路{attachmentIds.length ? `（附 ${attachmentIds.length} 份图纸）` : ""}</button>
 </form>
 </Panel>
 <Panel title="当前处理链路" detail="前端不直接调用 Agent">
@@ -143,8 +303,11 @@ function InquiryView({ inquiry, busy, confirm }: { inquiry: TrialInquiry | null;
 </header>{c ? <>
 <p>置信度 {c.confidence === null ? "—" : `${Math.round(c.confidence * 100)}%`} · 候选 v{c.version}</p>{c.conflictingValues.length > 0 && <div className="tc-conflict">
 <b>冲突与版本</b>{c.conflictingValues.join(" ↔ ")}</div>}<details>
-<summary>原话证据 · {c.evidence.length}</summary>{c.evidence.map((e) => <blockquote key={e.messageId}>“{e.quote}”<small>{e.receivedAt}</small>
+<summary>原话 / 图纸证据 · {c.evidence.length}</summary>{c.evidence.map((e) => <blockquote key={`${e.messageId}:${e.drawingReference ?? "message"}`}>“{e.quote}”<small>{e.receivedAt}{e.drawingReference && <> · <code>{e.drawingReference}</code></>}</small>
 </blockquote>)}</details>{c.status !== "confirmed" && <button disabled={busy} onClick={() => confirm(c)}>{c.status === "conflict" ? "确认此值为最终值" : "确认当前候选值"}</button>}</> : <p>将按该字段的小型澄清 Skill 引导客户。</p>}</article> })}</div>
+</Panel>
+<Panel title="图纸识别记录" detail="图纸结果随询单持久化；刷新页面后仍可按附件哈希和证据引用追溯。" aside={<Badge tone="warning">结果需老板复核</Badge>}>
+{!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} />)}</div>}
 </Panel>
 <Panel title="冲突与版本" detail="客户修改说法时保留全部原值，不静默覆盖。">{!inquiry?.candidates.some((c) => c.status === "conflict") && <Empty title="当前没有待确认冲突" detail="发现数量、材料或交期前后矛盾时会在这里要求确认。" />}</Panel>
 </div>;
@@ -272,7 +435,7 @@ export function TrialConsole({ gateway, initialView = "conversation", initialSes
   const current = data.inquiry; const requireInquiry = () => { if (!current) throw new Error("请先发送测试询盘"); return current; };
   const evalRun = (runId: string, x: RunEvaluationInput) => { void exec(() => gateway.evaluateResponse(session.accessToken, { commandId: id(), runId, ...x }), "评价已保存"); };
   const ownerCommand = (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => { const q = requireInquiry(); const base = { commandId: id(), inquiryId: q.id, expectedVersion: q.version }; const work = kind === "quote" ? () => gateway.submitManualQuote(session.accessToken, { ...base, amount: input.amount!, currency: "CNY", validDays: input.validDays!, note: input.note ?? "" }) : kind === "review" ? () => gateway.approveQuote(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }) : kind === "accept" ? () => gateway.confirmCustomerAcceptance(session.accessToken, { ...base, taskId: input.taskId! }) : () => gateway.approveProduction(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }); void exec(work, "老板操作已记录"); };
-  const content = view === "conversation" ? <Conversation inquiry={current} worker={data.workerState} busy={busy} send={(body) => { void exec(() => gateway.sendCustomerMessage(session.accessToken, { commandId: id(), conversationId: current?.conversationId ?? null, body }), "客户消息已进入处理链路"); }} evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })} /> : view === "inquiry" ? <InquiryView inquiry={current} busy={busy} confirm={(c) => { const q = requireInquiry(); void exec(() => gateway.confirmCandidate(session.accessToken, { commandId: id(), inquiryId: q.id, candidateId: c.id, expectedVersion: q.version }), "候选要求已确认"); }} /> : view === "owner" ? <OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /> : <RunsView runs={data.runs} metrics={data.metrics} comparison={comparison} busy={busy} evaluate={evalRun} replay={(runId) => { setBusy(true); void gateway.replayRun(session.accessToken, { commandId: id(), runId, mode: "dry-run", targetVersion: "current" }).then((x) => { setData(x.snapshot); setComparison(x.comparison); setNotice("重放完成，未产生业务副作用"); }).catch((e) => setError(e instanceof Error ? e.message : "重放失败")).finally(() => setBusy(false)); }} />;
+  const content = view === "conversation" ? <Conversation inquiry={current} worker={data.workerState} busy={busy} uploadAttachment={(file) => gateway.uploadAttachment(session.accessToken, { file, customerRef: "trial-customer" })} analyzeDrawing={(attachmentId, commandId) => gateway.analyzeDrawing(session.accessToken, { commandId, attachmentId, customerRef: "trial-customer" })} send={(body, attachmentIds, commandId) => exec(() => gateway.sendCustomerMessage(session.accessToken, { commandId, conversationId: current?.conversationId ?? null, body, attachmentIds }), "客户消息和图纸已进入处理链路")} evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })} /> : view === "inquiry" ? <InquiryView inquiry={current} busy={busy} confirm={(c) => { const q = requireInquiry(); void exec(() => gateway.confirmCandidate(session.accessToken, { commandId: id(), inquiryId: q.id, candidateId: c.id, expectedVersion: q.version }), "候选要求已确认"); }} /> : view === "owner" ? <OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /> : <RunsView runs={data.runs} metrics={data.metrics} comparison={comparison} busy={busy} evaluate={evalRun} replay={(runId) => { setBusy(true); void gateway.replayRun(session.accessToken, { commandId: id(), runId, mode: "dry-run", targetVersion: "current" }).then((x) => { setData(x.snapshot); setComparison(x.comparison); setNotice("重放完成，未产生业务副作用"); }).catch((e) => setError(e instanceof Error ? e.message : "重放失败")).finally(() => setBusy(false)); }} />;
   const title = NAV.find((item) => item.key === view)!.label;
   return <div className="trial-console tc-shell">
 <style>{CSS}</style>
@@ -308,6 +471,6 @@ export function TrialConsole({ gateway, initialView = "conversation", initialSes
 }
 
 const CSS = String.raw`
-.trial-console{--g:#1f6b52;--ink:#17231f;--muted:#697872;--line:#dfe7e3;--bg:#f3f6f4;color:var(--ink);font:14px Inter,"PingFang SC","Microsoft YaHei",sans-serif;box-sizing:border-box}.trial-console *{box-sizing:border-box}.trial-console button,.trial-console input,.trial-console textarea{font:inherit}.trial-console button{cursor:pointer}.trial-console button:disabled{cursor:not-allowed;opacity:.5}.tc-shell{min-height:100vh;background:var(--bg)}.tc-side{position:fixed;inset:0 auto 0 0;width:230px;padding:24px 15px;display:flex;flex-direction:column;color:#eef7f3;background:linear-gradient(160deg,#173f34,#102c25)}.tc-brand{display:flex;gap:11px;align-items:center;margin:0 7px 28px}.tc-brand i,.tc-login i{display:grid;width:38px;height:38px;place-items:center;border-radius:10px;color:#fff;background:#2c8063;font-style:normal;font-weight:800}.tc-brand strong,.tc-brand small,.tc-side nav strong,.tc-side nav small{display:block}.tc-brand small,.tc-side nav small{margin-top:3px;color:#91a8a0;font-size:10px}.tc-side nav{display:grid;gap:7px}.tc-side nav button{padding:11px;border:1px solid transparent;border-radius:9px;color:#d8e4df;text-align:left;background:transparent}.tc-side nav button.active,.tc-side nav button:hover{border-color:#ffffff14;background:#ffffff12}.tc-worker{margin-top:auto;padding:13px;border:1px solid #ffffff17;border-radius:9px;font-size:11px}.tc-worker small{display:block;margin:5px 0 0 13px;color:#8da29a}.tc-dot{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:#e17b71}.tc-dot.tc-online{background:#55ce91}.tc-dot.tc-busy{background:#eeb95d}.tc-shell>main{margin-left:230px}.tc-head{min-height:104px;padding:21px 28px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);background:#ffffffd9}.tc-head small{color:var(--g);font-size:10px;font-weight:800}.tc-head h1{margin:6px 0 3px;font-size:24px}.tc-head p{margin:0;color:var(--muted);font-size:11px}.tc-head>button{padding:10px;border:1px solid var(--line);border-radius:8px;background:#fff}.tc-content{max-width:1450px;margin:auto;padding:20px 24px 40px}.tc-mobile{display:none}.tc-stack{display:grid;gap:15px}.tc-two{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:15px;align-items:start}.tc-panel{min-width:0;border:1px solid var(--line);border-radius:11px;background:#fff;overflow:hidden}.tc-panel>header{min-height:62px;padding:14px 17px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}.tc-panel h2{margin:0;font-size:14px}.tc-panel header p{margin:4px 0 0;color:#89968f;font-size:9px}.tc-badge{display:inline-block;padding:4px 7px;border:1px solid #d8e1dd;border-radius:15px;color:#607069;background:#f5f7f6;font-size:8px;font-weight:800}.tc-success,.tc-online,.tc-confirmed,.tc-improved,.tc-completed{color:#216b4d;border-color:#c8e2d6;background:#edf7f2}.tc-warning,.tc-candidate,.tc-unknown,.tc-running,.tc-busy{color:#8a601f;border-color:#e8d9b8;background:#fbf5e8}.tc-danger,.tc-conflict,.tc-failed,.tc-regressed,.tc-production_review{color:#983f37;border-color:#e8c9c6;background:#fbefee}.tc-violet,.tc-quote_review{color:#675199;border-color:#ded6ee;background:#f4f1fa}.tc-empty{min-height:185px;padding:26px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#85928c;text-align:center}.tc-empty b{font-size:22px}.tc-empty strong{margin:8px 0 5px;font-size:12px}.tc-empty span{max-width:360px;font-size:9px;line-height:1.6}.tc-alert,.tc-busy{margin-bottom:10px;padding:10px 12px;border:1px solid #cce3d8;border-radius:8px;color:#226a4f;background:#eef8f3;font-size:10px}.tc-alert.error{color:#923e37;border-color:#e8cac7;background:#fbeeed}.tc-alert button{float:right;border:0;background:transparent}.tc-busy{color:#536d63;border-color:#d8e4df;background:#f5f8f7}.tc-chat{min-height:410px;padding:15px;display:flex;flex-direction:column;gap:10px}.tc-msg{max-width:78%;padding:10px 12px;border:1px solid var(--line);border-radius:5px 12px 12px;background:#f7f9f8}.tc-msg.tc-customer{align-self:flex-end;border-radius:12px 5px 12px;background:#eaf4f0}.tc-msg small{color:#89968f;font-size:8px}.tc-msg p{margin:6px 0;line-height:1.65}.tc-msg button{margin-right:4px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff;font-size:8px}.tc-msg button.active{color:var(--g);border-color:#9fc8b8}.tc-compose,.tc-form{padding:14px;display:grid;gap:10px;border-top:1px solid var(--line)}.tc-compose label,.tc-form label{display:grid;gap:5px;font-size:9px;font-weight:700}.tc-compose textarea,.tc-form input,.tc-form textarea{width:100%;padding:9px;border:1px solid #d2ddd8;border-radius:7px;resize:vertical}.tc-compose button,.tc-form>button,.tc-candidates article>button,.tc-tasks article>button,.tc-replay button{min-height:38px;padding:8px 12px;border:1px solid var(--g);border-radius:7px;color:#fff;background:var(--g);font-size:10px;font-weight:800}.tc-chain{list-style:none;margin:0;padding:11px 17px}.tc-chain li{display:flex;gap:10px;align-items:center;padding:8px 0}.tc-chain li>b,.tc-flow li>b{display:grid;width:26px;height:26px;place-items:center;border-radius:8px;color:var(--g);background:#eaf4f0;font-size:9px}.tc-chain span{font-size:10px}.tc-chain small{display:block;color:#89968f;font-size:8px}.tc-note{margin:0 14px 14px;padding:10px;border-radius:7px;color:#805b22;background:#faf4e7;font-size:9px;line-height:1.6}.tc-stats,.tc-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-stats>div,.tc-metrics>div{padding:14px;border:1px solid var(--line);border-radius:9px;color:var(--muted);background:#fff;font-size:9px}.tc-stats strong,.tc-metrics strong{display:block;margin-top:6px;color:var(--ink);font-size:16px}.tc-candidates{padding:13px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.tc-candidates>article,.tc-tasks>article{padding:12px;border:1px solid var(--line);border-radius:8px;background:#fbfcfb}.tc-candidates article>header{display:flex;justify-content:space-between;gap:8px}.tc-candidates h3{margin:4px 0;font-size:11px}.tc-candidates p,.tc-candidates summary,.tc-candidates blockquote{font-size:8px;line-height:1.55}.tc-candidates details{margin:8px 0}.tc-candidates blockquote{margin:6px 0;padding:7px;border-left:2px solid #7eb09e;background:#f0f6f3}.tc-candidates blockquote small{display:block;color:#88958f}.tc-conflict{padding:7px;border-radius:6px;color:#8f4039;background:#faeceb;font-size:8px}.tc-flow{list-style:none;margin:0;padding:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-flow li{display:flex;gap:8px;align-items:center;font-size:9px}.tc-tasks{padding:13px;display:grid;gap:9px}.tc-tasks time{float:right;color:#89968f;font-size:8px}.tc-tasks h3{margin:9px 0 4px;font-size:11px}.tc-tasks p,.tc-tasks small{display:block;color:var(--muted);font-size:9px}.tc-tasks button{width:100%;margin-top:9px}.tc-check{display:flex;padding:15px;gap:8px;font-size:9px}.tc-metrics{grid-template-columns:repeat(5,1fr)}.tc-run-grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:15px;align-items:start}.tc-run-list{display:grid}.tc-run-list>button{padding:10px;border:0;border-bottom:1px solid var(--line);text-align:left;background:#fff}.tc-run-list>button.active{box-shadow:inset 3px 0 var(--g);background:#eef6f3}.tc-run-list strong,.tc-run-list small{display:block;margin-top:5px;font-size:9px}.tc-run-list small{color:#89968f}.tc-legend,.tc-versions{padding:9px 13px;color:#607069;background:#f2f6f4;font-size:8px}.tc-nodes{list-style:none;margin:0;padding:13px}.tc-nodes>li{display:grid;grid-template-columns:24px 1fr;gap:8px;margin-bottom:10px}.tc-nodes>li>b{display:grid;width:24px;height:24px;place-items:center;border-radius:50%;color:#fff;background:var(--g);font-size:8px}.tc-nodes article{padding:10px;border:1px solid var(--line);border-radius:8px}.tc-nodes header{display:flex;justify-content:space-between;font-size:9px}.tc-nodes header span{color:#89968f}.tc-nodes p{font-size:9px}.tc-nodes p em{margin-right:7px;color:var(--g);font-style:normal;font-weight:800}.tc-nodes details,.tc-nodes summary{font-size:8px}.tc-nodes dl{display:grid;grid-template-columns:80px 1fr;gap:5px}.tc-nodes dd{margin:0}.tc-nodes h4{margin:8px 0 4px}.tc-nodes blockquote{margin:4px 0;padding:6px;border-left:2px solid #82b09f;background:#f2f6f4}.tc-eval{margin:0 13px 13px;border:1px solid var(--line);border-radius:8px}.tc-verdicts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.tc-verdicts button{padding:7px;border:1px solid var(--line);border-radius:6px;background:#fff}.tc-verdicts button.active{color:var(--g);border-color:#8fbca9;background:#eaf5f0}.tc-eval fieldset{border:1px solid var(--line);border-radius:6px;font-size:8px}.tc-eval fieldset label{display:inline-flex;margin:4px 10px 4px 0}.tc-replay{margin:0 13px 13px;padding:11px;display:flex;align-items:center;justify-content:space-between;border:1px dashed #9ab9ad;border-radius:8px}.tc-replay h3,.tc-replay p{margin:0}.tc-replay p{margin-top:3px;color:var(--muted);font-size:8px}.tc-compare{padding:14px}.tc-compare p{font-size:9px}.tc-login{min-height:100vh;display:grid;place-items:center;padding:20px;background:linear-gradient(145deg,#eff6f3,#dcebe5)}.tc-login form{width:min(420px,100%);padding:30px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:0 20px 60px #153c2e20}.tc-login small{display:block;margin:18px 0 5px;color:var(--g);font-size:9px}.tc-login h1{margin:6px 0}.tc-login p{color:var(--muted);font-size:11px;line-height:1.6}.tc-login label{display:grid;gap:6px;font-size:9px;font-weight:800}.tc-login input{padding:10px;border:1px solid #cad8d2;border-radius:7px}.tc-login em{display:block;margin-top:8px;color:#963f37}.tc-login button{width:100%;margin-top:12px;padding:11px;border:0;border-radius:7px;color:#fff;background:var(--g)}
-@media(max-width:1000px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:220px 1fr}}@media(max-width:760px){.tc-side{display:none}.tc-shell>main{margin-left:0}.tc-head{padding:16px}.tc-head p{font-size:9px}.tc-mobile{position:sticky;top:0;z-index:5;padding:6px;display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:#fff}.tc-mobile button{padding:9px 3px;border:0;border-radius:6px;background:#fff;font-size:9px}.tc-mobile button.active{color:var(--g);background:#eaf4f0}.tc-content{padding:10px}.tc-run-grid{grid-template-columns:1fr}}@media(max-width:540px){.tc-head>button{font-size:9px}.tc-stats,.tc-metrics{grid-template-columns:1fr 1fr}.tc-candidates,.tc-flow{grid-template-columns:1fr}.tc-msg{max-width:92%}.tc-panel>header{align-items:flex-start}.tc-replay{align-items:flex-start;flex-direction:column;gap:9px}}
+.trial-console{--g:#1f6b52;--ink:#17231f;--muted:#697872;--line:#dfe7e3;--bg:#f3f6f4;color:var(--ink);font:14px Inter,"PingFang SC","Microsoft YaHei",sans-serif;box-sizing:border-box}.trial-console *{box-sizing:border-box}.trial-console button,.trial-console input,.trial-console textarea{font:inherit}.trial-console button{cursor:pointer}.trial-console button:disabled{cursor:not-allowed;opacity:.5}.tc-shell{min-height:100vh;background:var(--bg)}.tc-side{position:fixed;inset:0 auto 0 0;width:230px;padding:24px 15px;display:flex;flex-direction:column;color:#eef7f3;background:linear-gradient(160deg,#173f34,#102c25)}.tc-brand{display:flex;gap:11px;align-items:center;margin:0 7px 28px}.tc-brand i,.tc-login i{display:grid;width:38px;height:38px;place-items:center;border-radius:10px;color:#fff;background:#2c8063;font-style:normal;font-weight:800}.tc-brand strong,.tc-brand small,.tc-side nav strong,.tc-side nav small{display:block}.tc-brand small,.tc-side nav small{margin-top:3px;color:#91a8a0;font-size:10px}.tc-side nav{display:grid;gap:7px}.tc-side nav button{padding:11px;border:1px solid transparent;border-radius:9px;color:#d8e4df;text-align:left;background:transparent}.tc-side nav button.active,.tc-side nav button:hover{border-color:#ffffff14;background:#ffffff12}.tc-worker{margin-top:auto;padding:13px;border:1px solid #ffffff17;border-radius:9px;font-size:11px}.tc-worker small{display:block;margin:5px 0 0 13px;color:#8da29a}.tc-dot{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:#e17b71}.tc-dot.tc-online{background:#55ce91}.tc-dot.tc-busy{background:#eeb95d}.tc-shell>main{margin-left:230px}.tc-head{min-height:104px;padding:21px 28px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);background:#ffffffd9}.tc-head small{color:var(--g);font-size:10px;font-weight:800}.tc-head h1{margin:6px 0 3px;font-size:24px}.tc-head p{margin:0;color:var(--muted);font-size:11px}.tc-head>button{padding:10px;border:1px solid var(--line);border-radius:8px;background:#fff}.tc-content{max-width:1450px;margin:auto;padding:20px 24px 40px}.tc-mobile{display:none}.tc-stack{display:grid;gap:15px}.tc-two{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:15px;align-items:start}.tc-panel{min-width:0;border:1px solid var(--line);border-radius:11px;background:#fff;overflow:hidden}.tc-panel>header{min-height:62px;padding:14px 17px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}.tc-panel h2{margin:0;font-size:14px}.tc-panel header p{margin:4px 0 0;color:#89968f;font-size:9px}.tc-badge{display:inline-block;padding:4px 7px;border:1px solid #d8e1dd;border-radius:15px;color:#607069;background:#f5f7f6;font-size:8px;font-weight:800}.tc-success,.tc-online,.tc-confirmed,.tc-improved,.tc-completed{color:#216b4d;border-color:#c8e2d6;background:#edf7f2}.tc-warning,.tc-candidate,.tc-unknown,.tc-running,.tc-busy{color:#8a601f;border-color:#e8d9b8;background:#fbf5e8}.tc-danger,.tc-conflict,.tc-failed,.tc-regressed,.tc-production_review{color:#983f37;border-color:#e8c9c6;background:#fbefee}.tc-violet,.tc-quote_review{color:#675199;border-color:#ded6ee;background:#f4f1fa}.tc-empty{min-height:185px;padding:26px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#85928c;text-align:center}.tc-empty b{font-size:22px}.tc-empty strong{margin:8px 0 5px;font-size:12px}.tc-empty span{max-width:360px;font-size:9px;line-height:1.6}.tc-alert,.tc-busy{margin-bottom:10px;padding:10px 12px;border:1px solid #cce3d8;border-radius:8px;color:#226a4f;background:#eef8f3;font-size:10px}.tc-alert.error{color:#923e37;border-color:#e8cac7;background:#fbeeed}.tc-alert button{float:right;border:0;background:transparent}.tc-busy{color:#536d63;border-color:#d8e4df;background:#f5f8f7}.tc-chat{min-height:410px;padding:15px;display:flex;flex-direction:column;gap:10px}.tc-msg{max-width:78%;padding:10px 12px;border:1px solid var(--line);border-radius:5px 12px 12px;background:#f7f9f8}.tc-msg.tc-customer{align-self:flex-end;border-radius:12px 5px 12px;background:#eaf4f0}.tc-msg small{color:#89968f;font-size:8px}.tc-msg p{margin:6px 0;line-height:1.65}.tc-msg button{margin-right:4px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff;font-size:8px}.tc-msg button.active{color:var(--g);border-color:#9fc8b8}.tc-compose,.tc-form{padding:14px;display:grid;gap:10px;border-top:1px solid var(--line)}.tc-compose label,.tc-form label{display:grid;gap:5px;font-size:9px;font-weight:700}.tc-compose textarea,.tc-form input,.tc-form textarea{width:100%;padding:9px;border:1px solid #d2ddd8;border-radius:7px;resize:vertical}.tc-compose button,.tc-form>button,.tc-candidates article>button,.tc-tasks article>button,.tc-replay button{min-height:38px;padding:8px 12px;border:1px solid var(--g);border-radius:7px;color:#fff;background:var(--g);font-size:10px;font-weight:800}.tc-drawing-picker{padding:10px;border:1px dashed #9ebdaf;border-radius:8px;background:#f6faf8}.tc-drawing-picker input{padding:7px;background:#fff}.tc-drawing-picker small,.tc-drawing-hint{color:var(--muted);font-size:8px;line-height:1.5}.tc-drawing-list{display:grid;gap:8px}.tc-drawing-item{padding:10px;border:1px solid var(--line);border-radius:8px;background:#fbfcfb}.tc-drawing-item>header,.tc-drawing-result-head,.tc-drawing-facts article>header{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.tc-drawing-item>header strong,.tc-drawing-item>header small{display:block}.tc-drawing-item>header small{margin-top:3px;color:var(--muted);font-size:8px}.tc-drawing-item>header>div:last-child{display:flex;align-items:center;gap:5px}.tc-drawing-item>header button{min-height:auto;padding:4px 6px;border:1px solid var(--line);border-radius:5px;color:var(--muted);background:#fff;font-size:8px}.tc-drawing-error,.tc-drawing-review,.tc-drawing-empty{margin:8px 0 0;padding:7px;border-radius:6px;font-size:8px;line-height:1.5}.tc-drawing-error{color:#913f38;background:#fbeeed}.tc-drawing-review{color:#815d21;background:#faf4e7}.tc-drawing-empty{color:var(--muted);background:#f3f6f4}.tc-drawing-result{margin-top:9px;padding-top:9px;border-top:1px solid var(--line)}.tc-drawing-result-head small{color:var(--muted);font-size:8px}.tc-drawing-facts{margin-top:8px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.tc-drawing-facts article{min-width:0;padding:8px;border:1px solid #dbe6e1;border-radius:7px;background:#fff}.tc-drawing-facts article header{font-size:8px}.tc-drawing-facts article header span{color:var(--g);font-weight:800}.tc-drawing-facts article>b,.tc-drawing-facts article>small,.tc-drawing-facts article>code{display:block;margin-top:5px}.tc-drawing-facts article>b{font-size:10px}.tc-drawing-facts article>small,.tc-drawing-facts article>code{color:var(--muted);font-size:7px;overflow-wrap:anywhere}.tc-drawing-facts blockquote{margin:6px 0;padding:6px;border-left:2px solid #7eb09e;background:#f0f6f3;font-size:8px;line-height:1.5}.tc-drawing-codes{margin-top:7px;padding:7px;border-radius:6px;font-size:8px}.tc-drawing-codes strong,.tc-drawing-codes code{display:block}.tc-drawing-codes code{margin-top:4px;overflow-wrap:anywhere}.tc-drawing-codes.danger{color:#913f38;background:#fbeeed}.tc-drawing-codes.warning{color:#815d21;background:#faf4e7}.tc-chain{list-style:none;margin:0;padding:11px 17px}.tc-chain li{display:flex;gap:10px;align-items:center;padding:8px 0}.tc-chain li>b,.tc-flow li>b{display:grid;width:26px;height:26px;place-items:center;border-radius:8px;color:var(--g);background:#eaf4f0;font-size:9px}.tc-chain span{font-size:10px}.tc-chain small{display:block;color:#89968f;font-size:8px}.tc-note{margin:0 14px 14px;padding:10px;border-radius:7px;color:#805b22;background:#faf4e7;font-size:9px;line-height:1.6}.tc-stats,.tc-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-stats>div,.tc-metrics>div{padding:14px;border:1px solid var(--line);border-radius:9px;color:var(--muted);background:#fff;font-size:9px}.tc-stats strong,.tc-metrics strong{display:block;margin-top:6px;color:var(--ink);font-size:16px}.tc-candidates{padding:13px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.tc-candidates>article,.tc-tasks>article{padding:12px;border:1px solid var(--line);border-radius:8px;background:#fbfcfb}.tc-candidates article>header{display:flex;justify-content:space-between;gap:8px}.tc-candidates h3{margin:4px 0;font-size:11px}.tc-candidates p,.tc-candidates summary,.tc-candidates blockquote{font-size:8px;line-height:1.55}.tc-candidates details{margin:8px 0}.tc-candidates blockquote{margin:6px 0;padding:7px;border-left:2px solid #7eb09e;background:#f0f6f3}.tc-candidates blockquote small{display:block;color:#88958f}.tc-conflict{padding:7px;border-radius:6px;color:#8f4039;background:#faeceb;font-size:8px}.tc-flow{list-style:none;margin:0;padding:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-flow li{display:flex;gap:8px;align-items:center;font-size:9px}.tc-tasks{padding:13px;display:grid;gap:9px}.tc-tasks time{float:right;color:#89968f;font-size:8px}.tc-tasks h3{margin:9px 0 4px;font-size:11px}.tc-tasks p,.tc-tasks small{display:block;color:var(--muted);font-size:9px}.tc-tasks button{width:100%;margin-top:9px}.tc-check{display:flex;padding:15px;gap:8px;font-size:9px}.tc-metrics{grid-template-columns:repeat(5,1fr)}.tc-run-grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:15px;align-items:start}.tc-run-list{display:grid}.tc-run-list>button{padding:10px;border:0;border-bottom:1px solid var(--line);text-align:left;background:#fff}.tc-run-list>button.active{box-shadow:inset 3px 0 var(--g);background:#eef6f3}.tc-run-list strong,.tc-run-list small{display:block;margin-top:5px;font-size:9px}.tc-run-list small{color:#89968f}.tc-legend,.tc-versions{padding:9px 13px;color:#607069;background:#f2f6f4;font-size:8px}.tc-nodes{list-style:none;margin:0;padding:13px}.tc-nodes>li{display:grid;grid-template-columns:24px 1fr;gap:8px;margin-bottom:10px}.tc-nodes>li>b{display:grid;width:24px;height:24px;place-items:center;border-radius:50%;color:#fff;background:var(--g);font-size:8px}.tc-nodes article{padding:10px;border:1px solid var(--line);border-radius:8px}.tc-nodes header{display:flex;justify-content:space-between;font-size:9px}.tc-nodes header span{color:#89968f}.tc-nodes p{font-size:9px}.tc-nodes p em{margin-right:7px;color:var(--g);font-style:normal;font-weight:800}.tc-nodes details,.tc-nodes summary{font-size:8px}.tc-nodes dl{display:grid;grid-template-columns:80px 1fr;gap:5px}.tc-nodes dd{margin:0}.tc-nodes h4{margin:8px 0 4px}.tc-nodes blockquote{margin:4px 0;padding:6px;border-left:2px solid #82b09f;background:#f2f6f4}.tc-eval{margin:0 13px 13px;border:1px solid var(--line);border-radius:8px}.tc-verdicts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.tc-verdicts button{padding:7px;border:1px solid var(--line);border-radius:6px;background:#fff}.tc-verdicts button.active{color:var(--g);border-color:#8fbca9;background:#eaf5f0}.tc-eval fieldset{border:1px solid var(--line);border-radius:6px;font-size:8px}.tc-eval fieldset label{display:inline-flex;margin:4px 10px 4px 0}.tc-replay{margin:0 13px 13px;padding:11px;display:flex;align-items:center;justify-content:space-between;border:1px dashed #9ab9ad;border-radius:8px}.tc-replay h3,.tc-replay p{margin:0}.tc-replay p{margin-top:3px;color:var(--muted);font-size:8px}.tc-compare{padding:14px}.tc-compare p{font-size:9px}.tc-login{min-height:100vh;display:grid;place-items:center;padding:20px;background:linear-gradient(145deg,#eff6f3,#dcebe5)}.tc-login form{width:min(420px,100%);padding:30px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:0 20px 60px #153c2e20}.tc-login small{display:block;margin:18px 0 5px;color:var(--g);font-size:9px}.tc-login h1{margin:6px 0}.tc-login p{color:var(--muted);font-size:11px;line-height:1.6}.tc-login label{display:grid;gap:6px;font-size:9px;font-weight:800}.tc-login input{padding:10px;border:1px solid #cad8d2;border-radius:7px}.tc-login em{display:block;margin-top:8px;color:#963f37}.tc-login button{width:100%;margin-top:12px;padding:11px;border:0;border-radius:7px;color:#fff;background:var(--g)}
+@media(max-width:1000px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:220px 1fr}}@media(max-width:760px){.tc-side{display:none}.tc-shell>main{margin-left:0}.tc-head{padding:16px}.tc-head p{font-size:9px}.tc-mobile{position:sticky;top:0;z-index:5;padding:6px;display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:#fff}.tc-mobile button{padding:9px 3px;border:0;border-radius:6px;background:#fff;font-size:9px}.tc-mobile button.active{color:var(--g);background:#eaf4f0}.tc-content{padding:10px}.tc-run-grid{grid-template-columns:1fr}}@media(max-width:540px){.tc-head>button{font-size:9px}.tc-stats,.tc-metrics{grid-template-columns:1fr 1fr}.tc-candidates,.tc-flow,.tc-drawing-facts{grid-template-columns:1fr}.tc-msg{max-width:92%}.tc-panel>header{align-items:flex-start}.tc-replay{align-items:flex-start;flex-direction:column;gap:9px}}
 `;

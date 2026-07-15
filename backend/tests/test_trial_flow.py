@@ -96,6 +96,21 @@ class ScriptedConversationAgent:
             )
             for field, value in data.get("candidates", ())
         )
+        if data.get("include_drawing_candidates", False):
+            candidates = (
+                *candidates,
+                *tuple(
+                    CandidateRequirement(
+                        field=fact.requirement_field,
+                        value=fact.value,
+                        source_message_id=turn.message_id,
+                        evidence_ref=fact.evidence_ref,
+                    )
+                    for analysis in turn.drawing_analyses
+                    for fact in analysis.facts
+                    if fact.requirement_field is not None
+                ),
+            )
         return ConversationOutcome(
             run_id=turn.run_id,
             inquiry_id=turn.inquiry_id,

@@ -70,6 +70,9 @@ test("老板可从四个入口进入内部试运行链路", async () => {
     assert.match(html, new RegExp(label));
   }
   assert.match(html, /模仿客户发送文字询盘/);
+  assert.match(html, /选择客户图纸/);
+  assert.match(html, /multiple=""/);
+  assert.match(html, /上传并分析图纸/);
   assert.match(html, /发送到真实处理链路/);
   assert.match(html, /还没有测试询盘/);
   assert.doesNotMatch(html, /secret-token-that-must-not-render/);
@@ -108,6 +111,47 @@ test("询单处理保留候选值、冲突证据和老板确认边界", async ()
   assert.match(html, /老板确认后才写入正式要求/);
   assert.match(html, /累计澄清[^/]*3/);
   assert.match(html, /<button>确认此值为最终值<\/button>/);
+});
+
+test("询单处理在刷新后仍展示图纸事实和证据引用", async () => {
+  const hash = "b".repeat(64);
+  const evidenceReference = `drawing:${hash}:page:2:line:6`;
+  const html = await render("inquiry", {
+    inquiry: {
+      id: "inquiry-drawing",
+      conversationId: "conversation-drawing",
+      customerLabel: "测试客户",
+      version: 2,
+      clarificationAttempts: 0,
+      missingFields: [],
+      messages: [],
+      candidates: [],
+      drawingAnalyses: [{
+        messageId: "message-drawing",
+        attachmentId: "attachment-drawing",
+        attachmentSha256: hash,
+        disposition: "review_required",
+        facts: [{
+          kind: "surface_roughness",
+          value: "Ra 1.6 um",
+          confidence: 0.9,
+          evidenceReference,
+          requiresOwnerConfirmation: true,
+        }],
+        blockerCodes: ["drawing_requires_owner_review"],
+        parserVersion: "universal-drawing-v1+windows-media-ocr-v1",
+      }],
+    },
+    ownerTasks: [],
+    runs: [],
+    metrics,
+    workerState: "online",
+  });
+
+  assert.match(html, /图纸识别记录/);
+  assert.match(html, /Ra 1\.6 um/);
+  assert.match(html, new RegExp(evidenceReference));
+  assert.match(html, /drawing_requires_owner_review/);
 });
 
 test("老板待办显示手工报价与两次独立审核", async () => {

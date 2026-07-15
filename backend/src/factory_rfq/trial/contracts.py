@@ -13,6 +13,10 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Protocol
 
+from factory_rfq.domain.model import ArchivedAttachmentRef
+
+MAX_ATTACHMENTS_PER_MESSAGE = 5
+
 
 class MessageSafety(StrEnum):
     NORMAL = "normal"
@@ -90,12 +94,20 @@ class ReceiveCustomerMessage:
     redacted_text: str
     received_at: datetime
     safety: MessageSafety = MessageSafety.NORMAL
+    attachments: tuple[ArchivedAttachmentRef, ...] = ()
 
     def __post_init__(self) -> None:
         _required("source_message_id", self.source_message_id)
         _required("customer_ref", self.customer_ref)
         _required("redacted_text", self.redacted_text)
         _aware("received_at", self.received_at)
+        attachment_ids = tuple(item.id for item in self.attachments)
+        if len(self.attachments) > MAX_ATTACHMENTS_PER_MESSAGE:
+            raise ValueError(
+                f"a trial message may contain at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments"
+            )
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError("customer message attachments must not be duplicated")
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +128,7 @@ class CustomerMessage:
     redacted_text: str
     received_at: datetime
     accepted_for_processing: bool
+    attachments: tuple[ArchivedAttachmentRef, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,11 +285,14 @@ class CandidateRequirementInput:
     value: str
     source_message_id: str
     confirmed: bool = False
+    evidence_ref: str | None = None
 
     def __post_init__(self) -> None:
         _required("candidate field", self.field)
         _required("candidate value", self.value)
         _required("candidate source_message_id", self.source_message_id)
+        if self.evidence_ref is not None:
+            _required("candidate evidence_ref", self.evidence_ref)
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +340,7 @@ class CandidateHistoryEntry:
     response_id: str
     confirmed: bool
     recorded_at: datetime
+    evidence_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,6 +451,50 @@ class ConversationView:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingFactSnapshot:
+    """Frozen normalized fact used by deterministic replay; never raw OCR text."""
+
+    kind: str
+    value: str
+    confidence: float
+    evidence_ref: str
+    requires_owner_confirmation: bool = True
+
+    def __post_init__(self) -> None:
+        _required("drawing fact kind", self.kind)
+        _required("drawing fact value", self.value)
+        _required("drawing fact evidence_ref", self.evidence_ref)
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("drawing fact confidence must be between zero and one")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingAnalysisSnapshot:
+    """Immutable analysis input restored when an evaluated response is replayed."""
+
+    attachment_id: str
+    attachment_sha256: str
+    disposition: str
+    facts: tuple[DrawingFactSnapshot, ...]
+    blocker_codes: tuple[str, ...]
+    parser_version: str
+
+    def __post_init__(self) -> None:
+        _required("drawing attachment_id", self.attachment_id)
+        _required("drawing disposition", self.disposition)
+        _required("drawing parser_version", self.parser_version)
+        if len(self.attachment_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in self.attachment_sha256
+        ):
+            raise ValueError("drawing attachment sha256 must be lowercase hexadecimal")
+        if any(not code.strip() for code in self.blocker_codes):
+            raise ValueError("drawing blocker codes must not be empty")
+        evidence_prefix = f"drawing:{self.attachment_sha256}:"
+        if any(not fact.evidence_ref.startswith(evidence_prefix) for fact in self.facts):
+            raise ValueError("drawing fact snapshot evidence must match its attachment")
+
+
+@dataclass(frozen=True, slots=True)
 class AgentRunView:
     run: AgentRun
     nodes: tuple[AgentNode, ...]
@@ -449,6 +510,7 @@ class ReplayInput:
     turns: tuple[ConversationTurn, ...]
     requirements: tuple[CandidateRequirement, ...]
     reference_evaluation: ResponseEvaluation
+    drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
     guided_fields: tuple[str, ...] = ()
     price_negotiation_attempts: int = 0
     dry_run: bool = True
@@ -458,6 +520,9 @@ class ReplayInput:
             raise ValueError("price_negotiation_attempts must not be negative")
         if any(not field.strip() for field in self.guided_fields):
             raise ValueError("guided_fields must not contain empty values")
+        attachment_ids = tuple(item.attachment_id for item in self.drawing_analyses)
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError("replay drawing analyses must be unique per attachment")
 
 
 @dataclass(frozen=True, slots=True)

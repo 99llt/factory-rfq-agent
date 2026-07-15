@@ -88,6 +88,23 @@ class BootstrapTests(unittest.TestCase):
             "quote-delivery-adapter",
         )
 
+    def test_nonproduction_runtime_has_a_local_drawing_archive_without_s3(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "local-archive-runtime.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+                local_archive_path=str(Path(directory) / "attachments"),
+            )
+
+            runtime = build_runtime(settings)
+            try:
+                self.assertIsNotNone(runtime.file_archive)
+                self.assertIsNotNone(runtime.drawing_understanding)
+            finally:
+                runtime.close()
+
     def test_production_configuration_requires_postgresql_and_identity_settings(self) -> None:
         settings = AppSettings(
             environment="production",

@@ -1,0 +1,585 @@
+from __future__ import annotations
+
+import tempfile
+import threading
+import time
+import unittest
+from datetime import UTC, datetime
+from hashlib import sha256
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from factory_rfq.agent.contracts import (
+    CandidateRequirement,
+    ConversationAction,
+    ConversationOutcome,
+    CustomerIntent,
+    ModelMode,
+    ModelTokenUsage,
+    RequirementField,
+    SendPolicyDisposition,
+)
+from factory_rfq.demo.api import create_demo_app
+from factory_rfq.demo.service import DemoDrawingAnalysis, DemoDrawingFact, DemoLimits
+from factory_rfq.files import ScannerUnavailable, ScanResult, ScanVerdict
+
+
+class _CleanScanner:
+    def scan(self, stream):  # type: ignore[no-untyped-def]
+        stream.read()
+        return ScanResult(ScanVerdict.CLEAN)
+
+
+class _InfectedScanner:
+    def scan(self, stream):  # type: ignore[no-untyped-def]
+        stream.read()
+        return ScanResult(ScanVerdict.INFECTED, threat="test-threat")
+
+
+class _UnavailableScanner:
+    def scan(self, stream):  # type: ignore[no-untyped-def]
+        stream.read()
+        raise ScannerUnavailable("scanner offline")
+
+
+class _RecordingAgent:
+    def __init__(self) -> None:
+        self.turns = []
+
+    def handle(self, turn, *, observer=None):  # type: ignore[no-untyped-def]
+        del observer
+        self.turns.append(turn)
+        return ConversationOutcome(
+            run_id=turn.run_id,
+            inquiry_id=turn.inquiry_id,
+            message_id=turn.message_id,
+            action=ConversationAction.ASK_INFORMATION,
+            customer_intent=CustomerIntent.INQUIRY_INFORMATION,
+            candidate_requirements=(
+                CandidateRequirement(
+                    field=RequirementField.MATERIAL,
+                    value="6061-T6",
+                    source_message_id=turn.message_id,
+                ),
+            ),
+            conflicts=(),
+            negotiation_details=turn.negotiation_details,
+            questions=("请补充数量。",),
+            draft_response="已识别材料为 6061-T6，请补充数量。",
+            reason_codes=("guided_clarification:quantity",),
+            send_policy=SendPolicyDisposition.AUTO_SEND,
+            model_id="recording-agent",
+            model_mode=ModelMode.STANDARD,
+            token_usage=ModelTokenUsage(input_tokens=12, output_tokens=8),
+            prompt_version="prompt-test",
+            skill_version="skill-test",
+            policy_version="policy-test",
+            model_call_count=1,
+        )
+
+
+class _DrawingAnalyzer:
+    def analyze(self, attachment):  # type: ignore[no-untyped-def]
+        return DemoDrawingAnalysis(
+            disposition="review_required",
+            facts=(
+                DemoDrawingFact(
+                    kind="material",
+                    value="6061-T6",
+                    requirement_field="material",
+                    confidence=0.98,
+                    evidence_ref=f"drawing:{attachment.sha256}:page:1:line:2",
+                ),
+            ),
+            blocker_codes=("drawing_requires_owner_review",),
+            warnings=(),
+            parser_version="drawing-test-v1",
+            pages_processed=1,
+        )
+
+
+class _ThrowingDrawingAnalyzer:
+    def analyze(self, attachment):  # type: ignore[no-untyped-def]
+        del attachment
+        raise RuntimeError("synthetic parser failure")
+
+
+class _BlockingAgent(_RecordingAgent):
+    def __init__(self) -> None:
+        super().__init__()
+        self.first_entered = threading.Event()
+        self.release_first = threading.Event()
+        self.entered_count = 0
+        self._guard = threading.Lock()
+
+    def handle(self, turn, *, observer=None):  # type: ignore[no-untyped-def]
+        with self._guard:
+            self.entered_count += 1
+            is_first = self.entered_count == 1
+        if is_first:
+            self.first_entered.set()
+            self.release_first.wait(timeout=2)
+        return super().handle(turn, observer=observer)
+
+
+class _MutableClock:
+    def __init__(self, value: datetime) -> None:
+        self.value = value
+
+    def __call__(self) -> datetime:
+        return self.value
+
+
+class DemoApiTest(unittest.TestCase):
+    def test_anonymous_visitors_get_isolated_agent_conversations(self) -> None:
+        agent = _RecordingAgent()
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=agent,
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+                clock=lambda: datetime(2026, 7, 16, 8, 0, tzinfo=UTC),
+            )
+            client = TestClient(app)
+
+            first = client.post("/api/v1/demo/sessions")
+            second = client.post("/api/v1/demo/sessions")
+
+            self.assertEqual(first.status_code, 201)
+            self.assertEqual(second.status_code, 201)
+            first_token = first.json()["session_token"]
+            second_token = second.json()["session_token"]
+            self.assertNotEqual(first_token, second_token)
+
+            sent = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first_token}"},
+                json={"body": "想做一批 6061-T6 铝合金零件", "attachment_ids": []},
+            )
+
+            self.assertEqual(sent.status_code, 200)
+            messages = sent.json()["messages"]
+            self.assertEqual([item["sender"] for item in messages], ["customer", "agent"])
+            self.assertEqual(messages[-1]["body"], "已识别材料为 6061-T6，请补充数量。")
+            self.assertEqual(messages[-1]["summary"]["recognized"][0]["field"], "material")
+            self.assertIn("quantity", messages[-1]["summary"]["missing_customer_fields"])
+
+            untouched = client.get(
+                "/api/v1/demo/session",
+                headers={"Authorization": f"Bearer {second_token}"},
+            )
+            self.assertEqual(untouched.status_code, 200)
+            self.assertEqual(untouched.json()["messages"], [])
+            self.assertEqual(len(agent.turns), 1)
+
+    def test_uploaded_drawing_is_scoped_analyzed_and_removed_with_session(self) -> None:
+        agent = _RecordingAgent()
+        drawing = b"%PDF-1.4\nsynthetic demo drawing"
+        digest = sha256(drawing).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = create_demo_app(
+                agent=agent,
+                data_dir=root,
+                scanner=_CleanScanner(),
+                drawing_analyzer=_DrawingAnalyzer(),
+                clock=lambda: datetime(2026, 7, 16, 8, 0, tzinfo=UTC),
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+
+            uploaded = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": digest,
+                },
+                files={"file": ("定位块.pdf", drawing, "application/pdf")},
+            )
+
+            self.assertEqual(uploaded.status_code, 201)
+            attachment = uploaded.json()
+            self.assertEqual(attachment["analysis"]["facts"][0]["value"], "6061-T6")
+            stored_files = list((root / "uploads").rglob("*.bin"))
+            self.assertEqual(len(stored_files), 1)
+
+            sent = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "body": "请根据图纸评估这批零件",
+                    "attachment_ids": [attachment["id"]],
+                },
+            )
+
+            self.assertEqual(sent.status_code, 200)
+            self.assertEqual(agent.turns[-1].drawing_analyses[0].facts[0].value, "6061-T6")
+            customer = sent.json()["messages"][-2]
+            self.assertEqual(customer["attachments"][0]["id"], attachment["id"])
+
+            extra = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": digest,
+                },
+                files={"file": ("retry.pdf", drawing, "application/pdf")},
+            )
+            removed = client.delete(
+                f"/api/v1/demo/attachments/{extra.json()['id']}",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(removed.status_code, 204)
+            self.assertEqual(len(list((root / "uploads").rglob("*.bin"))), 1)
+
+            cleared = client.delete(
+                "/api/v1/demo/session",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            self.assertEqual(cleared.status_code, 204)
+            self.assertEqual(list((root / "uploads").rglob("*.bin")), [])
+
+    def test_visitor_can_evaluate_an_agent_reply_in_their_session(self) -> None:
+        agent = _RecordingAgent()
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=agent,
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+                clock=lambda: datetime(2026, 7, 16, 8, 0, tzinfo=UTC),
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            snapshot = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"body": "材料是 6061-T6", "attachment_ids": []},
+            ).json()
+            run_id = snapshot["messages"][-1]["run_id"]
+
+            evaluated = client.post(
+                "/api/v1/demo/feedback",
+                headers={"Authorization": f"Bearer {token}"},
+                json={
+                    "run_id": run_id,
+                    "verdict": "partial",
+                    "note": "还应该追问关键尺寸公差",
+                },
+            )
+
+            self.assertEqual(evaluated.status_code, 200)
+            feedback = evaluated.json()["messages"][-1]["feedback"]
+            self.assertEqual(feedback["verdict"], "partial")
+            self.assertEqual(feedback["note"], "还应该追问关键尺寸公差")
+
+    def test_expired_session_rejects_access_and_removes_uploaded_files(self) -> None:
+        clock = _MutableClock(datetime(2026, 7, 16, 8, 0, tzinfo=UTC))
+        drawing = b"%PDF-1.4\nexpiring drawing"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=root,
+                scanner=_CleanScanner(),
+                drawing_analyzer=_DrawingAnalyzer(),
+                clock=clock,
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            uploaded = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": sha256(drawing).hexdigest(),
+                },
+                files={"file": ("drawing.pdf", drawing, "application/pdf")},
+            )
+            self.assertEqual(uploaded.status_code, 201)
+            self.assertEqual(len(list((root / "uploads").rglob("*.bin"))), 1)
+
+            clock.value = datetime(2026, 7, 17, 8, 0, 1, tzinfo=UTC)
+            expired = client.get(
+                "/api/v1/demo/session",
+                headers={"Authorization": f"Bearer {token}"},
+            )
+
+            self.assertEqual(expired.status_code, 401)
+            self.assertEqual(list((root / "uploads").rglob("*.bin")), [])
+
+    def test_agent_calls_stop_at_session_rate_and_global_daily_budgets(self) -> None:
+        clock = _MutableClock(datetime(2026, 7, 16, 8, 0, tzinfo=UTC))
+        agent = _RecordingAgent()
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=agent,
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+                clock=clock,
+                limits=DemoLimits(
+                    max_agent_runs_per_minute=1,
+                    max_agent_runs_per_day=2,
+                ),
+            )
+            client = TestClient(app)
+            first = client.post("/api/v1/demo/sessions").json()["session_token"]
+            second = client.post("/api/v1/demo/sessions").json()["session_token"]
+
+            accepted = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first}"},
+                json={"body": "第一条询盘", "attachment_ids": []},
+            )
+            rate_limited = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first}"},
+                json={"body": "过快的第二条", "attachment_ids": []},
+            )
+            clock.value = datetime(2026, 7, 16, 8, 1, 1, tzinfo=UTC)
+            second_accepted = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {second}"},
+                json={"body": "另一个访客的询盘", "attachment_ids": []},
+            )
+            global_limited = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first}"},
+                json={"body": "达到当天预算后的询盘", "attachment_ids": []},
+            )
+
+            self.assertEqual(accepted.status_code, 200)
+            self.assertEqual(rate_limited.status_code, 429)
+            self.assertEqual(second_accepted.status_code, 200)
+            self.assertEqual(global_limited.status_code, 429)
+            self.assertEqual(len(agent.turns), 2)
+
+    def test_uploads_fail_closed_for_malware_scanner_and_mismatched_file_signatures(self) -> None:
+        drawing = b"%PDF-1.4\nsynthetic drawing"
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=Path(directory),
+                scanner=_InfectedScanner(),
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            infected = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": sha256(drawing).hexdigest(),
+                },
+                files={"file": ("drawing.pdf", drawing, "application/pdf")},
+            )
+            self.assertEqual(infected.status_code, 422)
+            self.assertEqual(list((Path(directory) / "uploads").rglob("*.bin")), [])
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            disguised = b"not actually a pdf"
+            rejected = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": sha256(disguised).hexdigest(),
+                },
+                files={"file": ("drawing.pdf", disguised, "application/pdf")},
+            )
+            self.assertEqual(rejected.status_code, 422)
+
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=Path(directory),
+                scanner=_UnavailableScanner(),
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            unavailable = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": sha256(drawing).hexdigest(),
+                },
+                files={"file": ("drawing.pdf", drawing, "application/pdf")},
+            )
+            self.assertEqual(unavailable.status_code, 422)
+
+    def test_analyzer_exception_does_not_leave_an_orphaned_upload(self) -> None:
+        drawing = b"%PDF-1.4\nparser failure"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=root,
+                scanner=_CleanScanner(),
+                drawing_analyzer=_ThrowingDrawingAnalyzer(),
+            )
+            client = TestClient(app, raise_server_exceptions=False)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            failed = client.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": sha256(drawing).hexdigest(),
+                },
+                files={"file": ("drawing.pdf", drawing, "application/pdf")},
+            )
+            self.assertEqual(failed.status_code, 500)
+            self.assertEqual(list((root / "uploads").rglob("*.bin")), [])
+
+    def test_restart_removes_orphaned_uploads_and_keeps_daily_budget(self) -> None:
+        clock = _MutableClock(datetime(2026, 7, 16, 8, 0, tzinfo=UTC))
+        drawing = b"%PDF-1.4\nrestart cleanup"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first_app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=root,
+                scanner=_CleanScanner(),
+                drawing_analyzer=_DrawingAnalyzer(),
+                clock=clock,
+                limits=DemoLimits(max_agent_runs_per_day=1),
+            )
+            first = TestClient(first_app)
+            token = first.post("/api/v1/demo/sessions").json()["session_token"]
+            uploaded = first.post(
+                "/api/v1/demo/attachments",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "X-Content-SHA256": sha256(drawing).hexdigest(),
+                },
+                files={"file": ("drawing.pdf", drawing, "application/pdf")},
+            )
+            self.assertEqual(uploaded.status_code, 201)
+            accepted = first.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"body": "第一条询盘", "attachment_ids": []},
+            )
+            self.assertEqual(accepted.status_code, 200)
+            self.assertEqual(len(list((root / "uploads").rglob("*.bin"))), 1)
+
+            second_app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=root,
+                scanner=_CleanScanner(),
+                clock=clock,
+                limits=DemoLimits(max_agent_runs_per_day=1),
+            )
+            self.assertEqual(list((root / "uploads").rglob("*.bin")), [])
+            second = TestClient(second_app)
+            second_token = second.post("/api/v1/demo/sessions").json()["session_token"]
+            limited = second.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {second_token}"},
+                json={"body": "重启后的询盘", "attachment_ids": []},
+            )
+            self.assertEqual(limited.status_code, 429)
+
+    def test_new_session_tokens_do_not_bypass_source_rate_limit(self) -> None:
+        clock = _MutableClock(datetime(2026, 7, 16, 8, 0, tzinfo=UTC))
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=_RecordingAgent(),
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+                clock=clock,
+                limits=DemoLimits(max_agent_runs_per_source_per_minute=1),
+            )
+            client = TestClient(app)
+            first = client.post("/api/v1/demo/sessions").json()["session_token"]
+            second = client.post("/api/v1/demo/sessions").json()["session_token"]
+            one = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first}"},
+                json={"body": "第一条", "attachment_ids": []},
+            )
+            bypass = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {second}"},
+                json={"body": "换 token", "attachment_ids": []},
+            )
+            self.assertEqual(one.status_code, 200)
+            self.assertEqual(bypass.status_code, 429)
+
+    def test_same_session_agent_calls_are_serialized(self) -> None:
+        agent = _BlockingAgent()
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=agent,
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+            )
+            client = TestClient(app)
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            statuses: list[int] = []
+
+            def send(body: str) -> None:
+                response = client.post(
+                    "/api/v1/demo/messages",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"body": body, "attachment_ids": []},
+                )
+                statuses.append(response.status_code)
+
+            first = threading.Thread(target=send, args=("第一条",))
+            second = threading.Thread(target=send, args=("第二条",))
+            first.start()
+            self.assertTrue(agent.first_entered.wait(timeout=1))
+            second.start()
+            time.sleep(0.05)
+            self.assertEqual(agent.entered_count, 1)
+            agent.release_first.set()
+            first.join(timeout=2)
+            second.join(timeout=2)
+
+            self.assertEqual(sorted(statuses), [200, 200])
+            snapshot = client.get(
+                "/api/v1/demo/session",
+                headers={"Authorization": f"Bearer {token}"},
+            ).json()
+            self.assertEqual(len(snapshot["messages"]), 4)
+            self.assertEqual(len(agent.turns), 2)
+
+    def test_slow_session_does_not_block_another_visitor(self) -> None:
+        agent = _BlockingAgent()
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=agent,
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+            )
+            client = TestClient(app)
+            slow_token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            other_token = client.post("/api/v1/demo/sessions").json()["session_token"]
+
+            slow = threading.Thread(
+                target=lambda: client.post(
+                    "/api/v1/demo/messages",
+                    headers={"Authorization": f"Bearer {slow_token}"},
+                    json={"body": "慢会话", "attachment_ids": []},
+                )
+            )
+            slow.start()
+            self.assertTrue(agent.first_entered.wait(timeout=1))
+            other = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {other_token}"},
+                json={"body": "另一个访客", "attachment_ids": []},
+            )
+            self.assertEqual(other.status_code, 200)
+            self.assertEqual(agent.entered_count, 2)
+            agent.release_first.set()
+            slow.join(timeout=2)
+            self.assertFalse(slow.is_alive())
+
+
+if __name__ == "__main__":
+    unittest.main()

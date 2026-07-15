@@ -1,0 +1,708 @@
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+from hmac import compare_digest
+from pathlib import Path
+from secrets import token_urlsafe
+from threading import RLock
+from typing import Any
+from uuid import uuid4
+
+from factory_rfq.agent import contracts as agent_contracts
+from factory_rfq.agent.contracts import (
+    CandidateRequirement,
+    ClarificationAttempt,
+    ConversationAction,
+    ConversationApplication,
+    ConversationMessage,
+    ConversationRole,
+    ConversationTurn,
+    RequirementField,
+    SendPolicyDisposition,
+)
+from factory_rfq.files import Scanner
+from factory_rfq.trial.flow import InboundMessagePolicy
+
+from .drawing import (
+    CurrentDrawingAnalyzer,
+    DemoAttachment,
+    DemoDrawingAnalysis,
+    DemoDrawingAnalyzer,
+    DemoDrawingFact,
+    DemoUploadStore,
+    present_attachment,
+)
+
+__all__ = [
+    "DemoDrawingAnalysis",
+    "DemoDrawingFact",
+]
+
+
+class DemoSessionError(RuntimeError):
+    pass
+
+
+class DemoSessionUnauthorized(DemoSessionError):
+    pass
+
+
+class DemoSessionExpired(DemoSessionUnauthorized):
+    pass
+
+
+class DemoLimitExceeded(DemoSessionError):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class DemoLimits:
+    session_ttl: timedelta = timedelta(hours=24)
+    max_messages: int = 30
+    max_message_chars: int = 4_000
+    max_agent_runs_per_minute: int = 6
+    max_agent_runs_per_source_per_minute: int = 12
+    max_session_creations_per_source_per_minute: int = 10
+    max_agent_runs_per_day: int = 500
+    max_active_sessions: int = 1_000
+    max_source_buckets: int = 2_048
+
+    def __post_init__(self) -> None:
+        if self.session_ttl <= timedelta(0):
+            raise ValueError("Demo session TTL must be positive.")
+        if min(
+            self.max_messages,
+            self.max_message_chars,
+            self.max_agent_runs_per_minute,
+            self.max_agent_runs_per_source_per_minute,
+            self.max_session_creations_per_source_per_minute,
+            self.max_agent_runs_per_day,
+            self.max_active_sessions,
+            self.max_source_buckets,
+        ) < 1:
+            raise ValueError("Demo message limits must be positive.")
+
+
+@dataclass(slots=True)
+class DemoMessage:
+    id: str
+    sender: str
+    body: str
+    sent_at: datetime
+    run_id: str | None = None
+    summary: dict[str, object] | None = None
+    attachments: tuple[DemoAttachment, ...] = ()
+    feedback: dict[str, str] | None = None
+
+
+@dataclass(slots=True)
+class DemoSession:
+    id: str
+    secret_hash: str
+    created_at: datetime
+    expires_at: datetime
+    messages: list[DemoMessage] = field(default_factory=list)
+    candidates: list[CandidateRequirement] = field(default_factory=list)
+    clarification_fields: set[RequirementField] = field(default_factory=set)
+    price_negotiation_attempts: int = 0
+    closed: bool = False
+    agent_run_times: list[datetime] = field(default_factory=list)
+    lock: Any = field(default_factory=RLock, repr=False)
+
+    @property
+    def customer_message_count(self) -> int:
+        return sum(message.sender == "customer" for message in self.messages)
+
+
+class DemoSessionStore:
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], datetime],
+        on_remove: Callable[[str], None] | None = None,
+        max_sessions: int = 1_000,
+    ) -> None:
+        self._clock = clock
+        self._on_remove = on_remove or (lambda _: None)
+        self._max_sessions = max_sessions
+        self._sessions: dict[str, DemoSession] = {}
+        self._lock = RLock()
+
+    def create(self, *, ttl: timedelta) -> tuple[str, DemoSession]:
+        self.cleanup_expired()
+        with self._lock:
+            if len(self._sessions) >= self._max_sessions:
+                raise DemoLimitExceeded("演示会话已满，请稍后再试。")
+            session_id = str(uuid4())
+            secret = token_urlsafe(32)
+            now = self._clock()
+            session = DemoSession(
+                id=session_id,
+                secret_hash=_secret_hash(secret),
+                created_at=now,
+                expires_at=now + ttl,
+            )
+            self._sessions[session_id] = session
+            return f"{session_id}.{secret}", session
+
+    @contextmanager
+    def locked(self, token: str) -> Iterator[DemoSession]:
+        session_id, session = self._candidate(token)
+        session.lock.acquire()
+        try:
+            expired = False
+            with self._lock:
+                if self._sessions.get(session_id) is not session:
+                    raise DemoSessionUnauthorized("Demo session is invalid.")
+                if session.expires_at <= self._clock():
+                    self._sessions.pop(session_id, None)
+                    expired = True
+            if expired:
+                self._on_remove(session_id)
+                raise DemoSessionExpired("Demo session has expired.")
+            yield session
+        finally:
+            session.lock.release()
+
+    def delete(self, token: str) -> None:
+        session_id, session = self._candidate(token)
+        session.lock.acquire()
+        try:
+            with self._lock:
+                if self._sessions.get(session_id) is not session:
+                    raise DemoSessionUnauthorized("Demo session is invalid.")
+                self._sessions.pop(session.id, None)
+            self._on_remove(session.id)
+        finally:
+            session.lock.release()
+
+    def cleanup_expired(self) -> None:
+        with self._lock:
+            now = self._clock()
+            expired = [
+                (session_id, session)
+                for session_id, session in self._sessions.items()
+                if session.expires_at <= now
+            ]
+        for session_id, session in expired:
+            session.lock.acquire()
+            try:
+                removed = False
+                with self._lock:
+                    if (
+                        self._sessions.get(session_id) is session
+                        and session.expires_at <= self._clock()
+                    ):
+                        self._sessions.pop(session_id, None)
+                        removed = True
+                if removed:
+                    self._on_remove(session_id)
+            finally:
+                session.lock.release()
+
+    def _candidate(self, token: str) -> tuple[str, DemoSession]:
+        session_id, secret = _parse_token(token)
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or not compare_digest(
+                session.secret_hash,
+                _secret_hash(secret),
+            ):
+                raise DemoSessionUnauthorized("Demo session is invalid.")
+            return session_id, session
+
+
+class SqliteDailyBudget:
+    """A small cross-process counter for the single-machine public demo."""
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path)) as connection:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS demo_daily_budget "
+                "(day TEXT PRIMARY KEY, used INTEGER NOT NULL)"
+            )
+
+    def reserve(self, *, day: str, limit: int) -> bool:
+        with closing(
+            sqlite3.connect(self._path, timeout=5, isolation_level=None)
+        ) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT used FROM demo_daily_budget WHERE day = ?",
+                (day,),
+            ).fetchone()
+            used = int(row[0]) if row is not None else 0
+            if used >= limit:
+                connection.rollback()
+                return False
+            connection.execute(
+                "INSERT INTO demo_daily_budget(day, used) VALUES(?, 1) "
+                "ON CONFLICT(day) DO UPDATE SET used = used + 1",
+                (day,),
+            )
+            connection.execute("DELETE FROM demo_daily_budget WHERE day <> ?", (day,))
+            connection.commit()
+            return True
+
+
+class DemoConversationService:
+    def __init__(
+        self,
+        *,
+        agent: ConversationApplication,
+        clock: Callable[[], datetime] | None = None,
+        limits: DemoLimits | None = None,
+        inbound_policy: InboundMessagePolicy | None = None,
+        data_dir: Path | None = None,
+        drawing_analyzer: DemoDrawingAnalyzer | None = None,
+        scanner: Scanner,
+    ) -> None:
+        self._agent = agent
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._limits = limits or DemoLimits()
+        self._policy = inbound_policy or InboundMessagePolicy()
+        root = Path("./data/demo") if data_dir is None else data_dir
+        self._uploads = DemoUploadStore(root=root, clock=self._clock, scanner=scanner)
+        self._sessions = DemoSessionStore(
+            clock=self._clock,
+            on_remove=self._uploads.delete_session,
+            max_sessions=self._limits.max_active_sessions,
+        )
+        self._drawing_analyzer = drawing_analyzer or CurrentDrawingAnalyzer(self._uploads)
+        self._budget_lock = RLock()
+        self._daily_budget = SqliteDailyBudget(root / "demo-budget.sqlite3")
+        self._source_session_times: dict[str, list[datetime]] = {}
+        self._source_agent_times: dict[str, list[datetime]] = {}
+
+    def create_session(self, *, source_key: str = "unknown") -> dict[str, object]:
+        self._reserve_source_session(source_key)
+        token, session = self._sessions.create(ttl=self._limits.session_ttl)
+        return {
+            "session_token": token,
+            "expires_at": session.expires_at.isoformat(),
+            "snapshot": self.snapshot_for(session),
+        }
+
+    def snapshot(self, token: str) -> dict[str, object]:
+        with self._sessions.locked(token) as session:
+            return self.snapshot_for(session)
+
+    def delete_session(self, token: str) -> None:
+        self._sessions.delete(token)
+
+    @property
+    def max_file_bytes(self) -> int:
+        return self._uploads.max_file_bytes
+
+    def upload_attachment(
+        self,
+        token: str,
+        *,
+        filename: str,
+        media_type: str,
+        content: bytes,
+        declared_sha256: str,
+    ) -> dict[str, object]:
+        with self._sessions.locked(token) as session:
+            attachment = self._uploads.add(
+                session_id=session.id,
+                filename=filename,
+                media_type=media_type,
+                content=content,
+                declared_sha256=declared_sha256,
+            )
+            try:
+                attachment.analysis = self._drawing_analyzer.analyze(attachment)
+            except Exception:
+                self._uploads.delete_attachment(
+                    session_id=session.id,
+                    attachment_id=attachment.id,
+                )
+                raise
+            return present_attachment(attachment)
+
+    def delete_attachment(self, token: str, *, attachment_id: str) -> None:
+        with self._sessions.locked(token) as session:
+            self._uploads.delete_attachment(
+                session_id=session.id,
+                attachment_id=attachment_id,
+            )
+
+    def evaluate_response(
+        self,
+        token: str,
+        *,
+        run_id: str,
+        verdict: str,
+        note: str,
+    ) -> dict[str, object]:
+        with self._sessions.locked(token) as session:
+            message = next(
+                (
+                    item
+                    for item in session.messages
+                    if item.sender == "agent" and item.run_id == run_id
+                ),
+                None,
+            )
+            if message is None:
+                raise DemoSessionError("Agent reply was not found in this demo session.")
+            message.feedback = {"verdict": verdict, "note": note.strip()}
+            return self.snapshot_for(session)
+
+    def send_message(
+        self,
+        token: str,
+        *,
+        body: str,
+        attachment_ids: tuple[str, ...] = (),
+        source_key: str = "unknown",
+    ) -> dict[str, object]:
+        with self._sessions.locked(token) as session:
+            return self._send_message_for(
+                session,
+                body=body,
+                attachment_ids=attachment_ids,
+                source_key=source_key,
+            )
+
+    def _send_message_for(
+        self,
+        session: DemoSession,
+        *,
+        body: str,
+        attachment_ids: tuple[str, ...],
+        source_key: str,
+    ) -> dict[str, object]:
+        if session.closed:
+            raise DemoSessionError("This demo conversation is closed. Start a new session.")
+        if session.customer_message_count >= self._limits.max_messages:
+            raise DemoLimitExceeded("This demo conversation reached its 30-message limit.")
+        prepared = self._policy.prepare(body)
+        if len(prepared.redacted_text) > self._limits.max_message_chars:
+            raise DemoLimitExceeded(
+                f"Demo messages can contain at most {self._limits.max_message_chars} characters."
+            )
+
+        message_id = str(uuid4())
+        run_id = str(uuid4())
+        sent_at = self._clock()
+        history = tuple(
+            ConversationMessage(
+                message_id=message.id,
+                role=(
+                    ConversationRole.CUSTOMER
+                    if message.sender == "customer"
+                    else ConversationRole.ASSISTANT
+                ),
+                text=message.body,
+            )
+            for message in session.messages[-8:]
+            if message.sender in {"customer", "agent"}
+        )
+        attachments = self._uploads.resolve(
+            session_id=session.id,
+            attachment_ids=attachment_ids,
+        )
+        drawing_candidates = _drawing_candidates(attachments, message_id=message_id)
+        existing_candidates = _merge_candidates(session.candidates, drawing_candidates)
+        turn = ConversationTurn(
+            run_id=run_id,
+            inquiry_id=f"demo:{session.id}",
+            message_id=message_id,
+            message_text=prepared.redacted_text,
+            history=history,
+            candidates=tuple(existing_candidates),
+            clarification_attempts=tuple(
+                ClarificationAttempt(field=field, attempts=1)
+                for field in sorted(session.clarification_fields, key=lambda item: item.value)
+            ),
+            risk_signals=self._policy.agent_risk_signals(prepared.redacted_text),
+            price_negotiation_attempts=session.price_negotiation_attempts,
+        )
+        turn = _with_drawing_context(turn, attachments)
+        self._reserve_agent_budget(session, source_key=source_key)
+        outcome = self._agent.handle(turn)
+
+        customer_message = DemoMessage(
+            id=message_id,
+            sender="customer",
+            body=prepared.redacted_text,
+            sent_at=sent_at,
+            attachments=attachments,
+        )
+        response_text = _safe_response_text(outcome.send_policy, outcome.draft_response)
+        all_candidates = _merge_candidates(existing_candidates, outcome.candidate_requirements)
+        summary = _summary(all_candidates, outcome.conflicts, outcome.action, outcome.reason_codes)
+        agent_message = DemoMessage(
+            id=str(uuid4()),
+            sender="agent",
+            body=response_text,
+            sent_at=self._clock(),
+            run_id=run_id,
+            summary=summary,
+        )
+        session.messages.extend((customer_message, agent_message))
+        session.candidates = all_candidates
+        session.clarification_fields.update(_guided_fields(outcome.reason_codes))
+        if outcome.customer_intent.value == "price_negotiation":
+            session.price_negotiation_attempts += 1
+        session.closed = outcome.action is ConversationAction.CLOSE_SESSION
+        return self.snapshot_for(session)
+
+    def _reserve_source_session(self, source_key: str) -> None:
+        with self._budget_lock:
+            now = self._clock()
+            self._prune_source_limits(now)
+            bucket = self._source_bucket(self._source_session_times, source_key)
+            recent = _recent(self._source_session_times.get(bucket, []), now=now)
+            if len(recent) >= self._limits.max_session_creations_per_source_per_minute:
+                raise DemoLimitExceeded("创建演示会话过于频繁，请稍后再试。")
+            recent.append(now)
+            self._source_session_times[bucket] = recent
+
+    def _reserve_agent_budget(self, session: DemoSession, *, source_key: str) -> None:
+        with self._budget_lock:
+            now = self._clock()
+            session.agent_run_times = _recent(session.agent_run_times, now=now)
+            if len(session.agent_run_times) >= self._limits.max_agent_runs_per_minute:
+                raise DemoLimitExceeded("操作太快了，请稍后再发送下一条询盘。")
+            self._prune_source_limits(now)
+            bucket = self._source_bucket(self._source_agent_times, source_key)
+            source_times = _recent(self._source_agent_times.get(bucket, []), now=now)
+            if len(source_times) >= self._limits.max_agent_runs_per_source_per_minute:
+                raise DemoLimitExceeded("该访问来源操作过于频繁，请稍后再试。")
+            if not self._daily_budget.reserve(
+                day=now.date().isoformat(),
+                limit=self._limits.max_agent_runs_per_day,
+            ):
+                raise DemoLimitExceeded("今天的演示预算已用完，请明天再试。")
+            session.agent_run_times.append(now)
+            source_times.append(now)
+            self._source_agent_times[bucket] = source_times
+
+    def _prune_source_limits(self, now: datetime) -> None:
+        for mapping in (self._source_session_times, self._source_agent_times):
+            for source_key, items in tuple(mapping.items()):
+                recent = _recent(items, now=now)
+                if recent:
+                    mapping[source_key] = recent
+                else:
+                    mapping.pop(source_key, None)
+
+    def _source_bucket(
+        self,
+        mapping: dict[str, list[datetime]],
+        source_key: str,
+    ) -> str:
+        if source_key in mapping or len(mapping) < self._limits.max_source_buckets:
+            return source_key
+        return "__overflow__"
+
+    def cleanup_expired(self) -> None:
+        self._sessions.cleanup_expired()
+
+    def snapshot_for(self, session: DemoSession) -> dict[str, object]:
+        return {
+            "session_id": session.id,
+            "expires_at": session.expires_at.isoformat(),
+            "message_limit": self._limits.max_messages,
+            "messages": [_present_message(message) for message in session.messages],
+            "closed": session.closed,
+        }
+
+
+def _parse_token(token: str) -> tuple[str, str]:
+    session_id, separator, secret = token.partition(".")
+    if not separator or not session_id or not secret:
+        raise DemoSessionUnauthorized("Demo session is invalid.")
+    return session_id, secret
+
+
+def _secret_hash(secret: str) -> str:
+    return sha256(secret.encode("utf-8")).hexdigest()
+
+
+def _recent(items: list[datetime], *, now: datetime) -> list[datetime]:
+    one_minute_ago = now - timedelta(minutes=1)
+    return [item for item in items if item <= now and item > one_minute_ago]
+
+
+def _safe_response_text(
+    disposition: SendPolicyDisposition,
+    draft_response: str | None,
+) -> str:
+    if disposition is SendPolicyDisposition.AUTO_SEND and draft_response:
+        return draft_response
+    if disposition is SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED:
+        return "已记录您的信息，并转交负责人确认，请稍候。"
+    return "本次消息已安全处理；如需继续询盘，请重新开始演示。"
+
+
+def _merge_candidates(
+    existing: list[CandidateRequirement],
+    incoming: tuple[CandidateRequirement, ...] | list[CandidateRequirement],
+) -> list[CandidateRequirement]:
+    merged = list(existing)
+    identities = {(item.field, item.value.casefold()) for item in merged}
+    for candidate in incoming:
+        identity = (candidate.field, candidate.value.casefold())
+        if identity not in identities:
+            identities.add(identity)
+            merged.append(candidate)
+    return merged
+
+
+def _drawing_candidates(
+    attachments: tuple[DemoAttachment, ...],
+    *,
+    message_id: str,
+) -> list[CandidateRequirement]:
+    candidates: list[CandidateRequirement] = []
+    for attachment in attachments:
+        if attachment.analysis is None:
+            continue
+        for fact in attachment.analysis.facts:
+            requirement_field = fact.requirement_field
+            if (
+                requirement_field is None
+                or requirement_field not in RequirementField._value2member_map_
+            ):
+                continue
+            candidates.append(
+                CandidateRequirement(
+                    field=RequirementField(requirement_field),
+                    value=fact.value,
+                    source_message_id=message_id,
+                )
+            )
+    return candidates
+
+
+def _with_drawing_context(
+    turn: ConversationTurn,
+    attachments: tuple[DemoAttachment, ...],
+) -> ConversationTurn:
+    context_type = getattr(agent_contracts, "DrawingAnalysisContext", None)
+    fact_type = getattr(agent_contracts, "DrawingFactCandidate", None)
+    if context_type is None or fact_type is None or not hasattr(turn, "drawing_analyses"):
+        return turn
+    contexts = []
+    for attachment in attachments:
+        analysis = attachment.analysis
+        if analysis is None:
+            continue
+        facts = tuple(
+            fact_type(
+                kind=fact.kind,
+                value=fact.value,
+                requirement_field=_optional_requirement_field(fact.requirement_field),
+                confidence=fact.confidence,
+                evidence_ref=fact.evidence_ref,
+            )
+            for fact in analysis.facts
+        )
+        contexts.append(
+            context_type(
+                attachment_id=attachment.id,
+                attachment_sha256=attachment.sha256,
+                disposition=analysis.disposition,
+                facts=facts,
+                blocker_codes=analysis.blocker_codes,
+                parser_version=analysis.parser_version,
+            )
+        )
+    return replace(turn, drawing_analyses=tuple(contexts))
+
+
+def _optional_requirement_field(value: str | None) -> RequirementField | None:
+    if value is None or value not in RequirementField._value2member_map_:
+        return None
+    return RequirementField(value)
+
+
+def _summary(
+    candidates: list[CandidateRequirement],
+    conflicts: tuple[object, ...],
+    action: ConversationAction,
+    reason_codes: tuple[str, ...],
+) -> dict[str, object]:
+    conflict_fields = {
+        conflict.field
+        for conflict in conflicts
+        if hasattr(conflict, "field") and isinstance(conflict.field, RequirementField)
+    }
+    latest: dict[RequirementField, CandidateRequirement] = {}
+    for candidate in candidates:
+        latest[candidate.field] = candidate
+    recognized = [
+        {
+            "field": field.value,
+            "value": candidate.value,
+            "status": "conflict" if field in conflict_fields else "candidate",
+        }
+        for field, candidate in sorted(latest.items(), key=lambda item: item[0].value)
+    ]
+    missing = [
+        field.value
+        for field in RequirementField
+        if field not in latest or field in conflict_fields
+    ]
+    return {
+        "recognized": recognized,
+        "missing_customer_fields": missing,
+        "factory_data_gaps": _factory_gaps(reason_codes),
+        "result": action.value,
+    }
+
+
+def _factory_gaps(reason_codes: tuple[str, ...]) -> list[str]:
+    joined = " ".join(reason_codes)
+    gaps: list[str] = []
+    for needle, label in (
+        ("cost", "成本与材料价格"),
+        ("material_price", "成本与材料价格"),
+        ("capacity", "产能与交期"),
+        ("delivery", "产能与交期"),
+        ("process", "机台与工艺能力"),
+        ("catalog", "机台与工艺能力"),
+        ("quality", "质量与精度边界"),
+        ("quote", "报价与审批规则"),
+        ("manual_only", "报价与审批规则"),
+        ("knowledge", "已发布业务知识"),
+    ):
+        if needle in joined and label not in gaps:
+            gaps.append(label)
+    return gaps
+
+
+def _guided_fields(reason_codes: tuple[str, ...]) -> set[RequirementField]:
+    fields: set[RequirementField] = set()
+    for reason in reason_codes:
+        prefix = "guided_clarification:"
+        if not reason.startswith(prefix):
+            continue
+        value = reason.removeprefix(prefix)
+        if value in RequirementField._value2member_map_:
+            fields.add(RequirementField(value))
+    return fields
+
+
+def _present_message(message: DemoMessage) -> dict[str, object]:
+    return {
+        "id": message.id,
+        "sender": message.sender,
+        "body": message.body,
+        "sent_at": message.sent_at.isoformat(),
+        "run_id": message.run_id,
+        "summary": message.summary,
+        "attachments": [present_attachment(item) for item in message.attachments],
+        "feedback": message.feedback,
+    }

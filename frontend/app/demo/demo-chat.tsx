@@ -1,0 +1,210 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  DemoAttachment,
+  DemoClientSession,
+  DemoGateway,
+  DemoMessage,
+  DemoSummary,
+  DemoVerdict,
+} from "./demo-contracts";
+
+const SAMPLE = "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。";
+const FIELD_LABELS: Record<string, string> = {
+  part_name_or_use: "零件 / 用途",
+  material: "材料",
+  quantity: "数量",
+  tolerance: "公差 / 质量",
+  surface_treatment: "表面处理",
+  requested_delivery_date: "期望交期",
+};
+const RESULT_LABELS: Record<string, string> = {
+  ask_information: "继续向客户补充信息",
+  handoff: "转交工厂负责人确认",
+  no_reply: "资料已整理，等待人工报价",
+  close_session: "本次会话已结束",
+};
+const VERDICTS: Array<[DemoVerdict, string]> = [
+  ["correct", "符合预期"],
+  ["partial", "部分符合"],
+  ["incorrect", "不符合"],
+];
+
+function SummaryCard({ summary }: { summary: DemoSummary }) {
+  return <section className="dc-summary" aria-label="Agent 识别结果">
+    <div>
+      <span>已识别要求</span>
+      <div className="dc-tags">{summary.recognized.length ? summary.recognized.map((item) => <b className={item.status === "conflict" ? "conflict" : ""} key={`${item.field}:${item.value}`}>
+        {FIELD_LABELS[item.field] ?? item.field}<em>{item.value}</em>
+      </b>) : <small>暂未识别出明确要求</small>}</div>
+    </div>
+    <div>
+      <span>待客户补充</span>
+      <div className="dc-tags missing">{summary.missingCustomerFields.length ? summary.missingCustomerFields.map((field) => <b key={field}>{FIELD_LABELS[field] ?? field}</b>) : <small>客户信息已基本齐全</small>}</div>
+    </div>
+    <div>
+      <span>工厂资料缺口</span>
+      <div className="dc-tags gaps">{summary.factoryDataGaps.length ? summary.factoryDataGaps.map((gap) => <b key={gap}>{gap}</b>) : <small>本轮未发现新的资料缺口</small>}</div>
+    </div>
+    <footer><span>当前处理</span><strong>{RESULT_LABELS[summary.result] ?? "安全回复客户"}</strong></footer>
+  </section>;
+}
+
+function AttachmentList({ attachments }: { attachments: DemoAttachment[] }) {
+  if (!attachments.length) return null;
+  return <div className="dc-attachments">{attachments.map((attachment) => <article key={attachment.id}>
+    <i>{attachment.filename.split(".").pop()?.toUpperCase().slice(0, 4) || "FILE"}</i>
+    <div><strong>{attachment.filename}</strong><small>{attachment.analysis?.facts.length
+      ? `识别 ${attachment.analysis.facts.length} 项图纸候选 · 需人工复核`
+      : attachment.analysis?.disposition === "unsupported" ? "已安全接收 · 当前格式暂不解析" : "已安全接收"}</small></div>
+  </article>)}</div>;
+}
+
+function Feedback({ message, busy, submit }: { message: DemoMessage; busy: boolean; submit: (verdict: DemoVerdict, note: string) => void }) {
+  const [note, setNote] = useState(message.feedback?.note ?? "");
+  if (!message.runId) return null;
+  return <div className="dc-feedback">
+    <span>这次回答符合你的业务预期吗？</span>
+    <div>{VERDICTS.map(([value, label]) => <button className={message.feedback?.verdict === value ? "active" : ""} disabled={busy} key={value} onClick={() => submit(value, note)}>{label}</button>)}</div>
+    <input aria-label="补充正确做法" value={note} onChange={(event) => setNote(event.target.value)} placeholder="可选：告诉我们正确做法" />
+  </div>;
+}
+
+function Message({ message, busy, evaluate }: { message: DemoMessage; busy: boolean; evaluate: (runId: string, verdict: DemoVerdict, note: string) => void }) {
+  return <article className={`dc-message ${message.sender === "customer" ? "customer" : "agent"}`}>
+    <header><span>{message.sender === "customer" ? "你 · 模拟客户" : "询单 Agent"}</span><time>{new Date(message.sentAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time></header>
+    <p>{message.body}</p>
+    <AttachmentList attachments={message.attachments} />
+    {message.summary && <SummaryCard summary={message.summary} />}
+    {message.sender === "agent" && <Feedback message={message} busy={busy} submit={(verdict, note) => evaluate(message.runId!, verdict, note)} />}
+  </article>;
+}
+
+export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; initialSession?: DemoClientSession }) {
+  const [session, setSession] = useState<DemoClientSession | null>(initialSession ?? null);
+  const [draft, setDraft] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState(initialSession ? false : true);
+  const [error, setError] = useState("");
+  const endRef = useRef<HTMLDivElement>(null);
+  const customerMessages = useMemo(() => session?.snapshot.messages.filter((message) => message.sender === "customer").length ?? 0, [session]);
+
+  const remember = (next: DemoClientSession) => {
+    setSession(next);
+    if (typeof sessionStorage !== "undefined") sessionStorage.setItem("factory-rfq-demo-token", next.token);
+  };
+  useEffect(() => {
+    if (session) return;
+    let active = true;
+    const bootstrap = async () => {
+      const token = sessionStorage.getItem("factory-rfq-demo-token");
+      try {
+        const next = token
+          ? { token, snapshot: await gateway.loadSession(token) }
+          : await gateway.createSession();
+        if (active) remember(next);
+      } catch {
+        sessionStorage.removeItem("factory-rfq-demo-token");
+        try {
+          const next = await gateway.createSession();
+          if (active) remember(next);
+        } catch (cause) {
+          if (active) setError(cause instanceof Error ? cause.message : "演示会话创建失败");
+        }
+      } finally {
+        if (active) setBusy(false);
+      }
+    };
+    const timer = window.setTimeout(() => { void bootstrap(); }, 0);
+    return () => { active = false; window.clearTimeout(timer); };
+  // gateway is a stable adapter singleton in production.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [session?.snapshot.messages.length, busy]);
+
+  const reset = async () => {
+    if (busy) return;
+    setBusy(true); setError("");
+    const previous = session;
+    sessionStorage.removeItem("factory-rfq-demo-token");
+    setSession(null);
+    try {
+      if (previous) {
+        try { await gateway.clearSession(previous.token); }
+        catch { /* an expired or already-cleared session must not block recovery */ }
+      }
+      remember(await gateway.createSession());
+      setDraft(""); setFiles([]);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "重新开始失败"); }
+    finally { setBusy(false); }
+  };
+  const send = async () => {
+    if (!session || busy || (!draft.trim() && !files.length)) return;
+    setBusy(true); setError("");
+    const uploadedIds: string[] = [];
+    try {
+      const attachments: DemoAttachment[] = [];
+      for (const file of files) {
+        const attachment = await gateway.uploadAttachment(session.token, file);
+        attachments.push(attachment); uploadedIds.push(attachment.id);
+      }
+      const snapshot = await gateway.sendMessage(session.token, {
+        body: draft.trim() || "请根据我上传的图纸评估这个询盘。",
+        attachmentIds: attachments.map((item) => item.id),
+      });
+      remember({ token: session.token, snapshot });
+      setDraft(""); setFiles([]);
+    } catch (cause) {
+      await Promise.allSettled(uploadedIds.map((id) => gateway.deleteAttachment(session.token, id)));
+      setError(cause instanceof Error ? cause.message : "发送失败，请稍后重试");
+    }
+    finally { setBusy(false); }
+  };
+  const evaluate = async (runId: string, verdict: DemoVerdict, note: string) => {
+    if (!session || busy) return;
+    setBusy(true); setError("");
+    try { remember({ token: session.token, snapshot: await gateway.evaluate(session.token, { runId, verdict, note }) }); }
+    catch (cause) { setError(cause instanceof Error ? cause.message : "评价保存失败"); }
+    finally { setBusy(false); }
+  };
+
+  return <main className="demo-chat">
+    <style>{CSS}</style>
+    <section className="dc-frame">
+      <header className="dc-topbar">
+        <div className="dc-brand"><i>询</i><div><strong>工厂询单助手</strong><span>Machining RFQ Agent</span></div></div>
+        <div className="dc-top-actions"><span><b />演示环境</span><button disabled={busy} onClick={() => { void reset(); }}>重新开始</button></div>
+      </header>
+      <div className="dc-notice"><strong>你正在模拟客户询盘</strong><span>自由描述零件需求或上传图纸，系统会调用当前 Agent。聊天与文件 24 小时后清理，不会触发正式报价或生产。</span></div>
+      <section className="dc-stream" aria-live="polite">
+        <article className="dc-message agent welcome">
+          <header><span>询单 Agent</span><time>现在</time></header>
+          <p>你好，请告诉我需要加工什么零件。最好包含材料、数量、公差、表面处理和期望交期；也可以上传测试图纸。</p>
+        </article>
+        {session?.snapshot.messages.map((message) => <Message key={message.id} message={message} busy={busy} evaluate={evaluate} />)}
+        {!customerMessages && <div className="dc-samples"><span>不知道怎么开始？试试这个典型询盘</span><button onClick={() => setDraft(SAMPLE)}>6061-T6 铝合金定位块 · 100 件 · ±0.05 mm · 15 天交付</button></div>}
+        {busy && <div className="dc-thinking"><i /><span>{files.length ? "正在校验图纸并调用 Agent…" : "Agent 正在理解询盘并核对工厂资料…"}</span></div>}
+        <div ref={endRef} />
+      </section>
+      {error && <div className="dc-error" role="alert">{error}<button onClick={() => setError("")}>×</button></div>}
+      <footer className="dc-compose">
+        {files.length > 0 && <div className="dc-file-queue">{files.map((file) => <span key={`${file.name}:${file.size}`}>{file.name}<button onClick={() => setFiles((current) => current.filter((item) => item !== file))}>×</button></span>)}</div>}
+        <div>
+          <label className="dc-upload"><input aria-label="上传图纸" type="file" multiple accept=".pdf,.png,.jpg,.jpeg,.bmp,.tif,.tiff,.step,.stp,.igs,.iges,.dxf,.dwg,.stl" onChange={(event) => {
+            const selected = Array.from(event.target.files ?? []).slice(0, 3);
+            if (selected.some((file) => file.size > 20 * 1024 * 1024)) { setError("单个文件不能超过 20 MB"); return; }
+            setFiles(selected); event.target.value = "";
+          }} /><span>＋</span>上传图纸</label>
+          <textarea rows={2} value={draft} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } }} placeholder="像客户一样描述询盘，例如：想做 100 个 6061 铝合金定位块…" />
+          <button className="dc-send" disabled={busy || !session || (!draft.trim() && !files.length)} onClick={() => { void send(); }}>发送询盘 <span>↗</span></button>
+        </div>
+        <small>仅上传脱敏或已获授权的测试图纸 · 每次最多 3 份，单份不超过 20 MB · Enter 发送，Shift + Enter 换行</small>
+      </footer>
+    </section>
+  </main>;
+}
+
+const CSS = String.raw`
+.demo-chat{--forest:#153c32;--forest2:#0d2a23;--orange:#e2753f;--paper:#f4f1ea;--surface:#fffefb;--ink:#18241f;--muted:#718079;--line:#dce3dd;min-height:100vh;padding:clamp(12px,3vw,34px);display:grid;place-items:center;background:radial-gradient(circle at 15% 10%,#2d6754 0,transparent 30%),radial-gradient(circle at 85% 85%,#304c40 0,transparent 25%),var(--forest2);color:var(--ink);font:14px Inter,"PingFang SC","Microsoft YaHei",sans-serif}.demo-chat *{box-sizing:border-box}.demo-chat button,.demo-chat textarea,.demo-chat input{font:inherit}.demo-chat button{cursor:pointer}.demo-chat button:disabled{cursor:not-allowed;opacity:.52}.dc-frame{width:min(980px,100%);height:min(900px,calc(100vh - clamp(24px,6vw,68px)));min-height:640px;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;border:1px solid #ffffff24;border-radius:22px;background:var(--paper);box-shadow:0 28px 90px #07181288;overflow:hidden}.dc-topbar{min-height:76px;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:18px;color:#fff;background:linear-gradient(110deg,var(--forest),#1c4c3e)}.dc-brand{display:flex;align-items:center;gap:11px}.dc-brand>i{width:40px;height:40px;display:grid;place-items:center;border-radius:12px;background:var(--orange);box-shadow:0 8px 25px #e2753f44;font-style:normal;font-weight:900}.dc-brand strong,.dc-brand span{display:block}.dc-brand strong{font-size:16px;letter-spacing:.04em}.dc-brand span{margin-top:3px;color:#adc3ba;font-size:8px;letter-spacing:.16em;text-transform:uppercase}.dc-top-actions{display:flex;align-items:center;gap:9px}.dc-top-actions>span{display:flex;align-items:center;gap:6px;color:#c7d8d1;font-size:10px}.dc-top-actions>span b{width:7px;height:7px;border-radius:50%;background:#70d69f;box-shadow:0 0 0 4px #70d69f1f}.dc-top-actions button{padding:9px 12px;border:1px solid #ffffff22;border-radius:9px;color:#fff;background:#ffffff0d;font-size:10px}.dc-notice{padding:11px 18px;display:flex;gap:12px;align-items:center;border-bottom:1px solid #ead6c7;color:#70482f;background:#fff2e9;font-size:9px;line-height:1.45}.dc-notice strong{flex:0 0 auto;color:#a34e23}.dc-stream{padding:20px clamp(14px,3vw,28px);overflow-y:auto;scrollbar-color:#aebbb4 transparent}.dc-message{width:min(78%,710px);margin:0 0 15px}.dc-message>header{margin:0 4px 6px;display:flex;gap:12px;align-items:center;color:#829088;font-size:8px}.dc-message>header time{margin-left:auto}.dc-message>p{margin:0;padding:13px 15px;border:1px solid var(--line);border-radius:5px 15px 15px;color:#293730;background:var(--surface);box-shadow:0 4px 15px #19342b0a;line-height:1.7;white-space:pre-wrap}.dc-message.customer{margin-left:auto}.dc-message.customer>header{flex-direction:row-reverse}.dc-message.customer>header time{margin:0 auto 0 0}.dc-message.customer>p{border-color:#cfe2d9;border-radius:15px 5px 15px;background:#e7f3ed}.dc-message.welcome>p{border-left:3px solid var(--orange)}.dc-summary{margin-top:8px;padding:12px;border:1px solid #d8e3dd;border-radius:12px;background:#fff;box-shadow:0 5px 18px #17352b0a}.dc-summary>div{display:grid;grid-template-columns:92px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #edf1ee}.dc-summary>div>span,.dc-summary footer>span{color:#75847c;font-size:8px;font-weight:800}.dc-tags{display:flex;gap:5px;flex-wrap:wrap}.dc-tags b{padding:4px 6px;border-radius:5px;color:#256a50;background:#e7f4ee;font-size:8px;font-weight:700}.dc-tags b em{margin-left:5px;color:#173e31;font-style:normal}.dc-tags b.conflict{color:#984338;background:#fbecea}.dc-tags.missing b{color:#86551d;background:#fff1de}.dc-tags.gaps b{color:#765794;background:#f1ecf8}.dc-tags small{color:#95a098;font-size:8px}.dc-summary footer{padding-top:10px;display:flex;align-items:center;justify-content:space-between;gap:12px}.dc-summary footer strong{color:#9c4c26;font-size:9px}.dc-feedback{margin-top:7px;padding:9px 11px;border:1px dashed #cbd7d1;border-radius:10px;background:#ffffffa6}.dc-feedback>span{display:block;margin-bottom:7px;color:#718079;font-size:8px}.dc-feedback>div{display:flex;gap:5px}.dc-feedback button{padding:5px 8px;border:1px solid var(--line);border-radius:6px;color:#5f6f67;background:#fff;font-size:8px}.dc-feedback button.active{border-color:#6ca68f;color:#22664e;background:#e8f4ef}.dc-feedback input{width:100%;margin-top:7px;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font-size:8px}.dc-attachments{margin-top:7px;display:grid;gap:6px}.dc-attachments article{padding:8px 10px;display:flex;align-items:center;gap:9px;border:1px solid #d7e1dc;border-radius:9px;background:#fff}.dc-attachments i{width:32px;height:32px;display:grid;place-items:center;border-radius:7px;color:#526f63;background:#eaf1ed;font-size:7px;font-style:normal;font-weight:900}.dc-attachments strong,.dc-attachments small{display:block}.dc-attachments strong{font-size:8px}.dc-attachments small{margin-top:4px;color:#849189;font-size:7px}.dc-samples{max-width:590px;margin:2px auto 18px;text-align:center}.dc-samples span{display:block;margin-bottom:8px;color:#849087;font-size:8px}.dc-samples button{width:100%;padding:10px 12px;border:1px dashed #9fb5aa;border-radius:10px;color:#315f4d;background:#f7faf8;font-size:9px}.dc-thinking{width:max-content;margin:4px 0 16px;display:flex;gap:9px;align-items:center;color:#68776f;font-size:9px}.dc-thinking i{width:8px;height:8px;border-radius:50%;background:var(--orange);box-shadow:14px 0 #d99a77,28px 0 #e6c5b2;animation:dots 1.1s infinite alternate}.dc-thinking span{margin-left:29px}@keyframes dots{to{opacity:.35;transform:translateY(-2px)}}.dc-error{margin:0 18px 8px;padding:9px 11px;border:1px solid #efc9c3;border-radius:8px;color:#963f35;background:#fff0ee;font-size:9px}.dc-error button{float:right;border:0;background:transparent}.dc-compose{padding:12px 16px 13px;border-top:1px solid #d5ddd8;background:#fff}.dc-compose>div:not(.dc-file-queue){display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:9px;align-items:end}.dc-compose textarea{width:100%;min-height:46px;max-height:120px;padding:10px 12px;resize:none;border:1px solid #cbd6d0;border-radius:11px;color:var(--ink);background:#fbfcfa;line-height:1.5}.dc-upload{height:46px;padding:0 11px;display:flex;align-items:center;gap:6px;border:1px solid #cbd6d0;border-radius:11px;color:#486558;background:#f8faf8;font-size:9px;font-weight:700;cursor:pointer}.dc-upload input{position:absolute;width:1px;height:1px;opacity:0}.dc-upload span{font-size:17px;font-weight:400}.dc-send{height:46px;padding:0 15px;border:0;border-radius:11px;color:#fff;background:linear-gradient(135deg,#22644e,#153f34);box-shadow:0 8px 18px #153f3428;font-size:9px;font-weight:800}.dc-send span{margin-left:5px}.dc-compose>small{display:block;margin-top:7px;color:#8b9690;font-size:7px;text-align:center}.dc-file-queue{margin:0 0 8px;display:flex;gap:6px;flex-wrap:wrap}.dc-file-queue>span{padding:6px 7px;border-radius:6px;color:#49675a;background:#edf4f0;font-size:8px}.dc-file-queue button{margin-left:7px;border:0;color:#809087;background:transparent}.demo-chat button:focus-visible,.demo-chat textarea:focus-visible,.demo-chat input:focus-visible{outline:3px solid #e2753f3d;outline-offset:2px}@media(max-width:650px){.demo-chat{padding:0;place-items:stretch}.dc-frame{height:100vh;min-height:560px;border:0;border-radius:0}.dc-topbar{min-height:68px;padding:12px}.dc-top-actions>span{display:none}.dc-notice{align-items:flex-start;flex-direction:column;gap:3px}.dc-stream{padding:15px 11px}.dc-message{width:91%}.dc-summary>div{grid-template-columns:1fr}.dc-summary>div>span{margin-bottom:2px}.dc-compose{padding:9px}.dc-compose>div:not(.dc-file-queue){grid-template-columns:auto 1fr}.dc-upload{width:45px;padding:0;justify-content:center}.dc-upload{font-size:0}.dc-upload span{font-size:20px}.dc-send{grid-column:2;padding:0 12px;height:36px;justify-self:end}.dc-compose textarea{grid-row:1 / span 2}.dc-compose>small{line-height:1.4}.dc-feedback>div{flex-wrap:wrap}}
+`;

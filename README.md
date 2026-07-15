@@ -72,6 +72,24 @@ factory-rfq-knowledge-worker
 
 ## 本地运行
 
+### 独立客户演示入口
+
+演示页只有客户聊天界面，访客可以自由输入文字询盘或上传测试图纸，并真实调用当前询单 Agent。每个浏览器使用独立匿名会话；聊天和文件最多保留 24 小时，也可以立即清空。演示链路不会发送正式报价或触发生产放行。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
+```
+
+打开 `http://127.0.0.1:3010/demo`。停止：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1
+```
+
+同一局域网演示时，访问 `http://<本机IP>:3010/demo`；未显式配置 API 地址时，网页会自动请求同一台机器的 `8010` 端口。使用 HTTPS 隧道或公网域名时，通过 `-PublicApiUrl https://<演示API地址>` 启动，生产构建如果没有 `NEXT_PUBLIC_FACTORY_DEMO_API_URL` 会直接失败，避免发布后误连访问者自己的电脑。
+
+公开分享时，网页和 `factory_rfq.demo.app:app` 都必须使用公网 HTTPS 地址，并将构建时的 `NEXT_PUBLIC_FACTORY_DEMO_API_URL` 指向演示 API。不要把本机 `127.0.0.1` 地址用于公网网页。上传在落盘与解析前会经过 Defender（Windows）或 ClamAV（其他系统）扫描；扫描不可用时拒绝上传。会话文件最长保留 24 小时，服务重启会提前清空失效会话文件。
+
 ```powershell
 python -m pip install -e "backend[dev,knowledge]"
 $env:FACTORY_DATABASE_URL = "postgresql+psycopg://user:password@localhost/factory_rfq"

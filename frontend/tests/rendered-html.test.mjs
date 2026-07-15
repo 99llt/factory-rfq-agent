@@ -44,3 +44,15 @@ test("server-renders the no-login knowledge document workspace", async () => {
   assert.match(html, /上传资料/);
   assert.match(html, /老板内测 · 无需登录/);
 });
+
+test("server-renders the standalone customer inquiry demo", async () => {
+  const response = await render("/demo");
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /<title>工厂询单助手 · 客户演示<\/title>/i);
+  assert.match(html, /你正在模拟客户询盘/);
+  assert.match(html, /上传图纸/);
+  assert.match(html, /仅上传脱敏或已获授权的测试图纸/);
+  assert.match(html, /property="og:image" content="http:\/\/localhost\/og.png"/i);
+  assert.doesNotMatch(html, /老板待办|运行记录|仅开放给固定老板/);
+});

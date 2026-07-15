@@ -89,6 +89,10 @@ class _FrozenModel:
         self.model_id = case.completion.model_id
         self._completion = case.completion
 
+    def input_token_upper_bound(self, request: ConversationModelRequest) -> int:
+        del request
+        return 1
+
     def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
         return ConversationModelCompletion(
             model_id=self.model_id,

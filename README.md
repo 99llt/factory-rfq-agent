@@ -17,7 +17,7 @@
 - 版本化材料、机台、成本、产能和质量能力模型；未知或过期数据默认转人工；
 - 覆盖完整询单命令链的 FastAPI 接口；内存 Adapter 仅用于快速测试。
 - 固定老板使用的文字询盘试运行台：测试询盘、询单处理、老板待办、运行记录四个入口均接真实 FastAPI/独立 Worker 链路，不使用前端演示数据；文字链路已通过只读 Tool 接入已发布材料、材料价、机台、工艺、质量和 RAG，成本、产能、交期 Provider 缺失时会明确转人工，绝不补造数据。
-- 类型化 Planner、工艺/质量/交期/报价准备/回复五类 Skill、统一 Tool Policy Gate、逐步 Verifier，以及带 Skill/Tool/模型 Token 硬预算的受控 Agent Loop；每一步都写入可回放节点日志，不在黑盒中运行。
+- 类型化 Planner、工艺/质量/交期/报价准备/回复五类 Skill、统一 Tool Policy Gate、逐步 Verifier，以及带 Skill/Tool/模型 Token 硬预算的受控 Agent Loop；一次询盘可让至多三个不同 Skill 分别读取工厂证据，未经验证的 Evidence 不进入日志，每一步都可回放，不在黑盒中运行。
 
 当前生产配置固定使用 `ManualOnlyRiskPolicy`：在录入并由工厂批准真实能力、成本、产能和质量规则前，系统只做资料收集与人工辅助，不向客户自动给出正式价格或交期。业务资料收集见 [业务资料收集清单](docs/business-data-collection-checklist.md)。
 

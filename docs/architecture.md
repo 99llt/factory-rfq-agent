@@ -126,8 +126,8 @@ factory_rfq/bootstrap.py    # 唯一组合根
 
 Agent 的公开 Interface 只有 `handle(trigger) -> outcome`。触发类型与 skill 在顶层 `bootstrap.py` 通过 typed route 显式绑定，启动时检查是否完整，运行时不扫描或猜测 skill。当前实现使用询单 ID 和版本读取最小上下文：工具返回其他询单的上下文时 fail-closed；版本漂移直接返回 `SUPERSEDED`；缺失字段形成 `REQUEST_INFORMATION`；其他路径在 manual-only 阶段转人工。具体 skill 与 tool 只在组合根装配，因此替换解析模型、RAG 或渠道 Adapter 不需要修改 skill 或 main。
 
-文字询盘 Agent 的实际调用顺序是：`ConversationAgent` 调用模型并逐次记录 Token/重试 → `ConversationIntakeSkill` 同时解释候选事实和类型化 `PlannerDecision` → Policy Gate 校验计划与预算 → 按计划执行工艺、质量、交期、报价准备和回复 Skill → 每个 Skill 及其只读 Tool 先授权、后执行、再由 Verifier 校验 → 最终发送政策决定自动补问、形成带证据的老板审核草案或转老板。模型只能选择封闭 Skill 名称，不能生成 Tool 名、函数参数或权威命令；Loop 只持有 `FactoryInquiryTool` 这个只读 Interface，因此没有确认要求、创建报价、审核或生产放行权限。
+文字询盘 Agent 的实际调用顺序是：`ConversationAgent` 调用模型并逐次记录 Token/重试 → `ConversationIntakeSkill` 同时解释候选事实和类型化 `PlannerDecision` → Policy Gate 校验计划与预算 → 按计划执行工艺、质量、交期、报价准备和回复 Skill → 每个 Skill 及其只读 Tool 先授权、后执行、再由 Verifier 校验 → 最终发送政策决定自动补问、形成带证据的老板审核草案或转老板。一次询盘最多可为三个不同 Skill 生成各自的类型化只读请求，每个请求都独立经过 Policy 与 Tool Verifier。模型只能选择封闭 Skill 名称，不能生成 Tool 名、函数参数或权威命令；Loop 只持有 `FactoryInquiryTool` 这个只读 Interface，因此没有确认要求、创建报价、审核或生产放行权限。
 
-默认单次运行最多 5 个 Skill、3 个 Tool、2 次模型调用、10,000 Token 和 45 秒；DeepSeek 单次输出另有 1,200 Token 硬上限。预算耗尽、计划缺少高风险必需 Skill、Tool 越权、上下文版本不符、Evidence 缺失或回复包含未经批准的价格/交期/质量承诺时统一 fail-closed 转老板。每次运行追加 `planner_decision_validated`、`loop_budget_evaluated`、`step_policy_evaluated`、`tool_policy_evaluated`、`skill_step_executed`、`step_verified` 和 `loop_completed` 节点；这些是结构化观察，不包含客户原文、密钥或隐藏思维过程。
+默认单次运行最多 5 个 Skill、3 个 Tool、2 次模型调用、10,000 Token 和 45 秒；DeepSeek 单次输出另有 1,200 Token 硬上限。每次模型调用前都会保守预留输入 Token，并按剩余额度动态降低输出上限；thinking/格式重试会再次检查。Tool 与 Skill 返回后也会重新检查时限。预算耗尽、计划缺少高风险必需 Skill、Tool 越权、上下文版本不符、Evidence 缺失或回复包含未经批准的价格/交期/质量承诺时统一 fail-closed 转老板；Tool Evidence 只有验证通过后才能进入当前运行日志。每次运行追加 `planner_decision_validated`、`loop_budget_evaluated`、`step_policy_evaluated`、`tool_policy_evaluated`、`skill_step_executed`、`step_verified` 和 `loop_completed` 节点；这些是结构化观察，不包含客户原文、密钥或隐藏思维过程。
 
 详细规则与持续评测说明见 [受控 Agent Loop 规格](specs/controlled-agent-loop.md)。

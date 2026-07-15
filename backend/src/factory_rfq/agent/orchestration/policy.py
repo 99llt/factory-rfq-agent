@@ -51,7 +51,7 @@ _TOOL_ALLOWLIST = {
 class DefaultAgentPolicyGate:
     """Authorizes only known Skills and typed, read-only factory requests."""
 
-    policy_version = "agent-policy-gate-v1"
+    policy_version = "agent-policy-gate-v2"
 
     def authorize(self, check: AgentPolicyCheck) -> PolicyDecision:
         if isinstance(check, PlanPolicyCheck):
@@ -87,8 +87,21 @@ class DefaultAgentPolicyGate:
                 disposition=PolicyDisposition.DENY,
                 reason_codes=("delivery_skill_required_for_urgent_request",),
             )
-        if request.factory_request is not None:
-            owner = _TOOL_OWNER[_query_kind_from_request(request.factory_request)]
+        if len(request.factory_requests) > check.budget.max_tool_calls:
+            return PolicyDecision(
+                disposition=PolicyDisposition.STOP_BUDGET,
+                reason_codes=("planned_tool_budget_exceeded",),
+            )
+        owners = tuple(
+            _TOOL_OWNER[_query_kind_from_request(tool_request)]
+            for tool_request in request.factory_requests
+        )
+        if len(set(owners)) != len(owners):
+            return PolicyDecision(
+                disposition=PolicyDisposition.DENY,
+                reason_codes=("multiple_tools_for_one_skill_not_supported",),
+            )
+        for owner in owners:
             if owner not in steps:
                 return PolicyDecision(
                     disposition=PolicyDisposition.DENY,

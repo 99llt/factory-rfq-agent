@@ -17,11 +17,13 @@ from factory_rfq.agent.contracts import (
     ConversationModelCompletion,
     ConversationModelRequest,
     ConversationSkillAttempt,
+    ConversationSkillDecision,
     ConversationTurn,
     FactoryDataStatus,
     FactoryInquiryResult,
     FactoryQueryKind,
     ModelTokenUsage,
+    PlannedAgentSkill,
     PlannedSkillName,
     PlannedSkillStep,
     PolicyDisposition,
@@ -32,6 +34,7 @@ from factory_rfq.agent.contracts import (
     ToolPolicyCheck,
     ToolVerificationCheck,
     VerificationDisposition,
+    factory_query_kind,
 )
 from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.orchestration.loop import BoundedAgentLoop
@@ -543,7 +546,9 @@ class AgentPlanningTests(unittest.TestCase):
             as_of=datetime(2026, 7, 15, tzinfo=UTC),
         )
         tool = _FactoryTool()
-        skills = {skill: _StaticSkill(skill) for skill in PlannedSkillName}
+        skills: dict[PlannedSkillName, PlannedAgentSkill] = {
+            skill: _StaticSkill(skill) for skill in PlannedSkillName
+        }
         skills[PlannedSkillName.PROCESS_ASSESSMENT] = ProcessAssessmentSkill()
         recorder = _NodeRecorder()
         loop = BoundedAgentLoop(
@@ -559,7 +564,7 @@ class AgentPlanningTests(unittest.TestCase):
                 turn=turn,
                 intake_decision=intake,
                 model_calls=1,
-                factory_request=request,
+                factory_requests=(request,),
             ),
             recorder=recorder,
         )
@@ -574,13 +579,266 @@ class AgentPlanningTests(unittest.TestCase):
         self.assertLess(call_index, verified_index)
         self.assertLess(verified_index, skill_index)
 
+    def test_unverified_tool_evidence_never_enters_the_current_run_trace(self) -> None:
+        turn = ConversationTurn(
+            run_id="run-evidence-isolation",
+            inquiry_id="inquiry-current",
+            message_id="message-evidence-isolation",
+            message_text="Check 6061-T6 availability.",
+        )
+        request = ReferenceLookupRequest(
+            inquiry_id=turn.inquiry_id,
+            inquiry_version=turn.inquiry_version,
+            kind=FactoryQueryKind.MATERIAL,
+            lookup_key="6061-T6",
+            as_of=datetime(2026, 7, 15, tzinfo=UTC),
+        )
+        recorder = _NodeRecorder()
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=_MismatchedFactoryTool(),
+            budget=AgentLoopBudget(),
+        )
+
+        outcome = loop.run(
+            AgentLoopRequest(
+                turn=turn,
+                intake_decision=_intake_with_plan(
+                    PlannedSkillName.PROCESS_ASSESSMENT,
+                    PlannedSkillName.RESPONSE_COMPOSITION,
+                ),
+                model_calls=1,
+                factory_requests=(request,),
+            ),
+            recorder=recorder,
+        )
+
+        self.assertEqual(outcome.stop_reason, AgentLoopStopReason.VERIFICATION_FAILED)
+        self.assertIn("factory_tool_context_mismatch", outcome.reason_codes)
+        self.assertTrue(
+            all(
+                "other-customer:material@v1" not in evidence_refs
+                for _, evidence_refs in recorder.records
+            )
+        )
+
+    def test_final_step_cannot_complete_after_the_duration_budget_is_exhausted(self) -> None:
+        recorder = _NodeRecorder()
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=None,
+            budget=AgentLoopBudget(max_duration_ms=1),
+            monotonic_ns=_SequenceClock(0, 0, 0, 2_000_000),
+        )
+
+        outcome = loop.run(
+            AgentLoopRequest(
+                turn=ConversationTurn(
+                    run_id="run-duration-budget",
+                    inquiry_id="inquiry-duration-budget",
+                    message_id="message-duration-budget",
+                    message_text="Please assess this inquiry.",
+                ),
+                intake_decision=_intake_with_plan(
+                    PlannedSkillName.RESPONSE_COMPOSITION,
+                ),
+                model_calls=1,
+            ),
+            recorder=recorder,
+        )
+
+        self.assertEqual(outcome.stop_reason, AgentLoopStopReason.BUDGET_EXHAUSTED)
+        self.assertEqual(outcome.usage.skill_steps, 1)
+        self.assertIn("duration_budget_exhausted", outcome.reason_codes)
+        self.assertEqual(recorder.nodes.count(AgentNodeName.STEP_VERIFIED), 1)
+
+    def test_loop_can_collect_verified_evidence_from_multiple_owned_tools(self) -> None:
+        turn = ConversationTurn(
+            run_id="run-multiple-tools",
+            inquiry_id="inquiry-multiple-tools",
+            message_id="message-multiple-tools",
+            message_text="Check material, delivery, and cost.",
+        )
+        requests = (
+            ReferenceLookupRequest(
+                inquiry_id=turn.inquiry_id,
+                inquiry_version=turn.inquiry_version,
+                kind=FactoryQueryKind.MATERIAL,
+                lookup_key="6061-T6",
+                as_of=datetime(2026, 7, 15, tzinfo=UTC),
+            ),
+            ServiceAvailabilityRequest(
+                inquiry_id=turn.inquiry_id,
+                inquiry_version=turn.inquiry_version,
+                kind=FactoryQueryKind.DELIVERY,
+                as_of=datetime(2026, 7, 15, tzinfo=UTC),
+            ),
+            ServiceAvailabilityRequest(
+                inquiry_id=turn.inquiry_id,
+                inquiry_version=turn.inquiry_version,
+                kind=FactoryQueryKind.COST,
+                as_of=datetime(2026, 7, 15, tzinfo=UTC),
+            ),
+        )
+        tool = _MultiFactoryTool()
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=tool,
+            budget=AgentLoopBudget(max_tool_calls=3),
+        )
+
+        outcome = loop.run(
+            AgentLoopRequest(
+                turn=turn,
+                intake_decision=_intake_with_plan(
+                    PlannedSkillName.PROCESS_ASSESSMENT,
+                    PlannedSkillName.DELIVERY_ASSESSMENT,
+                    PlannedSkillName.QUOTE_READINESS,
+                    PlannedSkillName.RESPONSE_COMPOSITION,
+                ),
+                model_calls=1,
+                factory_requests=requests,
+            )
+        )
+
+        self.assertEqual(outcome.stop_reason, AgentLoopStopReason.COMPLETED)
+        self.assertEqual(outcome.usage.tool_calls, 3)
+        self.assertEqual(tool.requests, list(requests))
+
+    def test_shared_model_call_budget_blocks_a_thinking_retry_before_calling_ai(self) -> None:
+        model = _CountingModel(
+            {
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [],
+                "negotiation": {},
+                "questions": ["Please provide the quantity."],
+                "draft_response": "Please provide the quantity.",
+                "reason_codes": ["low_confidence"],
+                "next_skills": ["response_composition"],
+            }
+        )
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=None,
+            budget=AgentLoopBudget(max_model_calls=1),
+        )
+        agent = ConversationAgent(
+            model=model,
+            skill=ConversationIntakeSkill(),
+            planning_loop=loop,
+        )
+
+        outcome = agent.handle(
+            ConversationTurn(
+                run_id="run-model-budget",
+                inquiry_id="inquiry-model-budget",
+                message_id="message-model-budget",
+                message_text="I am not sure what I need.",
+            )
+        )
+
+        self.assertEqual(model.calls, 1)
+        self.assertEqual(outcome.model_call_count, 1)
+        self.assertIn("model_call_budget_exhausted", outcome.reason_codes)
+
+    def test_shared_token_budget_blocks_a_thinking_retry_before_calling_ai(self) -> None:
+        model = _CountingModel(
+            {
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [],
+                "negotiation": {},
+                "questions": ["Please provide the quantity."],
+                "draft_response": "Please provide the quantity.",
+                "reason_codes": ["low_confidence"],
+                "next_skills": ["response_composition"],
+            }
+        )
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=None,
+            budget=AgentLoopBudget(max_model_calls=2, max_total_tokens=201),
+        )
+        agent = ConversationAgent(
+            model=model,
+            skill=ConversationIntakeSkill(),
+            planning_loop=loop,
+        )
+
+        outcome = agent.handle(
+            ConversationTurn(
+                run_id="run-token-retry-budget",
+                inquiry_id="inquiry-token-retry-budget",
+                message_id="message-token-retry-budget",
+                message_text="I am not sure what I need.",
+            )
+        )
+
+        self.assertEqual(model.calls, 1)
+        self.assertEqual(outcome.model_call_count, 1)
+        self.assertIn("token_budget_exhausted", outcome.reason_codes)
+
+    def test_token_budget_that_cannot_cover_input_blocks_the_initial_model_call(self) -> None:
+        model = _CountingModel(
+            {
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [],
+                "negotiation": {},
+                "questions": ["Please provide the quantity."],
+                "draft_response": "Please provide the quantity.",
+                "reason_codes": ["intake"],
+                "next_skills": ["response_composition"],
+            }
+        )
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=None,
+            budget=AgentLoopBudget(max_total_tokens=1),
+        )
+        agent = ConversationAgent(
+            model=model,
+            skill=ConversationIntakeSkill(),
+            planning_loop=loop,
+        )
+
+        outcome = agent.handle(
+            ConversationTurn(
+                run_id="run-initial-token-budget",
+                inquiry_id="inquiry-initial-token-budget",
+                message_id="message-initial-token-budget",
+                message_text="Please assess this inquiry.",
+            )
+        )
+
+        self.assertEqual(model.calls, 0)
+        self.assertEqual(outcome.model_call_count, 0)
+        self.assertIn("token_budget_exhausted", outcome.reason_codes)
+
 
 class _NodeRecorder:
     def __init__(self) -> None:
         self.nodes: list[AgentNodeName] = []
+        self.records: list[tuple[AgentNodeName, tuple[str, ...]]] = []
 
-    def record(self, node: AgentNodeName, **_: object) -> None:
+    def record(self, node: AgentNodeName, **details: object) -> None:
         self.nodes.append(node)
+        evidence_refs = details.get("evidence_refs", ())
+        assert isinstance(evidence_refs, tuple)
+        self.records.append((node, evidence_refs))
 
 
 class _StaticSkill:
@@ -612,12 +870,26 @@ class _FrozenModel:
     def __init__(self, payload: dict[str, object]) -> None:
         self._content = json.dumps(payload, ensure_ascii=False)
 
+    def input_token_upper_bound(self, request: ConversationModelRequest) -> int:
+        del request
+        return 1
+
     def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
         return ConversationModelCompletion(
             model_id=self.model_id,
             content=self._content,
             token_usage=ModelTokenUsage(input_tokens=120, output_tokens=80),
         )
+
+
+class _CountingModel(_FrozenModel):
+    def __init__(self, payload: dict[str, object]) -> None:
+        super().__init__(payload)
+        self.calls = 0
+
+    def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
+        self.calls += 1
+        return super().complete(request)
 
 
 class _TraceObserver:
@@ -646,6 +918,84 @@ class _FactoryTool:
             evidence_refs=("material:6061-t6@v3",),
             record_count=1,
         )
+
+
+class _MismatchedFactoryTool:
+    tool_id = "test-mismatched-factory-tool"
+
+    def execute(self, request: object) -> FactoryInquiryResult:
+        assert isinstance(request, ReferenceLookupRequest)
+        return FactoryInquiryResult(
+            inquiry_id="inquiry-other-customer",
+            inquiry_version=request.inquiry_version,
+            query_kind=request.kind,
+            status=FactoryDataStatus.AVAILABLE,
+            reason_codes=("material_available",),
+            evidence_refs=("other-customer:material@v1",),
+            record_count=1,
+        )
+
+
+class _MultiFactoryTool:
+    tool_id = "test-multi-factory-tool"
+
+    def __init__(self) -> None:
+        self.requests: list[object] = []
+
+    def execute(self, request: object) -> FactoryInquiryResult:
+        assert isinstance(request, ReferenceLookupRequest | ServiceAvailabilityRequest)
+        self.requests.append(request)
+        kind = factory_query_kind(request)
+        return FactoryInquiryResult(
+            inquiry_id=request.inquiry_id,
+            inquiry_version=request.inquiry_version,
+            query_kind=kind,
+            status=FactoryDataStatus.AVAILABLE,
+            reason_codes=(f"{kind.value}_available",),
+            evidence_refs=(f"{kind.value}:record@v1",),
+            record_count=1,
+        )
+
+
+class _SequenceClock:
+    def __init__(self, *values: int) -> None:
+        self._values = list(values)
+        self._last = values[-1]
+
+    def __call__(self) -> int:
+        if self._values:
+            self._last = self._values.pop(0)
+        return self._last
+
+
+def _intake_with_plan(*skills: PlannedSkillName) -> ConversationSkillDecision:
+    return ConversationIntakeSkill().evaluate(
+        ConversationSkillAttempt(
+            request=ConversationModelRequest(
+                message_id="message-plan-helper",
+                message_text="Please assess this inquiry.",
+                recent_messages=(),
+                candidates=(),
+                missing_fields=(),
+                clarification_attempts=(),
+            ),
+            completion=ConversationModelCompletion(
+                model_id="frozen-deepseek",
+                content=json.dumps(
+                    {
+                        "action": "ask_information",
+                        "customer_intent": "inquiry_information",
+                        "candidate_requirements": [],
+                        "negotiation": {},
+                        "questions": ["Please provide the missing requirements."],
+                        "draft_response": "Please provide the missing requirements.",
+                        "reason_codes": ["intake"],
+                        "next_skills": [skill.value for skill in skills],
+                    }
+                ),
+            ),
+        )
+    )
 
 
 if __name__ == "__main__":

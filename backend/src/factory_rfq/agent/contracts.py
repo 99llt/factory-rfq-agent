@@ -485,6 +485,11 @@ class ConversationModelRequest:
     negotiation_details: NegotiationDetails = NegotiationDetails()
     required_intent: CustomerIntent | None = None
     thinking: bool = False
+    max_output_tokens: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.max_output_tokens is not None and self.max_output_tokens < 1:
+            raise ValueError("Model output-token allowance must be positive.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -816,16 +821,17 @@ class AgentLoopRequest:
     intake_decision: ConversationSkillDecision
     model_calls: int
     model_usage: ModelTokenUsage = ModelTokenUsage()
-    factory_request: FactoryInquiryRequest | None = None
+    factory_requests: tuple[FactoryInquiryRequest, ...] = ()
 
     def __post_init__(self) -> None:
         if self.model_calls < 0:
             raise ValueError("Agent Loop model-call usage must not be negative.")
-        if self.factory_request is not None and (
-            self.factory_request.inquiry_id != self.turn.inquiry_id
-            or self.factory_request.inquiry_version != self.turn.inquiry_version
+        if any(
+            request.inquiry_id != self.turn.inquiry_id
+            or request.inquiry_version != self.turn.inquiry_version
+            for request in self.factory_requests
         ):
-            raise ValueError("Agent Loop Tool request must match its inquiry context.")
+            raise ValueError("Agent Loop Tool requests must match their inquiry context.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1019,6 +1025,8 @@ class ConversationModel(Protocol):
     @property
     def model_id(self) -> str: ...
 
+    def input_token_upper_bound(self, request: ConversationModelRequest) -> int: ...
+
     def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion: ...
 
 
@@ -1060,6 +1068,9 @@ class AgentPlanningLoop(Protocol):
     @property
     def loop_version(self) -> str: ...
 
+    @property
+    def budget(self) -> AgentLoopBudget: ...
+
     def run(
         self,
         request: AgentLoopRequest,
@@ -1080,6 +1091,10 @@ class FactoryInquiryRoutingSkill(Protocol):
     def skill_id(self) -> str: ...
 
     def plan(self, request: FactoryRoutingRequest) -> FactoryInquiryRequest | None: ...
+
+    def plan_many(
+        self, request: FactoryRoutingRequest
+    ) -> tuple[FactoryInquiryRequest, ...]: ...
 
     def apply(
         self,

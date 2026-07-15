@@ -42,11 +42,14 @@ flowchart LR
 | 报价准备 | 材料价、成本、自动报价准备 |
 | 回复 | 已发布知识 RAG |
 
+一次询盘可以形成多个类型化只读请求，但每个 Skill 每轮最多拥有一个请求，默认整轮最多执行 3 个 Tool。请求仍由确定性路由生成，模型只选择高层 Skill，不能生成 Tool 名称或参数。每个请求都独立经过 `Policy → Tool → Tool Verifier` 后，才会交给所属 Skill。
+
 成本、产能、交期、自动报价准备和 RAG 结果当前都只能形成老板处理依据。即使自动报价准备返回允许，也不等于产生正式价格；正式报价仍需服务端计价实体和老板一审。
 
 ## Verifier 不变量
 
 - Tool 请求和结果必须绑定同一询单 ID、版本与查询类型；
+- Tool Evidence 在验证通过前不得进入当前询单追踪日志；跨询单或类型不匹配结果必须丢弃其 Evidence 并转人工；
 - `AVAILABLE` 必须有记录和 Evidence；知识答案必须有引用；
 - `AMBIGUOUS`、`STALE`、`NOT_FOUND`、`UNAVAILABLE`、`REFUSED`、`FAILED` 不能形成肯定商业承诺；
 - 自动报价允许结果必须无 blocker、Evidence 未截断，并包含工厂目录、成本、产能和质量规则版本；
@@ -56,7 +59,7 @@ flowchart LR
 
 ## 预算
 
-默认限制为 5 个 Skill、3 个 Tool、2 次模型调用、10,000 总 Token、45 秒，DeepSeek 单次输出上限为 1,200 Token。Skill 次数和 Tool 次数分别计量，Verifier 和日志不偷占步骤。当前未配置可信的模型单价表，因此人民币成本不伪装为 0 元硬预算；先用模型调用数和 Token 作为可审计成本上限，后续接入版本化价格表后再启用 `estimated_cost_micros` 门禁。
+默认限制为 5 个 Skill、3 个 Tool、2 次模型调用、10,000 总 Token、45 秒，DeepSeek 单次输出上限为 1,200 Token。Skill 次数和 Tool 次数分别计量，Verifier 和日志不偷占步骤。每次模型调用前都会用实际请求的 UTF-8 字节数形成保守的输入 Token 上界，从剩余总 Token 中先预留输入，再动态下调本次 `max_tokens`；第二次 thinking/格式重试也会重新检查，额度不足时不会发起调用。同步 Tool 或 Skill 返回后会再次检查时限，超限只能转人工，不能把该轮标成完成。当前未配置可信的模型单价表，因此人民币成本不伪装为 0 元硬预算；先用模型调用数和 Token 作为可审计成本上限，后续接入版本化价格表后再启用 `estimated_cost_micros` 门禁。
 
 ## 持续评测
 

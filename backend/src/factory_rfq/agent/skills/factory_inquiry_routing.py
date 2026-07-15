@@ -61,19 +61,26 @@ _UNKNOWN_VALUES = frozenset({"unknown", "不知道", "不清楚"})
 
 
 class FactoryInquiryRoutingSkill:
-    """Plans at most one narrow query and fails unsafe results closed."""
+    """Plans narrow read-only queries, with at most one query owned by each Skill."""
 
-    skill_id = "factory-inquiry-routing-v1"
+    skill_id = "factory-inquiry-routing-v2"
 
     def plan(self, request: FactoryRoutingRequest) -> FactoryInquiryRequest | None:
+        return next(iter(self.plan_many(request)), None)
+
+    def plan_many(
+        self, request: FactoryRoutingRequest
+    ) -> tuple[FactoryInquiryRequest, ...]:
         message = request.message_text
         if _KNOWLEDGE_TOPIC.search(message) and not _KNOWLEDGE_BLOCKED_TOPIC.search(
             message
         ):
-            return KnowledgeLookupRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                question=message,
+            return (
+                KnowledgeLookupRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    question=message,
+                ),
             )
 
         known_fields = {
@@ -103,83 +110,103 @@ class FactoryInquiryRoutingSkill:
                 and candidate.value.strip().casefold() not in _UNKNOWN_VALUES
             )
         )
+        planned: list[FactoryInquiryRequest] = []
+        machine_code = _matched_value(_MACHINE_CODE_QUERY, message)
+        if machine_code is not None:
+            planned.append(
+                ReferenceLookupRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.MACHINE,
+                    lookup_key=machine_code,
+                    as_of=request.as_of,
+                )
+            )
+        else:
+            process_code = _matched_value(_PROCESS_CODE_QUERY, message)
+            if process_code is not None:
+                planned.append(
+                    ReferenceLookupRequest(
+                        inquiry_id=request.inquiry_id,
+                        inquiry_version=request.inquiry_version,
+                        kind=FactoryQueryKind.PROCESS_CAPABILITY,
+                        lookup_key=process_code,
+                        as_of=request.as_of,
+                    )
+                )
+
+        quality_characteristic = _matched_value(_QUALITY_QUERY, message)
+        if quality_characteristic is not None:
+            planned.append(
+                ReferenceLookupRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.QUALITY_BOUNDARY,
+                    lookup_key=quality_characteristic,
+                    as_of=request.as_of,
+                )
+            )
+
+        if _CAPACITY_QUERY.search(message):
+            planned.append(
+                ServiceAvailabilityRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.CAPACITY,
+                    as_of=request.as_of,
+                )
+            )
+        elif _DELIVERY_QUERY.search(message) and (
+            requirements_complete
+            or ConversationRiskSignal.URGENT_DELIVERY in request.risk_signals
+        ):
+            planned.append(
+                ServiceAvailabilityRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.DELIVERY,
+                    as_of=request.as_of,
+                )
+            )
+
         if (
             _MATERIAL_PRICE_QUERY.search(message)
             and RequirementField.MATERIAL not in conflict_fields
             and len(known_material_values) == 1
         ):
-            return ReferenceLookupRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.MATERIAL_PRICE,
-                lookup_key=known_material_values[0],
-                as_of=request.as_of,
+            planned.append(
+                ReferenceLookupRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.MATERIAL_PRICE,
+                    lookup_key=known_material_values[0],
+                    as_of=request.as_of,
+                )
             )
-
-        machine_code = _matched_value(_MACHINE_CODE_QUERY, message)
-        if machine_code is not None:
-            return ReferenceLookupRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.MACHINE,
-                lookup_key=machine_code,
-                as_of=request.as_of,
+        elif _COST_QUERY.search(message) and requirements_complete:
+            planned.append(
+                ServiceAvailabilityRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.COST,
+                    as_of=request.as_of,
+                )
             )
-        process_code = _matched_value(_PROCESS_CODE_QUERY, message)
-        if process_code is not None:
-            return ReferenceLookupRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.PROCESS_CAPABILITY,
-                lookup_key=process_code,
-                as_of=request.as_of,
-            )
-        quality_characteristic = _matched_value(_QUALITY_QUERY, message)
-        if quality_characteristic is not None:
-            return ReferenceLookupRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.QUALITY_BOUNDARY,
-                lookup_key=quality_characteristic,
-                as_of=request.as_of,
-            )
-        if _CAPACITY_QUERY.search(message):
-            return ServiceAvailabilityRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.CAPACITY,
-                as_of=request.as_of,
-            )
-        if _COST_QUERY.search(message) and requirements_complete:
-            return ServiceAvailabilityRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.COST,
-                as_of=request.as_of,
-            )
-        if _DELIVERY_QUERY.search(message) and (
-            requirements_complete
-            or ConversationRiskSignal.URGENT_DELIVERY in request.risk_signals
-        ):
-            return ServiceAvailabilityRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.DELIVERY,
-                as_of=request.as_of,
-            )
-
         if (
-            RequirementField.MATERIAL not in conflict_fields
+            not planned
+            and RequirementField.MATERIAL not in conflict_fields
             and len(new_material_values) == 1
         ):
-            return ReferenceLookupRequest(
-                inquiry_id=request.inquiry_id,
-                inquiry_version=request.inquiry_version,
-                kind=FactoryQueryKind.MATERIAL,
-                lookup_key=new_material_values[0],
-                as_of=request.as_of,
+            planned.append(
+                ReferenceLookupRequest(
+                    inquiry_id=request.inquiry_id,
+                    inquiry_version=request.inquiry_version,
+                    kind=FactoryQueryKind.MATERIAL,
+                    lookup_key=new_material_values[0],
+                    as_of=request.as_of,
+                )
             )
-        return None
+        return tuple(planned)
 
     def apply(
         self,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 
 from factory_rfq.agent.contracts import (
     CandidateRequirement,
@@ -98,6 +99,24 @@ class AgentPlannerPromptTests(unittest.TestCase):
 
         payload = json.loads(transport.requests[0].body)
         self.assertEqual(payload["max_tokens"], 600)
+
+    def test_remaining_run_budget_can_lower_the_deepseek_output_limit(self) -> None:
+        transport = RecordingHttpTransport()
+        model = DeepSeekConversationModel(
+            config=DeepSeekConfig(api_key="test-key", max_output_tokens=600),
+            transport=transport,
+        )
+        request = replace(
+            model_request(message="Please assess this inquiry."),
+            max_output_tokens=37,
+        )
+
+        input_upper_bound = model.input_token_upper_bound(request)
+        model.complete(request)
+
+        payload = json.loads(transport.requests[0].body)
+        self.assertGreater(input_upper_bound, 0)
+        self.assertEqual(payload["max_tokens"], 37)
 
     def test_local_fallback_plans_all_five_skills_for_a_complete_ordinary_inquiry(
         self,

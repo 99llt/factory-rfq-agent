@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from time import perf_counter_ns
 
@@ -40,7 +40,11 @@ from factory_rfq.agent.contracts import (
 class BoundedAgentLoop:
     """Executes one AI-proposed typed plan within deterministic hard limits."""
 
-    loop_version = "bounded-agent-loop-v1"
+    loop_version = "bounded-agent-loop-v2"
+
+    @property
+    def budget(self) -> AgentLoopBudget:
+        return self._budget
 
     def __init__(
         self,
@@ -50,6 +54,7 @@ class BoundedAgentLoop:
         verifier: AgentStepVerifier,
         factory_tool: FactoryInquiryTool | None,
         budget: AgentLoopBudget,
+        monotonic_ns: Callable[[], int] = perf_counter_ns,
     ) -> None:
         expected = frozenset(PlannedSkillName)
         configured = frozenset(skills)
@@ -62,6 +67,7 @@ class BoundedAgentLoop:
         self._verifier = verifier
         self._factory_tool = factory_tool
         self._budget = budget
+        self._monotonic_ns = monotonic_ns
 
     def run(
         self,
@@ -69,7 +75,7 @@ class BoundedAgentLoop:
         *,
         recorder: AgentNodeRecorder | None = None,
     ) -> AgentLoopOutcome:
-        started = perf_counter_ns()
+        started = self._monotonic_ns()
         usage = AgentLoopUsage(
             model_calls=request.model_calls,
             input_tokens=request.model_usage.input_tokens,
@@ -103,7 +109,7 @@ class BoundedAgentLoop:
         if plan_policy.disposition is not PolicyDisposition.ALLOW:
             return self._stopped(
                 request=request,
-                usage=_with_duration(usage, started),
+                usage=_with_duration(usage, started, self._monotonic_ns),
                 results=(),
                 policy=plan_policy.disposition,
                 reason_codes=plan_policy.reason_codes,
@@ -111,9 +117,9 @@ class BoundedAgentLoop:
             )
 
         results: list[AgentStepResult] = []
-        factory_consumed = request.factory_request is None
+        pending_factory_requests = list(request.factory_requests)
         for step in request.intake_decision.planner_decision.steps:
-            usage = _with_duration(usage, started)
+            usage = _with_duration(usage, started, self._monotonic_ns)
             step_policy = self._policy_gate.authorize(
                 SkillPolicyCheck(
                     turn=request.turn,
@@ -151,12 +157,16 @@ class BoundedAgentLoop:
             tool_request = None
             tool_result = None
             tool_review_required = False
-            if (
-                not factory_consumed
-                and request.factory_request is not None
-                and _owner_skill(request.factory_request) is step.skill
-            ):
-                tool_request = request.factory_request
+            matching_request = next(
+                (
+                    candidate
+                    for candidate in pending_factory_requests
+                    if _owner_skill(candidate) is step.skill
+                ),
+                None,
+            )
+            if matching_request is not None:
+                tool_request = matching_request
                 tool_policy = self._policy_gate.authorize(
                     ToolPolicyCheck(
                         turn=request.turn,
@@ -211,7 +221,7 @@ class BoundedAgentLoop:
                         ("query_kind", query_kind.value),
                     ),
                 )
-                tool_started = perf_counter_ns()
+                tool_started = self._monotonic_ns()
                 try:
                     tool_result = self._factory_tool.execute(tool_request)
                 except Exception:
@@ -225,20 +235,19 @@ class BoundedAgentLoop:
                 usage = replace(
                     usage,
                     tool_calls=usage.tool_calls + 1,
-                    duration_ms=_elapsed_ms(started),
+                    duration_ms=_elapsed_ms(started, self._monotonic_ns),
                 )
-                factory_consumed = True
+                pending_factory_requests.remove(tool_request)
                 _record(
                     recorder,
                     AgentNodeName.FACTORY_TOOL_COMPLETED,
-                    duration_ms=_elapsed_ms(tool_started),
+                    duration_ms=_elapsed_ms(tool_started, self._monotonic_ns),
                     output_facts=(
                         ("step_id", step.step_id),
                         ("query_kind", query_kind.value),
                         ("status", tool_result.status.value),
                         ("record_count", str(tool_result.record_count)),
                     ),
-                    evidence_refs=tool_result.evidence_refs,
                 )
                 tool_verification = self._verifier.verify(
                     ToolVerificationCheck(
@@ -256,7 +265,12 @@ class BoundedAgentLoop:
                         ("disposition", tool_verification.disposition.value),
                         ("reason_codes", _joined(tool_verification.reason_codes)),
                     ),
-                    evidence_refs=tool_result.evidence_refs,
+                    evidence_refs=(
+                        tool_result.evidence_refs
+                        if tool_verification.disposition
+                        is VerificationDisposition.ACCEPT
+                        else ()
+                    ),
                 )
                 if tool_verification.disposition is VerificationDisposition.HANDOFF:
                     return self._stopped(
@@ -269,9 +283,25 @@ class BoundedAgentLoop:
                         stop_reason=AgentLoopStopReason.VERIFICATION_FAILED,
                     )
                 tool_review_required = tool_verification.human_review_required
+                usage = _with_duration(usage, started, self._monotonic_ns)
+                _record_budget(
+                    recorder,
+                    usage,
+                    self._budget,
+                    phase=f"{step.step_id}:after_tool",
+                )
+                if usage.duration_ms >= self._budget.max_duration_ms:
+                    return self._stopped(
+                        request=request,
+                        usage=usage,
+                        results=tuple(results),
+                        policy=PolicyDisposition.STOP_BUDGET,
+                        reason_codes=("duration_budget_exhausted",),
+                        recorder=recorder,
+                    )
 
             skill = self._skills[step.skill]
-            skill_started = perf_counter_ns()
+            skill_started = self._monotonic_ns()
             try:
                 result = skill.execute(
                     AgentSkillContext(
@@ -286,7 +316,7 @@ class BoundedAgentLoop:
             except Exception:
                 return self._stopped(
                     request=request,
-                    usage=_with_duration(usage, started),
+                    usage=_with_duration(usage, started, self._monotonic_ns),
                     results=tuple(results),
                     policy=PolicyDisposition.REQUIRE_OWNER,
                     reason_codes=("skill_execution_failed",),
@@ -296,12 +326,12 @@ class BoundedAgentLoop:
             usage = replace(
                 usage,
                 skill_steps=usage.skill_steps + 1,
-                duration_ms=_elapsed_ms(started),
+                duration_ms=_elapsed_ms(started, self._monotonic_ns),
             )
             _record(
                 recorder,
                 AgentNodeName.SKILL_STEP_EXECUTED,
-                duration_ms=_elapsed_ms(skill_started),
+                duration_ms=_elapsed_ms(skill_started, self._monotonic_ns),
                 input_facts=(
                     ("step_id", step.step_id),
                     ("skill", step.skill.value),
@@ -366,20 +396,40 @@ class BoundedAgentLoop:
                 ),
             )
             results.append(result)
+            usage = _with_duration(usage, started, self._monotonic_ns)
             _record_budget(recorder, usage, self._budget, phase=step.step_id)
+            if usage.duration_ms >= self._budget.max_duration_ms:
+                return self._stopped(
+                    request=request,
+                    usage=usage,
+                    results=tuple(results),
+                    policy=PolicyDisposition.STOP_BUDGET,
+                    reason_codes=("duration_budget_exhausted",),
+                    recorder=recorder,
+                )
 
-        if not factory_consumed:
+        if pending_factory_requests:
             return self._stopped(
                 request=request,
-                usage=_with_duration(usage, started),
+                usage=_with_duration(usage, started, self._monotonic_ns),
                 results=tuple(results),
                 policy=PolicyDisposition.DENY,
-                reason_codes=("planned_factory_request_not_executed",),
+                reason_codes=("planned_factory_requests_not_executed",),
+                recorder=recorder,
+            )
+        usage = _with_duration(usage, started, self._monotonic_ns)
+        if usage.duration_ms >= self._budget.max_duration_ms:
+            return self._stopped(
+                request=request,
+                usage=usage,
+                results=tuple(results),
+                policy=PolicyDisposition.STOP_BUDGET,
+                reason_codes=("duration_budget_exhausted",),
                 recorder=recorder,
             )
         return self._completed(
             request=request,
-            usage=_with_duration(usage, started),
+            usage=usage,
             results=tuple(results),
             recorder=recorder,
         )
@@ -542,12 +592,16 @@ def _record_loop_completed(
     )
 
 
-def _with_duration(usage: AgentLoopUsage, started_ns: int) -> AgentLoopUsage:
-    return replace(usage, duration_ms=_elapsed_ms(started_ns))
+def _with_duration(
+    usage: AgentLoopUsage,
+    started_ns: int,
+    monotonic_ns: Callable[[], int],
+) -> AgentLoopUsage:
+    return replace(usage, duration_ms=_elapsed_ms(started_ns, monotonic_ns))
 
 
-def _elapsed_ms(started_ns: int) -> int:
-    return max(0, (perf_counter_ns() - started_ns) // 1_000_000)
+def _elapsed_ms(started_ns: int, monotonic_ns: Callable[[], int]) -> int:
+    return max(0, (monotonic_ns() - started_ns) // 1_000_000)
 
 
 def _joined(values: tuple[str, ...]) -> str:

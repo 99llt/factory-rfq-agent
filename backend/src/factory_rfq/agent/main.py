@@ -428,8 +428,8 @@ class ConversationAgent:
         )
 
         factory_route_started = perf_counter_ns()
-        factory_request = (
-            self._factory_routing.plan(
+        factory_requests = (
+            self._factory_routing.plan_many(
                 FactoryRoutingRequest(
                     inquiry_id=turn.inquiry_id,
                     inquiry_version=turn.inquiry_version,
@@ -442,8 +442,9 @@ class ConversationAgent:
                 )
             )
             if self._factory_tool is not None and self._factory_routing is not None
-            else None
+            else ()
         )
+        factory_request = next(iter(factory_requests), None)
         trace.record(
             AgentNodeName.FACTORY_TOOL_ROUTE_EVALUATED,
             duration_ms=_elapsed_ms(factory_route_started),
@@ -459,12 +460,16 @@ class ConversationAgent:
                 ("candidate_count", str(len(decision.candidate_requirements))),
             ),
             output_facts=(
-                ("tool_required", str(factory_request is not None).lower()),
+                ("tool_required", str(bool(factory_requests)).lower()),
+                ("tool_request_count", str(len(factory_requests))),
                 (
-                    "query_kind",
-                    factory_query_kind(factory_request).value
-                    if factory_request is not None
-                    else "none",
+                    "query_kinds",
+                    _joined(
+                        tuple(
+                            factory_query_kind(request).value
+                            for request in factory_requests
+                        )
+                    ),
                 ),
             ),
         )
@@ -475,7 +480,7 @@ class ConversationAgent:
                     intake_decision=decision,
                     model_calls=evaluation.model_call_count,
                     model_usage=evaluation.token_usage,
-                    factory_request=factory_request,
+                    factory_requests=factory_requests,
                 ),
                 recorder=trace,
             )
@@ -664,6 +669,28 @@ class ConversationAgent:
         *,
         trace: _Trace,
     ) -> _ConversationEvaluation:
+        prepared_request, budget_reason = self._prepare_model_request(
+            request,
+            used=ModelTokenUsage(),
+            next_call_number=1,
+        )
+        if prepared_request is None:
+            assert budget_reason is not None
+            self._record_model_budget_stop(
+                trace,
+                phase="before_initial_model_call",
+                used=ModelTokenUsage(),
+                model_calls=0,
+                reason_code=budget_reason,
+            )
+            return _safe_evaluation(
+                model_id=self._model.model_id,
+                reason_code=budget_reason,
+                token_usage=ModelTokenUsage(),
+                model_mode=ModelMode.NOT_CALLED,
+                model_call_count=0,
+            )
+        request = prepared_request
         first_completion = self._complete_model(
             request,
             trace=trace,
@@ -718,7 +745,29 @@ class ConversationAgent:
         format_retry_used: bool,
         trace: _Trace,
     ) -> _ConversationEvaluation:
-        retry_request = replace(request, thinking=True)
+        retry_request, budget_reason = self._prepare_model_request(
+            replace(request, thinking=True),
+            used=first_completion.token_usage,
+            next_call_number=2,
+        )
+        if retry_request is None:
+            assert budget_reason is not None
+            self._record_model_budget_stop(
+                trace,
+                phase="before_thinking_retry",
+                used=first_completion.token_usage,
+                model_calls=1,
+                reason_code=budget_reason,
+            )
+            return _safe_evaluation(
+                model_id=first_completion.model_id,
+                reason_code=budget_reason,
+                token_usage=first_completion.token_usage,
+                model_mode=ModelMode.STANDARD,
+                model_call_count=1,
+                format_retry_used=False,
+                thinking_review_used=False,
+            )
         retry_completion = self._complete_model(
             retry_request,
             trace=trace,
@@ -769,6 +818,58 @@ class ConversationAgent:
             thinking_review_used=True,
         )
 
+    def _prepare_model_request(
+        self,
+        request: ConversationModelRequest,
+        *,
+        used: ModelTokenUsage,
+        next_call_number: int,
+    ) -> tuple[ConversationModelRequest | None, str | None]:
+        if self._planning_loop is None:
+            return request, None
+        budget = self._planning_loop.budget
+        if next_call_number > budget.max_model_calls:
+            return None, "model_call_budget_exhausted"
+        remaining_tokens = budget.max_total_tokens - used.total_tokens
+        try:
+            input_upper_bound = self._model.input_token_upper_bound(request)
+        except Exception:
+            return None, "model_token_estimator_failed"
+        if input_upper_bound < 0:
+            return None, "model_token_estimator_failed"
+        if remaining_tokens <= input_upper_bound:
+            return None, "token_budget_exhausted"
+        output_allowance = remaining_tokens - input_upper_bound
+        if request.max_output_tokens is not None:
+            output_allowance = min(output_allowance, request.max_output_tokens)
+        return replace(request, max_output_tokens=output_allowance), None
+
+    def _record_model_budget_stop(
+        self,
+        trace: _Trace,
+        *,
+        phase: str,
+        used: ModelTokenUsage,
+        model_calls: int,
+        reason_code: str,
+    ) -> None:
+        assert self._planning_loop is not None
+        budget = self._planning_loop.budget
+        trace.record(
+            AgentNodeName.LOOP_BUDGET_EVALUATED,
+            input_facts=(
+                ("phase", phase),
+                ("max_model_calls", str(budget.max_model_calls)),
+                ("max_total_tokens", str(budget.max_total_tokens)),
+            ),
+            output_facts=(
+                ("model_calls", str(model_calls)),
+                ("total_tokens", str(used.total_tokens)),
+                ("disposition", "stop_budget"),
+                ("reason_codes", reason_code),
+            ),
+        )
+
     def _complete_model(
         self,
         request: ConversationModelRequest,
@@ -785,6 +886,12 @@ class ConversationAgent:
                 ("attempt", str(attempt)),
                 ("model_mode", mode.value),
                 ("thinking", str(request.thinking).lower()),
+                (
+                    "max_output_tokens",
+                    str(request.max_output_tokens)
+                    if request.max_output_tokens is not None
+                    else "adapter_default",
+                ),
             ),
         )
         started = perf_counter_ns()

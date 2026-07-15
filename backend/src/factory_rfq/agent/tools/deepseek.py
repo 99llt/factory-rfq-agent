@@ -96,6 +96,16 @@ class DeepSeekConversationModel:
     def model_id(self) -> str:
         return self._config.model_id
 
+    def input_token_upper_bound(self, request: ConversationModelRequest) -> int:
+        """Conservative bound: a tokenizer cannot emit more tokens than UTF-8 bytes."""
+
+        payload = _request_payload(
+            self.model_id,
+            request,
+            max_output_tokens=_effective_output_limit(self._config, request),
+        )
+        return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
     def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
         http_request = HttpRequest(
             url=f"{self._config.base_url.rstrip('/')}/chat/completions",
@@ -107,7 +117,7 @@ class DeepSeekConversationModel:
                 _request_payload(
                     self.model_id,
                     request,
-                    max_output_tokens=self._config.max_output_tokens,
+                    max_output_tokens=_effective_output_limit(self._config, request),
                 ),
                 ensure_ascii=False,
             ),
@@ -120,6 +130,15 @@ class DeepSeekConversationModel:
         if not 200 <= response.status_code < 300:
             raise ModelUnavailableError("Language model returned a non-success status.")
         return _completion_from_response(response.body, configured_model_id=self.model_id)
+
+
+def _effective_output_limit(
+    config: DeepSeekConfig,
+    request: ConversationModelRequest,
+) -> int:
+    if request.max_output_tokens is None:
+        return config.max_output_tokens
+    return min(config.max_output_tokens, request.max_output_tokens)
 
 
 def _request_payload(
@@ -234,6 +253,10 @@ class LocalRuleConversationModel:
     """Small no-network fallback for local flow checks, never presented as DeepSeek."""
 
     model_id = "local-rule-fallback"
+
+    def input_token_upper_bound(self, request: ConversationModelRequest) -> int:
+        del request
+        return 0
 
     def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
         message = request.message_text

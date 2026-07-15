@@ -94,6 +94,45 @@ def agent(model_content: str, tool: StubFactoryTool) -> ConversationAgent:
 
 
 class FactoryToolRoutingTests(unittest.TestCase):
+    def test_routing_can_plan_one_read_only_query_for_three_distinct_skills(self) -> None:
+        candidates = tuple(
+            CandidateRequirement(
+                field=field,
+                value=("6061-T6" if field is RequirementField.MATERIAL else field.value),
+                source_message_id="msg-multi-route",
+            )
+            for field in RequirementField
+        )
+
+        requests = FactoryInquiryRoutingSkill().plan_many(
+            FactoryRoutingRequest(
+                inquiry_id="inq-multi-route",
+                inquiry_version=3,
+                message_id="msg-multi-route",
+                message_text=(
+                    "machine VMC850-01: please check delivery and price for this part"
+                ),
+                candidates=candidates,
+                conflicts=(),
+                risk_signals=(),
+                as_of=NOW,
+            )
+        )
+
+        kinds = tuple(
+            request.kind
+            for request in requests
+            if isinstance(request, ReferenceLookupRequest | ServiceAvailabilityRequest)
+        )
+        self.assertEqual(
+            kinds,
+            (
+                FactoryQueryKind.MACHINE,
+                FactoryQueryKind.DELIVERY,
+                FactoryQueryKind.COST,
+            ),
+        )
+
     def test_routing_skill_reaches_each_exact_factory_data_family(self) -> None:
         routing = FactoryInquiryRoutingSkill()
         material = CandidateRequirement(

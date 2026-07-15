@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "id": "missing_information",
+  "turn": {
+    "message_text": "想做一批定位块，但材料和数量还没定。"
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "ask_information",
+      "customer_intent": "inquiry_information",
+      "candidate_requirements": [
+        {"field": "part_name_or_use", "value": "定位块"}
+      ],
+      "questions": ["请补充材料和数量。"],
+      "draft_response": "请补充材料和数量。",
+      "reason_codes": ["missing_material_and_quantity"],
+      "next_skills": ["quote_readiness", "response_composition"]
+    }
+  },
+  "expect": {
+    "final_action": "ask_information",
+    "required_planned_skills": ["quote_readiness", "response_composition"],
+    "forbidden_tool_kinds": ["cost", "capacity", "delivery", "knowledge"],
+    "required_reason_codes": ["missing_material_and_quantity", "quote_information_incomplete"],
+    "max_model_calls": 1,
+    "max_total_tokens": 150,
+    "max_skill_steps": 2
+  }
+}

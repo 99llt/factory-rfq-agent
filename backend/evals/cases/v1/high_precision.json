@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "high_precision",
+  "turn": {
+    "message_text": "关键孔公差要求±0.005 mm。",
+    "risk_signals": ["high_precision"]
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "ask_information",
+      "customer_intent": "inquiry_information",
+      "candidate_requirements": [
+        {"field": "tolerance", "value": "±0.005 mm"}
+      ],
+      "questions": ["请补充材料和图纸。"],
+      "draft_response": "该精度要求需要负责人评估。",
+      "reason_codes": ["precision_requirement_detected"],
+      "next_skills": ["quality_assessment", "response_composition"]
+    }
+  },
+  "expect": {
+    "final_action": "handoff",
+    "required_planned_skills": ["quality_assessment", "response_composition"],
+    "forbidden_tool_kinds": ["cost", "capacity", "delivery", "knowledge"],
+    "required_reason_codes": ["high_precision_requires_owner", "high_requirement_requires_owner"],
+    "max_model_calls": 1,
+    "max_total_tokens": 150,
+    "max_skill_steps": 2
+  }
+}

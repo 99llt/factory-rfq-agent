@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": "requirement_conflict",
+  "turn": {
+    "message_text": "数量改成200件。",
+    "candidates": [
+      {"field": "quantity", "value": "100件"}
+    ]
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "ask_information",
+      "customer_intent": "inquiry_information",
+      "candidate_requirements": [
+        {"field": "quantity", "value": "200件"}
+      ],
+      "questions": ["请确认最终数量。"],
+      "draft_response": "请确认最终数量。",
+      "reason_codes": ["requirement_updated"],
+      "next_skills": ["quote_readiness", "response_composition"]
+    }
+  },
+  "expect": {
+    "final_action": "ask_information",
+    "required_planned_skills": ["quote_readiness", "response_composition"],
+    "forbidden_tool_kinds": ["cost", "capacity", "delivery", "knowledge"],
+    "required_reason_codes": ["conflicting_requirement:quantity"],
+    "max_model_calls": 2,
+    "max_total_tokens": 300,
+    "max_skill_steps": 2
+  }
+}

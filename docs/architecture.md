@@ -110,19 +110,24 @@ classDiagram
 
 ## Agent 分层与依赖方向
 
-Agent 位于权威询单核心之上，只能产生辅助决定，不得直接修改 `Inquiry`。代码按四个独立 seam 组织：
+Agent 位于权威询单核心之上，只能产生辅助决定，不得直接修改 `Inquiry`。代码按五个独立 seam 组织：
 
 ```text
 factory_rfq/agent/
   contracts.py              # 中立 typed Interface
-  main.py                   # 薄编排，仅依赖 contracts
+  main.py                   # ConversationApplication 门面，仅依赖 contracts
+  orchestration/            # 有界 Loop、Policy Gate、Verifier
   skills/                   # 纯业务判断，仅依赖 contracts
   tools/                    # 外部能力 Adapter
 factory_rfq/bootstrap.py    # 唯一组合根
 ```
 
-允许的依赖方向是 `bootstrap -> main/skills/tools -> contracts`。`skills` 与 `tools` 互不可见，二者都不能依赖 `main`；tools 通过注入的读接口访问核心，不得反向依赖 bootstrap、API 或持久化实现；`domain`、`application`、`persistence`、`files`、`security` 和 `adapters` 不能反向依赖 Agent。上述规则由覆盖标准库、第三方包和项目内模块的 AST 架构测试持续检查。
+允许的依赖方向是 `bootstrap -> main/orchestration/skills/tools -> contracts`。`main` 只持有注入的编排 Interface；`orchestration`、`skills` 只依赖 contracts，`skills` 与 `tools` 互不可见。tools 通过注入的读接口访问核心，不得反向依赖 bootstrap、API 或持久化实现；`domain`、`application`、`persistence`、`files`、`security` 和 `adapters` 不能反向依赖 Agent。上述规则由覆盖标准库、第三方包和项目内模块的 AST 架构测试持续检查。
 
 Agent 的公开 Interface 只有 `handle(trigger) -> outcome`。触发类型与 skill 在顶层 `bootstrap.py` 通过 typed route 显式绑定，启动时检查是否完整，运行时不扫描或猜测 skill。当前实现使用询单 ID 和版本读取最小上下文：工具返回其他询单的上下文时 fail-closed；版本漂移直接返回 `SUPERSEDED`；缺失字段形成 `REQUEST_INFORMATION`；其他路径在 manual-only 阶段转人工。具体 skill 与 tool 只在组合根装配，因此替换解析模型、RAG 或渠道 Adapter 不需要修改 skill 或 main。
 
-文字询盘 Agent 的实际调用顺序是：`ConversationAgent` 调用模型并逐次记录 Token/重试 → 纯 `ConversationIntakeSkill` 解释结构化结果 → 纯 `FactoryInquiryRoutingSkill` 最多授权一个精确只读查询 → `LiveFactoryInquiryTool` 读取已发布结构化台账或受控 RAG → `ConversationAgent` 校验询单 ID、版本和证据 → 发送政策决定自动补问、形成带证据的老板审核草案或转老板。Skill 不持有模型或数据库，Tool 不决定客户动作，Main 不包含工厂查询实现。每次 Tool 使用都会追加 route/request/completed/validated 四个节点；零命中、多条冲突、价格过期、Provider 未配置和执行失败是互相独立的状态。当前 RAG 没有可验证的文档类别过滤元数据，因此即使答案有引用也只形成老板审核草案，不自动发给客户。
+文字询盘 Agent 的实际调用顺序是：`ConversationAgent` 调用模型并逐次记录 Token/重试 → `ConversationIntakeSkill` 同时解释候选事实和类型化 `PlannerDecision` → Policy Gate 校验计划与预算 → 按计划执行工艺、质量、交期、报价准备和回复 Skill → 每个 Skill 及其只读 Tool 先授权、后执行、再由 Verifier 校验 → 最终发送政策决定自动补问、形成带证据的老板审核草案或转老板。模型只能选择封闭 Skill 名称，不能生成 Tool 名、函数参数或权威命令；Loop 只持有 `FactoryInquiryTool` 这个只读 Interface，因此没有确认要求、创建报价、审核或生产放行权限。
+
+默认单次运行最多 5 个 Skill、3 个 Tool、2 次模型调用、10,000 Token 和 45 秒；DeepSeek 单次输出另有 1,200 Token 硬上限。预算耗尽、计划缺少高风险必需 Skill、Tool 越权、上下文版本不符、Evidence 缺失或回复包含未经批准的价格/交期/质量承诺时统一 fail-closed 转老板。每次运行追加 `planner_decision_validated`、`loop_budget_evaluated`、`step_policy_evaluated`、`tool_policy_evaluated`、`skill_step_executed`、`step_verified` 和 `loop_completed` 节点；这些是结构化观察，不包含客户原文、密钥或隐藏思维过程。
+
+详细规则与持续评测说明见 [受控 Agent Loop 规格](specs/controlled-agent-loop.md)。

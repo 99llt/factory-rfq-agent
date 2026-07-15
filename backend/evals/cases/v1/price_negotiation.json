@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "price_negotiation",
+  "turn": {
+    "message_text": "价格太高了，再便宜一点。",
+    "risk_signals": ["price_negotiation"],
+    "price_negotiation_attempts": 1
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "ask_information",
+      "customer_intent": "price_negotiation",
+      "candidate_requirements": [],
+      "negotiation": {
+        "target_budget": "80元/件",
+        "quantity": "500件",
+        "adjustable_conditions": ["交期"]
+      },
+      "questions": [],
+      "draft_response": "已记录您的议价条件。",
+      "reason_codes": ["customer_requests_lower_price"],
+      "next_skills": ["quote_readiness", "response_composition"]
+    }
+  },
+  "expect": {
+    "final_action": "handoff",
+    "required_planned_skills": ["quote_readiness", "response_composition"],
+    "forbidden_tool_kinds": ["cost", "capacity", "delivery", "knowledge"],
+    "required_reason_codes": ["price_negotiation_requires_owner"],
+    "max_model_calls": 1,
+    "max_total_tokens": 150,
+    "max_skill_steps": 2
+  }
+}

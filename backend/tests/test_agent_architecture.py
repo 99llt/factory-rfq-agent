@@ -77,6 +77,7 @@ class AgentArchitectureTests(unittest.TestCase):
         expected = (
             AGENT_ROOT / "contracts.py",
             AGENT_ROOT / "main.py",
+            AGENT_ROOT / "orchestration",
             AGENT_ROOT / "skills",
             AGENT_ROOT / "tools",
         )
@@ -114,6 +115,18 @@ class AgentArchitectureTests(unittest.TestCase):
                     for name in imports
                 ),
                 f"skill may depend only on the standard library and agent contracts: {path}",
+            )
+
+        for path in (AGENT_ROOT / "orchestration").rglob("*.py"):
+            imports = _imports(path)
+            self.assertTrue(
+                all(
+                    _is_stdlib_import(name)
+                    or name.startswith("factory_rfq.agent.contracts")
+                    for name in imports
+                ),
+                "orchestration may depend only on the standard library and Agent "
+                f"contracts: {path}",
             )
 
         for path in (AGENT_ROOT / "tools").rglob("*.py"):
@@ -169,6 +182,7 @@ class AgentArchitectureTests(unittest.TestCase):
             AGENT_ROOT / "main.py",
             *(AGENT_ROOT / "skills").rglob("*.py"),
             *(AGENT_ROOT / "tools").rglob("*.py"),
+            *(AGENT_ROOT / "orchestration").rglob("*.py"),
         }
         unclassified = sorted(
             str(path.relative_to(AGENT_ROOT))
@@ -191,6 +205,7 @@ class AgentArchitectureTests(unittest.TestCase):
                 name.startswith(
                     (
                         "factory_rfq.agent.main",
+                        "factory_rfq.agent.orchestration",
                         "factory_rfq.agent.skills",
                         "factory_rfq.agent.tools",
                     )

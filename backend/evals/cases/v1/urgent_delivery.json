@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "urgent_delivery",
+  "turn": {
+    "message_text": "这批件非常急，希望三天交付。",
+    "risk_signals": ["urgent_delivery"]
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "ask_information",
+      "customer_intent": "inquiry_information",
+      "candidate_requirements": [
+        {"field": "requested_delivery_date", "value": "三天内"}
+      ],
+      "questions": ["请补充数量和图纸。"],
+      "draft_response": "急件需要负责人核对产能。",
+      "reason_codes": ["urgent_request_detected"],
+      "next_skills": ["delivery_assessment", "response_composition"]
+    }
+  },
+  "expect": {
+    "final_action": "handoff",
+    "required_planned_skills": ["delivery_assessment", "response_composition"],
+    "forbidden_tool_kinds": ["cost", "capacity", "knowledge"],
+    "required_reason_codes": ["urgent_delivery_requires_owner", "high_requirement_requires_owner"],
+    "max_model_calls": 1,
+    "max_total_tokens": 150,
+    "max_skill_steps": 2
+  }
+}

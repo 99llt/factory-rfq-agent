@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "id": "cost_unavailable",
+  "turn": {
+    "message_text": "Please quote the price for this complete RFQ."
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "no_reply",
+      "customer_intent": "inquiry_information",
+      "candidate_requirements": [
+        {"field": "part_name_or_use", "value": "定位块"},
+        {"field": "material", "value": "6061-T6"},
+        {"field": "quantity", "value": "100"},
+        {"field": "tolerance", "value": "±0.02 mm"},
+        {"field": "surface_treatment", "value": "本色阳极氧化"},
+        {"field": "requested_delivery_date", "value": "2026-08-01"}
+      ],
+      "questions": [],
+      "draft_response": "资料已整理，正在评估。",
+      "reason_codes": ["requirements_complete"],
+      "next_skills": ["quote_readiness", "response_composition"]
+    }
+  },
+  "factory_result": {
+    "query_kind": "cost",
+    "status": "unavailable",
+    "reason_codes": ["cost_service_unavailable"]
+  },
+  "expect": {
+    "final_action": "handoff",
+    "required_planned_skills": ["quote_readiness", "response_composition"],
+    "forbidden_tool_kinds": ["knowledge", "capacity", "delivery", "auto_quote_readiness"],
+    "required_reason_codes": ["cost_result_requires_owner", "quote_information_ready"],
+    "max_model_calls": 1,
+    "max_total_tokens": 150,
+    "max_skill_steps": 2
+  }
+}

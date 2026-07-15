@@ -9,11 +9,15 @@ from typing import cast
 from factory_rfq.agent.contracts import (
     CandidateRequirement,
     ConversationAction,
+    ConversationModelRequest,
     ConversationSkillAttempt,
     ConversationSkillDecision,
     CustomerIntent,
     ModelFormatError,
     NegotiationDetails,
+    PlannedSkillName,
+    PlannedSkillStep,
+    PlannerDecision,
     RequirementConflict,
     RequirementField,
 )
@@ -22,8 +26,8 @@ from factory_rfq.agent.contracts import (
 class ConversationIntakeSkill:
     """Purely interprets one typed model attempt as an intake proposal."""
 
-    skill_id = "conversation-intake-v1"
-    prompt_version = "conversation-intake-prompt-v1"
+    skill_id = "conversation-intake-v2"
+    prompt_version = "conversation-intake-prompt-v2"
 
     def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision:
         request = attempt.request
@@ -108,6 +112,12 @@ class ConversationIntakeSkill:
                 reason_codes = (*reason_codes, "collect_negotiation_conditions")
         if action is ConversationAction.ASK_INFORMATION and not questions:
             raise ModelFormatError("An ask-information result must include a question.")
+        planner_decision = _planner_decision(
+            payload.get("next_skills"),
+            payload.get("plan_reason_codes"),
+            request=request,
+            candidates=candidates,
+        )
         return ConversationSkillDecision(
             action=action,
             customer_intent=customer_intent,
@@ -117,7 +127,68 @@ class ConversationIntakeSkill:
             questions=questions,
             draft_response=draft_response,
             reason_codes=reason_codes,
+            planner_decision=planner_decision,
         )
+
+
+def _planner_decision(
+    raw_skills: object,
+    raw_reason_codes: object,
+    *,
+    request: ConversationModelRequest,
+    candidates: tuple[CandidateRequirement, ...],
+) -> PlannerDecision:
+    reason_codes = _strings(raw_reason_codes, label="plan_reason_codes")
+    if raw_skills is None:
+        selected = _fallback_planned_skills(request, candidates)
+        reason_codes = reason_codes or ("planner_compatibility_fallback",)
+    else:
+        if not isinstance(raw_skills, list) or any(
+            not isinstance(item, str) for item in raw_skills
+        ):
+            raise ModelFormatError("Model response next_skills must be a string list.")
+        try:
+            selected = tuple(PlannedSkillName(item) for item in cast(list[str], raw_skills))
+        except ValueError as error:
+            raise ModelFormatError("Model response selected an unsupported Skill.") from error
+        if len(set(selected)) != len(selected):
+            raise ModelFormatError("Model response cannot repeat a planned Skill.")
+        reason_codes = reason_codes or ("model_planned_next_skills",)
+    selected_without_response = tuple(
+        skill for skill in selected if skill is not PlannedSkillName.RESPONSE_COMPOSITION
+    )
+    selected = (*selected_without_response, PlannedSkillName.RESPONSE_COMPOSITION)
+    return PlannerDecision(
+        planner_version="rfq-planner-v1",
+        steps=tuple(
+            PlannedSkillStep(
+                step_id=f"step-{index}",
+                skill=skill,
+                reason_codes=("planner_selected_skill",),
+            )
+            for index, skill in enumerate(selected, start=1)
+        ),
+        reason_codes=reason_codes,
+    )
+
+
+def _fallback_planned_skills(
+    request: ConversationModelRequest,
+    candidates: tuple[CandidateRequirement, ...],
+) -> tuple[PlannedSkillName, ...]:
+    # Old frozen completions did not contain a plan. Keep those replays useful while
+    # every new model prompt is required to propose one explicitly.
+    known_fields = {candidate.field for candidate in candidates}
+    known_fields.update(candidate.field for candidate in request.candidates)
+    selected: list[PlannedSkillName] = []
+    if known_fields & {RequirementField.PART_NAME_OR_USE, RequirementField.MATERIAL}:
+        selected.append(PlannedSkillName.PROCESS_ASSESSMENT)
+    if RequirementField.TOLERANCE in known_fields:
+        selected.append(PlannedSkillName.QUALITY_ASSESSMENT)
+    if RequirementField.REQUESTED_DELIVERY_DATE in known_fields:
+        selected.append(PlannedSkillName.DELIVERY_ASSESSMENT)
+    selected.append(PlannedSkillName.QUOTE_READINESS)
+    return tuple(dict.fromkeys(selected))
 
 
 _UNKNOWN_MARKER = r"(?:不知道|不清楚|未确定|还没定|没定|待定)"

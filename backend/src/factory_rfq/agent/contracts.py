@@ -40,6 +40,13 @@ class AgentNodeName(StrEnum):
     FACTORY_TOOL_REQUESTED = "factory_tool_requested"
     FACTORY_TOOL_COMPLETED = "factory_tool_completed"
     FACTORY_TOOL_RESULT_VALIDATED = "factory_tool_result_validated"
+    PLANNER_DECISION_VALIDATED = "planner_decision_validated"
+    LOOP_BUDGET_EVALUATED = "loop_budget_evaluated"
+    STEP_POLICY_EVALUATED = "step_policy_evaluated"
+    TOOL_POLICY_EVALUATED = "tool_policy_evaluated"
+    SKILL_STEP_EXECUTED = "skill_step_executed"
+    STEP_VERIFIED = "step_verified"
+    LOOP_COMPLETED = "loop_completed"
     SEND_POLICY_EVALUATED = "send_policy_evaluated"
     CONVERSATION_OUTCOME_PRODUCED = "conversation_outcome_produced"
 
@@ -128,6 +135,89 @@ class SendPolicyDisposition(StrEnum):
     AUTO_SEND = "auto_send"
     HUMAN_APPROVAL_REQUIRED = "human_approval_required"
     SUPPRESSED = "suppressed"
+
+
+class PlannedSkillName(StrEnum):
+    """Closed capability set that the model may place in an Agent plan."""
+
+    PROCESS_ASSESSMENT = "process_assessment"
+    QUOTE_READINESS = "quote_readiness"
+    DELIVERY_ASSESSMENT = "delivery_assessment"
+    QUALITY_ASSESSMENT = "quality_assessment"
+    RESPONSE_COMPOSITION = "response_composition"
+
+
+class PolicyDisposition(StrEnum):
+    ALLOW = "allow"
+    REQUIRE_OWNER = "require_owner"
+    DENY = "deny"
+    STOP_BUDGET = "stop_budget"
+
+
+class VerificationDisposition(StrEnum):
+    ACCEPT = "accept"
+    HANDOFF = "handoff"
+
+
+class AgentLoopStopReason(StrEnum):
+    COMPLETED = "completed"
+    POLICY_DENIED = "policy_denied"
+    BUDGET_EXHAUSTED = "budget_exhausted"
+    TOOL_FAILED = "tool_failed"
+    VERIFICATION_FAILED = "verification_failed"
+    SKILL_FAILED = "skill_failed"
+
+
+@dataclass(frozen=True, slots=True)
+class AgentLoopBudget:
+    """Hard cost proxy limits for one run; Tool and Skill counts are separate."""
+
+    max_skill_steps: int = 5
+    max_tool_calls: int = 3
+    max_model_calls: int = 2
+    max_total_tokens: int = 10_000
+    max_duration_ms: int = 45_000
+
+    def __post_init__(self) -> None:
+        if any(
+            value < 1
+            for value in (
+                self.max_skill_steps,
+                self.max_tool_calls,
+                self.max_model_calls,
+                self.max_total_tokens,
+                self.max_duration_ms,
+            )
+        ):
+            raise ValueError("Every Agent Loop budget limit must be positive.")
+
+
+@dataclass(frozen=True, slots=True)
+class AgentLoopUsage:
+    skill_steps: int = 0
+    tool_calls: int = 0
+    model_calls: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    duration_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if any(
+            value < 0
+            for value in (
+                self.skill_steps,
+                self.tool_calls,
+                self.model_calls,
+                self.input_tokens,
+                self.output_tokens,
+                self.duration_ms,
+            )
+        ):
+            raise ValueError("Agent Loop usage must not be negative.")
+
+    @property
+    def total_tokens(self) -> int:
+        return self.input_tokens + self.output_tokens
 
 
 class FactoryQueryKind(StrEnum):
@@ -420,6 +510,61 @@ class ConversationSkillAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class PlannedSkillStep:
+    step_id: str
+    skill: PlannedSkillName
+    reason_codes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.step_id.strip():
+            raise ValueError("Planned Agent step id must not be empty.")
+        if not isinstance(self.skill, PlannedSkillName):
+            raise TypeError("Planned Agent step skill must be a PlannedSkillName.")
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Planned Agent steps must have non-empty reason codes.")
+
+
+@dataclass(frozen=True, slots=True)
+class PlannerDecision:
+    """A model proposal over high-level Skills, never raw tool or command names."""
+
+    planner_version: str
+    steps: tuple[PlannedSkillStep, ...]
+    reason_codes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.planner_version.strip():
+            raise ValueError("Planner version must not be empty.")
+        if not self.steps:
+            raise ValueError("Planner decision must contain at least one step.")
+        if len(self.steps) > len(PlannedSkillName):
+            raise ValueError("Planner decision exceeds the closed Skill set.")
+        step_ids = tuple(step.step_id for step in self.steps)
+        skills = tuple(step.skill for step in self.steps)
+        if len(set(step_ids)) != len(step_ids):
+            raise ValueError("Planner step ids must be unique.")
+        if len(set(skills)) != len(skills):
+            raise ValueError("Planner cannot repeat a Skill in one bounded plan.")
+        if skills[-1] is not PlannedSkillName.RESPONSE_COMPOSITION:
+            raise ValueError("Response composition must be the final planned Skill.")
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Planner decision must have non-empty reason codes.")
+
+
+_SAFE_RESPONSE_PLAN = PlannerDecision(
+    planner_version="rfq-planner-v1",
+    steps=(
+        PlannedSkillStep(
+            step_id="step-1",
+            skill=PlannedSkillName.RESPONSE_COMPOSITION,
+            reason_codes=("safe_response_fallback",),
+        ),
+    ),
+    reason_codes=("safe_response_fallback",),
+)
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationSkillDecision:
     action: ConversationAction
     customer_intent: CustomerIntent
@@ -429,6 +574,7 @@ class ConversationSkillDecision:
     questions: tuple[str, ...]
     draft_response: str | None
     reason_codes: tuple[str, ...]
+    planner_decision: PlannerDecision = _SAFE_RESPONSE_PLAN
 
 
 @dataclass(frozen=True, slots=True)
@@ -532,6 +678,33 @@ FactoryInquiryRequest: TypeAlias = (
 
 
 @dataclass(frozen=True, slots=True)
+class SkillPolicyCheck:
+    turn: ConversationTurn
+    step: PlannedSkillStep
+    budget: AgentLoopBudget
+    usage: AgentLoopUsage
+
+
+@dataclass(frozen=True, slots=True)
+class ToolPolicyCheck:
+    turn: ConversationTurn
+    step: PlannedSkillStep
+    request: FactoryInquiryRequest
+    budget: AgentLoopBudget
+    usage: AgentLoopUsage
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyDecision:
+    disposition: PolicyDisposition
+    reason_codes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Policy decisions must have non-empty reason codes.")
+
+
+@dataclass(frozen=True, slots=True)
 class FactoryInquiryResult:
     """Compact, privacy-safe result returned by a read-only factory tool."""
 
@@ -574,6 +747,205 @@ class FactoryInquiryResult:
             and self.query_kind is not FactoryQueryKind.AUTO_QUOTE_READINESS
         ):
             raise ValueError("Only an auto-quote readiness result may allow auto quote.")
+
+
+@dataclass(frozen=True, slots=True)
+class AgentSkillContext:
+    """Minimal, immutable context presented to one pure planned Skill."""
+
+    turn: ConversationTurn
+    intake_decision: ConversationSkillDecision
+    step: PlannedSkillStep
+    previous_results: tuple[AgentStepResult, ...]
+    tool_request: FactoryInquiryRequest | None = None
+    tool_result: FactoryInquiryResult | None = None
+
+    def __post_init__(self) -> None:
+        if self.tool_result is not None and self.tool_request is None:
+            raise ValueError("A Skill cannot receive an unrequested Tool result.")
+
+    @property
+    def known_fields(self) -> frozenset[RequirementField]:
+        candidates = (*self.turn.candidates, *self.intake_decision.candidate_requirements)
+        return frozenset(
+            candidate.field
+            for candidate in candidates
+            if candidate.value.strip().casefold() not in {"unknown", "不知道", "不清楚"}
+        )
+
+    @property
+    def conflict_fields(self) -> frozenset[RequirementField]:
+        return frozenset(conflict.field for conflict in self.intake_decision.conflicts)
+
+    @property
+    def requirements_complete(self) -> bool:
+        return all(
+            field in self.known_fields and field not in self.conflict_fields
+            for field in RequirementField
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class AgentStepResult:
+    step_id: str
+    skill: PlannedSkillName
+    reason_codes: tuple[str, ...]
+    human_review_required: bool = False
+    evidence_refs: tuple[str, ...] = ()
+    recommended_action: ConversationAction | None = None
+    response_text: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.step_id.strip():
+            raise ValueError("Agent step result id must not be empty.")
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Agent step results must have non-empty reason codes.")
+        if any(not item.strip() for item in self.evidence_refs):
+            raise ValueError("Agent step evidence references must not be empty.")
+        if self.skill is not PlannedSkillName.RESPONSE_COMPOSITION and (
+            self.recommended_action is not None or self.response_text is not None
+        ):
+            raise ValueError("Only the response Skill may recommend a customer response.")
+        if self.response_text is not None and not self.response_text.strip():
+            raise ValueError("Agent step response text must not be empty.")
+
+
+@dataclass(frozen=True, slots=True)
+class AgentLoopRequest:
+    turn: ConversationTurn
+    intake_decision: ConversationSkillDecision
+    model_calls: int
+    model_usage: ModelTokenUsage = ModelTokenUsage()
+    factory_request: FactoryInquiryRequest | None = None
+
+    def __post_init__(self) -> None:
+        if self.model_calls < 0:
+            raise ValueError("Agent Loop model-call usage must not be negative.")
+        if self.factory_request is not None and (
+            self.factory_request.inquiry_id != self.turn.inquiry_id
+            or self.factory_request.inquiry_version != self.turn.inquiry_version
+        ):
+            raise ValueError("Agent Loop Tool request must match its inquiry context.")
+
+
+@dataclass(frozen=True, slots=True)
+class PlanPolicyCheck:
+    request: AgentLoopRequest
+    budget: AgentLoopBudget
+    usage: AgentLoopUsage
+
+
+AgentPolicyCheck: TypeAlias = PlanPolicyCheck | SkillPolicyCheck | ToolPolicyCheck
+
+
+@dataclass(frozen=True, slots=True)
+class AgentLoopOutcome:
+    stop_reason: AgentLoopStopReason
+    results: tuple[AgentStepResult, ...]
+    usage: AgentLoopUsage
+    action: ConversationAction
+    response_text: str | None
+    reason_codes: tuple[str, ...]
+    human_review_required: bool
+
+    def __post_init__(self) -> None:
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Agent Loop outcome must have non-empty reason codes.")
+        if self.response_text is not None and not self.response_text.strip():
+            raise ValueError("Agent Loop response text must not be empty.")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolVerificationCheck:
+    turn: ConversationTurn
+    step: PlannedSkillStep
+    request: FactoryInquiryRequest
+    result: FactoryInquiryResult
+
+
+@dataclass(frozen=True, slots=True)
+class StepVerificationCheck:
+    turn: ConversationTurn
+    step: PlannedSkillStep
+    result: AgentStepResult
+    available_evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if any(not item.strip() for item in self.available_evidence_refs):
+            raise ValueError("Available verification evidence references must not be empty.")
+
+
+AgentVerificationCheck: TypeAlias = ToolVerificationCheck | StepVerificationCheck
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationDecision:
+    disposition: VerificationDisposition
+    reason_codes: tuple[str, ...]
+    human_review_required: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Verification decisions must have non-empty reason codes.")
+
+
+def factory_query_kind(request: FactoryInquiryRequest) -> FactoryQueryKind:
+    if isinstance(request, KnowledgeLookupRequest):
+        return FactoryQueryKind.KNOWLEDGE
+    if isinstance(request, ReferenceLookupRequest | ServiceAvailabilityRequest):
+        return request.kind
+    return FactoryQueryKind.AUTO_QUOTE_READINESS
+
+
+def factory_result_validation_error(
+    request: FactoryInquiryRequest,
+    result: FactoryInquiryResult,
+) -> str | None:
+    """Validate the shared read-only Tool contract at every execution seam."""
+
+    if (
+        result.inquiry_id != request.inquiry_id
+        or result.inquiry_version != request.inquiry_version
+    ):
+        return "factory_tool_context_mismatch"
+    if result.query_kind is not factory_query_kind(request):
+        return "factory_tool_query_mismatch"
+    if result.status is FactoryDataStatus.AVAILABLE:
+        if result.record_count < 1:
+            return "factory_tool_record_count_invalid"
+        if not result.evidence_refs:
+            return "factory_tool_evidence_missing"
+        if result.query_kind is FactoryQueryKind.KNOWLEDGE and result.answer is None:
+            return "factory_tool_answer_missing"
+    if result.status is FactoryDataStatus.AMBIGUOUS and result.record_count < 2:
+        return "factory_tool_record_count_invalid"
+    if result.status is FactoryDataStatus.STALE and result.record_count < 1:
+        return "factory_tool_record_count_invalid"
+    if result.status in {FactoryDataStatus.AMBIGUOUS, FactoryDataStatus.STALE} and not (
+        result.evidence_refs
+    ):
+        return "factory_tool_evidence_missing"
+    if result.status is FactoryDataStatus.NOT_FOUND and result.record_count != 0:
+        return "factory_tool_record_count_invalid"
+    if result.query_kind is FactoryQueryKind.AUTO_QUOTE_READINESS:
+        if result.auto_quote_allowed is None:
+            return "auto_quote_decision_missing"
+        if result.auto_quote_allowed:
+            required_versions = {
+                "factory_catalog",
+                "cost_rules",
+                "capacity_snapshot",
+                "quality_rules",
+            }
+            if result.status is not FactoryDataStatus.AVAILABLE:
+                return "auto_quote_available_status_required"
+            if result.blocker_codes:
+                return "auto_quote_blockers_inconsistent"
+            if result.truncated:
+                return "auto_quote_evidence_truncated"
+            if {name for name, _ in result.versions} != required_versions:
+                return "auto_quote_versions_incomplete"
+    return None
 
 
 def _validate_factory_request_identity(inquiry_id: str, inquiry_version: int) -> None:
@@ -629,6 +1001,20 @@ class AgentTraceObserver(Protocol):
     def record(self, event: AgentTraceEvent) -> None: ...
 
 
+class AgentNodeRecorder(Protocol):
+    def record(
+        self,
+        node: AgentNodeName,
+        *,
+        status: AgentNodeStatus = AgentNodeStatus.SUCCEEDED,
+        duration_ms: int = 0,
+        input_facts: TraceFacts = (),
+        output_facts: TraceFacts = (),
+        evidence_refs: tuple[str, ...] = (),
+        error_code: str | None = None,
+    ) -> None: ...
+
+
 class ConversationModel(Protocol):
     @property
     def model_id(self) -> str: ...
@@ -644,6 +1030,42 @@ class ConversationSkill(Protocol):
     def prompt_version(self) -> str: ...
 
     def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision: ...
+
+
+class PlannedAgentSkill(Protocol):
+    @property
+    def skill_name(self) -> PlannedSkillName: ...
+
+    @property
+    def skill_id(self) -> str: ...
+
+    def execute(self, context: AgentSkillContext) -> AgentStepResult: ...
+
+
+class AgentPolicyGate(Protocol):
+    @property
+    def policy_version(self) -> str: ...
+
+    def authorize(self, check: AgentPolicyCheck) -> PolicyDecision: ...
+
+
+class AgentStepVerifier(Protocol):
+    @property
+    def verifier_version(self) -> str: ...
+
+    def verify(self, check: AgentVerificationCheck) -> VerificationDecision: ...
+
+
+class AgentPlanningLoop(Protocol):
+    @property
+    def loop_version(self) -> str: ...
+
+    def run(
+        self,
+        request: AgentLoopRequest,
+        *,
+        recorder: AgentNodeRecorder | None = None,
+    ) -> AgentLoopOutcome: ...
 
 
 class FactoryInquiryTool(Protocol):

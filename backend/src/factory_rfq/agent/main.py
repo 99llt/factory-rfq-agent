@@ -11,9 +11,12 @@ from time import perf_counter_ns
 from factory_rfq.agent.contracts import (
     AgentAction,
     AgentContextMismatchError,
+    AgentLoopOutcome,
+    AgentLoopRequest,
     AgentNodeName,
     AgentNodeStatus,
     AgentOutcome,
+    AgentPlanningLoop,
     AgentRoutingError,
     AgentSkill,
     AgentTraceEvent,
@@ -39,19 +42,17 @@ from factory_rfq.agent.contracts import (
     FactoryInquiryResult,
     FactoryInquiryRoutingSkill,
     FactoryInquiryTool,
-    FactoryQueryKind,
     FactoryRoutingRequest,
     InquiryContextReader,
-    KnowledgeLookupRequest,
     ModelFormatError,
     ModelMode,
     ModelTokenUsage,
     ModelUnavailableError,
     NegotiationDetails,
-    ReferenceLookupRequest,
     RequirementField,
     SendPolicyDisposition,
-    ServiceAvailabilityRequest,
+    factory_query_kind,
+    factory_result_validation_error,
 )
 
 
@@ -253,12 +254,14 @@ class ConversationAgent:
         skill: ConversationSkill,
         factory_tool: FactoryInquiryTool | None = None,
         factory_routing: FactoryInquiryRoutingSkill | None = None,
+        planning_loop: AgentPlanningLoop | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._model = model
         self._skill = skill
         self._factory_tool = factory_tool
         self._factory_routing = factory_routing
+        self._planning_loop = planning_loop
         self._clock = clock or (lambda: datetime.now(UTC))
 
     def handle(
@@ -459,13 +462,25 @@ class ConversationAgent:
                 ("tool_required", str(factory_request is not None).lower()),
                 (
                     "query_kind",
-                    _factory_query_kind(factory_request).value
+                    factory_query_kind(factory_request).value
                     if factory_request is not None
                     else "none",
                 ),
             ),
         )
-        if factory_request is not None and self._factory_tool is not None:
+        if self._planning_loop is not None:
+            loop_outcome = self._planning_loop.run(
+                AgentLoopRequest(
+                    turn=turn,
+                    intake_decision=decision,
+                    model_calls=evaluation.model_call_count,
+                    model_usage=evaluation.token_usage,
+                    factory_request=factory_request,
+                ),
+                recorder=trace,
+            )
+            decision = _apply_planning_loop(decision, loop_outcome)
+        elif factory_request is not None and self._factory_tool is not None:
             decision = self._execute_factory_tool(
                 request=factory_request,
                 decision=decision,
@@ -545,7 +560,7 @@ class ConversationAgent:
         trace: _Trace,
     ) -> ConversationSkillDecision:
         assert self._factory_tool is not None
-        query_kind = _factory_query_kind(request)
+        query_kind = factory_query_kind(request)
         trace.record(
             AgentNodeName.FACTORY_TOOL_REQUESTED,
             input_facts=(
@@ -566,7 +581,7 @@ class ConversationAgent:
                 reason_codes=("factory_tool_execution_failed",),
             )
         validation_started = perf_counter_ns()
-        validation_error = _factory_result_validation_error(request, result)
+        validation_error = factory_result_validation_error(request, result)
         result_is_safe = validation_error is None
         failed = result_is_safe and result.status is FactoryDataStatus.FAILED
         trace.record(
@@ -840,6 +855,34 @@ def _safe_evaluation(
     )
 
 
+def _apply_planning_loop(
+    decision: ConversationSkillDecision,
+    outcome: AgentLoopOutcome,
+) -> ConversationSkillDecision:
+    action = outcome.action
+    questions = decision.questions if action is ConversationAction.ASK_INFORMATION else ()
+    draft_response = outcome.response_text or decision.draft_response
+    if outcome.human_review_required and outcome.stop_reason.value != "completed":
+        action = ConversationAction.HANDOFF
+        questions = ()
+        draft_response = "已转人工处理，请稍候。"
+    return replace(
+        decision,
+        action=action,
+        questions=questions,
+        draft_response=draft_response,
+        reason_codes=tuple(
+            dict.fromkeys(
+                (
+                    *decision.reason_codes,
+                    *outcome.reason_codes,
+                    f"agent_loop:{outcome.stop_reason.value}",
+                )
+            )
+        ),
+    )
+
+
 def _add_usage(first: ModelTokenUsage, second: ModelTokenUsage) -> ModelTokenUsage:
     return ModelTokenUsage(
         input_tokens=first.input_tokens + second.input_tokens,
@@ -853,46 +896,6 @@ def _needs_thinking_review(decision: ConversationSkillDecision) -> bool:
         or reason.startswith("conflicting_requirement:")
         for reason in decision.reason_codes
     )
-
-
-def _factory_query_kind(request: FactoryInquiryRequest) -> FactoryQueryKind:
-    if isinstance(request, KnowledgeLookupRequest):
-        return FactoryQueryKind.KNOWLEDGE
-    if isinstance(request, ReferenceLookupRequest | ServiceAvailabilityRequest):
-        return request.kind
-    return FactoryQueryKind.AUTO_QUOTE_READINESS
-
-
-def _factory_result_validation_error(
-    request: FactoryInquiryRequest,
-    result: FactoryInquiryResult,
-) -> str | None:
-    if (
-        result.inquiry_id != request.inquiry_id
-        or result.inquiry_version != request.inquiry_version
-    ):
-        return "factory_tool_context_mismatch"
-    if result.query_kind is not _factory_query_kind(request):
-        return "factory_tool_query_mismatch"
-    if result.status is FactoryDataStatus.AVAILABLE:
-        if result.record_count < 1:
-            return "factory_tool_record_count_invalid"
-        if not result.evidence_refs:
-            return "factory_tool_evidence_missing"
-        if result.query_kind is FactoryQueryKind.KNOWLEDGE and result.answer is None:
-            return "factory_tool_answer_missing"
-    if result.status is FactoryDataStatus.AMBIGUOUS and result.record_count < 2:
-        return "factory_tool_record_count_invalid"
-    if result.status is FactoryDataStatus.STALE and result.record_count < 1:
-        return "factory_tool_record_count_invalid"
-    if result.status in {
-        FactoryDataStatus.AMBIGUOUS,
-        FactoryDataStatus.STALE,
-    } and not result.evidence_refs:
-        return "factory_tool_evidence_missing"
-    if result.status is FactoryDataStatus.NOT_FOUND and result.record_count != 0:
-        return "factory_tool_record_count_invalid"
-    return None
 
 
 class _Trace:

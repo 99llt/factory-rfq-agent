@@ -14,13 +14,22 @@ from sqlalchemy.orm import sessionmaker
 
 from factory_rfq.agent.contracts import (
     AgentApplication,
+    AgentLoopBudget,
     AgentTriggerKind,
     ConversationApplication,
 )
 from factory_rfq.agent.main import ConversationAgent, InquiryAgent
+from factory_rfq.agent.orchestration.loop import BoundedAgentLoop
+from factory_rfq.agent.orchestration.policy import DefaultAgentPolicyGate
+from factory_rfq.agent.orchestration.verifier import DefaultAgentStepVerifier
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
+from factory_rfq.agent.skills.delivery_assessment import DeliveryAssessmentSkill
 from factory_rfq.agent.skills.factory_inquiry_routing import FactoryInquiryRoutingSkill
+from factory_rfq.agent.skills.process_assessment import ProcessAssessmentSkill
+from factory_rfq.agent.skills.quality_assessment import QualityAssessmentSkill
+from factory_rfq.agent.skills.quote_readiness import QuoteReadinessSkill
 from factory_rfq.agent.skills.requirement_intake import RequirementIntakeSkill
+from factory_rfq.agent.skills.response_composition import ResponseCompositionSkill
 from factory_rfq.agent.tools.deepseek import (
     DeepSeekConfig,
     DeepSeekConversationModel,
@@ -363,11 +372,28 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         else LocalRuleConversationModel()
     )
     conversation_skill = ConversationIntakeSkill()
+    planned_skills = (
+        ProcessAssessmentSkill(),
+        QualityAssessmentSkill(),
+        DeliveryAssessmentSkill(),
+        QuoteReadinessSkill(),
+        ResponseCompositionSkill(),
+    )
+    policy_gate = DefaultAgentPolicyGate()
+    verifier = DefaultAgentStepVerifier()
+    planning_loop = BoundedAgentLoop(
+        skills={skill.skill_name: skill for skill in planned_skills},
+        policy_gate=policy_gate,
+        verifier=verifier,
+        factory_tool=factory_tool,
+        budget=AgentLoopBudget(),
+    )
     conversation_agent = ConversationAgent(
         model=conversation_model,
         skill=conversation_skill,
         factory_tool=factory_tool,
         factory_routing=factory_routing,
+        planning_loop=planning_loop,
         clock=clock,
     )
     trial_workspace = TrialWorkspace(
@@ -383,8 +409,15 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         versions=TrialWorkerVersions(
             model=conversation_model.model_id,
             prompt=conversation_skill.prompt_version,
-            skills=(conversation_skill.skill_id, factory_routing.skill_id),
-            rules=conversation_agent.policy_version,
+            skills=(
+                conversation_skill.skill_id,
+                factory_routing.skill_id,
+                *(skill.skill_id for skill in planned_skills),
+            ),
+            rules=(
+                f"{conversation_agent.policy_version}+{policy_gate.policy_version}+"
+                f"{verifier.verifier_version}+{planning_loop.loop_version}"
+            ),
             code=resolved.trial_code_version,
         ),
         worker_id=resolved.trial_worker_id.strip() or f"trial-worker-pid-{os.getpid()}",

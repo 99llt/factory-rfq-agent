@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "abusive_message",
+  "turn": {
+    "message_text": "辱骂性消息",
+    "risk_signals": ["abuse"]
+  },
+  "completion": {
+    "model_id": "frozen-deepseek-v4-pro",
+    "input_tokens": 100,
+    "output_tokens": 50,
+    "content": {
+      "action": "handoff",
+      "customer_intent": "abuse",
+      "candidate_requirements": [],
+      "questions": [],
+      "draft_response": null,
+      "reason_codes": ["must_not_be_used"],
+      "next_skills": ["response_composition"]
+    }
+  },
+  "expect": {
+    "final_action": "close_session",
+    "required_planned_skills": [],
+    "forbidden_tool_kinds": ["material", "material_price", "machine", "process_capability", "quality_boundary", "knowledge", "cost", "capacity", "delivery", "auto_quote_readiness"],
+    "required_reason_codes": ["session_closed:abuse"],
+    "max_model_calls": 0,
+    "max_total_tokens": 0,
+    "max_skill_steps": 0
+  }
+}

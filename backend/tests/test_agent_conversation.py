@@ -147,8 +147,8 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(len(outcome.questions), 3)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertEqual(outcome.model_id, "deepseek-v4-pro")
-        self.assertEqual(outcome.prompt_version, "conversation-intake-prompt-v1")
-        self.assertEqual(outcome.skill_version, "conversation-intake-v1")
+        self.assertEqual(outcome.prompt_version, "conversation-intake-prompt-v2")
+        self.assertEqual(outcome.skill_version, "conversation-intake-v2")
         self.assertEqual(outcome.policy_version, "conversation-send-policy-v1")
         self.assertEqual(outcome.token_usage.total_tokens, 150)
 

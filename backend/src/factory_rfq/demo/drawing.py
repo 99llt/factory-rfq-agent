@@ -15,6 +15,7 @@ from threading import RLock
 from typing import Any, BinaryIO, Protocol
 from uuid import uuid4
 
+from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.files import Scanner, ScannerUnavailable, ScanVerdict
 
 
@@ -29,6 +30,7 @@ class DemoDrawingFact:
     requirement_field: str | None
     confidence: float
     evidence_ref: str
+    requires_owner_confirmation: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +44,11 @@ class DemoDrawingAnalysis:
 
     @property
     def requires_owner_review(self) -> bool:
-        return self.disposition != "analyzed" or bool(self.blocker_codes)
+        return (
+            self.disposition != "analyzed"
+            or bool(self.blocker_codes)
+            or any(fact.requires_owner_confirmation for fact in self.facts)
+        )
 
 
 @dataclass(slots=True)
@@ -56,6 +62,7 @@ class DemoAttachment:
     storage_key: str
     stored_at: datetime
     analysis: DemoDrawingAnalysis | None = None
+    authoritative_ref: ArchivedAttachmentRef | None = None
 
 
 class DemoDrawingAnalyzer(Protocol):
@@ -284,6 +291,7 @@ class CurrentDrawingAnalyzer:
                     requirement_field=_requirement_field(fact.kind.value),
                     confidence=fact.confidence,
                     evidence_ref=fact.evidence.ref,
+                    requires_owner_confirmation=fact.requires_owner_confirmation,
                 )
                 for fact in result.facts
             ),
@@ -358,6 +366,7 @@ def present_attachment(attachment: DemoAttachment) -> dict[str, object]:
                         "requirement_field": fact.requirement_field,
                         "confidence": fact.confidence,
                         "evidence_ref": fact.evidence_ref,
+                        "requires_owner_confirmation": fact.requires_owner_confirmation,
                     }
                     for fact in analysis.facts
                 ],

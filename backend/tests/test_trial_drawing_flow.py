@@ -21,6 +21,7 @@ from factory_rfq.trial.contracts import (
 )
 from factory_rfq.trial.contracts import (
     DrawingAnalysisSnapshot,
+    DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
     EvaluationVerdict,
     ReceiveCustomerMessage,
@@ -77,6 +78,35 @@ class TrialDrawingFlowTests(unittest.TestCase):
             code="test-code",
         )
 
+    def test_snapshot_rejects_evidence_from_another_attachment_identity(self) -> None:
+        digest = "a" * 64
+        evidence_ref = f"drawing:{digest}:page:1:line:1"
+        with self.assertRaises(ValueError):
+            DrawingAnalysisSnapshot(
+                attachment_id="attachment-expected",
+                attachment_sha256=digest,
+                disposition="analyzed",
+                facts=(
+                    DrawingFactSnapshot(
+                        kind="material",
+                        value="6061-T6",
+                        confidence=0.98,
+                        evidence_ref=evidence_ref,
+                        evidence=DrawingEvidenceSnapshot(
+                            attachment_id="attachment-other",
+                            attachment_sha256=digest,
+                            ref=evidence_ref,
+                            page=1,
+                            line=1,
+                            kind="pdf_text",
+                            excerpt="MATERIAL: 6061-T6",
+                        ),
+                    ),
+                ),
+                blocker_codes=(),
+                parser_version="fixture-v1",
+            )
+
     def test_customer_message_attachments_survive_memory_and_jsonl_replay(self) -> None:
         attachment = _attachment()
 
@@ -118,10 +148,22 @@ class TrialDrawingFlowTests(unittest.TestCase):
                         value="6061-T6",
                         confidence=0.98,
                         evidence_ref=f"drawing:{attachment.sha256}:page:1:line:3",
+                        evidence=DrawingEvidenceSnapshot(
+                            attachment_id=attachment.id,
+                            attachment_sha256=attachment.sha256,
+                            ref=f"drawing:{attachment.sha256}:page:1:line:3",
+                            page=1,
+                            line=3,
+                            kind="ocr_text",
+                            excerpt="材料：6061-T6",
+                            normalized_bbox=(0.1, 0.2, 0.3, 0.04),
+                        ),
                     ),
                 ),
                 blocker_codes=(),
                 parser_version="fixture-v1",
+                warnings=("ocr_text_requires_owner_confirmation",),
+                pages_processed=2,
             )
             jsonl_workspace.record_drawing_analysis(
                 message_id=jsonl_receipt.message_id,
@@ -238,6 +280,16 @@ class TrialDrawingFlowTests(unittest.TestCase):
 
         snapshots = self.workspace.drawing_analyses_for_message(receipt.message_id)
         self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0].warnings, analysis.warnings)
+        self.assertEqual(snapshots[0].pages_processed, 2)
+        self.assertEqual(
+            snapshots[0].facts[0].evidence.normalized_bbox,  # type: ignore[union-attr]
+            (0.1, 0.2, 0.3, 0.04),
+        )
+        self.assertEqual(
+            snapshots[0].facts[0].evidence.excerpt,  # type: ignore[union-attr]
+            "材料：6061-T6",
+        )
         replay_agent = ScriptedConversationAgent(
             [
                 {
@@ -491,6 +543,7 @@ def _analyzed_result(attachment: ArchivedAttachmentRef) -> DrawingAnalysisResult
         text="材料：6061-T6",
         kind=DrawingEvidenceKind.PDF_TEXT,
         line=3,
+        normalized_bbox=(0.1, 0.2, 0.3, 0.04),
     )
     return DrawingAnalysisResult(
         attachment_id=attachment.id,
@@ -505,9 +558,9 @@ def _analyzed_result(attachment: ArchivedAttachmentRef) -> DrawingAnalysisResult
             ),
         ),
         blocker_codes=(),
-        warnings=(),
+        warnings=("graphical_geometry_not_interpreted",),
         parser_version="fixture-pdf-v1",
-        pages_processed=1,
+        pages_processed=2,
     )
 
 

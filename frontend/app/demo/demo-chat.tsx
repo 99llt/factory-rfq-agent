@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import type {
   DemoAttachment,
   DemoClientSession,
@@ -204,7 +205,7 @@ function ProcessingBanner({ snapshot }: { snapshot: DemoClientSession["snapshot"
       : "已进入正式询单队列（测试模式），Worker 正在处理";
   return <aside className={`dc-processing ${snapshot.processingStatus}`} role="status">
     <div><strong>{statusText}</strong><span>测试数据不会触发真实报价外发或生产放行</span></div>
-    <div>{snapshot.linkedInquiryId && <small>询单 {snapshot.linkedInquiryId}</small>}<a href="/">打开老板后台</a></div>
+    <div>{snapshot.linkedInquiryId && <small>询单 {snapshot.linkedInquiryId}</small>}<Link href="/">打开老板后台</Link></div>
   </aside>;
 }
 
@@ -217,6 +218,8 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
   const endRef = useRef<HTMLDivElement>(null);
   const pendingSendRef = useRef<{ clientMessageId: string; body: string; fileSignature: string; attachmentIds: string[] } | null>(null);
   const customerMessages = useMemo(() => session?.snapshot.messages.filter((message) => message.sender === "customer").length ?? 0, [session]);
+  const pollingToken = session?.token;
+  const processingStatus = session?.snapshot.processingStatus;
 
   const remember = (next: DemoClientSession) => {
     setSession(next);
@@ -250,9 +253,9 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
-    if (!session || !["pending", "running"].includes(session.snapshot.processingStatus)) return;
+    if (!pollingToken || !processingStatus || !["pending", "running"].includes(processingStatus)) return;
     const controller = new AbortController();
-    const token = session.token;
+    const token = pollingToken;
     void pollPendingDemoSession({
       gateway,
       token,
@@ -262,7 +265,7 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
       },
     });
     return () => { controller.abort(); };
-  }, [gateway, session?.token, session?.snapshot.processingStatus]);
+  }, [gateway, pollingToken, processingStatus]);
   useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [session?.snapshot.messages.length, busy]);
 
   const reset = async () => {

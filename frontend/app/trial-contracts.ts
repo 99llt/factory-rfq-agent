@@ -2,6 +2,7 @@
 
 export type TrialView = "conversation" | "inquiry" | "owner" | "runs";
 export type EvaluationVerdict = "correct" | "partial" | "incorrect";
+export type InquirySourceChannel = "internal_trial" | "customer_demo";
 export type RequirementField =
   | "part_or_use"
   | "material"
@@ -50,6 +51,7 @@ export interface TrialMessage {
 export interface TrialInquiry {
   id: string;
   conversationId: string;
+  sourceChannel: InquirySourceChannel;
   customerLabel: string;
   version: number;
   clarificationAttempts: number;
@@ -177,6 +179,7 @@ export interface DrawingFact {
   evidenceText: string;
   evidenceKind: string;
   evidenceReference: string;
+  normalizedBoundingBox: [number, number, number, number] | null;
   requiresOwnerConfirmation: boolean;
 }
 
@@ -199,6 +202,15 @@ export interface StoredDrawingFact {
   confidence: number;
   evidenceReference: string;
   requiresOwnerConfirmation: boolean;
+  evidence: StoredDrawingEvidence | null;
+}
+
+export interface StoredDrawingEvidence {
+  page: number;
+  line: number | null;
+  kind: string;
+  excerpt: string;
+  normalizedBoundingBox: [number, number, number, number] | null;
 }
 
 export interface StoredDrawingAnalysis {
@@ -208,7 +220,10 @@ export interface StoredDrawingAnalysis {
   disposition: DrawingDisposition;
   facts: StoredDrawingFact[];
   blockerCodes: string[];
+  warnings: string[];
   parserVersion: string;
+  pagesProcessed: number;
+  requiresOwnerReview: boolean;
 }
 
 export interface TrialConsoleGateway {

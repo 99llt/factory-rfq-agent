@@ -160,14 +160,40 @@ class DrawingAnalysisResult:
 
 
 @dataclass(frozen=True, slots=True)
+class ParsedDrawingRegion:
+    """One addressable OCR/layout line; coordinates are normalized to its page."""
+
+    line: int
+    text: str
+    normalized_bbox: tuple[float, float, float, float] | None = None
+    confidence: float | None = None
+    kind: DrawingEvidenceKind | None = None
+
+    def __post_init__(self) -> None:
+        if self.line < 1 or not self.text.strip():
+            raise ValueError("Parsed drawing regions require a line number and text.")
+        if self.confidence is not None and not 0 <= self.confidence <= 1:
+            raise ValueError("Parsed drawing region confidence must be between zero and one.")
+        if self.normalized_bbox is not None:
+            x, y, width, height = self.normalized_bbox
+            if not all(0 <= value <= 1 for value in self.normalized_bbox):
+                raise ValueError("Parsed drawing region bbox must be normalized.")
+            if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
+                raise ValueError("Parsed drawing region bbox must have a valid area.")
+
+
+@dataclass(frozen=True, slots=True)
 class ParsedDrawingPage:
     page: int
     text: str
     kind: DrawingEvidenceKind = DrawingEvidenceKind.PDF_TEXT
+    regions: tuple[ParsedDrawingRegion, ...] = ()
 
     def __post_init__(self) -> None:
         if self.page < 1:
             raise ValueError("Parsed drawing page must be positive.")
+        if len({region.line for region in self.regions}) != len(self.regions):
+            raise ValueError("Parsed drawing page regions must have unique line numbers.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +203,7 @@ class ParsedDrawingDocument:
     pages: tuple[ParsedDrawingPage, ...]
     blocker_codes: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    total_pages: int = 0
 
     def __post_init__(self) -> None:
         if self.disposition not in {"parsed", "review_required", "unsupported", "failed"}:
@@ -185,3 +212,7 @@ class ParsedDrawingDocument:
             raise ValueError("Parsed drawing parser version must not be empty.")
         if any(not code.strip() for code in (*self.blocker_codes, *self.warnings)):
             raise ValueError("Drawing parser codes must not be empty.")
+        if self.total_pages < 0:
+            raise ValueError("Parsed drawing total pages must not be negative.")
+        if self.total_pages and any(page.page > self.total_pages for page in self.pages):
+            raise ValueError("Parsed drawing pages cannot exceed the document page count.")

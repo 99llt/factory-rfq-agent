@@ -30,7 +30,7 @@ async function loadTrialConsole() {
     fileURLToPath(componentUrl),
     dirname(fileURLToPath(componentUrl)),
   );
-  return componentModule.exports.TrialConsole;
+  return componentModule.exports;
 }
 
 const gateway = new Proxy(
@@ -51,7 +51,7 @@ const session = {
 };
 
 async function render(initialView, initialSnapshot) {
-  const TrialConsole = await loadTrialConsole();
+  const { TrialConsole } = await loadTrialConsole();
   return renderToStaticMarkup(React.createElement(TrialConsole, { gateway, initialSession: session, initialView, initialSnapshot }));
 }
 
@@ -62,6 +62,67 @@ const metrics = {
   p95LatencyMs: null,
   estimatedCostCny: 0,
 };
+
+test("老板工作区每三秒无重叠刷新且卸载后停止", async () => {
+  const { startWorkspaceAutoRefresh } = await loadTrialConsole();
+  const timers = new Map();
+  const cleared = [];
+  const snapshots = [];
+  const errors = [];
+  const requests = [];
+  let nextTimerId = 1;
+  const schedule = (callback, delay) => {
+    const timerId = nextTimerId++;
+    timers.set(timerId, { callback, delay });
+    return timerId;
+  };
+  const cancel = (timerId) => {
+    cleared.push(timerId);
+    timers.delete(timerId);
+  };
+  const refreshGateway = {
+    loadWorkspace() {
+      return new Promise((resolve, reject) => requests.push({ resolve, reject }));
+    },
+  };
+
+  const stop = startWorkspaceAutoRefresh({
+    gateway: refreshGateway,
+    token: "owner-token",
+    onSnapshot: (snapshot) => snapshots.push(snapshot),
+    onError: (error) => errors.push(error),
+    schedule,
+    cancel,
+  });
+
+  assert.equal(requests.length, 1, "mount should immediately read the workspace");
+  assert.equal(timers.size, 0, "no next refresh is scheduled while a request is pending");
+  requests[0].resolve({ marker: "first" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(snapshots, [{ marker: "first" }]);
+  assert.equal(timers.size, 1);
+  const [firstTimerId, firstTimer] = [...timers.entries()][0];
+  assert.equal(firstTimer.delay, 3_000);
+
+  timers.delete(firstTimerId);
+  firstTimer.callback();
+  assert.equal(requests.length, 2);
+  assert.equal(timers.size, 0, "the next timer waits until the in-flight request settles");
+
+  requests[1].resolve({ marker: "second" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(snapshots, [{ marker: "first" }, { marker: "second" }]);
+  assert.equal(timers.size, 1);
+  const [secondTimerId, secondTimer] = [...timers.entries()][0];
+  stop();
+  assert.deepEqual(cleared, [secondTimerId]);
+  assert.equal(timers.size, 0);
+  secondTimer.callback();
+  assert.equal(requests.length, 2, "a timer callback racing with cleanup must not start another request");
+  assert.deepEqual(errors, []);
+});
 
 test("老板可从四个入口进入内部试运行链路", async () => {
   const html = await render("conversation");
@@ -78,11 +139,36 @@ test("老板可从四个入口进入内部试运行链路", async () => {
   assert.doesNotMatch(html, /secret-token-that-must-not-render/);
 });
 
+test("测试渠道询单在老板后台醒目标注且禁止真实外发和生产放行", async () => {
+  const html = await render("owner", {
+    inquiry: {
+      id: "inquiry-demo",
+      conversationId: "conversation-demo",
+      sourceChannel: "customer_demo",
+      customerLabel: "测试渠道客户 · a1b2c3d4",
+      version: 1,
+      clarificationAttempts: 0,
+      missingFields: [],
+      messages: [],
+      candidates: [],
+      drawingAnalyses: [],
+    },
+    ownerTasks: [],
+    runs: [],
+    metrics,
+    workerState: "online",
+  });
+
+  assert.match(html, /测试渠道询单/);
+  assert.match(html, /禁止真实外发和生产放行/);
+});
+
 test("询单处理保留候选值、冲突证据和老板确认边界", async () => {
   const html = await render("inquiry", {
     inquiry: {
       id: "inquiry-1",
       conversationId: "conversation-1",
+      sourceChannel: "internal_trial",
       customerLabel: "测试客户",
       version: 2,
       clarificationAttempts: 3,
@@ -120,6 +206,7 @@ test("询单处理在刷新后仍展示图纸事实和证据引用", async () =>
     inquiry: {
       id: "inquiry-drawing",
       conversationId: "conversation-drawing",
+      sourceChannel: "internal_trial",
       customerLabel: "测试客户",
       version: 2,
       clarificationAttempts: 0,
@@ -137,9 +224,19 @@ test("询单处理在刷新后仍展示图纸事实和证据引用", async () =>
           confidence: 0.9,
           evidenceReference,
           requiresOwnerConfirmation: true,
+          evidence: {
+            page: 2,
+            line: 6,
+            kind: "ocr_text",
+            excerpt: "表面粗糙度：Ra 1.6 um",
+            normalizedBoundingBox: [0.1, 0.2, 0.3, 0.04],
+          },
         }],
         blockerCodes: ["drawing_requires_owner_review"],
+        warnings: ["ocr_text_requires_owner_confirmation"],
         parserVersion: "universal-drawing-v1+windows-media-ocr-v1",
+        pagesProcessed: 2,
+        requiresOwnerReview: true,
       }],
     },
     ownerTasks: [],
@@ -151,7 +248,11 @@ test("询单处理在刷新后仍展示图纸事实和证据引用", async () =>
   assert.match(html, /图纸识别记录/);
   assert.match(html, /Ra 1\.6 um/);
   assert.match(html, new RegExp(evidenceReference));
+  assert.match(html, /第 2 页/);
+  assert.match(html, /表面粗糙度：Ra 1\.6 um/);
+  assert.match(html, /框 0\.100, 0\.200, 0\.300, 0\.040/);
   assert.match(html, /drawing_requires_owner_review/);
+  assert.match(html, /ocr_text_requires_owner_confirmation/);
 });
 
 test("老板待办显示手工报价与两次独立审核", async () => {

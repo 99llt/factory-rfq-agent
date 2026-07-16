@@ -10,7 +10,7 @@ from sqlalchemy.orm import sessionmaker
 from factory_rfq.application.durable_inquiry_module import DurableInquiryModule
 from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.commands import ReceiveInquiry
-from factory_rfq.domain.model import Actor, ActorRole, Applied, Rejected
+from factory_rfq.domain.model import Actor, ActorRole, Applied, OperatingMode, Rejected
 from factory_rfq.persistence import Base, SqlAlchemyPersistence
 
 
@@ -95,6 +95,26 @@ class DurableInquiryModuleTests(unittest.TestCase):
         self.assertIsInstance(conflict, Rejected)
         self.assertEqual(conflict.error.code, "command_id_conflict")
         self.assertIsNone(conflict.inquiry)
+
+    def test_simulation_commands_use_an_isolated_outbox_topic(self) -> None:
+        module, persistence = self._module()
+
+        result = module.execute(
+            ReceiveInquiry(
+                "demo-test:session-1",
+                "web-demo:session-1:message-1",
+                "测试询盘",
+                operating_mode=OperatingMode.SIMULATION,
+            ),
+            actor=Actor("trial-worker", ActorRole.SYSTEM),
+            command_id="simulation-message-1",
+        )
+
+        self.assertIsInstance(result, Applied)
+        with persistence.transaction():
+            messages = persistence.pending_outbox(limit=10)
+        self.assertEqual(messages[0].topic, "inquiry.simulation.command.applied")
+        self.assertEqual(messages[0].payload["operating_mode"], "simulation")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import type {
   DrawingAnalysis,
   DrawingDisposition,
   EvidenceReference,
+  InquirySourceChannel,
   NodeObservation,
   OwnerSession,
   OwnerTask,
@@ -80,6 +81,7 @@ interface BackendTrialMessage {
 interface BackendTrialInquiry {
   id: string;
   conversation_id: string;
+  source_channel: InquirySourceChannel;
   customer_label: string;
   version: number;
   clarification_attempts: number;
@@ -95,6 +97,13 @@ interface BackendStoredDrawingFact {
   confidence: number;
   evidence_ref: string;
   requires_owner_confirmation: boolean;
+  evidence?: {
+    page: number;
+    line: number | null;
+    kind: string;
+    excerpt: string;
+    normalized_bbox: [number, number, number, number] | null;
+  } | null;
 }
 
 interface BackendStoredDrawingAnalysis {
@@ -104,7 +113,10 @@ interface BackendStoredDrawingAnalysis {
   disposition: DrawingDisposition;
   facts: BackendStoredDrawingFact[];
   blocker_codes: string[];
+  warnings?: string[];
   parser_version: string;
+  pages_processed?: number;
+  requires_owner_review?: boolean;
 }
 
 interface BackendOwnerTask {
@@ -203,6 +215,7 @@ interface BackendDrawingEvidence {
   text: string;
   kind: string;
   line: number | null;
+  normalized_bbox: [number, number, number, number] | null;
 }
 
 interface BackendDrawingFact {
@@ -357,9 +370,23 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
       confidence: fact.confidence,
       evidenceReference: fact.evidence_ref,
       requiresOwnerConfirmation: fact.requires_owner_confirmation,
+      evidence: fact.evidence ? {
+        page: fact.evidence.page,
+        line: fact.evidence.line,
+        kind: fact.evidence.kind,
+        excerpt: fact.evidence.excerpt,
+        normalizedBoundingBox: fact.evidence.normalized_bbox,
+      } : null,
     })),
     blockerCodes: value.blocker_codes,
+    warnings: value.warnings ?? [],
     parserVersion: value.parser_version,
+    pagesProcessed: value.pages_processed ?? 0,
+    requiresOwnerReview: value.requires_owner_review ?? (
+      value.disposition !== "analyzed"
+      || value.blocker_codes.length > 0
+      || value.facts.some((fact) => fact.requires_owner_confirmation)
+    ),
   };
 }
 
@@ -367,6 +394,7 @@ function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
   return {
     id: value.id,
     conversationId: value.conversation_id,
+    sourceChannel: value.source_channel,
     customerLabel: value.customer_label,
     version: value.version,
     clarificationAttempts: value.clarification_attempts,
@@ -511,6 +539,7 @@ function mapDrawingAnalysis(value: BackendDrawingAnalysis): DrawingAnalysis {
       evidenceText: fact.evidence.text,
       evidenceKind: fact.evidence.kind,
       evidenceReference: `drawing:${fact.evidence.attachment_sha256}:page:${fact.evidence.page}:line:${fact.evidence.line ?? 1}`,
+      normalizedBoundingBox: fact.evidence.normalized_bbox,
       requiresOwnerConfirmation: fact.requires_owner_confirmation,
     })),
     blockerCodes: value.blocker_codes,

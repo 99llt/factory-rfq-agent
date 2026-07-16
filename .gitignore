@@ -27,7 +27,10 @@ secrets*.json
 *.bak
 backups/
 *.log
-/data/
+/data/*
+!/data/drawing-evaluation/
+!/data/drawing-evaluation/**
+/.pnpm-store/
 /.runtime/
 /dist/
 /build/

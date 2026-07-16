@@ -102,7 +102,12 @@ class _PyJwtDecoder:
                 algorithms=list(algorithms),
                 audience=audience,
                 issuer=issuer,
-                options={"require": ["sub", "role", "iss", "aud", "exp"]},
+                options={
+                    "require": ["sub", "role", "iss", "aud", "exp"],
+                    # JwtActorAuthenticator checks expiry through its injected
+                    # clock, keeping tests and deployments on one time source.
+                    "verify_exp": False,
+                },
             )
         except jwt.PyJWTError as error:
             raise AuthenticationError("JWT verification failed") from error

@@ -14,6 +14,7 @@ from factory_rfq.domain.commands import (
     DecideProductionReview,
     DecideQuoteReview,
     MarkFormalQuoteSent,
+    PresentSimulatedQuote,
     ReceiveInquiry,
     RecordCustomerAcceptance,
     SubmitQuoteDraft,
@@ -24,6 +25,7 @@ from factory_rfq.domain.model import (
     Applied,
     ArchivedAttachmentRef,
     InquiryStatus,
+    OperatingMode,
     QuoteMode,
     Rejected,
     RequirementSet,
@@ -113,6 +115,141 @@ class InquiryModuleTests(unittest.TestCase):
             command_id="wecom:outbound-001",
             expected_version=approved.inquiry.version,
         )
+
+    def test_simulation_inquiry_uses_a_non_external_review_path(self) -> None:
+        received = self.module.execute(
+            ReceiveInquiry(
+                customer_ref="demo-customer",
+                source_ref="web-demo:session-1:message-1",
+                message="6061 铝件 100 件，公差 ±0.05 mm",
+                operating_mode=OperatingMode.SIMULATION,
+            ),
+            actor=Actor("trial-worker", ActorRole.SYSTEM),
+            command_id="simulation-receive-1",
+        )
+        self.assertIsInstance(received, Applied)
+        self.assertEqual(received.inquiry.operating_mode, OperatingMode.SIMULATION)
+
+        confirmed = self.module.execute(
+            ConfirmRequirements(
+                inquiry_id=received.inquiry.id,
+                requirements=RequirementSet(
+                    material="6061-T6",
+                    quantity=100,
+                    process="3-axis-milling",
+                    tolerance="±0.05mm",
+                    requested_delivery_date="2026-08-01",
+                ),
+            ),
+            actor=Actor("trial-worker", ActorRole.SYSTEM),
+            command_id="simulation-confirm-1",
+            expected_version=received.inquiry.version,
+        )
+        assessed = self.module.execute(
+            AssessRisk(inquiry_id=received.inquiry.id),
+            actor=Actor("trial-worker", ActorRole.SYSTEM),
+            command_id="simulation-risk-1",
+            expected_version=confirmed.inquiry.version,
+        )
+        automatic = self.module.execute(
+            CreateQuoteDraft(
+                inquiry_id=received.inquiry.id,
+                total_minor=125_000,
+                currency="CNY",
+                mode=QuoteMode.AUTOMATIC,
+                pricing_rule_version="pricing-v1",
+            ),
+            actor=Actor("trial-worker", ActorRole.SYSTEM),
+            command_id="simulation-auto-quote-1",
+            expected_version=assessed.inquiry.version,
+        )
+        self.assertIsInstance(automatic, Rejected)
+        self.assertEqual(automatic.error.code, "simulation_automatic_quote_forbidden")
+
+        drafted = self.module.execute(
+            CreateQuoteDraft(
+                inquiry_id=received.inquiry.id,
+                total_minor=125_000,
+                currency="CNY",
+                mode=QuoteMode.MANUAL,
+                pricing_rule_version="manual-simulation-v1",
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="simulation-manual-quote-1",
+            expected_version=automatic.inquiry.version,
+        )
+        submitted = self.module.execute(
+            SubmitQuoteDraft(
+                inquiry_id=received.inquiry.id,
+                quote_version=drafted.inquiry.quote_draft.version,
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="simulation-submit-1",
+            expected_version=drafted.inquiry.version,
+        )
+        approved = self.module.execute(
+            DecideQuoteReview(
+                inquiry_id=received.inquiry.id,
+                quote_version=submitted.inquiry.quote_draft.version,
+                decision=ReviewDecision.APPROVED,
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="simulation-review-1",
+            expected_version=submitted.inquiry.version,
+        )
+        external_send = self.module.execute(
+            MarkFormalQuoteSent(
+                inquiry_id=received.inquiry.id,
+                quote_version=approved.inquiry.formal_quote_version,
+                delivery_ref="wecom:must-not-send",
+            ),
+            actor=Actor("quote-delivery-adapter", ActorRole.SYSTEM),
+            command_id="simulation-external-send-1",
+            expected_version=approved.inquiry.version,
+        )
+        self.assertIsInstance(external_send, Rejected)
+        self.assertEqual(external_send.error.code, "simulation_external_effect_forbidden")
+        self.assertIsNone(external_send.inquiry.sent_quote_version)
+
+        presented = self.module.execute(
+            PresentSimulatedQuote(
+                inquiry_id=received.inquiry.id,
+                quote_version=approved.inquiry.formal_quote_version,
+                presentation_ref="trial-channel:conversation-1:quote:1",
+            ),
+            actor=Actor("quote-delivery-adapter", ActorRole.SYSTEM),
+            command_id="simulation-present-1",
+            expected_version=external_send.inquiry.version,
+        )
+        self.assertEqual(presented.inquiry.status, InquiryStatus.SIMULATED_QUOTE_PRESENTED)
+        self.assertEqual(presented.inquiry.simulated_quote_version, 1)
+
+        accepted = self.module.execute(
+            RecordCustomerAcceptance(
+                inquiry_id=received.inquiry.id,
+                quote_version=1,
+                evidence_ref="trial-message:acceptance-1",
+            ),
+            actor=Actor("demo-customer", ActorRole.CUSTOMER),
+            command_id="simulation-acceptance-1",
+            expected_version=presented.inquiry.version,
+        )
+        self.assertEqual(
+            accepted.inquiry.status,
+            InquiryStatus.SIMULATED_PRODUCTION_REVIEW_PENDING,
+        )
+        completed = self.module.execute(
+            DecideProductionReview(
+                inquiry_id=received.inquiry.id,
+                quote_version=1,
+                decision=ReviewDecision.APPROVED,
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="simulation-production-review-1",
+            expected_version=accepted.inquiry.version,
+        )
+        self.assertEqual(completed.inquiry.status, InquiryStatus.SIMULATION_COMPLETED)
+        self.assertIsNone(completed.inquiry.production_release)
 
     def test_customer_can_receive_an_inquiry_and_retrieve_its_audit_record(self) -> None:
         result = self.module.execute(

@@ -244,7 +244,7 @@ class TrialFlowTests(unittest.TestCase):
         self.assertNotIn("13800138000", repr(agent.turns[0]))
         self.assertIn("[PHONE]", agent.turns[0].message_text)
 
-    def test_owner_confirmation_manual_quote_and_two_reviews_reach_release(self) -> None:
+    def test_owner_confirmation_and_two_reviews_complete_without_a_real_release(self) -> None:
         first = self.receive("source-001", "资料齐全")
         fields = (
             ("part_name_or_use", "定位块"),
@@ -347,9 +347,10 @@ class TrialFlowTests(unittest.TestCase):
             command_id="quote-review-001",
             note="报价审核通过",
         )
-        self.assertEqual(inquiry.status, InquiryStatus.QUOTE_SENT)
+        self.assertEqual(inquiry.status, InquiryStatus.SIMULATED_QUOTE_PRESENTED)
+        self.assertIsNone(inquiry.sent_quote_version)
 
-        with self.assertRaisesRegex(TrialFlowError, "after the formal quote"):
+        with self.assertRaisesRegex(TrialFlowError, "after the quote was presented"):
             operations.confirm_customer_acceptance(
                 conversation_id=conversation.id,
                 owner_task_id=early_acceptance_task.id,
@@ -370,7 +371,10 @@ class TrialFlowTests(unittest.TestCase):
             expected_version=inquiry.version,
             command_id="acceptance-001",
         )
-        self.assertEqual(inquiry.status, InquiryStatus.PRODUCTION_REVIEW_PENDING)
+        self.assertEqual(
+            inquiry.status,
+            InquiryStatus.SIMULATED_PRODUCTION_REVIEW_PENDING,
+        )
         inquiry = operations.approve_production(
             conversation_id=conversation.id,
             expected_version=inquiry.version,
@@ -378,7 +382,8 @@ class TrialFlowTests(unittest.TestCase):
             note="生产条件已独立核对",
         )
 
-        self.assertEqual(inquiry.status, InquiryStatus.PRODUCTION_RELEASED)
+        self.assertEqual(inquiry.status, InquiryStatus.SIMULATION_COMPLETED)
+        self.assertIsNone(inquiry.production_release)
         self.assertEqual([review.kind.value for review in inquiry.reviews], ["quote", "production"])
 
     def test_worker_failure_is_observable_without_persisting_exception_text(self) -> None:

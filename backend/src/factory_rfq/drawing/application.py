@@ -56,7 +56,10 @@ _LABEL_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str]], ...] = (
     ),
     (
         DrawingFactKind.DECLARED_UNIT,
-        re.compile(r"^(?:单位|unit)\s*[:：]?\s*(.+)$", re.IGNORECASE),
+        re.compile(
+            r"^(?:\d+\s*[.)、]\s*)?(?:单位|units?)\s*[:：]?\s*(.+)$",
+            re.IGNORECASE,
+        ),
     ),
     (
         DrawingFactKind.GENERAL_TOLERANCE,
@@ -109,7 +112,10 @@ _LABEL_ONLY_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str]], ...] = (
     ),
     (
         DrawingFactKind.DECLARED_UNIT,
-        re.compile(r"^(?:单位|unit)\s*[:：]?$", re.IGNORECASE),
+        re.compile(
+            r"^(?:\d+\s*[.)、]\s*)?(?:单位|units?)\s*[:：]?$",
+            re.IGNORECASE,
+        ),
     ),
     (
         DrawingFactKind.GENERAL_TOLERANCE,
@@ -133,6 +139,9 @@ _LABEL_ONLY_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str]], ...] = (
     ),
 )
 
+_DRAWING_NUMBER = r"(?:\d+(?:[.,]\d+)?|[.,]\d+)"
+
+
 _INLINE_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str], bool], ...] = (
     (
         DrawingFactKind.GENERAL_TOLERANCE,
@@ -142,8 +151,8 @@ _INLINE_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str], bool], ...] = (
     (
         DrawingFactKind.DIMENSIONAL_TOLERANCE,
         re.compile(
-            r"(?<!\w)(?:[Ø⌀]\s*)?\d+(?:[.,]\d+)?\s*(?:±|\+/-)\s*"
-            r"\d+(?:[.,]\d+)?\s*(?:mm|μm|µm|um|in)?",
+            rf"(?<!\w)(?:[Ø⌀]\s*)?{_DRAWING_NUMBER}\s*(?:±|\+/-)\s*"
+            rf"{_DRAWING_NUMBER}\s*(?:mm|μm|µm|um|in)?",
             re.IGNORECASE,
         ),
         False,
@@ -253,7 +262,7 @@ class DrawingUnderstandingApplication:
                 blocker_codes=parsed.blocker_codes or ("drawing_review_required",),
                 warnings=parsed.warnings,
                 parser_version=parsed.parser_version,
-                pages_processed=len(parsed.pages),
+                pages_processed=parsed.total_pages or len(parsed.pages),
             )
 
         text_budget_exceeded = any(
@@ -271,8 +280,9 @@ class DrawingUnderstandingApplication:
             for line in page.text.splitlines()
         )
         ocr_used = any(fact.evidence.kind is DrawingEvidenceKind.OCR_TEXT for fact in facts)
-        blockers = (
-            conflict_codes
+        blockers = _unique_codes(
+            parsed.blocker_codes
+            + conflict_codes
             + (("drawing_instruction_text_detected",) if instruction_detected else ())
             + (
                 ("drawing_text_budget_exceeded",)
@@ -292,9 +302,9 @@ class DrawingUnderstandingApplication:
             ),
             facts=facts,
             blocker_codes=blockers,
-            warnings=parsed.warnings,
+            warnings=_unique_codes(parsed.warnings),
             parser_version=f"{parsed.parser_version}+{self.extractor_version}",
-            pages_processed=len(parsed.pages),
+            pages_processed=parsed.total_pages or len(parsed.pages),
         )
 
     def _extract(
@@ -316,6 +326,16 @@ class DrawingUnderstandingApplication:
                     continue
                 matching_line = _normalize_ocr_spacing(line)
                 evidence_text = line
+                evidence_line_number = line_number
+                region = next(
+                    (item for item in page.regions if item.line == line_number),
+                    None,
+                )
+                evidence_kind = (
+                    region.kind
+                    if region is not None and region.kind is not None
+                    else page.kind
+                )
                 candidates: list[tuple[DrawingFactKind, str]] = []
                 for kind, pattern in _LABEL_PATTERNS:
                     match = pattern.match(matching_line)
@@ -334,6 +354,22 @@ class DrawingUnderstandingApplication:
                             if pattern.match(matching_line) is not None:
                                 candidates.append((kind, _normalize_ocr_spacing(next_line)))
                                 evidence_text = f"{line}\n{next_line}"
+                                evidence_line_number = line_number + 1
+                                value_region = next(
+                                    (
+                                        item
+                                        for item in page.regions
+                                        if item.line == evidence_line_number
+                                    ),
+                                    None,
+                                )
+                                region = value_region
+                                evidence_kind = (
+                                    value_region.kind
+                                    if value_region is not None
+                                    and value_region.kind is not None
+                                    else page.kind
+                                )
                                 break
                 if not candidates:
                     for kind, pattern, use_line in _INLINE_PATTERNS:
@@ -352,18 +388,25 @@ class DrawingUnderstandingApplication:
                         attachment_id=request.attachment_id,
                         attachment_sha256=request.sha256,
                         page=page.page,
-                        line=line_number,
+                        line=evidence_line_number,
                         text=evidence_text,
-                        kind=page.kind,
+                        kind=evidence_kind,
+                        normalized_bbox=(
+                            region.normalized_bbox if region is not None else None
+                        ),
                     )
                     facts.append(
                         DrawingFact(
                             kind=kind,
                             value=value,
                             confidence=(
-                                0.72
-                                if page.kind is DrawingEvidenceKind.OCR_TEXT
-                                else 0.98
+                                region.confidence
+                                if region is not None and region.confidence is not None
+                                else (
+                                    0.72
+                                    if evidence_kind is DrawingEvidenceKind.OCR_TEXT
+                                    else 0.98
+                                )
                             ),
                             evidence=evidence,
                         )
@@ -399,6 +442,10 @@ def _conflict_codes(facts: Sequence[DrawingFact]) -> tuple[str, ...]:
     )
 
 
+def _unique_codes(codes: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(codes))
+
+
 _SINGLE_VALUE_FACTS = (
     DrawingFactKind.DRAWING_NUMBER,
     DrawingFactKind.REVISION,
@@ -411,12 +458,24 @@ _SINGLE_VALUE_FACTS = (
 
 def _normalize_fact_value(kind: DrawingFactKind, value: str) -> str:
     normalized = _normalize_ocr_spacing(value)
+    if kind is DrawingFactKind.REVISION:
+        compact = re.sub(r"\s+", "", normalized)
+        return compact.upper() if re.fullmatch(r"[A-Za-z0-9]{1,4}", compact) else ""
+    if kind is DrawingFactKind.DECLARED_UNIT:
+        compact = re.sub(r"[\s._-]+", "", normalized).upper()
+        if compact in {"IN", "INCH", "INCHES", "1N", "1NCH", "1NCHES"}:
+            return "INCHES"
+        if compact in {"MM", "MILLIMETER", "MILLIMETERS", "毫米"}:
+            return "mm"
+        return normalized
     if kind in {DrawingFactKind.MATERIAL, DrawingFactKind.DRAWING_NUMBER}:
         normalized = re.sub(r"(?<=\w)\s*[·•∙一]\s*(?=\w)", "-", normalized)
         normalized = re.sub(r"\s*-\s*", "-", normalized)
     if kind is DrawingFactKind.THREAD:
         normalized = re.sub(r"(?<=\d)\s*[xX*]\s*(?=\d)", "×", normalized)
         normalized = re.sub(r"\s*-\s*", "-", normalized)
+    if kind is DrawingFactKind.DIMENSIONAL_TOLERANCE:
+        normalized = re.sub(r"(?<!\d)\.(?=\d)", "0.", normalized)
     return normalized
 
 
@@ -425,6 +484,7 @@ def _normalize_ocr_spacing(value: str) -> str:
         str.maketrans("．，－–—", ".,---")
     )
     normalized = re.sub(r"(?<=\d)\s*\.\s*(?=\d)", ".", normalized)
+    normalized = re.sub(r"(?<!\d)\.\s+(?=\d)", ".", normalized)
     normalized = re.sub(r"\+\s*/\s*(?:-|一|·)", "±", normalized)
     normalized = re.sub(r"(?i)\bm\s+m\b", "mm", normalized)
     normalized = re.sub(r"(?i)\b([μµu])\s+m\b", r"\1m", normalized)

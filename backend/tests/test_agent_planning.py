@@ -14,6 +14,7 @@ from factory_rfq.agent.contracts import (
     AgentStepResult,
     AgentTraceEvent,
     CandidateRequirement,
+    ConversationAction,
     ConversationModelCompletion,
     ConversationModelRequest,
     ConversationSkillAttempt,
@@ -41,6 +42,7 @@ from factory_rfq.agent.orchestration.loop import BoundedAgentLoop
 from factory_rfq.agent.orchestration.policy import DefaultAgentPolicyGate
 from factory_rfq.agent.orchestration.verifier import DefaultAgentStepVerifier
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
+from factory_rfq.agent.skills.factory_inquiry_routing import FactoryInquiryRoutingSkill
 from factory_rfq.agent.skills.process_assessment import ProcessAssessmentSkill
 
 
@@ -440,6 +442,57 @@ class AgentPlanningTests(unittest.TestCase):
         self.assertIn(AgentNodeName.PLANNER_DECISION_VALIDATED, nodes)
         self.assertEqual(nodes.count(AgentNodeName.SKILL_STEP_EXECUTED), 2)
         self.assertEqual(nodes.count(AgentNodeName.STEP_VERIFIED), 2)
+
+    def test_sparse_material_inquiry_keeps_clarifying_instead_of_handing_off(self) -> None:
+        model = _FrozenModel(
+            {
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "铝合金"},
+                    {"field": "quantity", "value": "100"},
+                ],
+                "negotiation": {},
+                "questions": [
+                    "请提供零件名称或用途。",
+                    "请说明加工工艺。",
+                    "请提供图纸或三维模型。",
+                ],
+                "draft_response": "请补充零件用途、加工工艺和图纸。",
+                "reason_codes": ["missing_critical_info"],
+                "next_skills": ["response_composition"],
+            }
+        )
+        tool = _FactoryTool()
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=tool,
+            budget=AgentLoopBudget(),
+        )
+        agent = ConversationAgent(
+            model=model,
+            skill=ConversationIntakeSkill(),
+            factory_tool=tool,
+            factory_routing=FactoryInquiryRoutingSkill(),
+            planning_loop=loop,
+            clock=lambda: datetime(2026, 7, 16, tzinfo=UTC),
+        )
+
+        outcome = agent.handle(
+            ConversationTurn(
+                run_id="run-sparse-material",
+                inquiry_id="inquiry-sparse-material",
+                message_id="message-sparse-material",
+                message_text="我要做100个铝合金件",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(len(outcome.questions), 3)
+        self.assertEqual(tool.requests, [])
+        self.assertNotIn("planned_tool_owner_skill_missing", outcome.reason_codes)
 
     def test_loop_stops_before_skills_when_the_model_token_budget_is_exhausted(self) -> None:
         intake = ConversationIntakeSkill().evaluate(

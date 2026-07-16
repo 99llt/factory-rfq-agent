@@ -23,6 +23,11 @@ class MessageSafety(StrEnum):
     ABUSIVE = "abusive"
 
 
+class InboundChannel(StrEnum):
+    INTERNAL_TRIAL = "internal_trial"
+    CUSTOMER_DEMO = "customer_demo"
+
+
 class ConversationStatus(StrEnum):
     OPEN = "open"
     CLOSED = "closed"
@@ -95,6 +100,7 @@ class ReceiveCustomerMessage:
     received_at: datetime
     safety: MessageSafety = MessageSafety.NORMAL
     attachments: tuple[ArchivedAttachmentRef, ...] = ()
+    channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
 
     def __post_init__(self) -> None:
         _required("source_message_id", self.source_message_id)
@@ -448,6 +454,43 @@ class ConversationView:
     evaluations: tuple[ResponseEvaluation, ...]
     guided_fields: tuple[str, ...]
     owner_tasks: tuple[OwnerTask, ...]
+    channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingEvidenceSnapshot:
+    """Bounded owner-facing evidence; it is persisted but never sent to the chat model."""
+
+    attachment_id: str
+    attachment_sha256: str
+    ref: str
+    page: int
+    kind: str
+    excerpt: str
+    line: int | None = None
+    normalized_bbox: tuple[float, float, float, float] | None = None
+
+    def __post_init__(self) -> None:
+        _required("drawing evidence attachment_id", self.attachment_id)
+        _required("drawing evidence ref", self.ref)
+        _required("drawing evidence kind", self.kind)
+        _required("drawing evidence excerpt", self.excerpt)
+        if len(self.excerpt) > 500:
+            raise ValueError("drawing evidence excerpt must be bounded")
+        if len(self.attachment_sha256) != 64 or any(
+            char not in "0123456789abcdef" for char in self.attachment_sha256
+        ):
+            raise ValueError("drawing evidence sha256 must be lowercase hexadecimal")
+        if not self.ref.startswith(f"drawing:{self.attachment_sha256}:"):
+            raise ValueError("drawing evidence ref must match its attachment hash")
+        if self.page < 1 or (self.line is not None and self.line < 1):
+            raise ValueError("drawing evidence page and line must be positive")
+        if self.normalized_bbox is not None:
+            x, y, width, height = self.normalized_bbox
+            if not all(0 <= value <= 1 for value in self.normalized_bbox):
+                raise ValueError("drawing evidence bbox must be normalized")
+            if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
+                raise ValueError("drawing evidence bbox must have a valid area")
 
 
 @dataclass(frozen=True, slots=True)
@@ -459,6 +502,7 @@ class DrawingFactSnapshot:
     confidence: float
     evidence_ref: str
     requires_owner_confirmation: bool = True
+    evidence: DrawingEvidenceSnapshot | None = None
 
     def __post_init__(self) -> None:
         _required("drawing fact kind", self.kind)
@@ -466,6 +510,8 @@ class DrawingFactSnapshot:
         _required("drawing fact evidence_ref", self.evidence_ref)
         if not 0 <= self.confidence <= 1:
             raise ValueError("drawing fact confidence must be between zero and one")
+        if self.evidence is not None and self.evidence.ref != self.evidence_ref:
+            raise ValueError("drawing fact evidence snapshot must match its evidence ref")
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +524,8 @@ class DrawingAnalysisSnapshot:
     facts: tuple[DrawingFactSnapshot, ...]
     blocker_codes: tuple[str, ...]
     parser_version: str
+    warnings: tuple[str, ...] = ()
+    pages_processed: int = 0
 
     def __post_init__(self) -> None:
         _required("drawing attachment_id", self.attachment_id)
@@ -487,11 +535,30 @@ class DrawingAnalysisSnapshot:
             char not in "0123456789abcdef" for char in self.attachment_sha256
         ):
             raise ValueError("drawing attachment sha256 must be lowercase hexadecimal")
-        if any(not code.strip() for code in self.blocker_codes):
-            raise ValueError("drawing blocker codes must not be empty")
+        if any(not code.strip() for code in (*self.blocker_codes, *self.warnings)):
+            raise ValueError("drawing analysis codes must not be empty")
+        if self.pages_processed < 0:
+            raise ValueError("drawing pages processed must not be negative")
         evidence_prefix = f"drawing:{self.attachment_sha256}:"
         if any(not fact.evidence_ref.startswith(evidence_prefix) for fact in self.facts):
             raise ValueError("drawing fact snapshot evidence must match its attachment")
+        if any(
+            fact.evidence is not None
+            and (
+                fact.evidence.attachment_id != self.attachment_id
+                or fact.evidence.attachment_sha256 != self.attachment_sha256
+            )
+            for fact in self.facts
+        ):
+            raise ValueError("drawing evidence snapshot must match its analysis attachment")
+
+    @property
+    def requires_owner_review(self) -> bool:
+        return (
+            self.disposition != "analyzed"
+            or bool(self.blocker_codes)
+            or any(fact.requires_owner_confirmation for fact in self.facts)
+        )
 
 
 @dataclass(frozen=True, slots=True)

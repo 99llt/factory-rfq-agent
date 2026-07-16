@@ -5,6 +5,7 @@ from typing import TypeAlias
 
 from factory_rfq.domain.model import (
     ArchivedAttachmentRef,
+    OperatingMode,
     QuoteMode,
     RequirementSet,
     ReviewDecision,
@@ -17,6 +18,7 @@ class ReceiveInquiry:
     source_ref: str
     message: str
     attachments: tuple[ArchivedAttachmentRef, ...] = ()
+    operating_mode: OperatingMode = OperatingMode.LIVE
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +92,13 @@ class MarkFormalQuoteSent:
 
 
 @dataclass(frozen=True, slots=True)
+class PresentSimulatedQuote:
+    inquiry_id: str
+    quote_version: int
+    presentation_ref: str
+
+
+@dataclass(frozen=True, slots=True)
 class RevokeProductionRelease:
     inquiry_id: str
     reason_code: str
@@ -107,5 +116,6 @@ InquiryCommand: TypeAlias = (
     | DecideProductionReview
     | RecordCustomerAcceptance
     | MarkFormalQuoteSent
+    | PresentSimulatedQuote
     | RevokeProductionRelease
 )

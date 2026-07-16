@@ -15,6 +15,7 @@ from factory_rfq.domain.model import (
     Applied,
     CommandError,
     InquiryView,
+    OperatingMode,
     Rejected,
 )
 
@@ -133,14 +134,25 @@ class DurableInquiryModule:
                 completed_at=now,
             )
             inquiry = result.inquiry
+            operating_mode = (
+                inquiry.operating_mode
+                if inquiry is not None
+                else getattr(command, "operating_mode", OperatingMode.LIVE)
+            )
+            topic = (
+                f"inquiry.simulation.command.{result_kind}"
+                if operating_mode is OperatingMode.SIMULATION
+                else f"inquiry.command.{result_kind}"
+            )
             self._persistence.enqueue_outbox(
                 message_id=self._event_id_factory(),
-                topic=f"inquiry.command.{result_kind}",
+                topic=topic,
                 payload={
                     "command_id": command_id,
                     "command_name": type(command).__name__,
                     "inquiry_id": None if inquiry is None else inquiry.id,
                     "inquiry_version": None if inquiry is None else inquiry.version,
+                    "operating_mode": operating_mode.value,
                 },
                 occurred_at=now,
             )

@@ -11,6 +11,7 @@ from factory_rfq.domain.model import (
     FormalQuote,
     Inquiry,
     InquiryStatus,
+    OperatingMode,
     ProductionRelease,
     QuoteDraft,
     QuoteMode,
@@ -90,6 +91,7 @@ def inquiry_to_snapshot(inquiry: Inquiry) -> dict[str, Any]:
         "version": inquiry.version,
         "created_at": _datetime(inquiry.created_at),
         "updated_at": _datetime(inquiry.updated_at),
+        "operating_mode": inquiry.operating_mode.value,
         "attachments": [
             {
                 "id": item.id,
@@ -118,6 +120,8 @@ def inquiry_to_snapshot(inquiry: Inquiry) -> dict[str, Any]:
         "formal_quote_version": inquiry.formal_quote_version,
         "sent_quote_version": inquiry.sent_quote_version,
         "sent_quote_delivery_ref": inquiry.sent_quote_delivery_ref,
+        "simulated_quote_version": inquiry.simulated_quote_version,
+        "simulated_quote_presentation_ref": inquiry.simulated_quote_presentation_ref,
         "customer_acceptance": (
             None
             if inquiry.customer_acceptance is None
@@ -182,6 +186,7 @@ def inquiry_from_snapshot(data: dict[str, Any], audit_events: tuple[AuditEvent, 
         version=data["version"],
         created_at=datetime.fromisoformat(data["created_at"]),
         updated_at=datetime.fromisoformat(data["updated_at"]),
+        operating_mode=OperatingMode(data.get("operating_mode", OperatingMode.LIVE.value)),
         attachments=tuple(ArchivedAttachmentRef(**item) for item in data["attachments"]),
         requirements=None if requirements_data is None else RequirementSet(**requirements_data),
         missing_fields=tuple(data["missing_fields"]),
@@ -210,6 +215,8 @@ def inquiry_from_snapshot(data: dict[str, Any], audit_events: tuple[AuditEvent, 
         formal_quote_version=data["formal_quote_version"],
         sent_quote_version=data["sent_quote_version"],
         sent_quote_delivery_ref=data["sent_quote_delivery_ref"],
+        simulated_quote_version=data.get("simulated_quote_version"),
+        simulated_quote_presentation_ref=data.get("simulated_quote_presentation_ref"),
         customer_acceptance=(
             None
             if acceptance_data is None

@@ -14,6 +14,7 @@ from factory_rfq.domain.commands import (
     DecideQuoteReview,
     InquiryCommand,
     MarkFormalQuoteSent,
+    PresentSimulatedQuote,
     ReceiveInquiry,
     RecordCustomerAcceptance,
     RevokeProductionRelease,
@@ -30,6 +31,7 @@ from factory_rfq.domain.model import (
     Inquiry,
     InquiryStatus,
     InquiryView,
+    OperatingMode,
     ProductionRelease,
     QuoteDraft,
     QuoteMode,
@@ -212,12 +214,25 @@ class InquiryModule:
             return self._record_customer_acceptance(inquiry, command, actor)
         if isinstance(command, MarkFormalQuoteSent):
             return self._mark_formal_quote_sent(inquiry, command, actor)
+        if isinstance(command, PresentSimulatedQuote):
+            return self._present_simulated_quote(inquiry, command, actor)
         if isinstance(command, RevokeProductionRelease):
             return self._revoke_production_release(inquiry, command, actor)
 
         raise AssertionError(f"Unsupported command: {type(command).__name__}")
 
     def _receive_inquiry(self, command: ReceiveInquiry, actor: Actor) -> Applied | Rejected:
+        if (
+            command.operating_mode is OperatingMode.SIMULATION
+            and actor.role is not ActorRole.SYSTEM
+        ):
+            return Rejected(
+                CommandError(
+                    "simulation_source_forbidden",
+                    "Only a trusted system adapter can create simulation inquiries.",
+                ),
+                None,
+            )
         if actor.role == ActorRole.CUSTOMER and actor.id != command.customer_ref:
             return Rejected(
                 CommandError(
@@ -232,6 +247,7 @@ class InquiryModule:
                 existing.customer_ref == command.customer_ref
                 and existing.initial_message == command.message
                 and existing.attachments == command.attachments
+                and existing.operating_mode is command.operating_mode
             ):
                 return Applied(self._to_view(existing))
             return Rejected(
@@ -253,6 +269,7 @@ class InquiryModule:
             created_at=now,
             updated_at=now,
             attachments=command.attachments,
+            operating_mode=command.operating_mode,
         )
         inquiry.audit_events.append(
             AuditEvent(
@@ -290,7 +307,7 @@ class InquiryModule:
             allowed = {ActorRole.OWNER}
         elif isinstance(command, RecordCustomerAcceptance):
             allowed = {ActorRole.CUSTOMER, ActorRole.SYSTEM}
-        elif isinstance(command, MarkFormalQuoteSent):
+        elif isinstance(command, MarkFormalQuoteSent | PresentSimulatedQuote):
             return actor.role == ActorRole.SYSTEM and actor.id == self._quote_delivery_actor_id
         elif isinstance(command, RevokeProductionRelease):
             allowed = {ActorRole.OWNER}
@@ -428,6 +445,16 @@ class InquiryModule:
         if command.mode == QuoteMode.MANUAL and actor.role == ActorRole.SYSTEM:
             return self._reject(inquiry, actor, "create_quote_draft", "actor_forbidden")
         if (
+            inquiry.operating_mode is OperatingMode.SIMULATION
+            and command.mode is QuoteMode.AUTOMATIC
+        ):
+            return self._reject(
+                inquiry,
+                actor,
+                "create_quote_draft",
+                "simulation_automatic_quote_forbidden",
+            )
+        if (
             command.mode == QuoteMode.AUTOMATIC
             and inquiry.status != InquiryStatus.AUTO_QUOTE_CANDIDATE
         ):
@@ -521,12 +548,22 @@ class InquiryModule:
                 "decide_production_review",
                 "customer_acceptance_required",
             )
+        expected_status = (
+            InquiryStatus.SIMULATED_PRODUCTION_REVIEW_PENDING
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else InquiryStatus.PRODUCTION_REVIEW_PENDING
+        )
+        expected_presented_version = (
+            inquiry.simulated_quote_version
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else inquiry.sent_quote_version
+        )
         if (
-            inquiry.status != InquiryStatus.PRODUCTION_REVIEW_PENDING
+            inquiry.status != expected_status
             or inquiry.quote_draft is None
             or inquiry.quote_draft.version != command.quote_version
             or inquiry.formal_quote_version != command.quote_version
-            or inquiry.sent_quote_version != command.quote_version
+            or expected_presented_version != command.quote_version
         ):
             return self._reject(inquiry, actor, "decide_production_review", "invalid_transition")
         now = self._clock()
@@ -542,15 +579,22 @@ class InquiryModule:
             )
         )
         if command.decision == ReviewDecision.APPROVED:
-            inquiry.production_release = ProductionRelease(
-                id=self._id_factory(),
-                quote_version=command.quote_version,
-                authorized_by=actor.id,
-                released_at=now,
-            )
-            inquiry.status = InquiryStatus.PRODUCTION_RELEASED
+            if inquiry.operating_mode is OperatingMode.SIMULATION:
+                inquiry.status = InquiryStatus.SIMULATION_COMPLETED
+            else:
+                inquiry.production_release = ProductionRelease(
+                    id=self._id_factory(),
+                    quote_version=command.quote_version,
+                    authorized_by=actor.id,
+                    released_at=now,
+                )
+                inquiry.status = InquiryStatus.PRODUCTION_RELEASED
         else:
-            inquiry.status = InquiryStatus.PRODUCTION_HOLD
+            inquiry.status = (
+                InquiryStatus.SIMULATION_HOLD
+                if inquiry.operating_mode is OperatingMode.SIMULATION
+                else InquiryStatus.PRODUCTION_HOLD
+            )
         self._apply(inquiry, actor, "decide_production_review", now)
         return Applied(self._to_view(inquiry))
 
@@ -564,12 +608,22 @@ class InquiryModule:
                 "record_customer_acceptance",
                 "actor_forbidden",
             )
+        expected_status = (
+            InquiryStatus.SIMULATED_QUOTE_PRESENTED
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else InquiryStatus.QUOTE_SENT
+        )
+        expected_presented_version = (
+            inquiry.simulated_quote_version
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else inquiry.sent_quote_version
+        )
         if (
-            inquiry.status != InquiryStatus.QUOTE_SENT
+            inquiry.status != expected_status
             or inquiry.quote_draft is None
             or inquiry.quote_draft.version != command.quote_version
             or inquiry.formal_quote_version != command.quote_version
-            or inquiry.sent_quote_version != command.quote_version
+            or expected_presented_version != command.quote_version
         ):
             return self._reject(
                 inquiry,
@@ -584,13 +638,24 @@ class InquiryModule:
             recorded_by=actor.id,
             accepted_at=now,
         )
-        inquiry.status = InquiryStatus.PRODUCTION_REVIEW_PENDING
+        inquiry.status = (
+            InquiryStatus.SIMULATED_PRODUCTION_REVIEW_PENDING
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else InquiryStatus.PRODUCTION_REVIEW_PENDING
+        )
         self._apply(inquiry, actor, "record_customer_acceptance", now)
         return Applied(self._to_view(inquiry))
 
     def _mark_formal_quote_sent(
         self, inquiry: Inquiry, command: MarkFormalQuoteSent, actor: Actor
     ) -> Applied | Rejected:
+        if inquiry.operating_mode is OperatingMode.SIMULATION:
+            return self._reject(
+                inquiry,
+                actor,
+                "mark_formal_quote_sent",
+                "simulation_external_effect_forbidden",
+            )
         if (
             inquiry.status != InquiryStatus.QUOTE_APPROVED
             or inquiry.formal_quote_version != command.quote_version
@@ -601,6 +666,36 @@ class InquiryModule:
         inquiry.sent_quote_delivery_ref = command.delivery_ref
         inquiry.status = InquiryStatus.QUOTE_SENT
         self._apply(inquiry, actor, "mark_formal_quote_sent", now)
+        return Applied(self._to_view(inquiry))
+
+    def _present_simulated_quote(
+        self,
+        inquiry: Inquiry,
+        command: PresentSimulatedQuote,
+        actor: Actor,
+    ) -> Applied | Rejected:
+        if inquiry.operating_mode is not OperatingMode.SIMULATION:
+            return self._reject(
+                inquiry,
+                actor,
+                "present_simulated_quote",
+                "simulation_only_command",
+            )
+        if (
+            inquiry.status is not InquiryStatus.QUOTE_APPROVED
+            or inquiry.formal_quote_version != command.quote_version
+            or not command.presentation_ref.strip()
+        ):
+            return self._reject(
+                inquiry,
+                actor,
+                "present_simulated_quote",
+                "invalid_transition",
+            )
+        inquiry.simulated_quote_version = command.quote_version
+        inquiry.simulated_quote_presentation_ref = command.presentation_ref
+        inquiry.status = InquiryStatus.SIMULATED_QUOTE_PRESENTED
+        self._apply(inquiry, actor, "present_simulated_quote", self._clock())
         return Applied(self._to_view(inquiry))
 
     def _revoke_production_release(
@@ -724,4 +819,7 @@ class InquiryModule:
             production_release_revocations=tuple(inquiry.production_release_revocations),
             reviews=tuple(inquiry.reviews),
             audit_events=tuple(inquiry.audit_events),
+            operating_mode=inquiry.operating_mode,
+            simulated_quote_version=inquiry.simulated_quote_version,
+            simulated_quote_presentation_ref=inquiry.simulated_quote_presentation_ref,
         )

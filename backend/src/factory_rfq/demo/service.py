@@ -31,6 +31,17 @@ from factory_rfq.agent.contracts import (
     SendPolicyDisposition,
 )
 from factory_rfq.files import Scanner
+from factory_rfq.trial.contracts import (
+    AgentRunStatus,
+    AgentRunView,
+    ConversationStatus,
+    MessageReceipt,
+    NodeStatus,
+    TrialAgentAction,
+)
+from factory_rfq.trial.contracts import (
+    CandidateRequirement as TrialCandidateRequirement,
+)
 from factory_rfq.trial.flow import InboundMessagePolicy
 
 from .drawing import (
@@ -42,6 +53,7 @@ from .drawing import (
     DemoUploadStore,
     present_attachment,
 )
+from .trial_channel import DemoChannelView, WorkspaceDemoChannel
 
 __all__ = [
     "DemoDrawingAnalysis",
@@ -227,11 +239,20 @@ class DemoSession:
     price_negotiation_attempts: int = 0
     closed: bool = False
     agent_run_times: list[datetime] = field(default_factory=list)
+    linked_conversation_id: str | None = None
+    linked_message_id: str | None = None
+    linked_work_item_id: str | None = None
+    linked_receipts: dict[str, MessageReceipt] = field(default_factory=dict)
+    linked_attachments_by_message: dict[str, tuple[DemoAttachment, ...]] = field(
+        default_factory=dict
+    )
     lock: Any = field(default_factory=RLock, repr=False)
 
     @property
     def customer_message_count(self) -> int:
-        return sum(message.sender == "customer" for message in self.messages)
+        return sum(message.sender == "customer" for message in self.messages) + len(
+            self.linked_receipts
+        )
 
 
 class DemoSessionStore:
@@ -371,7 +392,8 @@ class DemoConversationService:
     def __init__(
         self,
         *,
-        agent: ConversationApplication,
+        agent: ConversationApplication | None = None,
+        trial_channel: WorkspaceDemoChannel | None = None,
         clock: Callable[[], datetime] | None = None,
         limits: DemoLimits | None = None,
         inbound_policy: InboundMessagePolicy | None = None,
@@ -379,7 +401,10 @@ class DemoConversationService:
         drawing_analyzer: DemoDrawingAnalyzer | None = None,
         scanner: Scanner,
     ) -> None:
+        if (agent is None) is (trial_channel is None):
+            raise ValueError("Configure exactly one demo processor: agent or trial_channel.")
         self._agent = agent
+        self._trial_channel = trial_channel
         self._clock = clock or (lambda: datetime.now(UTC))
         self._limits = limits or DemoLimits()
         self._policy = inbound_policy or InboundMessagePolicy()
@@ -459,6 +484,16 @@ class DemoConversationService:
         note: str,
     ) -> dict[str, object]:
         with self._sessions.locked(token) as session:
+            if self._trial_channel is not None:
+                if session.linked_conversation_id is None:
+                    raise DemoSessionError("Agent reply was not found in this demo session.")
+                self._trial_channel.evaluate(
+                    conversation_id=session.linked_conversation_id,
+                    run_id=run_id,
+                    verdict=verdict,
+                    note=note,
+                )
+                return self.snapshot_for(session)
             message = next(
                 (
                     item
@@ -479,6 +514,7 @@ class DemoConversationService:
         body: str,
         attachment_ids: tuple[str, ...] = (),
         source_key: str = "unknown",
+        client_message_id: str | None = None,
     ) -> dict[str, object]:
         with self._sessions.locked(token) as session:
             return self._send_message_for(
@@ -486,6 +522,7 @@ class DemoConversationService:
                 body=body,
                 attachment_ids=attachment_ids,
                 source_key=source_key,
+                client_message_id=client_message_id,
             )
 
     def _send_message_for(
@@ -495,7 +532,16 @@ class DemoConversationService:
         body: str,
         attachment_ids: tuple[str, ...],
         source_key: str,
+        client_message_id: str | None,
     ) -> dict[str, object]:
+        if self._trial_channel is not None:
+            return self._enqueue_linked_message(
+                session,
+                body=body,
+                attachment_ids=attachment_ids,
+                source_key=source_key,
+                client_message_id=client_message_id or str(uuid4()),
+            )
         if session.closed:
             raise DemoSessionError("This demo conversation is closed. Start a new session.")
         if session.customer_message_count >= self._limits.max_messages:
@@ -545,6 +591,7 @@ class DemoConversationService:
         turn = _with_drawing_context(turn, attachments)
         self._reserve_agent_budget(session, source_key=source_key)
         trace = _DemoTraceCollector(trigger_id=run_id, inquiry_id=turn.inquiry_id)
+        assert self._agent is not None
         outcome = self._agent.handle(turn, observer=trace)
 
         customer_message = DemoMessage(
@@ -572,6 +619,45 @@ class DemoConversationService:
         if outcome.customer_intent.value == "price_negotiation":
             session.price_negotiation_attempts += 1
         session.closed = outcome.action is ConversationAction.CLOSE_SESSION
+        return self.snapshot_for(session)
+
+    def _enqueue_linked_message(
+        self,
+        session: DemoSession,
+        *,
+        body: str,
+        attachment_ids: tuple[str, ...],
+        source_key: str,
+        client_message_id: str,
+    ) -> dict[str, object]:
+        is_retry = client_message_id in session.linked_receipts
+        if not is_retry and session.customer_message_count >= self._limits.max_messages:
+            raise DemoLimitExceeded("This demo conversation reached its 30-message limit.")
+        prepared = self._policy.prepare(body)
+        if len(prepared.redacted_text) > self._limits.max_message_chars:
+            raise DemoLimitExceeded(
+                f"Demo messages can contain at most {self._limits.max_message_chars} characters."
+            )
+        attachments = self._uploads.resolve(
+            session_id=session.id,
+            attachment_ids=attachment_ids,
+        )
+        if not is_retry:
+            self._reserve_agent_budget(session, source_key=source_key)
+        assert self._trial_channel is not None
+        receipt = self._trial_channel.enqueue(
+            session_id=session.id,
+            client_message_id=client_message_id,
+            redacted_text=prepared.redacted_text,
+            safety=prepared.safety,
+            attachments=attachments,
+            open_attachment=self._uploads.open_read,
+        )
+        session.linked_receipts[client_message_id] = receipt
+        session.linked_conversation_id = receipt.conversation_id
+        session.linked_message_id = receipt.message_id
+        session.linked_work_item_id = receipt.work_item_id
+        session.linked_attachments_by_message[receipt.message_id] = attachments
         return self.snapshot_for(session)
 
     def _reserve_source_session(self, source_key: str) -> None:
@@ -627,6 +713,8 @@ class DemoConversationService:
         self._sessions.cleanup_expired()
 
     def snapshot_for(self, session: DemoSession) -> dict[str, object]:
+        if self._trial_channel is not None:
+            return self._linked_snapshot_for(session)
         return {
             "session_id": session.id,
             "expires_at": session.expires_at.isoformat(),
@@ -634,6 +722,94 @@ class DemoConversationService:
             "messages": [_present_message(message) for message in session.messages],
             "closed": session.closed,
         }
+
+    def _linked_snapshot_for(self, session: DemoSession) -> dict[str, object]:
+        if session.linked_conversation_id is None or session.linked_message_id is None:
+            return {
+                "session_id": session.id,
+                "expires_at": session.expires_at.isoformat(),
+                "message_limit": self._limits.max_messages,
+                "messages": [],
+                "closed": False,
+                "linked_conversation_id": None,
+                "linked_message_id": None,
+                "linked_inquiry_id": None,
+                "processing_status": "idle",
+            }
+        assert self._trial_channel is not None
+        linked = self._trial_channel.view(
+            conversation_id=session.linked_conversation_id,
+            latest_message_id=session.linked_message_id,
+        )
+        session.closed = linked.conversation.status is ConversationStatus.CLOSED
+        return {
+            "session_id": session.id,
+            "expires_at": session.expires_at.isoformat(),
+            "message_limit": self._limits.max_messages,
+            "messages": self._present_linked_messages(session, linked),
+            "closed": session.closed,
+            "linked_conversation_id": linked.conversation.id,
+            "linked_message_id": linked.latest_message_id,
+            "linked_inquiry_id": linked.conversation.inquiry_id,
+            "processing_status": linked.processing_status,
+        }
+
+    def _present_linked_messages(
+        self,
+        session: DemoSession,
+        linked: DemoChannelView,
+    ) -> list[dict[str, object]]:
+        conversation = linked.conversation
+        feedback_by_response = {
+            item.response_id: {"verdict": item.verdict.value, "note": item.note}
+            for item in conversation.evaluations
+        }
+        run_by_id = {item.run.id: item for item in linked.runs}
+        summary = _linked_summary(conversation.requirements, linked.runs)
+        timeline: list[tuple[datetime, dict[str, object]]] = []
+        for message in conversation.messages:
+            attachments = session.linked_attachments_by_message.get(message.id, ())
+            timeline.append(
+                (
+                    message.received_at,
+                    {
+                        "id": message.id,
+                        "sender": "customer",
+                        "body": message.redacted_text,
+                        "sent_at": message.received_at.isoformat(),
+                        "run_id": None,
+                        "summary": None,
+                        "diagnostics": None,
+                        "attachments": [present_attachment(item) for item in attachments],
+                        "feedback": None,
+                    },
+                )
+            )
+        for response in conversation.responses:
+            run = run_by_id.get(response.run_id)
+            timeline.append(
+                (
+                    response.created_at,
+                    {
+                        "id": response.id,
+                        "sender": "agent",
+                        "body": response.redacted_text,
+                        "sent_at": response.created_at.isoformat(),
+                        "run_id": response.run_id,
+                        "summary": {
+                            **summary,
+                            "result": _linked_result(response.action),
+                        },
+                        "diagnostics": (
+                            _present_linked_diagnostics(run) if run is not None else None
+                        ),
+                        "attachments": [],
+                        "feedback": feedback_by_response.get(response.id),
+                    },
+                )
+            )
+        timeline.sort(key=lambda item: item[0])
+        return [item for _, item in timeline]
 
 
 def _parse_token(token: str) -> tuple[str, str]:
@@ -798,6 +974,114 @@ def _factory_gaps(reason_codes: tuple[str, ...]) -> list[str]:
         if needle in joined and label not in gaps:
             gaps.append(label)
     return gaps
+
+
+def _linked_summary(
+    requirements: tuple[TrialCandidateRequirement, ...],
+    runs: tuple[AgentRunView, ...],
+) -> dict[str, object]:
+    recognized: list[dict[str, object]] = []
+    known_fields: set[str] = set()
+    for requirement in sorted(requirements, key=lambda item: item.field):
+        value = requirement.current_value
+        if value is None and requirement.history:
+            value = requirement.history[-1].value
+        if value is None:
+            continue
+        known_fields.add(requirement.field)
+        recognized.append(
+            {
+                "field": requirement.field,
+                "value": value,
+                "status": "conflict" if requirement.has_conflict else "candidate",
+            }
+        )
+    missing = [field.value for field in REQUIRED_INTAKE_FIELDS if field.value not in known_fields]
+    reason_values = tuple(
+        value
+        for run in runs
+        for node in run.nodes
+        for key, value in node.output_summary
+        if "reason" in key
+    )
+    return {
+        "recognized": recognized,
+        "missing_customer_fields": missing,
+        "factory_data_gaps": _factory_gaps(reason_values),
+        "result": "ask_information",
+    }
+
+
+def _linked_result(action: TrialAgentAction) -> str:
+    return {
+        TrialAgentAction.REPLY: "ask_information",
+        TrialAgentAction.REQUEST_INFORMATION: "ask_information",
+        TrialAgentAction.HANDOFF_TO_OWNER: "handoff",
+        TrialAgentAction.READY_FOR_MANUAL_QUOTE: "no_reply",
+    }[action]
+
+
+def _present_linked_diagnostics(view: AgentRunView) -> dict[str, object]:
+    failed_nodes = tuple(node for node in view.nodes if node.status is NodeStatus.FAILED)
+    facts = {
+        key: value
+        for node in view.nodes
+        for key, value in (*node.input_summary, *node.output_summary)
+    }
+    if view.run.status is AgentRunStatus.FAILED:
+        status = "fallback"
+    elif failed_nodes:
+        status = "degraded"
+    else:
+        status = "completed"
+    failed_stage = _linked_failure_stage(failed_nodes[0].name) if failed_nodes else None
+    return {
+        "status": status,
+        "failure_stage": failed_stage,
+        "model_call_count": sum(node.name == "model_completed" for node in view.nodes),
+        "model_mode": facts.get("model_mode"),
+        "input_tokens": view.total_input_tokens,
+        "output_tokens": view.total_output_tokens,
+        "format_retry_used": facts.get("format_retry_used") == "true",
+        "thinking_review_used": facts.get("thinking_review_used") == "true",
+        "degraded_mode": bool(failed_nodes),
+        "fallback_code": "agent_failed" if view.run.status is AgentRunStatus.FAILED else None,
+        "steps": [
+            {
+                "node": node.name,
+                "status": node.status.value,
+                "duration_ms": node.duration_ms,
+                "attempt": _safe_int(dict(node.output_summary).get("attempt")),
+                "error_code": (
+                    f"{_linked_failure_stage(node.name) or 'agent'}_failed"
+                    if node.status is NodeStatus.FAILED
+                    else None
+                ),
+            }
+            for node in view.nodes[:64]
+        ],
+    }
+
+
+def _linked_failure_stage(node_name: str) -> str | None:
+    normalized = node_name.casefold()
+    for needle, stage in (
+        ("input_risk", "input_policy"),
+        ("drawing", "drawing_validation"),
+        ("model_completed", "model_call"),
+        ("model_response", "response_validation"),
+        ("factory_tool", "factory_tool"),
+        ("planner", "planning"),
+        ("budget", "budget"),
+        ("policy", "policy"),
+        ("skill_step", "agent_step"),
+        ("verified", "verification"),
+        ("loop", "agent_loop"),
+        ("send_policy", "send_policy"),
+    ):
+        if needle in normalized:
+            return stage
+    return None
 
 
 def _guided_fields(reason_codes: tuple[str, ...]) -> set[RequirementField]:

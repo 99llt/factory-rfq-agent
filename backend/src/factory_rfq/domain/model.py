@@ -29,6 +29,15 @@ class InquiryStatus(StrEnum):
     PRODUCTION_HOLD = "production_hold"
     PRODUCTION_RELEASED = "production_released"
     PRODUCTION_RELEASE_REVOKED = "production_release_revoked"
+    SIMULATED_QUOTE_PRESENTED = "simulated_quote_presented"
+    SIMULATED_PRODUCTION_REVIEW_PENDING = "simulated_production_review_pending"
+    SIMULATION_COMPLETED = "simulation_completed"
+    SIMULATION_HOLD = "simulation_hold"
+
+
+class OperatingMode(StrEnum):
+    LIVE = "live"
+    SIMULATION = "simulation"
 
 
 class RiskLevel(StrEnum):
@@ -172,6 +181,9 @@ class Inquiry:
     production_release_revocations: list[ProductionReleaseRevocation] = field(default_factory=list)
     reviews: list[ReviewRecord] = field(default_factory=list)
     audit_events: list[AuditEvent] = field(default_factory=list)
+    operating_mode: OperatingMode = OperatingMode.LIVE
+    simulated_quote_version: int | None = None
+    simulated_quote_presentation_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +211,9 @@ class InquiryView:
     production_release_revocations: tuple[ProductionReleaseRevocation, ...]
     reviews: tuple[ReviewRecord, ...]
     audit_events: tuple[AuditEvent, ...]
+    operating_mode: OperatingMode = OperatingMode.LIVE
+    simulated_quote_version: int | None = None
+    simulated_quote_presentation_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

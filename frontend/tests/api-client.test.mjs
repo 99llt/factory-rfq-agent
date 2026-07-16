@@ -40,6 +40,7 @@ const backendSnapshot = {
   inquiry: {
     id: "inquiry-01",
     conversation_id: "conversation-01",
+    source_channel: "customer_demo",
     customer_label: "测试客户",
     version: 3,
     clarification_attempts: 1,
@@ -85,10 +86,20 @@ const backendSnapshot = {
             confidence: 0.93,
             evidence_ref: `drawing:${"a".repeat(64)}:page:1:line:8`,
             requires_owner_confirmation: true,
+            evidence: {
+              page: 1,
+              line: 8,
+              kind: "ocr_text",
+              excerpt: "材料：6061-T6",
+              normalized_bbox: [0.1, 0.2, 0.3, 0.04],
+            },
           },
         ],
         blocker_codes: ["drawing_requires_owner_review"],
+        warnings: ["ocr_text_requires_owner_confirmation"],
         parser_version: "universal-drawing-v1+pypdf",
+        pages_processed: 2,
+        requires_owner_review: true,
       },
     ],
   },
@@ -176,12 +187,18 @@ test("owner can authenticate and load a snake_case workspace through the gateway
   assert.deepEqual(JSON.parse(calls[0].init.body), { password: "correct horse" });
   assert.equal(calls[1].url, "http://factory.test/api/v1/trial/workspace");
   assert.equal(calls[1].init.headers.Authorization, "Bearer owner-token");
+  assert.equal(snapshot.inquiry.sourceChannel, "customer_demo");
   assert.deepEqual(snapshot.inquiry.missingFields, ["part_or_use", "delivery"]);
   assert.equal(snapshot.inquiry.candidates[0].field, "part_or_use");
   assert.equal(snapshot.inquiry.candidates[0].evidence[0].messageId, "message-00");
   assert.equal(snapshot.inquiry.drawingAnalyses[0].attachmentId, "attachment-01");
   assert.equal(snapshot.inquiry.drawingAnalyses[0].facts[0].value, "6061-T6");
   assert.match(snapshot.inquiry.drawingAnalyses[0].facts[0].evidenceReference, /^drawing:/);
+  assert.equal(snapshot.inquiry.drawingAnalyses[0].facts[0].evidence.page, 1);
+  assert.equal(snapshot.inquiry.drawingAnalyses[0].facts[0].evidence.excerpt, "材料：6061-T6");
+  assert.deepEqual(snapshot.inquiry.drawingAnalyses[0].facts[0].evidence.normalizedBoundingBox, [0.1, 0.2, 0.3, 0.04]);
+  assert.equal(snapshot.inquiry.drawingAnalyses[0].pagesProcessed, 2);
+  assert.equal(snapshot.inquiry.drawingAnalyses[0].requiresOwnerReview, true);
   assert.equal(snapshot.runs[0].nodes[0].businessSummary, "识别候选要求");
   assert.equal(snapshot.metrics.p95LatencyMs, 1800);
 });

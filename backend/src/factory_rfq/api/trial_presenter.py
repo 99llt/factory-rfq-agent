@@ -21,6 +21,7 @@ from factory_rfq.trial.contracts import (
     AgentRunView,
     ConversationView,
     EvaluationVerdict,
+    InboundChannel,
     OwnerTask,
     OwnerTaskKind,
     OwnerTaskStatus,
@@ -294,11 +295,25 @@ class TrialPresenter:
                         "confidence": fact.confidence,
                         "evidence_ref": fact.evidence_ref,
                         "requires_owner_confirmation": fact.requires_owner_confirmation,
+                        "evidence": (
+                            {
+                                "page": fact.evidence.page,
+                                "line": fact.evidence.line,
+                                "kind": fact.evidence.kind,
+                                "excerpt": fact.evidence.excerpt,
+                                "normalized_bbox": fact.evidence.normalized_bbox,
+                            }
+                            if fact.evidence is not None
+                            else None
+                        ),
                     }
                     for fact in analysis.facts
                 ],
                 "blocker_codes": list(analysis.blocker_codes),
+                "warnings": list(analysis.warnings),
                 "parser_version": analysis.parser_version,
+                "pages_processed": analysis.pages_processed,
+                "requires_owner_review": analysis.requires_owner_review,
             }
             for message in conversation.messages
             for analysis in self._workspace.drawing_analyses_for_message(message.id)
@@ -327,7 +342,11 @@ class TrialPresenter:
         return {
             "id": inquiry.id if inquiry is not None else conversation.id,
             "conversation_id": conversation.id,
-            "customer_label": conversation.customer_ref,
+            "customer_label": _customer_label(conversation),
+            "source_channel": conversation.channel.value,
+            "operating_mode": (
+                inquiry.operating_mode.value if inquiry is not None else "simulation"
+            ),
             "version": inquiry.version if inquiry is not None else 0,
             "clarification_attempts": len(conversation.guided_fields),
             "missing_fields": missing_fields,
@@ -354,7 +373,10 @@ class TrialPresenter:
         for task in conversation.owner_tasks:
             state = "open" if task.status is OwnerTaskStatus.OPEN else "completed"
             if task.kind is OwnerTaskKind.QUOTE_ACCEPTANCE_CONFIRMATION and not (
-                status is InquiryStatus.QUOTE_SENT
+                status in {
+                    InquiryStatus.QUOTE_SENT,
+                    InquiryStatus.SIMULATED_QUOTE_PRESENTED,
+                }
                 and inquiry is not None
                 and _acceptance_task_follows_quote(conversation, inquiry, task)
             ):
@@ -387,6 +409,11 @@ class TrialPresenter:
                 "production_review",
                 "完成生产二审",
                 "客户接受不等于生产放行，必须独立完成第二次审核。",
+            ),
+            InquiryStatus.SIMULATED_PRODUCTION_REVIEW_PENDING: (
+                "production_review",
+                "完成模拟生产二审",
+                "本次只验证审核判断，不会生成真实生产放行。",
             ),
         }.get(inquiry.status)
         if synthesized is not None:
@@ -554,15 +581,16 @@ def _acceptance_task_follows_quote(
     inquiry: InquiryView,
     task: OwnerTask,
 ) -> bool:
-    sent_at = max(
+    presented_at = max(
         (
             event.occurred_at
             for event in inquiry.audit_events
-            if event.action == "mark_formal_quote_sent" and event.outcome == "applied"
+            if event.action in {"mark_formal_quote_sent", "present_simulated_quote"}
+            and event.outcome == "applied"
         ),
         default=None,
     )
-    if sent_at is None:
+    if presented_at is None:
         return False
     response = next(
         (item for item in conversation.responses if item.id == task.response_id),
@@ -574,7 +602,14 @@ def _acceptance_task_follows_quote(
         (item for item in conversation.messages if item.id == response.message_id),
         None,
     )
-    return message is not None and message.received_at > sent_at
+    return message is not None and message.received_at > presented_at
+
+
+def _customer_label(conversation: ConversationView) -> str:
+    if conversation.channel is InboundChannel.CUSTOMER_DEMO:
+        suffix = conversation.customer_ref.rsplit(":", 1)[-1][:8]
+        return f"测试渠道客户 · {suffix}"
+    return conversation.customer_ref
 
 
 def _summary_text(summary: Iterable[tuple[str, str]]) -> str:

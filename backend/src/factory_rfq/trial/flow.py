@@ -41,6 +41,7 @@ from factory_rfq.domain.commands import (
     DecideQuoteReview,
     InquiryCommand,
     MarkFormalQuoteSent,
+    PresentSimulatedQuote,
     ReceiveInquiry,
     RecordCustomerAcceptance,
     SubmitQuoteDraft,
@@ -50,6 +51,7 @@ from factory_rfq.domain.model import (
     ActorRole,
     Applied,
     InquiryView,
+    OperatingMode,
     QuoteMode,
     Rejected,
     RequirementSet,
@@ -58,6 +60,7 @@ from factory_rfq.domain.model import (
 from factory_rfq.drawing import (
     DrawingAnalysisRequest,
     DrawingAnalysisResult,
+    DrawingEvidence,
     DrawingFactKind,
 )
 from factory_rfq.trial.contracts import (
@@ -66,6 +69,7 @@ from factory_rfq.trial.contracts import (
     CompleteAgentRun,
     ConfirmCandidate,
     DrawingAnalysisSnapshot,
+    DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
     MessageSafety,
     NodeObservation,
@@ -434,8 +438,9 @@ class TrialWorker:
                 source_ref=f"trial:{conversation.id}",
                 message=message.redacted_text,
                 attachments=message.attachments,
+                operating_mode=OperatingMode.SIMULATION,
             ),
-            actor=Actor(id=conversation.customer_ref, role=ActorRole.CUSTOMER),
+            actor=Actor(id=self._worker_id, role=ActorRole.SYSTEM),
             command_id=f"trial-receive:{conversation.id}",
         )
         inquiry = _applied(result)
@@ -487,6 +492,7 @@ class TrialWorker:
         }
         contexts: list[DrawingAnalysisContext] = []
         for attachment in message.attachments:
+            result: DrawingAnalysisResult | None = None
             snapshot = frozen.get(attachment.id)
             if snapshot is not None:
                 context = _drawing_context_from_snapshot(snapshot)
@@ -515,7 +521,7 @@ class TrialWorker:
             if snapshot is None:
                 snapshot = self._workspace.record_drawing_analysis(
                     message_id=message_id,
-                    analysis=_drawing_snapshot(context),
+                    analysis=_drawing_snapshot(context, result),
                     recorded_at=self._clock(),
                 )
             contexts.append(context)
@@ -701,15 +707,24 @@ class TrialOwnerOperations:
                 expected_version=expected_version,
             )
         )
+        presentation: InquiryCommand = (
+            PresentSimulatedQuote(
+                inquiry_id=inquiry.id,
+                quote_version=quote_version,
+                presentation_ref=f"trial-channel:{conversation_id}:quote:{quote_version}",
+            )
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else MarkFormalQuoteSent(
+                inquiry_id=inquiry.id,
+                quote_version=quote_version,
+                delivery_ref=f"trial-channel:{conversation_id}:quote:{quote_version}",
+            )
+        )
         return _applied(
             self._inquiries.execute(
-                MarkFormalQuoteSent(
-                    inquiry_id=inquiry.id,
-                    quote_version=quote_version,
-                    delivery_ref=f"trial-channel:{conversation_id}:quote:{quote_version}",
-                ),
+                presentation,
                 actor=self._delivery,
-                command_id=f"{command_id}:delivery",
+                command_id=f"{command_id}:presentation",
                 expected_version=reviewed.version,
             )
         )
@@ -740,17 +755,22 @@ class TrialOwnerOperations:
         acceptance_message = next(
             message for message in conversation.messages if message.id == response.message_id
         )
-        quote_sent_at = max(
+        presentation_action = (
+            "present_simulated_quote"
+            if inquiry.operating_mode is OperatingMode.SIMULATION
+            else "mark_formal_quote_sent"
+        )
+        quote_presented_at = max(
             (
                 event.occurred_at
                 for event in inquiry.audit_events
-                if event.action == "mark_formal_quote_sent" and event.outcome == "applied"
+                if event.action == presentation_action and event.outcome == "applied"
             ),
             default=None,
         )
-        if quote_sent_at is None or acceptance_message.received_at <= quote_sent_at:
+        if quote_presented_at is None or acceptance_message.received_at <= quote_presented_at:
             raise TrialFlowError(
-                "customer acceptance must be stated after the formal quote was sent"
+                "customer acceptance must be stated after the quote was presented"
             )
         return _applied(
             self._inquiries.execute(
@@ -974,23 +994,64 @@ def _drawing_context(
     )
 
 
-def _drawing_snapshot(context: DrawingAnalysisContext) -> DrawingAnalysisSnapshot:
+def _drawing_snapshot(
+    context: DrawingAnalysisContext,
+    result: DrawingAnalysisResult | None = None,
+) -> DrawingAnalysisSnapshot:
+    matching_result = (
+        result
+        if result is not None
+        and result.attachment_id == context.attachment_id
+        and result.attachment_sha256 == context.attachment_sha256
+        else None
+    )
+    evidence_by_ref = (
+        {fact.evidence.ref: fact.evidence for fact in matching_result.facts}
+        if matching_result is not None
+        else {}
+    )
     return DrawingAnalysisSnapshot(
         attachment_id=context.attachment_id,
         attachment_sha256=context.attachment_sha256,
         disposition=context.disposition,
         facts=tuple(
-            DrawingFactSnapshot(
-                kind=fact.kind,
-                value=fact.value,
-                confidence=fact.confidence,
-                evidence_ref=fact.evidence_ref,
-                requires_owner_confirmation=fact.requires_owner_confirmation,
-            )
+            _drawing_fact_snapshot(fact, evidence_by_ref.get(fact.evidence_ref))
             for fact in context.facts
         ),
         blocker_codes=context.blocker_codes,
         parser_version=context.parser_version,
+        warnings=matching_result.warnings if matching_result is not None else (),
+        pages_processed=(
+            matching_result.pages_processed if matching_result is not None else 0
+        ),
+    )
+
+
+def _drawing_fact_snapshot(
+    fact: DrawingFactCandidate,
+    evidence: DrawingEvidence | None,
+) -> DrawingFactSnapshot:
+    snapshot = (
+        DrawingEvidenceSnapshot(
+            attachment_id=evidence.attachment_id,
+            attachment_sha256=evidence.attachment_sha256,
+            ref=evidence.ref,
+            page=evidence.page,
+            line=evidence.line,
+            kind=evidence.kind.value,
+            excerpt=evidence.text[:500],
+            normalized_bbox=evidence.normalized_bbox,
+        )
+        if evidence is not None
+        else None
+    )
+    return DrawingFactSnapshot(
+        kind=fact.kind,
+        value=fact.value,
+        confidence=fact.confidence,
+        evidence_ref=fact.evidence_ref,
+        requires_owner_confirmation=fact.requires_owner_confirmation,
+        evidence=snapshot,
     )
 
 

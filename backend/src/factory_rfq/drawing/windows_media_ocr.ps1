@@ -49,9 +49,46 @@ function Read-OcrBitmap {
     $result = Await-WinRTResult `
         ($Engine.RecognizeAsync($SoftwareBitmap)) `
         ([Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime])
+    $lineResults = @()
+    $lineNumber = 0
+    $pageWidth = [double]$SoftwareBitmap.PixelWidth
+    $pageHeight = [double]$SoftwareBitmap.PixelHeight
+    foreach ($line in $result.Lines) {
+        $lineNumber += 1
+        $left = [double]::PositiveInfinity
+        $top = [double]::PositiveInfinity
+        $right = 0.0
+        $bottom = 0.0
+        $wordCount = 0
+        foreach ($word in $line.Words) {
+            $rect = $word.BoundingRect
+            $left = [Math]::Min($left, [double]$rect.X)
+            $top = [Math]::Min($top, [double]$rect.Y)
+            $right = [Math]::Max($right, [double]($rect.X + $rect.Width))
+            $bottom = [Math]::Max($bottom, [double]($rect.Y + $rect.Height))
+            $wordCount += 1
+        }
+        if ($wordCount -gt 0 -and $pageWidth -gt 0 -and $pageHeight -gt 0) {
+            $x = [Math]::Max(0.0, [Math]::Min(0.999999, $left / $pageWidth))
+            $y = [Math]::Max(0.0, [Math]::Min(0.999999, $top / $pageHeight))
+            $width = [Math]::Max(0.000001, [Math]::Min(1.0 - $x, ($right - $left) / $pageWidth))
+            $height = [Math]::Max(0.000001, [Math]::Min(1.0 - $y, ($bottom - $top) / $pageHeight))
+            $lineResults += [PSCustomObject]@{
+                line = $lineNumber
+                text = $line.Text
+                bbox = @(
+                    ([Math]::Round($x, 6)),
+                    ([Math]::Round($y, 6)),
+                    ([Math]::Round($width, 6)),
+                    ([Math]::Round($height, 6))
+                )
+            }
+        }
+    }
     return [PSCustomObject]@{
         page = $PageNumber
         text = (($result.Lines | ForEach-Object { $_.Text }) -join "`n")
+        lines = $lineResults
     }
 }
 
@@ -128,6 +165,6 @@ $json = [PSCustomObject]@{
     engine = "windows-media-ocr"
     language = $engine.RecognizerLanguage.LanguageTag
     pages = $pages
-} | ConvertTo-Json -Depth 4 -Compress
+} | ConvertTo-Json -Depth 6 -Compress
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
 [System.Convert]::ToBase64String($bytes)

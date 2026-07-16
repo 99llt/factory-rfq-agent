@@ -29,8 +29,10 @@ from factory_rfq.trial.contracts import (
     CustomerIntent,
     CustomerMessage,
     DrawingAnalysisSnapshot,
+    DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
     EvaluationVerdict,
+    InboundChannel,
     MessageReceipt,
     MessageSafety,
     NodeObservation,
@@ -67,6 +69,7 @@ class _Conversation:
     customer_ref: str
     opened_at: datetime
     reopened_from: str | None
+    channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
     inquiry_id: str | None = None
     status: ConversationStatus = ConversationStatus.OPEN
     closure_reason: ConversationClosureReason | None = None
@@ -170,6 +173,7 @@ class TrialWorkspace:
                     original.redacted_text != command.redacted_text
                     or original_conversation.customer_ref != command.customer_ref
                     or original.attachments != command.attachments
+                    or original_conversation.channel is not command.channel
                 ):
                     raise TrialIdempotencyConflict(
                         "source_message_id was already used with different content"
@@ -344,11 +348,31 @@ class TrialWorkspace:
                             "confidence": str(fact.confidence),
                             "evidence_ref": fact.evidence_ref,
                             "requires_owner_confirmation": fact.requires_owner_confirmation,
+                            "evidence": (
+                                {
+                                    "attachment_id": fact.evidence.attachment_id,
+                                    "attachment_sha256": fact.evidence.attachment_sha256,
+                                    "ref": fact.evidence.ref,
+                                    "page": fact.evidence.page,
+                                    "line": fact.evidence.line,
+                                    "kind": fact.evidence.kind,
+                                    "excerpt": fact.evidence.excerpt,
+                                    "normalized_bbox": (
+                                        list(fact.evidence.normalized_bbox)
+                                        if fact.evidence.normalized_bbox is not None
+                                        else None
+                                    ),
+                                }
+                                if fact.evidence is not None
+                                else None
+                            ),
                         }
                         for fact in analysis.facts
                     ],
                     "blocker_codes": list(analysis.blocker_codes),
+                    "warnings": list(analysis.warnings),
                     "parser_version": analysis.parser_version,
+                    "pages_processed": analysis.pages_processed,
                 },
             )
             if self._commit(state, (event,)):
@@ -896,6 +920,9 @@ class TrialWorkspace:
                 customer_ref=_text(payload, "customer_ref"),
                 opened_at=event.occurred_at,
                 reopened_from=_optional_text(payload, "reopened_from"),
+                channel=InboundChannel(
+                    str(payload.get("channel", InboundChannel.INTERNAL_TRIAL.value))
+                ),
             )
             state.conversations[conversation.id] = conversation
             state.current_conversation_by_customer[conversation.customer_ref] = conversation.id
@@ -1096,6 +1123,7 @@ class TrialWorkspace:
             customer_ref=command.customer_ref,
             opened_at=command.received_at,
             reopened_from=reopened_from,
+            channel=command.channel,
         )
 
     @staticmethod
@@ -1107,6 +1135,7 @@ class TrialWorkspace:
                 "id": conversation.id,
                 "customer_ref": conversation.customer_ref,
                 "reopened_from": conversation.reopened_from,
+                "channel": conversation.channel.value,
             },
         )
 
@@ -1192,6 +1221,7 @@ class TrialWorkspace:
             evaluations=evaluations,
             guided_fields=tuple(sorted(conversation.guided_fields)),
             owner_tasks=tuple(state.owner_tasks[item] for item in conversation.owner_task_ids),
+            channel=conversation.channel,
         )
 
     @staticmethod
@@ -1462,6 +1492,8 @@ def _attachments(payload: dict[str, object]) -> tuple[ArchivedAttachmentRef, ...
 
 
 def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
+    attachment_id = _text(payload, "attachment_id")
+    attachment_sha256 = _text(payload, "attachment_sha256")
     facts = tuple(
         DrawingFactSnapshot(
             kind=_text(item, "kind"),
@@ -1471,16 +1503,84 @@ def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
             requires_owner_confirmation=_boolean(
                 item, "requires_owner_confirmation"
             ),
+            evidence=_drawing_evidence(
+                item,
+                attachment_id=attachment_id,
+                attachment_sha256=attachment_sha256,
+            ),
         )
         for item in _object_list(payload, "facts")
     )
     return DrawingAnalysisSnapshot(
-        attachment_id=_text(payload, "attachment_id"),
-        attachment_sha256=_text(payload, "attachment_sha256"),
+        attachment_id=attachment_id,
+        attachment_sha256=attachment_sha256,
         disposition=_text(payload, "disposition"),
         facts=facts,
         blocker_codes=_strings(payload, "blocker_codes"),
         parser_version=_text(payload, "parser_version"),
+        warnings=(
+            _strings(payload, "warnings") if "warnings" in payload else ()
+        ),
+        pages_processed=(
+            _integer(payload, "pages_processed")
+            if "pages_processed" in payload
+            else 0
+        ),
+    )
+
+
+def _drawing_evidence(
+    payload: dict[str, object],
+    *,
+    attachment_id: str,
+    attachment_sha256: str,
+) -> DrawingEvidenceSnapshot | None:
+    raw = payload.get("evidence")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("trial drawing evidence must be an object or null")
+    evidence = cast(dict[str, object], raw)
+    raw_line = evidence.get("line")
+    if raw_line is not None and (
+        not isinstance(raw_line, int) or isinstance(raw_line, bool)
+    ):
+        raise ValueError("trial drawing evidence line must be an integer or null")
+    raw_bbox = evidence.get("normalized_bbox")
+    bbox: tuple[float, float, float, float] | None = None
+    if raw_bbox is not None:
+        if (
+            not isinstance(raw_bbox, list)
+            or len(raw_bbox) != 4
+            or any(
+                not isinstance(value, (int, float)) or isinstance(value, bool)
+                for value in raw_bbox
+            )
+        ):
+            raise ValueError("trial drawing evidence bbox must contain four numbers")
+        bbox = (
+            float(raw_bbox[0]),
+            float(raw_bbox[1]),
+            float(raw_bbox[2]),
+            float(raw_bbox[3]),
+        )
+    return DrawingEvidenceSnapshot(
+        attachment_id=(
+            _text(evidence, "attachment_id")
+            if "attachment_id" in evidence
+            else attachment_id
+        ),
+        attachment_sha256=(
+            _text(evidence, "attachment_sha256")
+            if "attachment_sha256" in evidence
+            else attachment_sha256
+        ),
+        ref=_text(evidence, "ref"),
+        page=_integer(evidence, "page"),
+        line=raw_line,
+        kind=_text(evidence, "kind"),
+        excerpt=_text(evidence, "excerpt"),
+        normalized_bbox=bbox,
     )
 
 

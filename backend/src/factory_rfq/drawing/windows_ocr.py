@@ -9,7 +9,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePath
 from tempfile import NamedTemporaryFile
 
-from .model import DrawingEvidenceKind, ParsedDrawingPage
+from .model import DrawingEvidenceKind, ParsedDrawingPage, ParsedDrawingRegion
 
 OcrRunner = Callable[[str, int], str]
 
@@ -79,11 +79,48 @@ class WindowsMediaOcrAdapter:
                 text_chars += len(normalized)
                 if text_chars > self._max_text_chars:
                     raise RuntimeError("Windows OCR text exceeded its bounded result limit.")
+                raw_regions = raw_page.get("lines", [])
+                if not isinstance(raw_regions, list) or len(raw_regions) > self._max_text_chars:
+                    raise RuntimeError("Windows OCR returned invalid line regions.")
+                regions: list[ParsedDrawingRegion] = []
+                for raw_region in raw_regions:
+                    if not isinstance(raw_region, dict):
+                        raise RuntimeError("Windows OCR returned an invalid line region.")
+                    line = raw_region.get("line")
+                    region_text = raw_region.get("text")
+                    bbox = raw_region.get("bbox")
+                    if (
+                        not isinstance(line, int)
+                        or isinstance(line, bool)
+                        or line < 1
+                        or not isinstance(region_text, str)
+                        or not region_text.strip()
+                        or not isinstance(bbox, list)
+                        or len(bbox) != 4
+                        or any(
+                            not isinstance(value, (int, float)) or isinstance(value, bool)
+                            for value in bbox
+                        )
+                    ):
+                        raise RuntimeError("Windows OCR returned invalid line region fields.")
+                    regions.append(
+                        ParsedDrawingRegion(
+                            line=line,
+                            text=region_text.strip(),
+                            normalized_bbox=(
+                                float(bbox[0]),
+                                float(bbox[1]),
+                                float(bbox[2]),
+                                float(bbox[3]),
+                            ),
+                        )
+                    )
                 pages.append(
                     ParsedDrawingPage(
                         page=page,
                         text=normalized,
                         kind=DrawingEvidenceKind.OCR_TEXT,
+                        regions=tuple(regions),
                     )
                 )
             return tuple(pages)

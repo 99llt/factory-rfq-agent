@@ -4,11 +4,21 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile, status
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -24,6 +34,7 @@ from .service import (
     DemoSessionError,
     DemoSessionUnauthorized,
 )
+from .trial_channel import DemoChannelConflict, DemoChannelError, WorkspaceDemoChannel
 
 
 class DemoMessagePayload(BaseModel):
@@ -31,6 +42,7 @@ class DemoMessagePayload(BaseModel):
 
     body: str = Field(min_length=1, max_length=20_000)
     attachment_ids: list[str] = Field(default_factory=list, max_length=3)
+    client_message_id: str | None = Field(default=None, min_length=1, max_length=200)
 
 
 class DemoFeedbackPayload(BaseModel):
@@ -44,6 +56,7 @@ class DemoFeedbackPayload(BaseModel):
 def create_demo_app(
     *,
     agent: ConversationApplication | None = None,
+    trial_channel: WorkspaceDemoChannel | None = None,
     data_dir: Path | None = None,
     clock: Callable[[], datetime] | None = None,
     limits: DemoLimits | None = None,
@@ -52,11 +65,17 @@ def create_demo_app(
     trust_proxy_headers: bool = False,
 ) -> FastAPI:
     runtime: Runtime | None = None
-    if agent is None:
+    if agent is None and trial_channel is None:
         runtime = build_runtime()
-        agent = runtime.conversation_agent
+        trial_channel = WorkspaceDemoChannel(
+            workspace=runtime.trial_workspace,
+            clock=clock or (lambda: datetime.now(UTC)),
+            file_archive=runtime.file_archive,
+            attachment_registry=runtime.attachment_registry,
+        )
     service = DemoConversationService(
         agent=agent,
+        trial_channel=trial_channel,
         clock=clock,
         limits=limits,
         data_dir=data_dir,
@@ -87,7 +106,7 @@ def create_demo_app(
     app = FastAPI(
         title="Factory RFQ Customer Demo API",
         version="0.1.0",
-        description="Anonymous, isolated customer conversations using the current RFQ Agent.",
+        description="Anonymous test inquiries queued into the shared observable RFQ worker.",
         lifespan=lifespan,
     )
     app.state.demo_service = service
@@ -131,16 +150,24 @@ def create_demo_app(
     def send_message(
         payload: DemoMessagePayload,
         request: Request,
+        response: Response,
         token: str = Depends(session_token),
     ) -> object:
-        return _call(
+        snapshot = _call(
             lambda: service.send_message(
                 token,
                 body=payload.body,
                 attachment_ids=tuple(payload.attachment_ids),
                 source_key=_source_key(request, trust_proxy_headers=trust_proxy_headers),
+                client_message_id=payload.client_message_id,
             )
         )
+        if isinstance(snapshot, dict) and snapshot.get("processing_status") in {
+            "pending",
+            "running",
+        }:
+            response.status_code = status.HTTP_202_ACCEPTED
+        return snapshot
 
     @app.post(
         "/api/v1/demo/attachments",
@@ -202,6 +229,10 @@ def _call(operation: Callable[[], object]) -> object:
         raise HTTPException(status_code=401, detail=str(error)) from error
     except DemoLimitExceeded as error:
         raise HTTPException(status_code=429, detail=str(error)) from error
+    except DemoChannelConflict as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    except DemoChannelError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
     except DemoSessionError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     except DemoUploadError as error:

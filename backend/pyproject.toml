@@ -23,6 +23,7 @@ dependencies = [
 [project.scripts]
 factory-rfq-knowledge-worker = "factory_rfq.knowledge.worker_cli:main"
 factory-rfq-trial-worker = "factory_rfq.trial.worker_cli:main"
+factory-rfq-drawing-eval = "factory_rfq.drawing.evaluation_cli:main"
 
 [project.optional-dependencies]
 knowledge = [

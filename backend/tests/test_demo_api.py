@@ -30,7 +30,10 @@ from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
 from factory_rfq.demo.api import create_demo_app
 from factory_rfq.demo.service import DemoDrawingAnalysis, DemoDrawingFact, DemoLimits
+from factory_rfq.demo.trial_channel import WorkspaceDemoChannel
 from factory_rfq.files import ScannerUnavailable, ScanResult, ScanVerdict
+from factory_rfq.trial.memory import InMemoryTrialEventStore
+from factory_rfq.trial.workspace import TrialWorkspace
 
 
 class _CleanScanner:
@@ -174,6 +177,82 @@ class _MutableClock:
 
 
 class DemoApiTest(unittest.TestCase):
+    def test_analyzed_drawing_fact_still_requires_owner_confirmation(self) -> None:
+        analysis = DemoDrawingAnalysis(
+            disposition="analyzed",
+            facts=(
+                DemoDrawingFact(
+                    kind="material",
+                    value="6061-T6",
+                    requirement_field="material",
+                    confidence=0.98,
+                    evidence_ref=f"drawing:{'a' * 64}:page:1:line:2",
+                    requires_owner_confirmation=True,
+                ),
+            ),
+            blocker_codes=(),
+            warnings=(),
+            parser_version="drawing-test-v1",
+            pages_processed=1,
+        )
+
+        self.assertTrue(analysis.requires_owner_review)
+
+    def test_linked_demo_message_retry_is_idempotent_and_sessions_stay_isolated(
+        self,
+    ) -> None:
+        clock = _MutableClock(datetime(2026, 7, 16, 8, 0, tzinfo=UTC))
+        workspace = TrialWorkspace(event_store=InMemoryTrialEventStore())
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                trial_channel=WorkspaceDemoChannel(workspace=workspace, clock=clock),
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+                clock=clock,
+                limits=DemoLimits(max_messages=1),
+            )
+            client = TestClient(app)
+            first_token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            second_token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            payload = {
+                "client_message_id": "stable-client-message",
+                "body": "需要加工100件6061铝合金定位块。",
+            }
+
+            first = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first_token}"},
+                json=payload,
+            )
+            retry = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first_token}"},
+                json=payload,
+            )
+            conflict = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {first_token}"},
+                json={**payload, "body": "改成200件。"},
+            )
+            other_session = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {second_token}"},
+                json=payload,
+            )
+
+        self.assertEqual(first.status_code, 202, first.text)
+        self.assertEqual(retry.status_code, 202, retry.text)
+        self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(other_session.status_code, 202, other_session.text)
+        self.assertEqual(first.json()["linked_message_id"], retry.json()["linked_message_id"])
+        self.assertEqual(
+            first.json()["linked_conversation_id"],
+            retry.json()["linked_conversation_id"],
+        )
+        self.assertNotEqual(
+            first.json()["linked_conversation_id"],
+            other_session.json()["linked_conversation_id"],
+        )
     def test_demo_marks_a_failed_agent_step_as_degraded_without_leaking_error_detail(
         self,
     ) -> None:

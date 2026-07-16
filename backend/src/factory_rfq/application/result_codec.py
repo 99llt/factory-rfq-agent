@@ -15,6 +15,7 @@ from factory_rfq.domain.model import (
     FormalQuote,
     InquiryStatus,
     InquiryView,
+    OperatingMode,
     ProductionRelease,
     QuoteDraft,
     QuoteMode,
@@ -107,6 +108,7 @@ def _view_from_dict(data: dict[str, Any]) -> InquiryView:
         version=int(data["version"]),
         created_at=datetime.fromisoformat(str(data["created_at"])),
         updated_at=datetime.fromisoformat(str(data["updated_at"])),
+        operating_mode=OperatingMode(data.get("operating_mode", OperatingMode.LIVE.value)),
         attachments=tuple(
             ArchivedAttachmentRef(**_expect_dict(item, "attachment"))
             for item in _expect_list(data.get("attachments"), "attachments")
@@ -143,6 +145,10 @@ def _view_from_dict(data: dict[str, Any]) -> InquiryView:
         formal_quote_version=_optional_int(data.get("formal_quote_version")),
         sent_quote_version=_optional_int(data.get("sent_quote_version")),
         sent_quote_delivery_ref=_optional_str(data.get("sent_quote_delivery_ref")),
+        simulated_quote_version=_optional_int(data.get("simulated_quote_version")),
+        simulated_quote_presentation_ref=_optional_str(
+            data.get("simulated_quote_presentation_ref")
+        ),
         customer_acceptance=(
             None
             if acceptance_data is None

@@ -11,6 +11,7 @@ from .model import (
     DrawingFactKind,
     ParsedDrawingDocument,
     ParsedDrawingPage,
+    ParsedDrawingRegion,
 )
 from .parser import DrawingOcrAdapter, UniversalDrawingParser
 from .windows_ocr import WindowsMediaOcrAdapter
@@ -29,6 +30,7 @@ __all__ = [
     "DrawingUnderstandingApplication",
     "ParsedDrawingDocument",
     "ParsedDrawingPage",
+    "ParsedDrawingRegion",
     "UniversalDrawingParser",
     "WindowsMediaOcrAdapter",
 ]

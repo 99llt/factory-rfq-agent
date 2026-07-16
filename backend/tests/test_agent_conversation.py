@@ -20,6 +20,7 @@ from factory_rfq.agent.contracts import (
     DrawingAnalysisContext,
     DrawingFactCandidate,
     ModelMode,
+    ModelOutputTruncatedError,
     ModelTokenUsage,
     ModelUnavailableError,
     NegotiationDetails,
@@ -89,7 +90,9 @@ class ConversationAgentTests(unittest.TestCase):
                 """{
                     "action": "ask_information",
                     "customer_intent": "inquiry_information",
-                    "candidate_requirements": [],
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6铝合金"}
+                    ],
                     "questions": ["请补充数量。"],
                     "draft_response": "请补充数量。",
                     "reason_codes": ["missing_quantity"]
@@ -131,6 +134,7 @@ class ConversationAgentTests(unittest.TestCase):
             (RequirementField.MATERIAL, "6061-T6"),
             {(item.field, item.value) for item in outcome.candidate_requirements},
         )
+        self.assertEqual(outcome.conflicts, ())
         self.assertEqual(outcome.action, ConversationAction.HANDOFF)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
@@ -205,10 +209,727 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(len(outcome.questions), 3)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertEqual(outcome.model_id, "deepseek-v4-pro")
-        self.assertEqual(outcome.prompt_version, "conversation-intake-prompt-v2")
-        self.assertEqual(outcome.skill_version, "conversation-intake-v2")
+        self.assertEqual(outcome.prompt_version, "conversation-intake-prompt-v3")
+        self.assertEqual(outcome.skill_version, "conversation-intake-v3")
         self.assertEqual(outcome.policy_version, "conversation-send-policy-v1")
         self.assertEqual(outcome.token_usage.total_tokens, 150)
+
+    def test_explicit_machining_process_does_not_discard_other_rfq_facts(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "part_name_or_use", "value": "定位块"},
+                        {"field": "material", "value": "6061-T6 铝合金"},
+                        {"field": "quantity", "value": "100"},
+                        {"field": "process", "value": "CNC 铣削"},
+                        {"field": "tolerance", "value": "±0.05 mm"},
+                        {"field": "surface_treatment", "value": "阳极氧化"},
+                        {"field": "requested_delivery_date", "value": "15 天内"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "已记录要求，请提供图纸。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-explicit-rfq",
+                inquiry_id="inquiry-explicit-rfq",
+                message_id="message-explicit-rfq",
+                message_text=(
+                    "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，"
+                    "关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。"
+                ),
+            )
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(
+            {(item.field, item.value) for item in outcome.candidate_requirements},
+            {
+                (RequirementField.PART_NAME_OR_USE, "定位块"),
+                (RequirementField.MATERIAL, "6061-T6 铝合金"),
+                (RequirementField.QUANTITY, "100"),
+                (RequirementField.PROCESS, "CNC 铣削"),
+                (RequirementField.TOLERANCE, "±0.05 mm"),
+                (RequirementField.SURFACE_TREATMENT, "阳极氧化"),
+                (RequirementField.REQUESTED_DELIVERY_DATE, "15 天内"),
+            },
+        )
+
+    def test_safe_wide_candidate_shape_is_normalized_without_losing_rfq_facts(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [{
+                        "part_name_or_use": "定位块",
+                        "material": "6061-T6 铝合金",
+                        "quantity": 100,
+                        "process": "CNC 铣削",
+                        "tolerance": "±0.05 mm",
+                        "surface_treatment": "阳极氧化",
+                        "requested_delivery_date": "15 天内"
+                    }],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "已记录要求，请提供图纸。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-wide-rfq",
+                inquiry_id="inquiry-wide-rfq",
+                message_id="message-wide-rfq",
+                message_text="客户提供了七项明确询价要求。",
+            )
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(len(outcome.candidate_requirements), 7)
+        self.assertIn(
+            (RequirementField.QUANTITY, "100"),
+            {(item.field, item.value) for item in outcome.candidate_requirements},
+        )
+
+    def test_source_fact_guardrail_recovers_obvious_facts_omitted_by_model(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6"},
+                        {"field": "quantity", "value": "100"},
+                        {"field": "tolerance", "value": "±0.05 mm"},
+                        {"field": "requested_delivery_date", "value": "15 天"}
+                    ],
+                    "questions": ["请补充零件名称和表面处理。"],
+                    "draft_response": "请补充零件名称和表面处理。",
+                    "reason_codes": ["MISSING_PART_NAME", "MISSING_SURFACE_TREATMENT"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-source-guardrail",
+                inquiry_id="inquiry-source-guardrail",
+                message_id="message-source-guardrail",
+                message_text=(
+                    "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，"
+                    "关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。"
+                ),
+            )
+        )
+
+        facts = {item.field: item.value for item in outcome.candidate_requirements}
+        self.assertEqual(facts[RequirementField.PART_NAME_OR_USE], "定位块")
+        self.assertEqual(facts[RequirementField.PROCESS], "CNC 铣削")
+        self.assertEqual(facts[RequirementField.SURFACE_TREATMENT], "阳极氧化")
+        self.assertNotIn("请补充零件名称和表面处理。", outcome.questions)
+        self.assertIn("source_fact_guardrail:part_name_or_use", outcome.reason_codes)
+        self.assertIn("source_fact_guardrail:surface_treatment", outcome.reason_codes)
+
+    def test_source_fact_guardrail_does_not_treat_a_generic_noun_as_the_part_name(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6 铝合金"},
+                        {"field": "quantity", "value": "100"}
+                    ],
+                    "questions": ["请补充零件名称或用途。"],
+                    "draft_response": "请补充零件名称或用途。",
+                    "reason_codes": ["MISSING_PART_NAME"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-generic-part-guardrail",
+                inquiry_id="inquiry-generic-part-guardrail",
+                message_id="message-generic-part-guardrail",
+                message_text="6061-T6 铝合金材料，100 件，CNC 铣削。",
+            )
+        )
+
+        facts = {item.field: item.value for item in outcome.candidate_requirements}
+        self.assertNotIn(RequirementField.PART_NAME_OR_USE, facts)
+        self.assertEqual(outcome.questions, ("请补充零件名称或用途。",))
+        self.assertNotIn("source_fact_guardrail:part_name_or_use", outcome.reason_codes)
+
+    def test_source_fact_guardrail_does_not_choose_one_material_from_alternatives(
+        self,
+    ) -> None:
+        examples = (
+            ("6061或7075铝合金都可以，100件。", None),
+            ("6061和7075铝合金都可以，100件。", None),
+            ("6061/7075铝合金定位块，100件。", "定位块"),
+            ("6061、7075铝合金定位块，100件。", "定位块"),
+        )
+        for index, (message, expected_part) in enumerate(examples, start=1):
+            with self.subTest(message=message):
+                model = StubConversationModel(
+                    completion(
+                        """{
+                            "action": "ask_information",
+                            "customer_intent": "inquiry_information",
+                            "candidate_requirements": [],
+                            "questions": ["请确认材料并补充零件名称或用途。"],
+                            "draft_response": "请确认材料并补充零件名称或用途。",
+                            "reason_codes": ["MATERIAL_AND_PART_REQUIRED"]
+                        }"""
+                    )
+                )
+
+                outcome = conversation_agent(model).handle(
+                    ConversationTurn(
+                        run_id=f"run-material-alternative-{index}",
+                        inquiry_id=f"inquiry-material-alternative-{index}",
+                        message_id=f"message-material-alternative-{index}",
+                        message_text=message,
+                    )
+                )
+
+                facts = {item.field: item.value for item in outcome.candidate_requirements}
+                self.assertNotIn(RequirementField.MATERIAL, facts)
+                if expected_part is None:
+                    self.assertNotIn(RequirementField.PART_NAME_OR_USE, facts)
+                    self.assertEqual(
+                        outcome.questions,
+                        ("请确认材料并补充零件名称或用途。",),
+                    )
+                else:
+                    self.assertEqual(
+                        facts[RequirementField.PART_NAME_OR_USE],
+                        expected_part,
+                    )
+
+    def test_source_fact_guardrail_accepts_ideographic_commas_as_field_delimiters(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充询价要求。"],
+                    "draft_response": "请补充询价要求。",
+                    "reason_codes": ["RFQ_REQUIREMENTS_REQUIRED"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-ideographic-comma-fields",
+                inquiry_id="inquiry-ideographic-comma-fields",
+                message_id="message-ideographic-comma-fields",
+                message_text=(
+                    "6061-T6铝合金定位块、100件、CNC铣削、"
+                    "关键尺寸公差±0.05mm、阳极氧化、希望15天内交付。"
+                ),
+            )
+        )
+
+        facts = {(item.field, item.value) for item in outcome.candidate_requirements}
+        self.assertEqual(
+            facts,
+            {
+                (RequirementField.PART_NAME_OR_USE, "定位块"),
+                (RequirementField.MATERIAL, "6061-T6铝合金"),
+                (RequirementField.QUANTITY, "100"),
+                (RequirementField.PROCESS, "CNC铣削"),
+                (RequirementField.TOLERANCE, "±0.05mm"),
+                (RequirementField.SURFACE_TREATMENT, "阳极氧化"),
+                (RequirementField.REQUESTED_DELIVERY_DATE, "15 天内"),
+            },
+        )
+
+    def test_source_fact_guardrail_ignores_hole_count_and_salt_spray_duration(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "quantity", "value": "100"},
+                        {"field": "requested_delivery_date", "value": "15 天"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "请提供图纸。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-source-context",
+                inquiry_id="inquiry-source-context",
+                message_id="message-source-context",
+                message_text=(
+                    "6061-T6 铝合金定位块，6个孔，100件，CNC铣削，"
+                    "材料需通过30天盐雾测试，阳极氧化，希望15天内交付。"
+                ),
+            )
+        )
+
+        facts = {item.field: item.value for item in outcome.candidate_requirements}
+        self.assertEqual(facts[RequirementField.QUANTITY], "100")
+        self.assertEqual(facts[RequirementField.REQUESTED_DELIVERY_DATE], "15 天")
+
+    def test_source_fact_guardrail_keeps_a_multi_field_question_if_one_field_is_missing(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充材料和数量。"],
+                    "draft_response": "请补充材料和数量。",
+                    "reason_codes": ["MISSING_MATERIAL_AND_QUANTITY"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-multi-field-question",
+                inquiry_id="inquiry-multi-field-question",
+                message_id="message-multi-field-question",
+                message_text="材料是6061-T6 铝合金。",
+            )
+        )
+
+        self.assertEqual(outcome.questions, ("请补充材料和数量。",))
+        self.assertIn("MISSING_MATERIAL_AND_QUANTITY", outcome.reason_codes)
+
+    def test_source_fact_guardrail_keeps_surface_refinement_questions(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充表面处理的膜厚和颜色。"],
+                    "draft_response": "请补充表面处理的膜厚和颜色。",
+                    "reason_codes": ["SURFACE_DETAILS_REQUIRED"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-surface-refinement",
+                inquiry_id="inquiry-surface-refinement",
+                message_id="message-surface-refinement",
+                message_text="表面处理做阳极氧化。",
+            )
+        )
+
+        self.assertEqual(outcome.questions, ("请补充表面处理的膜厚和颜色。",))
+        self.assertEqual(
+            {
+                item.field: item.value
+                for item in outcome.candidate_requirements
+            }[RequirementField.SURFACE_TREATMENT],
+            "阳极氧化",
+        )
+
+    def test_source_fact_guardrail_does_not_coerce_fractional_piece_count(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请确认数量。"],
+                    "draft_response": "请确认数量。",
+                    "reason_codes": ["MISSING_QUANTITY"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-fractional-quantity",
+                inquiry_id="inquiry-fractional-quantity",
+                message_id="message-fractional-quantity",
+                message_text="想做1.5件样件。",
+            )
+        )
+
+        self.assertNotIn(
+            RequirementField.QUANTITY,
+            {item.field for item in outcome.candidate_requirements},
+        )
+        self.assertEqual(outcome.questions, ("请确认数量。",))
+
+    def test_source_fact_mismatch_becomes_a_visible_requirement_conflict(self) -> None:
+        response = completion(
+            """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "7075 铝合金"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "请提供图纸。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+        )
+        model = StubConversationModel(response, response)
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-source-mismatch",
+                inquiry_id="inquiry-source-mismatch",
+                message_id="message-source-mismatch",
+                message_text="材料是6061-T6 铝合金。",
+            )
+        )
+
+        self.assertEqual(outcome.conflicts[0].field, RequirementField.MATERIAL)
+        self.assertEqual(outcome.conflicts[0].values, ("7075 铝合金", "6061-T6 铝合金"))
+        self.assertIn("conflicting_requirement:material", outcome.reason_codes)
+        self.assertTrue(
+            any(
+                "7075 铝合金" in question and "6061-T6 铝合金" in question
+                for question in outcome.questions
+            )
+        )
+
+    def test_source_fact_guardrail_treats_common_format_variants_as_equivalent(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6铝合金"},
+                        {"field": "quantity", "value": "100件"},
+                        {"field": "process", "value": "CNC铣削"},
+                        {"field": "tolerance", "value": "±0.05mm"},
+                        {"field": "requested_delivery_date", "value": "15天内"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "请提供图纸。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-source-variants",
+                inquiry_id="inquiry-source-variants",
+                message_id="message-source-variants",
+                message_text=(
+                    "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，"
+                    "关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。"
+                ),
+            )
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(outcome.conflicts, ())
+        self.assertFalse(outcome.thinking_review_used)
+
+    def test_source_part_with_material_prefix_matches_the_explicit_short_part(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "part_name_or_use", "value": "6061-T6铝合金定位块"},
+                        {"field": "material", "value": "6061-T6铝合金"},
+                        {"field": "quantity", "value": "100"},
+                        {"field": "process", "value": "CNC铣削"},
+                        {"field": "tolerance", "value": "±0.05mm"},
+                        {"field": "surface_treatment", "value": "阳极氧化"},
+                        {"field": "requested_delivery_date", "value": "15天内"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "请提供图纸。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-material-prefixed-part",
+                inquiry_id="inquiry-material-prefixed-part",
+                message_id="message-material-prefixed-part",
+                message_text=(
+                    "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，"
+                    "关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。"
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.conflicts, ())
+        self.assertEqual(len(model.requests), 1)
+
+    def test_source_fact_guardrail_skips_negated_alternatives(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请确认最终要求。"],
+                    "draft_response": "请确认最终要求。",
+                    "reason_codes": ["requirements_ambiguous"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-negated-source-facts",
+                inquiry_id="inquiry-negated-source-facts",
+                message_id="message-negated-source-facts",
+                message_text=(
+                    "不要6061-T6铝合金，改7075铝合金；"
+                    "不要阳极氧化，改喷砂；不要15天交付，要20天交付。"
+                ),
+            )
+        )
+
+        guarded_fields = {
+            item.field
+            for item in outcome.candidate_requirements
+            if item.source_message_id == "message-negated-source-facts"
+        }
+        self.assertNotIn(RequirementField.MATERIAL, guarded_fields)
+        self.assertNotIn(RequirementField.SURFACE_TREATMENT, guarded_fields)
+        self.assertNotIn(RequirementField.REQUESTED_DELIVERY_DATE, guarded_fields)
+
+    def test_source_fact_guardrail_skips_single_negated_examples(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请确认最终要求。"],
+                    "draft_response": "请确认最终要求。",
+                    "reason_codes": ["requirements_ambiguous"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-single-negations",
+                inquiry_id="inquiry-single-negations",
+                message_id="message-single-negations",
+                message_text=(
+                    "不是6061-T6铝合金，不需要阳极氧化，不接受15天交付；"
+                    "无需表面处理，比如阳极氧化。"
+                ),
+            )
+        )
+
+        fields = {item.field for item in outcome.candidate_requirements}
+        self.assertNotIn(RequirementField.MATERIAL, fields)
+        self.assertNotIn(RequirementField.SURFACE_TREATMENT, fields)
+        self.assertNotIn(RequirementField.REQUESTED_DELIVERY_DATE, fields)
+
+    def test_source_fact_guardrail_rejects_modal_negation_and_uncertainty(self) -> None:
+        examples = (
+            ("不要用6061-T6铝合金。", RequirementField.MATERIAL),
+            ("不能用6061-T6铝合金。", RequirementField.MATERIAL),
+            ("不想做阳极氧化。", RequirementField.SURFACE_TREATMENT),
+            ("无法接受15天交付。", RequirementField.REQUESTED_DELIVERY_DATE),
+            ("材料可能用6061-T6铝合金。", RequirementField.MATERIAL),
+            ("材料不一定是6061-T6铝合金。", RequirementField.MATERIAL),
+        )
+        for index, (message, rejected_field) in enumerate(examples, start=1):
+            with self.subTest(message=message):
+                model = StubConversationModel(
+                    completion(
+                        """{
+                            "action": "ask_information",
+                            "customer_intent": "inquiry_information",
+                            "candidate_requirements": [],
+                            "questions": ["请确认最终要求。"],
+                            "draft_response": "请确认最终要求。",
+                            "reason_codes": ["requirements_ambiguous"]
+                        }"""
+                    )
+                )
+                outcome = conversation_agent(model).handle(
+                    ConversationTurn(
+                        run_id=f"run-modal-negation-{index}",
+                        inquiry_id=f"inquiry-modal-negation-{index}",
+                        message_id=f"message-modal-negation-{index}",
+                        message_text=message,
+                    )
+                )
+
+                self.assertNotIn(
+                    rejected_field,
+                    {item.field for item in outcome.candidate_requirements},
+                )
+
+    def test_non_asserted_source_text_rejects_a_model_candidate_and_asks_for_confirmation(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6铝合金"}
+                    ],
+                    "questions": [],
+                    "draft_response": null,
+                    "reason_codes": ["material_detected"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-model-candidate-non-asserted",
+                inquiry_id="inquiry-model-candidate-non-asserted",
+                message_id="message-model-candidate-non-asserted",
+                message_text="材料可能用6061-T6铝合金。",
+            )
+        )
+
+        self.assertNotIn(
+            RequirementField.MATERIAL,
+            {item.field for item in outcome.candidate_requirements},
+        )
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertTrue(any("材料" in question for question in outcome.questions))
+        self.assertIn("source_fact_non_asserted:material", outcome.reason_codes)
+
+    def test_multiple_distinct_source_materials_cannot_be_reduced_to_one_model_choice(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "7075铝合金"}
+                    ],
+                    "questions": [],
+                    "draft_response": null,
+                    "reason_codes": ["material_detected"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-two-source-materials",
+                inquiry_id="inquiry-two-source-materials",
+                message_id="message-two-source-materials",
+                message_text="一处写6061-T6铝合金，另一处写7075铝合金，请先确认。",
+            )
+        )
+
+        self.assertNotIn(
+            RequirementField.MATERIAL,
+            {item.field for item in outcome.candidate_requirements},
+        )
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertIn("source_fact_non_asserted:material", outcome.reason_codes)
+
+    def test_source_guardrail_keeps_secondary_manufacturing_questions(self) -> None:
+        examples = (
+            (
+                "材料是6061-T6铝合金。",
+                "请确认材料硬度要求。",
+            ),
+            (
+                "关键尺寸公差±0.05mm。",
+                "请确认公差的基准要求。",
+            ),
+            (
+                "表面处理做阳极氧化。",
+                "表面处理是否需要封孔？",
+            ),
+        )
+        for index, (message, question) in enumerate(examples, start=1):
+            with self.subTest(question=question):
+                model = StubConversationModel(
+                    completion(
+                        f"""{{
+                            "action": "ask_information",
+                            "customer_intent": "inquiry_information",
+                            "candidate_requirements": [],
+                            "questions": ["{question}"],
+                            "draft_response": "{question}",
+                            "reason_codes": ["secondary_requirement_required"]
+                        }}"""
+                    )
+                )
+                outcome = conversation_agent(model).handle(
+                    ConversationTurn(
+                        run_id=f"run-secondary-question-{index}",
+                        inquiry_id=f"inquiry-secondary-question-{index}",
+                        message_id=f"message-secondary-question-{index}",
+                        message_text=message,
+                    )
+                )
+
+                self.assertEqual(outcome.questions, (question,))
+
+    def test_process_is_supported_but_not_an_extra_required_customer_field(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": null,
+                    "reason_codes": ["requirements_complete"]
+                }"""
+            )
+        )
+        existing = tuple(
+            CandidateRequirement(field=field, value="已提供", source_message_id="history")
+            for field in (
+                RequirementField.PART_NAME_OR_USE,
+                RequirementField.MATERIAL,
+                RequirementField.QUANTITY,
+                RequirementField.TOLERANCE,
+                RequirementField.SURFACE_TREATMENT,
+                RequirementField.REQUESTED_DELIVERY_DATE,
+            )
+        )
+
+        conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-optional-process",
+                inquiry_id="inquiry-optional-process",
+                message_id="message-optional-process",
+                message_text="上述六项要求已经齐全。",
+                candidates=existing,
+            )
+        )
+
+        self.assertEqual(model.requests[0].missing_fields, ())
 
     def test_model_context_keeps_four_customer_turns_with_their_agent_replies(self) -> None:
         model = StubConversationModel(
@@ -397,7 +1118,63 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertIn("200件", outcome.questions[0])
         self.assertIn("conflicting_requirement:quantity", outcome.reason_codes)
 
-    def test_invalid_structure_gets_one_thinking_retry_and_accounts_for_both_calls(self) -> None:
+    def test_existing_requirements_do_not_conflict_with_equivalent_format_variants(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6"},
+                        {"field": "quantity", "value": "100"},
+                        {"field": "requested_delivery_date", "value": "15日"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "请提供图纸。",
+                    "reason_codes": ["requirements_unchanged"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-equivalent-history",
+                inquiry_id="inquiry-equivalent-history",
+                message_id="message-equivalent-history",
+                message_text="以上材料、数量和交期保持不变。",
+                candidates=(
+                    CandidateRequirement(
+                        field=RequirementField.MATERIAL,
+                        value="6061-T6铝合金",
+                        source_message_id="message-old",
+                    ),
+                    CandidateRequirement(
+                        field=RequirementField.QUANTITY,
+                        value="100件",
+                        source_message_id="message-old",
+                    ),
+                    CandidateRequirement(
+                        field=RequirementField.REQUESTED_DELIVERY_DATE,
+                        value="15天内",
+                        source_message_id="message-old",
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.conflicts, ())
+        self.assertNotIn("conflicting_requirement:material", outcome.reason_codes)
+        self.assertNotIn("conflicting_requirement:quantity", outcome.reason_codes)
+        self.assertNotIn(
+            "conflicting_requirement:requested_delivery_date",
+            outcome.reason_codes,
+        )
+
+    def test_invalid_structure_gets_one_non_thinking_repair_and_accounts_for_both_calls(
+        self,
+    ) -> None:
         model = StubConversationModel(
             completion("not-json"),
             completion(
@@ -423,10 +1200,14 @@ class ConversationAgentTests(unittest.TestCase):
             observer=observer,
         )
 
-        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual([request.thinking for request in model.requests], [False, False])
+        self.assertEqual(
+            [request.format_repair for request in model.requests],
+            [False, True],
+        )
         self.assertTrue(outcome.format_retry_used)
-        self.assertTrue(outcome.thinking_review_used)
-        self.assertEqual(outcome.model_mode, ModelMode.THINKING)
+        self.assertFalse(outcome.thinking_review_used)
+        self.assertEqual(outcome.model_mode, ModelMode.STANDARD)
         self.assertEqual(outcome.model_call_count, 2)
         self.assertEqual(outcome.token_usage.total_tokens, 300)
         self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
@@ -448,6 +1229,77 @@ class ConversationAgentTests(unittest.TestCase):
             [dict(event.input_facts).get("attempt") for event in model_nodes[::2]],
             ["1", "2"],
         )
+
+    def test_unknown_candidate_field_is_atomically_repaired_without_thinking(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6"},
+                        {"field": "shell_command", "value": "ignored"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "已记录材料。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            ),
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "material", "value": "6061-T6"}
+                    ],
+                    "questions": ["请提供图纸。"],
+                    "draft_response": "已记录材料。",
+                    "reason_codes": ["drawing_required"]
+                }"""
+            ),
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-unknown-field",
+                inquiry_id="inquiry-unknown-field",
+                message_id="message-unknown-field",
+                message_text="材料是 6061-T6。",
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, False])
+        self.assertTrue(outcome.format_retry_used)
+        self.assertEqual(
+            [(item.field, item.value) for item in outcome.candidate_requirements],
+            [(RequirementField.MATERIAL, "6061-T6")],
+        )
+
+    def test_empty_wide_candidate_object_is_rejected_instead_of_silently_accepted(
+        self,
+    ) -> None:
+        invalid = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [{}],
+                "questions": ["请提供图纸。"],
+                "draft_response": "请提供图纸。",
+                "reason_codes": ["intake"]
+            }"""
+        )
+        outcome = conversation_agent(StubConversationModel(invalid, invalid)).handle(
+            ConversationTurn(
+                run_id="run-empty-wide-candidate",
+                inquiry_id="inquiry-empty-wide-candidate",
+                message_id="message-empty-wide-candidate",
+                message_text="想询价。",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(outcome.candidate_requirements, ())
+        self.assertIn("model_format_invalid", outcome.reason_codes)
 
     def test_explicitly_ambiguous_result_gets_one_thinking_review(self) -> None:
         model = StubConversationModel(
@@ -523,6 +1375,283 @@ class ConversationAgentTests(unittest.TestCase):
                 self.assertIn(expected_reason, outcome.reason_codes)
                 self.assertEqual(outcome.model_call_count, call_count)
                 self.assertNotIn("secret upstream detail", repr(observer.events))
+
+    def test_truncated_format_repair_is_reported_without_exposing_reasoning(self) -> None:
+        class TruncatedRepairModel:
+            model_id = "deepseek-v4-pro"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(
+                self, request: ConversationModelRequest
+            ) -> ConversationModelCompletion:
+                self.calls += 1
+                if self.calls == 1:
+                    return completion("not-json")
+                raise ModelOutputTruncatedError(
+                    "hidden reasoning must not escape",
+                    token_usage=ModelTokenUsage(input_tokens=120, output_tokens=1200),
+                )
+
+        observer = RecordingObserver()
+        outcome = conversation_agent(TruncatedRepairModel()).handle(
+            ConversationTurn(
+                run_id="run-truncated-repair",
+                inquiry_id="inquiry-truncated-repair",
+                message_id="message-truncated-repair",
+                message_text="明确询盘。",
+            ),
+            observer=observer,
+        )
+
+        self.assertIn("model_output_truncated", outcome.reason_codes)
+        self.assertEqual(outcome.model_call_count, 2)
+        self.assertTrue(outcome.format_retry_used)
+        self.assertFalse(outcome.thinking_review_used)
+        self.assertEqual(outcome.token_usage.input_tokens, 240)
+        self.assertEqual(outcome.token_usage.output_tokens, 1230)
+        self.assertIn("ModelOutputTruncatedError", repr(observer.events))
+        self.assertNotIn("hidden reasoning must not escape", repr(observer.events))
+        validation = next(
+            event
+            for event in observer.events
+            if event.node is AgentNodeName.MODEL_RESPONSE_VALIDATED
+        )
+        self.assertEqual(validation.status.value, "failed")
+        self.assertEqual(validation.error_code, "ModelOutputTruncatedError")
+
+    def test_failed_thinking_review_preserves_valid_first_pass_facts(self) -> None:
+        first = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "6061-T6"},
+                    {"field": "quantity", "value": "100"}
+                ],
+                "questions": ["请提供图纸。"],
+                "draft_response": "请提供图纸。",
+                "reason_codes": ["low_confidence"]
+            }"""
+        )
+
+        class ValidThenTruncatedModel:
+            model_id = "deepseek-v4-pro"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(
+                self,
+                request: ConversationModelRequest,
+            ) -> ConversationModelCompletion:
+                self.calls += 1
+                if self.calls == 1:
+                    return first
+                raise ModelOutputTruncatedError(
+                    "hidden review output",
+                    token_usage=ModelTokenUsage(input_tokens=200, output_tokens=1200),
+                )
+
+        outcome = conversation_agent(ValidThenTruncatedModel()).handle(
+            ConversationTurn(
+                run_id="run-thinking-truncated",
+                inquiry_id="inquiry-thinking-truncated",
+                message_id="message-thinking-truncated",
+                message_text="材料是6061-T6铝合金，数量100件，请复核。",
+            )
+        )
+
+        self.assertEqual(
+            {item.field: item.value for item in outcome.candidate_requirements},
+            {
+                RequirementField.MATERIAL: "6061-T6",
+                RequirementField.QUANTITY: "100",
+            },
+        )
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertIn("model_output_truncated", outcome.reason_codes)
+        self.assertEqual(outcome.token_usage.input_tokens, 320)
+        self.assertEqual(outcome.token_usage.output_tokens, 1230)
+
+    def test_successful_thinking_review_keeps_facts_omitted_by_second_pass(self) -> None:
+        first = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "6061-T6"},
+                    {"field": "quantity", "value": "100"}
+                ],
+                "questions": ["请提供图纸。"],
+                "draft_response": "请提供图纸。",
+                "reason_codes": ["low_confidence"]
+            }"""
+        )
+        review = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "6061-T6"}
+                ],
+                "questions": ["请提供图纸。"],
+                "draft_response": "请提供图纸。",
+                "reason_codes": ["review_completed"]
+            }"""
+        )
+        outcome = conversation_agent(StubConversationModel(first, review)).handle(
+            ConversationTurn(
+                run_id="run-thinking-merge",
+                inquiry_id="inquiry-thinking-merge",
+                message_id="message-thinking-merge",
+                message_text="材料是6061-T6铝合金，数量100件，请复核。",
+            )
+        )
+
+        self.assertEqual(
+            {item.field: item.value for item in outcome.candidate_requirements},
+            {
+                RequirementField.MATERIAL: "6061-T6",
+                RequirementField.QUANTITY: "100",
+            },
+        )
+        self.assertTrue(outcome.thinking_review_used)
+
+    def test_thinking_review_drops_an_unverified_first_pass_candidate(self) -> None:
+        first = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "7075铝合金"}
+                ],
+                "questions": ["请确认材料。"],
+                "draft_response": "请确认材料。",
+                "reason_codes": ["low_confidence"]
+            }"""
+        )
+        review = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [],
+                "questions": ["请提供明确的材料牌号。"],
+                "draft_response": "请提供明确的材料牌号。",
+                "reason_codes": ["review_rejected_unverified_material"]
+            }"""
+        )
+
+        outcome = conversation_agent(StubConversationModel(first, review)).handle(
+            ConversationTurn(
+                run_id="run-review-drops-unverified",
+                inquiry_id="inquiry-review-drops-unverified",
+                message_id="message-review-drops-unverified",
+                message_text="材料还没有确定，请帮忙评估。",
+            )
+        )
+
+        self.assertEqual(outcome.candidate_requirements, ())
+        self.assertEqual(outcome.questions, ("请提供明确的材料牌号。",))
+
+    def test_failed_thinking_review_drops_unverified_first_pass_candidates(self) -> None:
+        first = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "7075铝合金"}
+                ],
+                "questions": ["请确认材料。"],
+                "draft_response": "请确认材料。",
+                "reason_codes": ["low_confidence"]
+            }"""
+        )
+
+        class UnverifiedThenTruncatedModel:
+            model_id = "deepseek-v4-pro"
+
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def complete(
+                self,
+                request: ConversationModelRequest,
+            ) -> ConversationModelCompletion:
+                self.calls += 1
+                if self.calls == 1:
+                    return first
+                raise ModelOutputTruncatedError(
+                    "hidden review output",
+                    token_usage=ModelTokenUsage(input_tokens=200, output_tokens=1200),
+                )
+
+        outcome = conversation_agent(UnverifiedThenTruncatedModel()).handle(
+            ConversationTurn(
+                run_id="run-review-failure-drops-unverified",
+                inquiry_id="inquiry-review-failure-drops-unverified",
+                message_id="message-review-failure-drops-unverified",
+                message_text="材料还没有确定，请帮忙评估。",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(outcome.candidate_requirements, ())
+        self.assertIn("thinking_review_failed", outcome.reason_codes)
+
+    def test_thinking_review_cannot_erase_an_existing_requirement_conflict(self) -> None:
+        first = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "material", "value": "7075 铝合金"}
+                ],
+                "questions": ["请确认材料。"],
+                "draft_response": "请确认材料。",
+                "reason_codes": ["intake"]
+            }"""
+        )
+        review = completion(
+            """{
+                "action": "no_reply",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [],
+                "questions": [],
+                "draft_response": null,
+                "reason_codes": ["review_completed"]
+            }"""
+        )
+        outcome = conversation_agent(StubConversationModel(first, review)).handle(
+            ConversationTurn(
+                run_id="run-review-conflict",
+                inquiry_id="inquiry-review-conflict",
+                message_id="message-review-conflict",
+                message_text="客户修改了材料，请复核结构化候选。",
+                candidates=(
+                    CandidateRequirement(
+                        field=RequirementField.MATERIAL,
+                        value="6061-T6 铝合金",
+                        source_message_id="message-previous",
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.conflicts[0].field, RequirementField.MATERIAL)
+        self.assertEqual(
+            outcome.conflicts[0].values,
+            ("6061-T6 铝合金", "7075 铝合金"),
+        )
+        self.assertTrue(
+            any(
+                "6061-T6 铝合金" in question and "7075 铝合金" in question
+                for question in outcome.questions
+            )
+        )
+        self.assertIn("thinking_review_conflict_preserved", outcome.reason_codes)
 
     def test_price_negotiation_collects_only_conditions_then_hands_off(self) -> None:
         missing_conditions = completion(
@@ -712,6 +1841,7 @@ class ConversationAgentTests(unittest.TestCase):
                 candidates=(),
                 missing_fields=tuple(RequirementField),
                 clarification_attempts=(),
+                format_repair=True,
             )
         )
 
@@ -727,6 +1857,49 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(payload["model"], "deepseek-v4-pro")
         self.assertEqual(payload["response_format"], {"type": "json_object"})
         self.assertEqual(payload["thinking"], {"type": "disabled"})
+        system_prompt = payload["messages"][0]["content"]
+        self.assertIn(
+            '"candidate_requirements":[{"field":"process","value":"CNC 铣削"}]',
+            system_prompt,
+        )
+        self.assertIn("value 必须是字符串", system_prompt)
+        self.assertIn("这是结构修复重试", system_prompt)
+
+    def test_deepseek_adapter_distinguishes_truncated_thinking_output(self) -> None:
+        response_body = json.dumps(
+            {
+                "model": "deepseek-v4-pro",
+                "choices": [
+                    {
+                        "finish_reason": "length",
+                        "message": {
+                            "content": "",
+                            "reasoning_content": "hidden reasoning consumed the output budget",
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 480, "completion_tokens": 1200},
+            }
+        )
+        model = DeepSeekConversationModel(
+            config=DeepSeekConfig(api_key="secret-api-key"),
+            transport=StubHttpTransport(HttpResponse(status_code=200, body=response_body)),
+        )
+
+        with self.assertRaises(ModelOutputTruncatedError) as raised:
+            model.complete(
+                ConversationModelRequest(
+                    message_id="message-truncated",
+                    message_text="明确询盘",
+                    recent_messages=(),
+                    candidates=(),
+                    missing_fields=(),
+                    clarification_attempts=(),
+                    thinking=True,
+                )
+            )
+        self.assertEqual(raised.exception.token_usage.input_tokens, 480)
+        self.assertEqual(raised.exception.token_usage.output_tokens, 1200)
 
     def test_local_rule_adapter_is_explicitly_degraded_and_never_impersonates_deepseek(
         self,
@@ -746,6 +1919,25 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertTrue(outcome.degraded_mode)
         self.assertEqual(outcome.token_usage.total_tokens, 0)
         self.assertIn("degraded_mode", repr(observer.events))
+
+    def test_local_rule_adapter_uses_the_single_intake_parser_without_material_drift(
+        self,
+    ) -> None:
+        outcome = conversation_agent(LocalRuleConversationModel()).handle(
+            ConversationTurn(
+                run_id="run-local-material-parser",
+                inquiry_id="inquiry-local-material-parser",
+                message_id="message-local-material-parser",
+                message_text=(
+                    "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，"
+                    "关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。"
+                ),
+            )
+        )
+
+        facts = {item.field: item.value for item in outcome.candidate_requirements}
+        self.assertEqual(facts[RequirementField.MATERIAL], "6061-T6 铝合金")
+        self.assertEqual(outcome.conflicts, ())
 
     def test_explicit_unknown_is_guided_once_even_when_the_model_omits_unknown_candidate(
         self,

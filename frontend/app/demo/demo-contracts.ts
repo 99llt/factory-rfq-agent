@@ -44,6 +44,31 @@ export interface DemoFeedback {
   note: string;
 }
 
+export type DemoDiagnosticStatus = "completed" | "degraded" | "fallback";
+export type DemoDiagnosticStepStatus = "succeeded" | "failed" | "superseded" | "unknown";
+
+export interface DemoDiagnosticStep {
+  node: string;
+  status: DemoDiagnosticStepStatus;
+  durationMs: number | null;
+  attempt: number | null;
+  errorCode: string | null;
+}
+
+export interface DemoDiagnostics {
+  status: DemoDiagnosticStatus;
+  failureStage: string | null;
+  modelCallCount: number;
+  modelMode: string | null;
+  inputTokens: number;
+  outputTokens: number;
+  formatRetryUsed: boolean;
+  thinkingReviewUsed: boolean;
+  degradedMode: boolean;
+  fallbackCode: string | null;
+  steps: DemoDiagnosticStep[];
+}
+
 export interface DemoMessage {
   id: string;
   sender: DemoSender;
@@ -53,6 +78,7 @@ export interface DemoMessage {
   summary: DemoSummary | null;
   attachments: DemoAttachment[];
   feedback: DemoFeedback | null;
+  diagnostics: DemoDiagnostics | null;
 }
 
 export interface DemoSnapshot {

@@ -15,11 +15,16 @@ from uuid import uuid4
 
 from factory_rfq.agent import contracts as agent_contracts
 from factory_rfq.agent.contracts import (
+    REQUIRED_INTAKE_FIELDS,
+    AgentNodeName,
+    AgentNodeStatus,
+    AgentTraceEvent,
     CandidateRequirement,
     ClarificationAttempt,
     ConversationAction,
     ConversationApplication,
     ConversationMessage,
+    ConversationOutcome,
     ConversationRole,
     ConversationTurn,
     RequirementField,
@@ -96,8 +101,118 @@ class DemoMessage:
     sent_at: datetime
     run_id: str | None = None
     summary: dict[str, object] | None = None
+    diagnostics: dict[str, object] | None = None
     attachments: tuple[DemoAttachment, ...] = ()
     feedback: dict[str, str] | None = None
+
+
+_DEMO_TRACE_NODES = frozenset(
+    {
+        AgentNodeName.CUSTOMER_MESSAGE_RECEIVED,
+        AgentNodeName.INPUT_RISK_EVALUATED,
+        AgentNodeName.DRAWING_CONTEXT_VALIDATED,
+        AgentNodeName.MODEL_INPUT_MINIMIZED,
+        AgentNodeName.LOOP_BUDGET_EVALUATED,
+        AgentNodeName.MODEL_REQUESTED,
+        AgentNodeName.MODEL_COMPLETED,
+        AgentNodeName.MODEL_RESPONSE_VALIDATED,
+        AgentNodeName.FACTORY_TOOL_ROUTE_EVALUATED,
+        AgentNodeName.FACTORY_TOOL_REQUESTED,
+        AgentNodeName.FACTORY_TOOL_COMPLETED,
+        AgentNodeName.FACTORY_TOOL_RESULT_VALIDATED,
+        AgentNodeName.PLANNER_DECISION_VALIDATED,
+        AgentNodeName.STEP_POLICY_EVALUATED,
+        AgentNodeName.TOOL_POLICY_EVALUATED,
+        AgentNodeName.SKILL_STEP_EXECUTED,
+        AgentNodeName.STEP_VERIFIED,
+        AgentNodeName.LOOP_COMPLETED,
+        AgentNodeName.SEND_POLICY_EVALUATED,
+        AgentNodeName.CONVERSATION_OUTCOME_PRODUCED,
+    }
+)
+_SAFE_FALLBACK_CODES = frozenset(
+    {
+        "model_unavailable",
+        "model_output_truncated",
+        "model_format_invalid",
+        "model_call_budget_exhausted",
+        "model_token_estimator_failed",
+        "token_budget_exhausted",
+        "duration_budget_exhausted",
+        "skill_step_budget_exhausted",
+        "tool_call_budget_exhausted",
+    }
+)
+_TRACE_ERROR_FALLBACK_CODES = {
+    "ModelUnavailableError": "model_unavailable",
+    "ModelOutputTruncatedError": "model_output_truncated",
+    "ModelFormatError": "model_format_invalid",
+}
+
+
+class _DemoTraceCollector:
+    """Bounded, privacy-safe projection of one demo Agent run."""
+
+    _MAX_EVENTS = 64
+
+    def __init__(self, *, trigger_id: str, inquiry_id: str) -> None:
+        self._trigger_id = trigger_id
+        self._inquiry_id = inquiry_id
+        self._events: list[AgentTraceEvent] = []
+
+    def record(self, event: AgentTraceEvent) -> None:
+        # Observability must never be able to fail the customer-facing path.
+        try:
+            if (
+                event.trigger_id == self._trigger_id
+                and event.inquiry_id == self._inquiry_id
+                and event.node in _DEMO_TRACE_NODES
+                and len(self._events) < self._MAX_EVENTS
+            ):
+                self._events.append(event)
+        except Exception:
+            return
+
+    def summarize(self, outcome: ConversationOutcome) -> dict[str, object]:
+        fallback_code = self._fallback_code(outcome)
+        failed_event = next(
+            (
+                event
+                for event in self._events
+                if event.status is AgentNodeStatus.FAILED
+            ),
+            None,
+        )
+        failure_stage = _failure_stage(failed_event, fallback_code=fallback_code)
+        status = (
+            "fallback"
+            if fallback_code is not None
+            else "degraded"
+            if outcome.degraded_mode or failed_event is not None
+            else "completed"
+        )
+        return {
+            "status": status,
+            "failure_stage": failure_stage,
+            "model_call_count": outcome.model_call_count,
+            "model_mode": outcome.model_mode.value,
+            "input_tokens": outcome.token_usage.input_tokens,
+            "output_tokens": outcome.token_usage.output_tokens,
+            "format_retry_used": outcome.format_retry_used,
+            "thinking_review_used": outcome.thinking_review_used,
+            "degraded_mode": outcome.degraded_mode,
+            "fallback_code": fallback_code,
+            "steps": [_present_trace_step(event) for event in self._events],
+        }
+
+    def _fallback_code(self, outcome: ConversationOutcome) -> str | None:
+        for reason in outcome.reason_codes:
+            if reason in _SAFE_FALLBACK_CODES:
+                return reason
+        for event in self._events:
+            if event.error_code in _TRACE_ERROR_FALLBACK_CODES:
+                return _TRACE_ERROR_FALLBACK_CODES[event.error_code]
+        return None
 
 
 @dataclass(slots=True)
@@ -429,7 +544,8 @@ class DemoConversationService:
         )
         turn = _with_drawing_context(turn, attachments)
         self._reserve_agent_budget(session, source_key=source_key)
-        outcome = self._agent.handle(turn)
+        trace = _DemoTraceCollector(trigger_id=run_id, inquiry_id=turn.inquiry_id)
+        outcome = self._agent.handle(turn, observer=trace)
 
         customer_message = DemoMessage(
             id=message_id,
@@ -448,6 +564,7 @@ class DemoConversationService:
             sent_at=self._clock(),
             run_id=run_id,
             summary=summary,
+            diagnostics=trace.summarize(outcome),
         )
         session.messages.extend((customer_message, agent_message))
         session.candidates = all_candidates
@@ -652,7 +769,7 @@ def _summary(
     ]
     missing = [
         field.value
-        for field in RequirementField
+        for field in REQUIRED_INTAKE_FIELDS
         if field not in latest or field in conflict_fields
     ]
     return {
@@ -695,6 +812,71 @@ def _guided_fields(reason_codes: tuple[str, ...]) -> set[RequirementField]:
     return fields
 
 
+def _failure_stage(
+    event: AgentTraceEvent | None,
+    *,
+    fallback_code: str | None,
+) -> str | None:
+    if event is not None:
+        stage = _FAILURE_STAGE_BY_NODE.get(event.node)
+        if stage is not None:
+            return stage
+    if fallback_code in {
+        "model_call_budget_exhausted",
+        "model_token_estimator_failed",
+        "token_budget_exhausted",
+        "duration_budget_exhausted",
+        "skill_step_budget_exhausted",
+        "tool_call_budget_exhausted",
+    }:
+        return "budget"
+    return None
+
+
+_FAILURE_STAGE_BY_NODE = {
+    AgentNodeName.INPUT_RISK_EVALUATED: "input_policy",
+    AgentNodeName.DRAWING_CONTEXT_VALIDATED: "drawing_validation",
+    AgentNodeName.MODEL_COMPLETED: "model_call",
+    AgentNodeName.MODEL_RESPONSE_VALIDATED: "response_validation",
+    AgentNodeName.FACTORY_TOOL_REQUESTED: "factory_tool",
+    AgentNodeName.FACTORY_TOOL_COMPLETED: "factory_tool",
+    AgentNodeName.FACTORY_TOOL_RESULT_VALIDATED: "factory_tool_validation",
+    AgentNodeName.PLANNER_DECISION_VALIDATED: "planning",
+    AgentNodeName.LOOP_BUDGET_EVALUATED: "budget",
+    AgentNodeName.STEP_POLICY_EVALUATED: "policy",
+    AgentNodeName.TOOL_POLICY_EVALUATED: "policy",
+    AgentNodeName.SKILL_STEP_EXECUTED: "agent_step",
+    AgentNodeName.STEP_VERIFIED: "verification",
+    AgentNodeName.LOOP_COMPLETED: "agent_loop",
+    AgentNodeName.SEND_POLICY_EVALUATED: "send_policy",
+}
+
+
+def _present_trace_step(event: AgentTraceEvent) -> dict[str, object]:
+    facts = dict((*event.input_facts, *event.output_facts))
+    attempt = _safe_int(facts.get("attempt"))
+    return {
+        "node": event.node.value,
+        "status": event.status.value,
+        "duration_ms": event.duration_ms,
+        "attempt": attempt,
+        "error_code": _safe_step_error_code(event),
+    }
+
+
+def _safe_step_error_code(event: AgentTraceEvent) -> str | None:
+    if event.status is not AgentNodeStatus.FAILED or event.error_code is None:
+        return None
+    stage = _FAILURE_STAGE_BY_NODE.get(event.node, "agent")
+    return f"{stage}_failed"
+
+
+def _safe_int(value: str | None) -> int | None:
+    if value is None or not value.isascii() or not value.isdigit():
+        return None
+    return int(value)
+
+
 def _present_message(message: DemoMessage) -> dict[str, object]:
     return {
         "id": message.id,
@@ -703,6 +885,7 @@ def _present_message(message: DemoMessage) -> dict[str, object]:
         "sent_at": message.sent_at.isoformat(),
         "run_id": message.run_id,
         "summary": message.summary,
+        "diagnostics": message.diagnostics,
         "attachments": [present_attachment(item) for item in message.attachments],
         "feedback": message.feedback,
     }

@@ -83,6 +83,19 @@ class ModelUnavailableError(AgentError):
     """Raised when the configured language-model adapter cannot return a result."""
 
 
+class ModelOutputTruncatedError(ModelUnavailableError):
+    """Raised when the model exhausts its output budget before a complete answer."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        token_usage: ModelTokenUsage | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.token_usage = token_usage or ModelTokenUsage()
+
+
 class ModelFormatError(AgentError):
     """Raised when a model result cannot satisfy the structured response contract."""
 
@@ -91,9 +104,20 @@ class RequirementField(StrEnum):
     PART_NAME_OR_USE = "part_name_or_use"
     MATERIAL = "material"
     QUANTITY = "quantity"
+    PROCESS = "process"
     TOLERANCE = "tolerance"
     SURFACE_TREATMENT = "surface_treatment"
     REQUESTED_DELIVERY_DATE = "requested_delivery_date"
+
+
+REQUIRED_INTAKE_FIELDS: tuple[RequirementField, ...] = (
+    RequirementField.PART_NAME_OR_USE,
+    RequirementField.MATERIAL,
+    RequirementField.QUANTITY,
+    RequirementField.TOLERANCE,
+    RequirementField.SURFACE_TREATMENT,
+    RequirementField.REQUESTED_DELIVERY_DATE,
+)
 
 
 class ConversationRole(StrEnum):
@@ -541,9 +565,12 @@ class ConversationModelRequest:
     negotiation_details: NegotiationDetails = NegotiationDetails()
     required_intent: CustomerIntent | None = None
     thinking: bool = False
+    format_repair: bool = False
     max_output_tokens: int | None = None
 
     def __post_init__(self) -> None:
+        if self.format_repair and self.thinking:
+            raise ValueError("Format repair must not enable hidden-reasoning mode.")
         if self.max_output_tokens is not None and self.max_output_tokens < 1:
             raise ValueError("Model output-token allowance must be positive.")
 
@@ -636,6 +663,7 @@ class ConversationSkillDecision:
     draft_response: str | None
     reason_codes: tuple[str, ...]
     planner_decision: PlannerDecision = _SAFE_RESPONSE_PLAN
+    verified_requirement_fields: tuple[RequirementField, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -842,7 +870,7 @@ class AgentSkillContext:
     def requirements_complete(self) -> bool:
         return all(
             field in self.known_fields and field not in self.conflict_fields
-            for field in RequirementField
+            for field in REQUIRED_INTAKE_FIELDS
         )
 
 
@@ -1095,6 +1123,22 @@ class ConversationSkill(Protocol):
 
     def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision: ...
 
+    def merge_review(
+        self,
+        first: ConversationSkillDecision,
+        review: ConversationSkillDecision,
+    ) -> ConversationSkillDecision: ...
+
+    def merge_evidence_candidates(
+        self,
+        decision: ConversationSkillDecision,
+        evidence_candidates: tuple[CandidateRequirement, ...],
+    ) -> ConversationSkillDecision: ...
+
+    def verified_requirements(
+        self,
+        decision: ConversationSkillDecision,
+    ) -> tuple[CandidateRequirement, ...]: ...
 
 class PlannedAgentSkill(Protocol):
     @property

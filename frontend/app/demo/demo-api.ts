@@ -1,6 +1,7 @@
 import type {
   DemoAttachment,
   DemoClientSession,
+  DemoDiagnostics,
   DemoGateway,
   DemoMessage,
   DemoSnapshot,
@@ -8,6 +9,40 @@ import type {
 } from "./demo-contracts";
 
 type Json = Record<string, unknown>;
+
+const nonNegativeInteger = (value: unknown): number => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : 0;
+};
+
+const nullableNonNegativeInteger = (value: unknown): number | null => (
+  value === null || value === undefined ? null : nonNegativeInteger(value)
+);
+
+const nullableString = (value: unknown): string | null => (
+  typeof value === "string" && value.length > 0 ? value : null
+);
+
+const SAFE_STEP_ERROR_CODES = new Set([
+  "input_policy_failed",
+  "drawing_validation_failed",
+  "model_call_failed",
+  "response_validation_failed",
+  "factory_tool_failed",
+  "factory_tool_validation_failed",
+  "planning_failed",
+  "budget_failed",
+  "policy_failed",
+  "agent_step_failed",
+  "verification_failed",
+  "agent_loop_failed",
+  "send_policy_failed",
+  "agent_failed",
+]);
+
+const safeStepErrorCode = (value: unknown): string | null => (
+  typeof value === "string" && SAFE_STEP_ERROR_CODES.has(value) ? value : null
+);
 
 async function request<T>(baseUrl: string, path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
@@ -71,6 +106,32 @@ function mapAttachment(raw: Json): DemoAttachment {
   };
 }
 
+function mapDiagnostics(raw: Json | null | undefined): DemoDiagnostics | null {
+  if (!raw) return null;
+  const status = raw.status === "fallback" ? "fallback" : raw.status === "degraded" ? "degraded" : "completed";
+  return {
+    status,
+    failureStage: nullableString(raw.failure_stage),
+    modelCallCount: nonNegativeInteger(raw.model_call_count),
+    modelMode: nullableString(raw.model_mode),
+    inputTokens: nonNegativeInteger(raw.input_tokens),
+    outputTokens: nonNegativeInteger(raw.output_tokens),
+    formatRetryUsed: Boolean(raw.format_retry_used),
+    thinkingReviewUsed: Boolean(raw.thinking_review_used),
+    degradedMode: Boolean(raw.degraded_mode),
+    fallbackCode: nullableString(raw.fallback_code),
+    steps: ((raw.steps as Json[] | undefined) ?? []).slice(0, 64).map((step) => ({
+      node: String(step.node ?? "unknown"),
+      status: step.status === "succeeded" || step.status === "failed" || step.status === "superseded"
+        ? step.status
+        : "unknown",
+      durationMs: nullableNonNegativeInteger(step.duration_ms),
+      attempt: nullableNonNegativeInteger(step.attempt),
+      errorCode: safeStepErrorCode(step.error_code),
+    })),
+  };
+}
+
 function mapMessage(raw: Json): DemoMessage {
   const feedback = raw.feedback as Json | null;
   return {
@@ -85,6 +146,7 @@ function mapMessage(raw: Json): DemoMessage {
       verdict: feedback.verdict === "incorrect" ? "incorrect" : feedback.verdict === "partial" ? "partial" : "correct",
       note: String(feedback.note ?? ""),
     } : null,
+    diagnostics: mapDiagnostics(raw.diagnostics as Json | null | undefined),
   };
 }
 

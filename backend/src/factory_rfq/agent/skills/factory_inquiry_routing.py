@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 
 from factory_rfq.agent.contracts import (
+    REQUIRED_INTAKE_FIELDS,
     ConversationAction,
     ConversationRiskSignal,
     ConversationSkillDecision,
@@ -91,7 +92,7 @@ class FactoryInquiryRoutingSkill:
         conflict_fields = {conflict.field for conflict in request.conflicts}
         requirements_complete = all(
             field in known_fields and field not in conflict_fields
-            for field in RequirementField
+            for field in REQUIRED_INTAKE_FIELDS
         )
         known_material_values = tuple(
             dict.fromkeys(

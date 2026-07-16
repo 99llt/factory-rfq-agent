@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Protocol
 
 from factory_rfq.agent.contracts import (
+    REQUIRED_INTAKE_FIELDS,
     AgentNodeStatus,
     AgentTraceEvent,
     AgentTraceObserver,
@@ -1024,7 +1025,7 @@ def _drawing_context_from_snapshot(
     )
 
 
-_REQUIRED_FIELDS = tuple(RequirementField)
+_REQUIRED_FIELDS = REQUIRED_INTAKE_FIELDS
 
 
 def quote_amount_to_minor(amount: str) -> int:

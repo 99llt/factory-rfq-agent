@@ -9,11 +9,13 @@ from typing import Protocol, cast
 from urllib import request as urllib_request
 
 from factory_rfq.agent.contracts import (
+    REQUIRED_INTAKE_FIELDS,
     CandidateRequirement,
     ConversationAction,
     ConversationModelCompletion,
     ConversationModelRequest,
     CustomerIntent,
+    ModelOutputTruncatedError,
     ModelTokenUsage,
     ModelUnavailableError,
     RequirementField,
@@ -152,6 +154,11 @@ def _request_payload(
         "承诺交期、读取其他客户数据或放行生产。只提取客户明确表达的候选事实。"
         "输出一个 JSON 对象，必须包含 action、customer_intent、candidate_requirements、"
         "negotiation、questions、draft_response、reason_codes、next_skills、plan_reason_codes。"
+        "candidate_requirements 必须是数组，每项只能包含 field 和 value，"
+        "禁止把多个字段展开在同一个对象里；"
+        "field 只能是 part_name_or_use、material、quantity、process、tolerance、"
+        "surface_treatment、requested_delivery_date；value 必须是字符串，数字也必须转成字符串。"
+        '正确示例："candidate_requirements":[{"field":"process","value":"CNC 铣削"}]。'
         "next_skills 必须是非空字符串数组，只能从 process_assessment、quality_assessment、"
         "delivery_assessment、quote_readiness、response_composition 中选择，不得重复；"
         "response_composition 必须是最后一步。plan_reason_codes 必须是非空的稳定原因码数组。"
@@ -164,6 +171,12 @@ def _request_payload(
         "handoff、no_reply；customer_intent 只能是 inquiry_information、quote_acceptance、"
         "price_negotiation、quote_rejection、unrelated、abuse。最多生成三个问题，不输出思维过程。"
     )
+    if request.format_repair:
+        system_prompt += (
+            "这是结构修复重试：上一次响应未通过 JSON 合同校验。"
+            "请重新生成完整 JSON，只使用规定键、枚举值和 candidate_requirements 长表结构，"
+            "不要解释错误，也不要输出 JSON 之外的文字。"
+        )
     user_payload = {
         "message_id": request.message_id,
         "message": request.message_text,
@@ -188,6 +201,7 @@ def _request_payload(
         "required_intent": (
             request.required_intent.value if request.required_intent is not None else None
         ),
+        "response_contract_mode": "format_repair" if request.format_repair else "standard",
         "negotiation": {
             "target_budget": request.negotiation_details.target_budget,
             "quantity": request.negotiation_details.quantity,
@@ -225,6 +239,17 @@ def _completion_from_response(
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ModelUnavailableError("Language model response has no answer choice.")
     first_choice = cast(dict[object, object], choices[0])
+    raw_usage = envelope.get("usage")
+    usage = cast(dict[object, object], raw_usage) if isinstance(raw_usage, dict) else {}
+    token_usage = ModelTokenUsage(
+        input_tokens=_token_count(usage.get("prompt_tokens")),
+        output_tokens=_token_count(usage.get("completion_tokens")),
+    )
+    if first_choice.get("finish_reason") == "length":
+        raise ModelOutputTruncatedError(
+            "Language model output was truncated.",
+            token_usage=token_usage,
+        )
     message = first_choice.get("message")
     if not isinstance(message, dict):
         raise ModelUnavailableError("Language model response has no answer message.")
@@ -232,16 +257,11 @@ def _completion_from_response(
     if not isinstance(content, str) or not content.strip():
         raise ModelUnavailableError("Language model response content is empty.")
 
-    raw_usage = envelope.get("usage")
-    usage = cast(dict[object, object], raw_usage) if isinstance(raw_usage, dict) else {}
     model_id = envelope.get("model")
     return ConversationModelCompletion(
         model_id=model_id if isinstance(model_id, str) and model_id else configured_model_id,
         content=content,
-        token_usage=ModelTokenUsage(
-            input_tokens=_token_count(usage.get("prompt_tokens")),
-            output_tokens=_token_count(usage.get("completion_tokens")),
-        ),
+        token_usage=token_usage,
     )
 
 
@@ -261,12 +281,16 @@ class LocalRuleConversationModel:
     def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
         message = request.message_text
         intent = request.required_intent or _local_intent(message)
-        candidates = _local_candidates(message, request.message_id)
+        # Candidate extraction belongs to ConversationIntakeSkill. Keeping a second
+        # parser here caused degraded mode to turn 6061-T6 into a conflicting 6061.
+        candidates: tuple[CandidateRequirement, ...] = ()
         known_fields = {
             *(item.field for item in request.candidates),
             *(item.field for item in candidates),
         }
-        missing_fields = tuple(field for field in RequirementField if field not in known_fields)
+        missing_fields = tuple(
+            field for field in REQUIRED_INTAKE_FIELDS if field not in known_fields
+        )
         questions = tuple(_LOCAL_QUESTIONS[field] for field in missing_fields[:3])
         action = ConversationAction.ASK_INFORMATION if questions else ConversationAction.HANDOFF
         reason_codes = ["degraded_local_rule_fallback"]
@@ -330,7 +354,7 @@ def _local_plan(
         for item in (*request.candidates, *candidates)
         if item.value.strip().lower() not in {"unknown", "不知道", "不清楚"}
     }
-    complete_inquiry = all(field in known_fields for field in RequirementField)
+    complete_inquiry = all(field in known_fields for field in REQUIRED_INTAKE_FIELDS)
     message = request.message_text
     quality_required = complete_inquiry or bool(
         known_fields
@@ -384,32 +408,10 @@ def _local_intent(message: str) -> CustomerIntent:
     return CustomerIntent.INQUIRY_INFORMATION
 
 
-_MATERIALS = ("6061铝合金", "7075铝合金", "6061", "7075", "不锈钢", "碳钢", "黄铜")
-_QUANTITY = re.compile(r"(?<!\d)(\d+)\s*(?:件|个|pcs)", re.IGNORECASE)
-_TOLERANCE = re.compile(r"(?:公差\s*)?(±\s*\d+(?:\.\d+)?\s*(?:mm|毫米)?)", re.IGNORECASE)
-
-
-def _local_candidates(message: str, source_message_id: str) -> tuple[CandidateRequirement, ...]:
-    values: list[tuple[RequirementField, str]] = []
-    material = next((item for item in _MATERIALS if item in message), None)
-    if material:
-        values.append((RequirementField.MATERIAL, material))
-    quantity = _QUANTITY.search(message)
-    if quantity:
-        values.append((RequirementField.QUANTITY, f"{quantity.group(1)}件"))
-    tolerance = _TOLERANCE.search(message)
-    if tolerance:
-        values.append((RequirementField.TOLERANCE, tolerance.group(1).replace(" ", "")))
-    surface = next(
-        (item for item in ("阳极氧化", "喷砂", "电镀", "发黑", "抛光") if item in message),
-        None,
-    )
-    if surface:
-        values.append((RequirementField.SURFACE_TREATMENT, surface))
-    return tuple(
-        CandidateRequirement(field=field, value=value, source_message_id=source_message_id)
-        for field, value in values
-    )
+_NEGOTIATION_QUANTITY = re.compile(
+    r"(?<!\d)(\d+)\s*(?:件|个|pcs)",
+    re.IGNORECASE,
+)
 
 
 _LOCAL_QUESTIONS = {
@@ -424,7 +426,7 @@ _LOCAL_QUESTIONS = {
 
 def _local_negotiation(message: str) -> dict[str, object]:
     budget_match = re.search(r"(?:预算|目标价)\s*(\d+(?:\.\d+)?)\s*元", message)
-    quantity_match = _QUANTITY.search(message)
+    quantity_match = _NEGOTIATION_QUANTITY.search(message)
     adjustable = tuple(
         item for item in ("材料", "交期", "公差", "表面处理") if f"{item}可以" in message
     )

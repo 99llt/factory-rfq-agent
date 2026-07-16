@@ -58,6 +58,29 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
           runId: "run-1",
           attachments: [],
           feedback: null,
+          diagnostics: {
+            status: "fallback",
+            failureStage: "model_call",
+            modelCallCount: 2,
+            modelMode: "standard",
+            inputTokens: 480,
+            outputTokens: 360,
+            formatRetryUsed: true,
+            thinkingReviewUsed: false,
+            degradedMode: true,
+            fallbackCode: "model_output_truncated",
+            steps: [{
+              node: "model_completed",
+              status: "failed",
+              durationMs: 1250,
+              attempt: 2,
+              errorCode: "model_call_failed",
+            }],
+            rawPrompt: "raw-prompt-must-not-render",
+            customerText: "customer-text-must-not-render",
+            reasoningContent: "reasoning-must-not-render",
+            exception: "exception-must-not-render",
+          },
           summary: {
             recognized: [{ field: "material", value: "6061-T6", status: "candidate" }],
             missingCustomerFields: ["quantity", "tolerance"],
@@ -83,6 +106,13 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
     "符合预期",
     "部分符合",
     "不符合",
+    "本轮诊断",
+    "安全回退",
+    "模型调用",
+    "2 次",
+    "输出被截断",
+    "模型完成",
+    "模型调用失败",
   ]) assert.match(html, new RegExp(text));
-  assert.doesNotMatch(html, /demo-secret-must-not-render|老板待办|运行记录|Token/);
+  assert.doesNotMatch(html, /demo-secret-must-not-render|老板待办|运行记录|Token|raw-prompt-must-not-render|customer-text-must-not-render|reasoning-must-not-render|exception-must-not-render/);
 });

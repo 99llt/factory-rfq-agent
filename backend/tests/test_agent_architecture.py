@@ -173,7 +173,15 @@ class AgentArchitectureTests(unittest.TestCase):
         self.assertNotIn("ConversationModel", imported_contracts)
         self.assertNotIn("complete", called_attributes)
         self.assertNotIn("__init__", methods)
-        self.assertEqual(methods, {"evaluate"})
+        self.assertEqual(
+            methods,
+            {
+                "evaluate",
+                "merge_evidence_candidates",
+                "merge_review",
+                "verified_requirements",
+            },
+        )
 
     def test_every_agent_python_file_belongs_to_a_known_layer(self) -> None:
         classified = {

@@ -11,15 +11,23 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from factory_rfq.agent.contracts import (
+    AgentNodeName,
+    AgentNodeStatus,
+    AgentTraceEvent,
     CandidateRequirement,
     ConversationAction,
+    ConversationModelCompletion,
+    ConversationModelRequest,
     ConversationOutcome,
     CustomerIntent,
     ModelMode,
+    ModelOutputTruncatedError,
     ModelTokenUsage,
     RequirementField,
     SendPolicyDisposition,
 )
+from factory_rfq.agent.main import ConversationAgent
+from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
 from factory_rfq.demo.api import create_demo_app
 from factory_rfq.demo.service import DemoDrawingAnalysis, DemoDrawingFact, DemoLimits
 from factory_rfq.files import ScannerUnavailable, ScanResult, ScanVerdict
@@ -79,6 +87,40 @@ class _RecordingAgent:
         )
 
 
+class _FormatThenTruncatedModel:
+    model_id = "deepseek-v4-pro"
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
+        self.calls += 1
+        if self.calls == 1:
+            return ConversationModelCompletion(
+                model_id=self.model_id,
+                content="not-json",
+                token_usage=ModelTokenUsage(input_tokens=480, output_tokens=360),
+            )
+        raise ModelOutputTruncatedError("hidden reasoning and upstream detail")
+
+
+class _FailedStepAgent(_RecordingAgent):
+    def handle(self, turn, *, observer=None):  # type: ignore[no-untyped-def]
+        if observer is not None:
+            observer.record(
+                AgentTraceEvent(
+                    trigger_id=turn.run_id,
+                    inquiry_id=turn.inquiry_id,
+                    sequence=1,
+                    node=AgentNodeName.SKILL_STEP_EXECUTED,
+                    status=AgentNodeStatus.FAILED,
+                    duration_ms=12,
+                    error_code="synthetic_private_failure_detail",
+                )
+            )
+        return super().handle(turn)
+
+
 class _DrawingAnalyzer:
     def analyze(self, attachment):  # type: ignore[no-untyped-def]
         return DemoDrawingAnalysis(
@@ -132,6 +174,71 @@ class _MutableClock:
 
 
 class DemoApiTest(unittest.TestCase):
+    def test_demo_marks_a_failed_agent_step_as_degraded_without_leaking_error_detail(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=_FailedStepAgent(),
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+            )
+            client = TestClient(app)
+            created = client.post("/api/v1/demo/sessions").json()
+            response = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {created['session_token']}"},
+                json={"body": "请评估这条询盘。"},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        diagnostics = response.json()["messages"][-1]["diagnostics"]
+        self.assertEqual(diagnostics["status"], "degraded")
+        self.assertEqual(diagnostics["failure_stage"], "agent_step")
+        failed_step = next(
+            step for step in diagnostics["steps"] if step["status"] == "failed"
+        )
+        self.assertEqual(failed_step["error_code"], "agent_step_failed")
+        self.assertNotIn("synthetic_private_failure_detail", response.text)
+
+    def test_demo_exposes_safe_diagnostics_when_model_repair_is_truncated(self) -> None:
+        agent = ConversationAgent(
+            model=_FormatThenTruncatedModel(),
+            skill=ConversationIntakeSkill(),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_demo_app(
+                agent=agent,
+                data_dir=Path(directory),
+                scanner=_CleanScanner(),
+                clock=lambda: datetime(2026, 7, 16, 8, 0, tzinfo=UTC),
+            )
+            client = TestClient(app)
+            created = client.post("/api/v1/demo/sessions").json()
+            response = client.post(
+                "/api/v1/demo/messages",
+                headers={"Authorization": f"Bearer {created['session_token']}"},
+                json={
+                    "body": (
+                        "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，"
+                        "关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。"
+                    )
+                },
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        message = response.json()["messages"][-1]
+        diagnostics = message["diagnostics"]
+        self.assertEqual(diagnostics["status"], "fallback")
+        self.assertEqual(diagnostics["failure_stage"], "model_call")
+        self.assertEqual(diagnostics["model_call_count"], 2)
+        self.assertTrue(diagnostics["format_retry_used"])
+        self.assertFalse(diagnostics["thinking_review_used"])
+        self.assertEqual(diagnostics["fallback_code"], "model_output_truncated")
+        self.assertIn("model_completed", {step["node"] for step in diagnostics["steps"]})
+        self.assertNotIn("hidden reasoning", response.text)
+        self.assertNotIn("upstream detail", response.text)
+
     def test_anonymous_visitors_get_isolated_agent_conversations(self) -> None:
         agent = _RecordingAgent()
         with tempfile.TemporaryDirectory() as directory:

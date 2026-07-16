@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
+from math import isfinite
 from typing import cast
 
 from factory_rfq.agent.contracts import (
@@ -26,8 +28,8 @@ from factory_rfq.agent.contracts import (
 class ConversationIntakeSkill:
     """Purely interprets one typed model attempt as an intake proposal."""
 
-    skill_id = "conversation-intake-v2"
-    prompt_version = "conversation-intake-prompt-v2"
+    skill_id = "conversation-intake-v3"
+    prompt_version = "conversation-intake-prompt-v3"
 
     def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision:
         request = attempt.request
@@ -38,11 +40,42 @@ class ConversationIntakeSkill:
             payload.get("customer_intent")
         )
         candidates = _candidates(payload.get("candidate_requirements"), request.message_id)
+        non_asserted_fields = _non_asserted_source_fields(request.message_text)
+        rejected_candidate_fields = tuple(
+            dict.fromkeys(
+                candidate.field
+                for candidate in candidates
+                if candidate.field in non_asserted_fields
+            )
+        )
+        candidates = tuple(
+            candidate
+            for candidate in candidates
+            if candidate.field not in non_asserted_fields
+        )
+        source_facts = _explicit_source_fact_candidates(
+            request.message_text,
+            request.message_id,
+        )
+        (
+            candidates,
+            guarded_fields,
+            accepted_source_fields,
+            source_conflicts,
+        ) = _prefer_explicit_source_facts(candidates, source_facts)
         explicit_unknowns = _explicit_unknown_candidates(
             request.message_text,
             request.message_id,
         )
         explicit_unknown_fields = {candidate.field for candidate in explicit_unknowns}
+        source_fact_fields = frozenset(
+            field
+            for field in accepted_source_fields
+            if field not in explicit_unknown_fields
+        )
+        guarded_fields = tuple(
+            field for field in guarded_fields if field not in explicit_unknown_fields
+        )
         candidates = (
             *(
                 candidate
@@ -55,11 +88,25 @@ class ConversationIntakeSkill:
             payload.get("negotiation"), request.negotiation_details
         )
         questions = _strings(payload.get("questions"), label="questions")[:3]
+        original_questions = questions
+        questions = _remove_satisfied_field_questions(questions, source_fact_fields)
         draft_response = _optional_string(payload.get("draft_response"), "draft_response")
         reason_codes = _strings(payload.get("reason_codes"), label="reason_codes")
         if not reason_codes:
             reason_codes = ("model_decision",)
-        conflicts = _find_conflicts(request.candidates, candidates)
+        if questions != original_questions:
+            if action is ConversationAction.ASK_INFORMATION and not questions:
+                questions = ("请提供图纸，以便核对结构、尺寸和技术要求。",)
+            draft_response = " ".join(questions) if questions else draft_response
+            reason_codes = _remove_stale_field_reason_codes(
+                reason_codes,
+                source_fact_fields,
+            )
+        reason_codes = (
+            *reason_codes,
+            *(f"source_fact_guardrail:{field.value}" for field in guarded_fields),
+        )
+        conflicts = (*_find_conflicts(request.candidates, candidates), *source_conflicts)
         if conflicts:
             action = ConversationAction.ASK_INFORMATION
             questions = _unique_questions(
@@ -68,6 +115,25 @@ class ConversationIntakeSkill:
             reason_codes = (
                 *reason_codes,
                 *(f"conflicting_requirement:{conflict.field.value}" for conflict in conflicts),
+            )
+        if rejected_candidate_fields:
+            action = ConversationAction.ASK_INFORMATION
+            questions = _unique_questions(
+                (
+                    *(
+                        _non_asserted_requirement_question(field)
+                        for field in rejected_candidate_fields
+                    ),
+                    *questions,
+                )
+            )[:3]
+            draft_response = " ".join(questions)
+            reason_codes = (
+                *reason_codes,
+                *(
+                    f"source_fact_non_asserted:{field.value}"
+                    for field in rejected_candidate_fields
+                ),
             )
 
         unknown_fields = tuple(
@@ -128,7 +194,238 @@ class ConversationIntakeSkill:
             draft_response=draft_response,
             reason_codes=reason_codes,
             planner_decision=planner_decision,
+            verified_requirement_fields=tuple(dict.fromkeys(accepted_source_fields)),
         )
+
+    def merge_review(
+        self,
+        first: ConversationSkillDecision,
+        review: ConversationSkillDecision,
+    ) -> ConversationSkillDecision:
+        """Merge a valid review without letting a later model pass erase facts."""
+
+        return _merge_review_decisions(first, review)
+
+    def merge_evidence_candidates(
+        self,
+        decision: ConversationSkillDecision,
+        evidence_candidates: tuple[CandidateRequirement, ...],
+    ) -> ConversationSkillDecision:
+        """Merge typed evidence facts using the same RFQ value semantics."""
+
+        return _merge_evidence_candidates(decision, evidence_candidates)
+
+    def verified_requirements(
+        self,
+        decision: ConversationSkillDecision,
+    ) -> tuple[CandidateRequirement, ...]:
+        """Return only requirements independently verified from typed source facts."""
+
+        verified = frozenset(decision.verified_requirement_fields)
+        return tuple(
+            candidate
+            for candidate in decision.candidate_requirements
+            if candidate.field in verified
+        )
+
+
+def _merge_review_decisions(
+    first: ConversationSkillDecision,
+    review: ConversationSkillDecision,
+) -> ConversationSkillDecision:
+    merged_candidates = list(review.candidate_requirements)
+    review_by_field = {candidate.field: candidate for candidate in merged_candidates}
+    verified_first_fields = frozenset(first.verified_requirement_fields)
+    review_conflicts: list[RequirementConflict] = []
+    preserved_first_fields: list[RequirementField] = []
+    for candidate in first.candidate_requirements:
+        if candidate.field not in verified_first_fields:
+            continue
+        reviewed = review_by_field.get(candidate.field)
+        if reviewed is None:
+            review_by_field[candidate.field] = candidate
+            merged_candidates.append(candidate)
+            preserved_first_fields.append(candidate.field)
+        elif not _requirement_values_equivalent(
+            candidate.field,
+            candidate.value,
+            reviewed.value,
+        ):
+            review_conflicts.append(
+                RequirementConflict(
+                    field=candidate.field,
+                    values=(candidate.value, reviewed.value),
+                )
+            )
+    conflicts = _merge_requirement_conflicts(
+        (*first.conflicts, *review.conflicts, *review_conflicts)
+    )
+    intent_was_ambiguous = any(
+        reason in {"ambiguous_intent", "low_confidence"}
+        for reason in first.reason_codes
+    )
+    intent_conflict = (
+        first.customer_intent is not review.customer_intent
+        and not intent_was_ambiguous
+    )
+    requires_handoff = bool(review_conflicts) or intent_conflict
+    requires_clarification = bool(conflicts) and not requires_handoff
+    reason_codes = tuple(
+        dict.fromkeys(
+            (
+                *first.reason_codes,
+                *review.reason_codes,
+                *(("thinking_review_candidate_conflict",) if review_conflicts else ()),
+                *(
+                    ("thinking_review_conflict_preserved",)
+                    if conflicts and not review_conflicts
+                    else ()
+                ),
+                *(("thinking_review_intent_conflict",) if intent_conflict else ()),
+            )
+        )
+    )
+    merged_questions = _merged_review_questions(first.questions, review.questions)
+    return replace(
+        review,
+        action=(
+            ConversationAction.HANDOFF
+            if requires_handoff
+            else ConversationAction.ASK_INFORMATION
+            if requires_clarification
+            else review.action
+        ),
+        customer_intent=(
+            first.customer_intent if intent_conflict else review.customer_intent
+        ),
+        candidate_requirements=tuple(merged_candidates),
+        conflicts=conflicts,
+        questions=(
+            ()
+            if requires_handoff
+            else merged_questions
+            if requires_clarification
+            else review.questions
+        ),
+        draft_response=(
+            "已转人工处理，请稍候。"
+            if requires_handoff
+            else " ".join(merged_questions)
+            if requires_clarification
+            else review.draft_response
+        ),
+        reason_codes=reason_codes,
+        verified_requirement_fields=tuple(
+            dict.fromkeys(
+                (*review.verified_requirement_fields, *preserved_first_fields)
+            )
+        ),
+    )
+
+
+def _merge_evidence_candidates(
+    decision: ConversationSkillDecision,
+    evidence_candidates: tuple[CandidateRequirement, ...],
+) -> ConversationSkillDecision:
+    if not evidence_candidates:
+        return decision
+    candidates = list(decision.candidate_requirements)
+    for evidence in evidence_candidates:
+        equivalent_index = next(
+            (
+                index
+                for index, current in enumerate(candidates)
+                if current.field is evidence.field
+                and _requirement_values_equivalent(
+                    evidence.field,
+                    current.value,
+                    evidence.value,
+                )
+            ),
+            None,
+        )
+        if equivalent_index is None:
+            candidates.append(evidence)
+        elif candidates[equivalent_index].evidence_ref is None:
+            candidates[equivalent_index] = evidence
+    values_by_field: dict[RequirementField, list[str]] = {}
+    for candidate in candidates:
+        values = values_by_field.setdefault(candidate.field, [])
+        if not any(
+            _requirement_values_equivalent(candidate.field, value, candidate.value)
+            for value in values
+        ):
+            values.append(candidate.value)
+    evidence_conflicts = tuple(
+        RequirementConflict(field=field, values=tuple(values))
+        for field, values in values_by_field.items()
+        if len(values) > 1
+    )
+    return replace(
+        decision,
+        candidate_requirements=tuple(candidates),
+        conflicts=_merge_requirement_conflicts(
+            (*decision.conflicts, *evidence_conflicts)
+        ),
+        reason_codes=tuple(
+            dict.fromkeys((*decision.reason_codes, "drawing_candidates_added"))
+        ),
+    )
+
+
+def _merged_review_questions(
+    first: tuple[str, ...],
+    review: tuple[str, ...],
+) -> tuple[str, ...]:
+    return tuple(dict.fromkeys((*first, *review)))[:3]
+
+
+def _merge_requirement_conflicts(
+    conflicts: tuple[RequirementConflict, ...],
+) -> tuple[RequirementConflict, ...]:
+    values_by_field: dict[RequirementField, list[str]] = {}
+    for conflict in conflicts:
+        values = values_by_field.setdefault(conflict.field, [])
+        for value in conflict.values:
+            if not any(
+                _requirement_values_equivalent(conflict.field, existing, value)
+                for existing in values
+            ):
+                values.append(value)
+    return tuple(
+        RequirementConflict(field=field, values=tuple(values))
+        for field, values in values_by_field.items()
+        if len(values) > 1
+    )
+
+
+def _requirement_values_equivalent(
+    field: RequirementField,
+    first: str,
+    second: str,
+) -> bool:
+    return _normalized_requirement_value(field, first) == _normalized_requirement_value(
+        field,
+        second,
+    )
+
+
+def _normalized_requirement_value(field: RequirementField, value: str) -> str:
+    normalized = _compact_requirement_value(value)
+    if field is RequirementField.MATERIAL:
+        return re.sub(r"(?:铝合金)$", "", normalized)
+    if field is RequirementField.QUANTITY:
+        return re.sub(r"(?:件|个|套|pcs)$", "", normalized)
+    if field is RequirementField.TOLERANCE:
+        return normalized.replace("毫米", "mm").replace("+/-", "±").replace("+-", "±")
+    if field is RequirementField.REQUESTED_DELIVERY_DATE:
+        normalized = normalized.replace("星期", "周").replace("日", "天")
+        return re.sub(r"(?:以内|内)?(?:交付|交货|完成|到货)?$", "", normalized)
+    return normalized
+
+
+def _compact_requirement_value(value: str) -> str:
+    return re.sub(r"\s+", "", value).casefold()
 
 
 def _planner_decision(
@@ -181,7 +478,11 @@ def _fallback_planned_skills(
     known_fields = {candidate.field for candidate in candidates}
     known_fields.update(candidate.field for candidate in request.candidates)
     selected: list[PlannedSkillName] = []
-    if known_fields & {RequirementField.PART_NAME_OR_USE, RequirementField.MATERIAL}:
+    if known_fields & {
+        RequirementField.PART_NAME_OR_USE,
+        RequirementField.MATERIAL,
+        RequirementField.PROCESS,
+    }:
         selected.append(PlannedSkillName.PROCESS_ASSESSMENT)
     if RequirementField.TOLERANCE in known_fields:
         selected.append(PlannedSkillName.QUALITY_ASSESSMENT)
@@ -191,11 +492,467 @@ def _fallback_planned_skills(
     return tuple(dict.fromkeys(selected))
 
 
+_MATERIAL_PART_PREFIX = (
+    r"(?:[1-9]\d{3}(?:-[A-Z]\d+)?\s*铝合金|"
+    r"SUS\s*\d{3}\s*不锈钢|\d{3}\s*不锈钢|不锈钢|碳钢|黄铜)"
+)
+_SOURCE_MATERIAL = re.compile(rf"(?P<value>{_MATERIAL_PART_PREFIX})", re.IGNORECASE)
+_SOURCE_PART_AFTER_MATERIAL = re.compile(
+    rf"{_MATERIAL_PART_PREFIX}\s*"
+    r"(?P<value>[\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9_-]{1,19})"
+    r"(?=\s*[，,、]\s*\d+\s*(?:件|个|套|pcs))",
+    re.IGNORECASE,
+)
+_SOURCE_NAMED_PART = re.compile(
+    r"(?:零件名称|产品名称|工件名称|品名)\s*(?:是|为|[:：])\s*"
+    r"(?P<value>[^，,。；;\n]{1,30})"
+)
+_SOURCE_QUANTITY = re.compile(
+    r"(?:^|[，,；;、])\s*(?:数量\s*[:：为是]?\s*)?"
+    r"(?P<value>\d+)\s*(?:件|个|套|pcs)(?=\s*(?:[，,；;、。]|$))",
+    re.IGNORECASE,
+)
+_SOURCE_CONTEXTUAL_QUANTITY = re.compile(
+    r"(?:需要|要|拟|计划|预计)?\s*(?:加工|采购|制作|生产|订购)\s*"
+    r"(?P<value>(?<![\d.])\d+)\s*(?:件|个|套|pcs)"
+    r"(?!\s*(?:孔|洞|螺纹|牙|槽))",
+    re.IGNORECASE,
+)
+_SOURCE_PROCESS = re.compile(
+    r"(?P<value>CNC\s*(?:铣削|车削|加工)|五轴加工|车铣复合|"
+    r"数控铣削|数控车削|线切割|磨削|铣削|车削)",
+    re.IGNORECASE,
+)
+_SOURCE_TOLERANCE = re.compile(
+    r"(?:关键尺寸\s*)?(?:公差|精度)?\s*"
+    r"(?P<value>(?:±|\+/-|\+-)\s*\d+(?:\.\d+)?\s*(?:mm|毫米|μm|um)?)",
+    re.IGNORECASE,
+)
+_SOURCE_SURFACE = re.compile(
+    r"(?P<value>喷砂\s*(?:\+|并|后)?\s*阳极氧化|硬质阳极氧化|"
+    r"彩色阳极氧化|阳极氧化|喷砂|电镀|镀镍|镀锌|发黑|喷粉|钝化|抛光)"
+)
+_SOURCE_DELIVERY = re.compile(
+    r"(?<![\d.])(?P<count>\d{1,3})\s*(?P<unit>天|日|周|星期|个月)\s*"
+    r"(?P<within>内|以内)?\s*(?:交付|交货|完成|到货)"
+)
+_SOURCE_LABELED_DELIVERY = re.compile(
+    r"(?:交期|交货期|工期)\s*[:：为是]?\s*"
+    r"(?P<count>\d{1,3})\s*(?P<unit>天|日|周|星期|个月)\s*"
+    r"(?P<within>内|以内)?"
+)
+_SOURCE_VALUE_PATTERNS: tuple[
+    tuple[RequirementField, tuple[re.Pattern[str], ...]],
+    ...,
+] = (
+    (
+        RequirementField.PART_NAME_OR_USE,
+        (_SOURCE_NAMED_PART, _SOURCE_PART_AFTER_MATERIAL),
+    ),
+    (RequirementField.MATERIAL, (_SOURCE_MATERIAL,)),
+    (
+        RequirementField.QUANTITY,
+        (_SOURCE_QUANTITY, _SOURCE_CONTEXTUAL_QUANTITY),
+    ),
+    (RequirementField.PROCESS, (_SOURCE_PROCESS,)),
+    (RequirementField.TOLERANCE, (_SOURCE_TOLERANCE,)),
+    (RequirementField.SURFACE_TREATMENT, (_SOURCE_SURFACE,)),
+)
+
+
+def _explicit_source_fact_candidates(
+    message: str,
+    source_message_id: str,
+) -> tuple[CandidateRequirement, ...]:
+    facts: list[tuple[RequirementField, str]] = []
+    for field, patterns in _SOURCE_VALUE_PATTERNS:
+        if (
+            field is RequirementField.SURFACE_TREATMENT
+            and _SURFACE_CATEGORY_NEGATION.search(message) is not None
+        ):
+            continue
+        value = _unique_source_value(
+            message,
+            patterns,
+            field=field,
+            rejected_values=(
+                _GENERIC_PART_VALUES
+                if field is RequirementField.PART_NAME_OR_USE
+                else frozenset()
+            ),
+        )
+        if value is not None:
+            facts.append((field, value))
+    delivery = _unique_delivery_value(
+        message,
+        (_SOURCE_DELIVERY, _SOURCE_LABELED_DELIVERY),
+    )
+    if delivery is not None:
+        facts.append((RequirementField.REQUESTED_DELIVERY_DATE, delivery))
+    return tuple(
+        CandidateRequirement(
+            field=field,
+            value=value,
+            source_message_id=source_message_id,
+        )
+        for field, value in facts
+    )
+
+
+def _normalized_source_value(value: str) -> str:
+    return re.sub(r"\s+", " ", value).strip()
+
+
+_NEGATED_SOURCE_PREFIX = re.compile(
+    r"(?:不要|不用|不做|不需要|无需|不是|不接受|取消|排除|改掉|禁止|避免|"
+    r"不能|不可|不想|不愿|无法|别|不建议)"
+    r"(?:再|继续)?(?:在|按|以)?(?:使用|用|采用|选择|选|做|接受|要|是)?\s*$"
+)
+_UNCERTAIN_SOURCE_PREFIX = re.compile(
+    r"(?:可能|也许|或许|不一定|暂定|考虑|倾向(?:于)?|大概|估计)"
+    r"(?:会|要|是|使用|用|采用|选择|选|做)?\s*$"
+)
+_SURFACE_CATEGORY_NEGATION = re.compile(
+    r"(?:不要|不用|不做|不需要|无需|取消|禁止|避免)(?:任何)?表面处理"
+)
+_ALTERNATIVE_SOURCE_PREFIX = re.compile(r"(?:或(?:者)?|还是|/)\s*$")
+_ALTERNATIVE_SOURCE_SUFFIX = re.compile(r"^\s*(?:或(?:者)?|还是|/)")
+_COMPACT_ALLOY_ALTERNATIVE_PREFIX = re.compile(
+    r"[1-9]\d{3}(?:-[A-Z]\d+)?(?:\s*铝合金)?\s*(?:、|以及|和|与|及)\s*$",
+    re.IGNORECASE,
+)
+_PART_VALUE_ALTERNATIVE = re.compile(r"(?:或(?:者)?|还是|/|、)")
+_GENERIC_PART_VALUES = frozenset(
+    {
+        "材料",
+        "材质",
+        "零件",
+        "工件",
+        "产品",
+        "部件",
+        "配件",
+        "样件",
+        "加工件",
+        "制件",
+        "物料",
+        "成品",
+        "半成品",
+        "都可以",
+        "均可",
+        "任选",
+    }
+)
+_SINGLE_VALUE_SOURCE_FIELDS = frozenset(
+    {
+        RequirementField.PART_NAME_OR_USE,
+        RequirementField.MATERIAL,
+        RequirementField.QUANTITY,
+        RequirementField.REQUESTED_DELIVERY_DATE,
+    }
+)
+
+
+def _unique_source_value(
+    message: str,
+    patterns: tuple[re.Pattern[str], ...],
+    *,
+    field: RequirementField,
+    rejected_values: frozenset[str] | None = None,
+) -> str | None:
+    values: list[str] = []
+    for pattern in patterns:
+        for match in pattern.finditer(message):
+            if _source_match_is_non_asserted(field, message, match):
+                return None
+            value = _normalized_source_value(match.group("value"))
+            if rejected_values is None or value.casefold() not in rejected_values:
+                values.append(value)
+    distinct = _semantically_distinct_values(field, values)
+    return distinct[0] if len(distinct) == 1 else None
+
+
+def _unique_delivery_value(
+    message: str,
+    patterns: tuple[re.Pattern[str], ...],
+) -> str | None:
+    values: list[str] = []
+    for pattern in patterns:
+        for match in pattern.finditer(message):
+            if _source_match_is_non_asserted(
+                RequirementField.REQUESTED_DELIVERY_DATE,
+                message,
+                match,
+            ):
+                return None
+            suffix = match.group("within") or ""
+            values.append(f"{match.group('count')} {match.group('unit')}{suffix}")
+    distinct = _semantically_distinct_values(
+        RequirementField.REQUESTED_DELIVERY_DATE,
+        values,
+    )
+    return distinct[0] if len(distinct) == 1 else None
+
+
+def _source_match_is_negated(message: str, match: re.Match[str]) -> bool:
+    prefix = message[max(0, match.start() - 24) : match.start()]
+    return _NEGATED_SOURCE_PREFIX.search(prefix) is not None
+
+
+def _source_match_is_uncertain(message: str, match: re.Match[str]) -> bool:
+    prefix = message[max(0, match.start() - 24) : match.start()]
+    return _UNCERTAIN_SOURCE_PREFIX.search(prefix) is not None
+
+
+def _source_match_is_non_asserted(
+    field: RequirementField,
+    message: str,
+    match: re.Match[str],
+) -> bool:
+    if _source_match_is_negated(message, match) or _source_match_is_uncertain(
+        message, match
+    ):
+        return True
+    if (
+        field is not RequirementField.PART_NAME_OR_USE
+        and _source_match_has_alternative(message, match)
+    ):
+        return True
+    if field is RequirementField.MATERIAL and _material_match_has_compact_alternative(
+        message, match
+    ):
+        return True
+    if field is RequirementField.PART_NAME_OR_USE:
+        value = _normalized_source_value(match.group("value"))
+        return (
+            _PART_VALUE_ALTERNATIVE.search(value) is not None
+            or value.casefold() in _GENERIC_PART_VALUES
+        )
+    return False
+
+
+def _non_asserted_source_fields(message: str) -> frozenset[RequirementField]:
+    fields: set[RequirementField] = set()
+    for field, patterns in _SOURCE_VALUE_PATTERNS:
+        has_non_asserted_match = any(
+            _source_match_is_non_asserted(field, message, match)
+            for pattern in patterns
+            for match in pattern.finditer(message)
+        )
+        asserted_values = tuple(
+            _normalized_source_value(match.group("value"))
+            for pattern in patterns
+            for match in pattern.finditer(message)
+            if not _source_match_is_non_asserted(field, message, match)
+        )
+        if has_non_asserted_match or (
+            field in _SINGLE_VALUE_SOURCE_FIELDS
+            and len(_semantically_distinct_values(field, asserted_values)) > 1
+        ):
+            fields.add(field)
+    delivery_matches = tuple(
+        match
+        for pattern in (_SOURCE_DELIVERY, _SOURCE_LABELED_DELIVERY)
+        for match in pattern.finditer(message)
+    )
+    delivery_has_non_asserted_match = any(
+        _source_match_is_non_asserted(
+            RequirementField.REQUESTED_DELIVERY_DATE,
+            message,
+            match,
+        )
+        for match in delivery_matches
+    )
+    asserted_delivery_values = tuple(
+        f"{match.group('count')} {match.group('unit')}{match.group('within') or ''}"
+        for match in delivery_matches
+        if not _source_match_is_non_asserted(
+            RequirementField.REQUESTED_DELIVERY_DATE,
+            message,
+            match,
+        )
+    )
+    if delivery_has_non_asserted_match or len(
+        _semantically_distinct_values(
+            RequirementField.REQUESTED_DELIVERY_DATE,
+            asserted_delivery_values,
+        )
+    ) > 1:
+        fields.add(RequirementField.REQUESTED_DELIVERY_DATE)
+    if _SURFACE_CATEGORY_NEGATION.search(message) is not None:
+        fields.add(RequirementField.SURFACE_TREATMENT)
+    return frozenset(fields)
+
+
+def _semantically_distinct_values(
+    field: RequirementField,
+    values: tuple[str, ...] | list[str],
+) -> tuple[str, ...]:
+    distinct: list[str] = []
+    for value in values:
+        if not any(
+            _requirement_values_equivalent(field, existing, value)
+            for existing in distinct
+        ):
+            distinct.append(value)
+    return tuple(distinct)
+
+
+def _source_match_has_alternative(message: str, match: re.Match[str]) -> bool:
+    prefix = message[max(0, match.start() - 24) : match.start()]
+    suffix = message[match.end() : min(len(message), match.end() + 24)]
+    return (
+        _ALTERNATIVE_SOURCE_PREFIX.search(prefix) is not None
+        or _ALTERNATIVE_SOURCE_SUFFIX.search(suffix) is not None
+    )
+
+
+def _material_match_has_compact_alternative(
+    message: str,
+    match: re.Match[str],
+) -> bool:
+    prefix = message[max(0, match.start() - 32) : match.start()]
+    return _COMPACT_ALLOY_ALTERNATIVE_PREFIX.search(prefix) is not None
+
+
+def _prefer_explicit_source_facts(
+    model_candidates: tuple[CandidateRequirement, ...],
+    source_facts: tuple[CandidateRequirement, ...],
+) -> tuple[
+    tuple[CandidateRequirement, ...],
+    tuple[RequirementField, ...],
+    tuple[RequirementField, ...],
+    tuple[RequirementConflict, ...],
+]:
+    merged = {candidate.field: candidate for candidate in model_candidates}
+    guarded_fields: list[RequirementField] = []
+    accepted_fields: list[RequirementField] = []
+    conflicts: list[RequirementConflict] = []
+    for source_fact in source_facts:
+        current = merged.get(source_fact.field)
+        if current is None:
+            guarded_fields.append(source_fact.field)
+            merged[source_fact.field] = source_fact
+            accepted_fields.append(source_fact.field)
+        elif _source_fact_matches_model_candidate(current, source_fact, source_facts):
+            accepted_fields.append(source_fact.field)
+        else:
+            conflicts.append(
+                RequirementConflict(
+                    field=source_fact.field,
+                    values=(current.value, source_fact.value),
+                )
+            )
+    return (
+        tuple(merged.values()),
+        tuple(guarded_fields),
+        tuple(accepted_fields),
+        tuple(conflicts),
+    )
+
+
+def _source_fact_matches_model_candidate(
+    model_candidate: CandidateRequirement,
+    source_fact: CandidateRequirement,
+    all_source_facts: tuple[CandidateRequirement, ...],
+) -> bool:
+    if _requirement_values_equivalent(
+        source_fact.field,
+        model_candidate.value,
+        source_fact.value,
+    ):
+        return True
+    if source_fact.field is not RequirementField.PART_NAME_OR_USE:
+        return False
+    first = _compact_requirement_value(model_candidate.value)
+    second = _compact_requirement_value(source_fact.value)
+    shorter, longer = sorted((first, second), key=len)
+    material_prefixes = {
+        normalized
+        for material in all_source_facts
+        if material.field is RequirementField.MATERIAL
+        for normalized in (
+            _compact_requirement_value(material.value),
+            _normalized_requirement_value(RequirementField.MATERIAL, material.value),
+        )
+    }
+    return any(longer == f"{prefix}{shorter}" for prefix in material_prefixes)
+
+
+_QUESTION_FIELD_ALIASES: dict[RequirementField, tuple[str, ...]] = {
+    RequirementField.PART_NAME_OR_USE: ("零件名称", "产品名称", "工件名称", "用途"),
+    RequirementField.MATERIAL: ("材料", "材质", "牌号"),
+    RequirementField.QUANTITY: ("数量", "多少件", "多少个"),
+    RequirementField.PROCESS: ("加工工艺", "工艺", "加工方式"),
+    RequirementField.TOLERANCE: ("公差", "精度", "关键尺寸"),
+    RequirementField.SURFACE_TREATMENT: ("表面处理", "表处"),
+    RequirementField.REQUESTED_DELIVERY_DATE: ("交期", "交货时间", "多久交付"),
+}
+_REASON_FIELD_TOKENS: dict[RequirementField, tuple[str, ...]] = {
+    RequirementField.PART_NAME_OR_USE: ("PART_NAME", "PART_USE"),
+    RequirementField.MATERIAL: ("MATERIAL",),
+    RequirementField.QUANTITY: ("QUANTITY",),
+    RequirementField.PROCESS: ("PROCESS",),
+    RequirementField.TOLERANCE: ("TOLERANCE", "PRECISION"),
+    RequirementField.SURFACE_TREATMENT: ("SURFACE",),
+    RequirementField.REQUESTED_DELIVERY_DATE: ("DELIVERY", "LEAD_TIME"),
+}
+_STALE_FIELD_QUESTION_BOILERPLATE = re.compile(
+    r"(?:请问|烦请|麻烦|请|您|补充|提供|告知|确认|说明|明确|填写|给出|"
+    r"一下|最终|具体|相关|要求|信息|内容|是什么|是多少|是否|需要|正确|"
+    r"未提供|没有|缺少|还需|的|是|为|或|和|与|及|以及|"
+    r"[\s，,、。；;：:？?])+"
+)
+
+
+def _remove_satisfied_field_questions(
+    questions: tuple[str, ...],
+    satisfied_fields: frozenset[RequirementField],
+) -> tuple[str, ...]:
+    remaining: list[str] = []
+    for question in questions:
+        target_fields = {
+            field
+            for field, aliases in _QUESTION_FIELD_ALIASES.items()
+            if any(alias in question for alias in aliases)
+        }
+        if not target_fields or not target_fields <= satisfied_fields:
+            remaining.append(question)
+            continue
+        remainder = question
+        for field in target_fields:
+            for alias in _QUESTION_FIELD_ALIASES[field]:
+                remainder = remainder.replace(alias, "")
+        remainder = _STALE_FIELD_QUESTION_BOILERPLATE.sub("", remainder)
+        if remainder:
+            remaining.append(question)
+    return tuple(remaining)
+
+
+def _remove_stale_field_reason_codes(
+    reason_codes: tuple[str, ...],
+    satisfied_fields: frozenset[RequirementField],
+) -> tuple[str, ...]:
+    stale_markers = ("MISSING", "AMBIGU", "UNCERTAIN")
+    remaining: list[str] = []
+    for reason in reason_codes:
+        normalized = reason.upper()
+        target_fields = {
+            field
+            for field, tokens in _REASON_FIELD_TOKENS.items()
+            if any(token in normalized for token in tokens)
+        }
+        stale = any(marker in normalized for marker in stale_markers)
+        if not stale or not target_fields or not target_fields <= satisfied_fields:
+            remaining.append(reason)
+    return tuple(remaining)
+
+
 _UNKNOWN_MARKER = r"(?:不知道|不清楚|未确定|还没定|没定|待定)"
 _UNKNOWN_FIELD_ALIASES: dict[RequirementField, tuple[str, ...]] = {
     RequirementField.PART_NAME_OR_USE: ("零件名称", "零件用途", "用途", "做什么"),
     RequirementField.MATERIAL: ("材料", "材质"),
     RequirementField.QUANTITY: ("数量", "多少件", "多少个"),
+    RequirementField.PROCESS: ("加工工艺", "工艺", "加工方式"),
     RequirementField.TOLERANCE: ("公差", "精度", "关键尺寸"),
     RequirementField.SURFACE_TREATMENT: ("表面处理", "表处"),
     RequirementField.REQUESTED_DELIVERY_DATE: ("交期", "交货时间", "什么时候要"),
@@ -260,29 +1017,61 @@ def _customer_intent(value: object) -> CustomerIntent:
 def _candidates(value: object, source_message_id: str) -> tuple[CandidateRequirement, ...]:
     if value is None:
         return ()
+    normalized: dict[RequirementField, str] = {}
+    for raw_field, raw_value in _candidate_pairs(value):
+        field = _candidate_field(raw_field)
+        scalar = _candidate_scalar(raw_value)
+        previous = normalized.get(field)
+        if previous is not None and previous != scalar:
+            raise ModelFormatError("Candidate field has conflicting duplicate values.")
+        normalized[field] = scalar
+    return tuple(
+        CandidateRequirement(
+            field=field,
+            value=scalar,
+            source_message_id=source_message_id,
+        )
+        for field, scalar in normalized.items()
+    )
+
+
+def _candidate_pairs(value: object) -> tuple[tuple[object, object], ...]:
     if not isinstance(value, list):
         raise ModelFormatError("Candidate requirements must be a list.")
-    candidates: list[CandidateRequirement] = []
-    for item in value:
-        if not isinstance(item, dict):
-            raise ModelFormatError("Each candidate requirement must be an object.")
-        item_object = cast(dict[object, object], item)
-        raw_field = item_object.get("field")
-        raw_value = item_object.get("value")
-        if not isinstance(raw_field, str) or not isinstance(raw_value, str):
-            raise ModelFormatError("Candidate field and value must be strings.")
-        try:
-            field = RequirementField(raw_field)
-        except ValueError as error:
-            raise ModelFormatError("Candidate requirement field is unsupported.") from error
-        candidates.append(
-            CandidateRequirement(
-                field=field,
-                value=raw_value,
-                source_message_id=source_message_id,
-            )
-        )
-    return tuple(candidates)
+    if not value:
+        return ()
+    if any(not isinstance(item, dict) for item in value):
+        raise ModelFormatError("Each candidate requirement must be an object.")
+    items = tuple(cast(dict[object, object], item) for item in value)
+    canonical_keys = {"field", "value"}
+    legacy_keys = {*canonical_keys, "source_message_id"}
+    if all(canonical_keys <= set(item) <= legacy_keys for item in items):
+        return tuple((item["field"], item["value"]) for item in items)
+    if len(items) == 1 and "field" not in items[0] and "value" not in items[0]:
+        if not items[0]:
+            raise ModelFormatError("Wide candidate requirement object must not be empty.")
+        return tuple(items[0].items())
+    raise ModelFormatError("Candidate requirements must use one supported JSON shape.")
+
+
+def _candidate_field(value: object) -> RequirementField:
+    if not isinstance(value, str):
+        raise ModelFormatError("Candidate field must be a string.")
+    try:
+        return RequirementField(value)
+    except ValueError as error:
+        raise ModelFormatError("Candidate requirement field is unsupported.") from error
+
+
+def _candidate_scalar(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ModelFormatError("Candidate value must be a safe scalar.")
+    if isinstance(value, float) and not isfinite(value):
+        raise ModelFormatError("Candidate numeric value must be finite.")
+    normalized = str(value).strip()
+    if not normalized:
+        raise ModelFormatError("Candidate value must not be empty.")
+    return normalized
 
 
 def _strings(value: object, *, label: str) -> tuple[str, ...]:
@@ -341,16 +1130,20 @@ def _find_conflicts(
 ) -> tuple[RequirementConflict, ...]:
     conflicts: list[RequirementConflict] = []
     for update in updates:
-        values = tuple(
-            dict.fromkeys(
-                (
-                    *(candidate.value for candidate in current if candidate.field is update.field),
-                    update.value,
-                )
-            )
-        )
+        values: list[str] = []
+        for value in (
+            *(candidate.value for candidate in current if candidate.field is update.field),
+            update.value,
+        ):
+            if not any(
+                _requirement_values_equivalent(update.field, existing, value)
+                for existing in values
+            ):
+                values.append(value)
         if len(values) > 1:
-            conflicts.append(RequirementConflict(field=update.field, values=values))
+            conflicts.append(
+                RequirementConflict(field=update.field, values=tuple(values))
+            )
     return tuple(conflicts)
 
 
@@ -358,6 +1151,7 @@ _FIELD_LABELS = {
     RequirementField.PART_NAME_OR_USE: "零件名称或用途",
     RequirementField.MATERIAL: "材料",
     RequirementField.QUANTITY: "数量",
+    RequirementField.PROCESS: "加工工艺",
     RequirementField.TOLERANCE: "关键尺寸或公差",
     RequirementField.SURFACE_TREATMENT: "表面处理",
     RequirementField.REQUESTED_DELIVERY_DATE: "期望交期",
@@ -367,6 +1161,7 @@ _CLARIFICATION_QUESTIONS = {
     RequirementField.PART_NAME_OR_USE: "可以说明零件的使用场景或配合对象吗？",
     RequirementField.MATERIAL: "可以说明使用环境、强度、重量或耐腐蚀偏好吗？",
     RequirementField.QUANTITY: "可以给出试制数量和后续预计批量吗？",
+    RequirementField.PROCESS: "是否已有指定工艺，还是由工厂根据图纸评估？",
     RequirementField.TOLERANCE: "可以说明关键尺寸的配合对象以及固定或运动用途吗？",
     RequirementField.SURFACE_TREATMENT: "更关注外观、耐磨、防腐还是导电要求？",
     RequirementField.REQUESTED_DELIVERY_DATE: "期望日期和最迟可接受日期分别是什么？",
@@ -375,6 +1170,10 @@ _CLARIFICATION_QUESTIONS = {
 
 def _clarification_question(field: RequirementField) -> str:
     return _CLARIFICATION_QUESTIONS[field]
+
+
+def _non_asserted_requirement_question(field: RequirementField) -> str:
+    return f"{_FIELD_LABELS[field]}包含否定、备选或未确定表述，请确认最终要求。"
 
 
 def _conflict_question(conflict: RequirementConflict) -> str:

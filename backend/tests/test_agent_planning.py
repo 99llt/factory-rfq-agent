@@ -188,7 +188,7 @@ class AgentPlanningTests(unittest.TestCase):
             ConversationSkillAttempt(
                 request=ConversationModelRequest(
                     message_id="message-process",
-                    message_text="6061铝合金定位块",
+                    message_text="6061-T6铝合金定位块",
                     recent_messages=(),
                     candidates=(),
                     missing_fields=(),
@@ -223,7 +223,7 @@ class AgentPlanningTests(unittest.TestCase):
             inquiry_id="inquiry-process",
             inquiry_version=1,
             message_id="message-process",
-            message_text="6061铝合金定位块",
+            message_text="6061-T6铝合金定位块",
             candidates=(
                 CandidateRequirement(
                     field=RequirementField.MATERIAL,
@@ -716,7 +716,9 @@ class AgentPlanningTests(unittest.TestCase):
             {
                 "action": "ask_information",
                 "customer_intent": "inquiry_information",
-                "candidate_requirements": [],
+                "candidate_requirements": [
+                    {"field": "material", "value": "6061-T6"}
+                ],
                 "negotiation": {},
                 "questions": ["Please provide the quantity."],
                 "draft_response": "Please provide the quantity.",
@@ -748,6 +750,12 @@ class AgentPlanningTests(unittest.TestCase):
 
         self.assertEqual(model.calls, 1)
         self.assertEqual(outcome.model_call_count, 1)
+        self.assertFalse(outcome.format_retry_used)
+        self.assertFalse(outcome.thinking_review_used)
+        self.assertEqual(
+            [(item.field, item.value) for item in outcome.candidate_requirements],
+            [],
+        )
         self.assertIn("model_call_budget_exhausted", outcome.reason_codes)
 
     def test_shared_token_budget_blocks_a_thinking_retry_before_calling_ai(self) -> None:
@@ -787,6 +795,8 @@ class AgentPlanningTests(unittest.TestCase):
 
         self.assertEqual(model.calls, 1)
         self.assertEqual(outcome.model_call_count, 1)
+        self.assertFalse(outcome.format_retry_used)
+        self.assertFalse(outcome.thinking_review_used)
         self.assertIn("token_budget_exhausted", outcome.reason_codes)
 
     def test_token_budget_that_cannot_cover_input_blocks_the_initial_model_call(self) -> None:

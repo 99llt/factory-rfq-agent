@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from time import perf_counter_ns
 
 from factory_rfq.agent.contracts import (
+    REQUIRED_INTAKE_FIELDS,
     AgentAction,
     AgentContextMismatchError,
     AgentLoopOutcome,
@@ -46,10 +47,10 @@ from factory_rfq.agent.contracts import (
     InquiryContextReader,
     ModelFormatError,
     ModelMode,
+    ModelOutputTruncatedError,
     ModelTokenUsage,
     ModelUnavailableError,
     NegotiationDetails,
-    RequirementConflict,
     RequirementField,
     SendPolicyDisposition,
     factory_query_kind,
@@ -241,6 +242,14 @@ class _ConversationEvaluation:
     validation_error_code: str | None = None
     degraded_mode: bool = False
     thinking_review_used: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelCallResult:
+    completion: ConversationModelCompletion | None
+    reason_code: str | None = None
+    error_code: str | None = None
+    token_usage: ModelTokenUsage = ModelTokenUsage()
 
 
 class ConversationAgent:
@@ -439,12 +448,18 @@ class ConversationAgent:
             ),
         )
         evaluation = self._evaluate(request, trace=trace)
-        decision = _merge_drawing_candidates(evaluation.decision, turn)
+        decision = self._skill.merge_evidence_candidates(
+            evaluation.decision,
+            _drawing_candidates(turn),
+        )
+        evaluation_error_code = (
+            evaluation.validation_error_code or evaluation.model_error_code
+        )
         trace.record(
             AgentNodeName.MODEL_RESPONSE_VALIDATED,
             status=(
                 AgentNodeStatus.FAILED
-                if evaluation.validation_error_code is not None
+                if evaluation_error_code is not None
                 else AgentNodeStatus.SUCCEEDED
             ),
             output_facts=(
@@ -462,7 +477,7 @@ class ConversationAgent:
                     str(evaluation.thinking_review_used).lower(),
                 ),
             ),
-            error_code=evaluation.validation_error_code,
+            error_code=evaluation_error_code,
         )
 
         factory_route_started = perf_counter_ns()
@@ -746,20 +761,22 @@ class ConversationAgent:
                 model_call_count=0,
             )
         request = prepared_request
-        first_completion = self._complete_model(
+        first_call = self._complete_model(
             request,
             trace=trace,
             attempt=1,
             mode=ModelMode.STANDARD,
         )
+        first_completion = first_call.completion
         if first_completion is None:
+            assert first_call.reason_code is not None
             return _safe_evaluation(
                 model_id=self._model.model_id,
-                reason_code="model_unavailable",
-                token_usage=ModelTokenUsage(),
+                reason_code=first_call.reason_code,
+                token_usage=first_call.token_usage,
                 model_mode=ModelMode.STANDARD,
                 model_call_count=1,
-                model_error_code=ModelUnavailableError.__name__,
+                model_error_code=first_call.error_code,
             )
 
         try:
@@ -773,6 +790,7 @@ class ConversationAgent:
             return self._thinking_review(
                 request=request,
                 first_completion=first_completion,
+                first_decision=None,
                 format_retry_used=True,
                 trace=trace,
             )
@@ -780,6 +798,7 @@ class ConversationAgent:
             return self._thinking_review(
                 request=request,
                 first_completion=first_completion,
+                first_decision=first_decision,
                 format_retry_used=False,
                 trace=trace,
             )
@@ -797,11 +816,18 @@ class ConversationAgent:
         *,
         request: ConversationModelRequest,
         first_completion: ConversationModelCompletion,
+        first_decision: ConversationSkillDecision | None,
         format_retry_used: bool,
         trace: _Trace,
     ) -> _ConversationEvaluation:
+        retry_thinking = not format_retry_used
+        retry_mode = ModelMode.THINKING if retry_thinking else ModelMode.STANDARD
         retry_request, budget_reason = self._prepare_model_request(
-            replace(request, thinking=True),
+            replace(
+                request,
+                thinking=retry_thinking,
+                format_repair=format_retry_used,
+            ),
             used=first_completion.token_usage,
             next_call_number=2,
         )
@@ -809,36 +835,65 @@ class ConversationAgent:
             assert budget_reason is not None
             self._record_model_budget_stop(
                 trace,
-                phase="before_thinking_retry",
+                phase=(
+                    "before_format_repair"
+                    if format_retry_used
+                    else "before_thinking_review"
+                ),
                 used=first_completion.token_usage,
                 model_calls=1,
                 reason_code=budget_reason,
             )
-            return _safe_evaluation(
+            return _review_failure_evaluation(
+                failure_decision=(
+                    None
+                    if first_decision is None
+                    else _review_failure_decision(
+                        first_decision,
+                        self._skill.verified_requirements(first_decision),
+                        budget_reason,
+                    )
+                ),
                 model_id=first_completion.model_id,
                 reason_code=budget_reason,
                 token_usage=first_completion.token_usage,
                 model_mode=ModelMode.STANDARD,
                 model_call_count=1,
+                degraded_mode=first_completion.degraded_mode,
                 format_retry_used=False,
                 thinking_review_used=False,
             )
-        retry_completion = self._complete_model(
+        retry_call = self._complete_model(
             retry_request,
             trace=trace,
             attempt=2,
-            mode=ModelMode.THINKING,
+            mode=retry_mode,
         )
+        retry_completion = retry_call.completion
         if retry_completion is None:
-            return _safe_evaluation(
+            assert retry_call.reason_code is not None
+            return _review_failure_evaluation(
+                failure_decision=(
+                    None
+                    if first_decision is None
+                    else _review_failure_decision(
+                        first_decision,
+                        self._skill.verified_requirements(first_decision),
+                        retry_call.reason_code,
+                    )
+                ),
                 model_id=self._model.model_id,
-                reason_code="model_unavailable",
-                token_usage=first_completion.token_usage,
-                model_mode=ModelMode.THINKING,
+                reason_code=retry_call.reason_code,
+                token_usage=_add_usage(
+                    first_completion.token_usage,
+                    retry_call.token_usage,
+                ),
+                model_mode=retry_mode,
                 model_call_count=2,
-                model_error_code=ModelUnavailableError.__name__,
+                model_error_code=retry_call.error_code,
+                degraded_mode=first_completion.degraded_mode,
                 format_retry_used=format_retry_used,
-                thinking_review_used=True,
+                thinking_review_used=retry_thinking,
             )
         combined_usage = _add_usage(
             first_completion.token_usage,
@@ -852,25 +907,40 @@ class ConversationAgent:
                 )
             )
         except ModelFormatError:
-            return _safe_evaluation(
+            return _review_failure_evaluation(
+                failure_decision=(
+                    None
+                    if first_decision is None
+                    else _review_failure_decision(
+                        first_decision,
+                        self._skill.verified_requirements(first_decision),
+                        "model_format_invalid",
+                    )
+                ),
                 model_id=self._model.model_id,
                 reason_code="model_format_invalid",
                 token_usage=combined_usage,
-                model_mode=ModelMode.THINKING,
+                model_mode=retry_mode,
                 model_call_count=2,
                 validation_error_code=ModelFormatError.__name__,
+                degraded_mode=first_completion.degraded_mode,
                 format_retry_used=format_retry_used,
-                thinking_review_used=True,
+                thinking_review_used=retry_thinking,
             )
+        reviewed_decision = (
+            retry_decision
+            if first_decision is None
+            else self._skill.merge_review(first_decision, retry_decision)
+        )
         return _ConversationEvaluation(
-            decision=retry_decision,
+            decision=reviewed_decision,
             model_id=retry_completion.model_id,
             token_usage=combined_usage,
-            model_mode=ModelMode.THINKING,
+            model_mode=retry_mode,
             model_call_count=2,
             format_retry_used=format_retry_used,
             degraded_mode=retry_completion.degraded_mode,
-            thinking_review_used=True,
+            thinking_review_used=retry_thinking,
         )
 
     def _prepare_model_request(
@@ -932,7 +1002,7 @@ class ConversationAgent:
         trace: _Trace,
         attempt: int,
         mode: ModelMode,
-    ) -> ConversationModelCompletion | None:
+    ) -> _ModelCallResult:
         trace.record(
             AgentNodeName.MODEL_REQUESTED,
             input_facts=(
@@ -941,6 +1011,7 @@ class ConversationAgent:
                 ("attempt", str(attempt)),
                 ("model_mode", mode.value),
                 ("thinking", str(request.thinking).lower()),
+                ("format_repair", str(request.format_repair).lower()),
                 (
                     "max_output_tokens",
                     str(request.max_output_tokens)
@@ -952,7 +1023,18 @@ class ConversationAgent:
         started = perf_counter_ns()
         try:
             completion = self._model.complete(request)
-        except ModelUnavailableError:
+        except ModelUnavailableError as error:
+            reason_code = (
+                "model_output_truncated"
+                if isinstance(error, ModelOutputTruncatedError)
+                else "model_unavailable"
+            )
+            error_code = type(error).__name__
+            failed_usage = (
+                error.token_usage
+                if isinstance(error, ModelOutputTruncatedError)
+                else ModelTokenUsage()
+            )
             trace.record(
                 AgentNodeName.MODEL_COMPLETED,
                 status=AgentNodeStatus.FAILED,
@@ -962,12 +1044,17 @@ class ConversationAgent:
                     ("model_mode", mode.value),
                     ("attempt", str(attempt)),
                     ("degraded_mode", "false"),
-                    ("input_tokens", "0"),
-                    ("output_tokens", "0"),
+                    ("input_tokens", str(failed_usage.input_tokens)),
+                    ("output_tokens", str(failed_usage.output_tokens)),
                 ),
-                error_code=ModelUnavailableError.__name__,
+                error_code=error_code,
             )
-            return None
+            return _ModelCallResult(
+                completion=None,
+                reason_code=reason_code,
+                error_code=error_code,
+                token_usage=failed_usage,
+            )
         trace.record(
             AgentNodeName.MODEL_COMPLETED,
             duration_ms=_elapsed_ms(started),
@@ -980,7 +1067,7 @@ class ConversationAgent:
                 ("output_tokens", str(completion.token_usage.output_tokens)),
             ),
         )
-        return completion
+        return _ModelCallResult(completion=completion)
 
 
 def _safe_evaluation(
@@ -992,6 +1079,7 @@ def _safe_evaluation(
     model_call_count: int,
     model_error_code: str | None = None,
     validation_error_code: str | None = None,
+    degraded_mode: bool = False,
     format_retry_used: bool = False,
     thinking_review_used: bool = False,
 ) -> _ConversationEvaluation:
@@ -1013,7 +1101,66 @@ def _safe_evaluation(
         format_retry_used=format_retry_used,
         model_error_code=model_error_code,
         validation_error_code=validation_error_code,
+        degraded_mode=degraded_mode,
         thinking_review_used=thinking_review_used,
+    )
+
+
+def _review_failure_evaluation(
+    *,
+    failure_decision: ConversationSkillDecision | None,
+    model_id: str,
+    reason_code: str,
+    token_usage: ModelTokenUsage,
+    model_mode: ModelMode,
+    model_call_count: int,
+    model_error_code: str | None = None,
+    validation_error_code: str | None = None,
+    degraded_mode: bool = False,
+    format_retry_used: bool = False,
+    thinking_review_used: bool = False,
+) -> _ConversationEvaluation:
+    if failure_decision is None:
+        return _safe_evaluation(
+            model_id=model_id,
+            reason_code=reason_code,
+            token_usage=token_usage,
+            model_mode=model_mode,
+            model_call_count=model_call_count,
+            model_error_code=model_error_code,
+            validation_error_code=validation_error_code,
+            degraded_mode=degraded_mode,
+            format_retry_used=format_retry_used,
+            thinking_review_used=thinking_review_used,
+        )
+    return _ConversationEvaluation(
+        decision=failure_decision,
+        model_id=model_id,
+        token_usage=token_usage,
+        model_mode=model_mode,
+        model_call_count=model_call_count,
+        format_retry_used=format_retry_used,
+        model_error_code=model_error_code,
+        validation_error_code=validation_error_code,
+        degraded_mode=degraded_mode,
+        thinking_review_used=thinking_review_used,
+    )
+
+
+def _review_failure_decision(
+    first: ConversationSkillDecision,
+    verified_requirements: tuple[CandidateRequirement, ...],
+    reason_code: str,
+) -> ConversationSkillDecision:
+    return replace(
+        first,
+        action=ConversationAction.HANDOFF,
+        candidate_requirements=verified_requirements,
+        questions=(),
+        draft_response="已转人工处理，请稍候。",
+        reason_codes=tuple(
+            dict.fromkeys((*first.reason_codes, reason_code, "thinking_review_failed"))
+        ),
     )
 
 
@@ -1161,7 +1308,9 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
     known_fields = {
         candidate.field for candidate in candidates if candidate.value.lower() != "unknown"
     }
-    missing_fields = tuple(field for field in RequirementField if field not in known_fields)
+    missing_fields = tuple(
+        field for field in REQUIRED_INTAKE_FIELDS if field not in known_fields
+    )
     return ConversationModelRequest(
         message_id=turn.message_id,
         message_text=_minimize_text(turn.message_text),
@@ -1180,11 +1329,10 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
     )
 
 
-def _merge_drawing_candidates(
-    decision: ConversationSkillDecision,
+def _drawing_candidates(
     turn: ConversationTurn,
-) -> ConversationSkillDecision:
-    drawing_candidates = tuple(
+) -> tuple[CandidateRequirement, ...]:
+    return tuple(
         CandidateRequirement(
             field=fact.requirement_field,
             value=fact.value,
@@ -1194,31 +1342,6 @@ def _merge_drawing_candidates(
         for analysis in turn.drawing_analyses
         for fact in analysis.facts
         if fact.requirement_field is not None
-    )
-    if not drawing_candidates:
-        return decision
-    candidates = _unique_candidates((*decision.candidate_requirements, *drawing_candidates))
-    values_by_field: dict[RequirementField, list[str]] = {}
-    for candidate in candidates:
-        values = values_by_field.setdefault(candidate.field, [])
-        if candidate.value not in values:
-            values.append(candidate.value)
-    drawing_conflicts = tuple(
-        RequirementConflict(field=field, values=tuple(values))
-        for field, values in values_by_field.items()
-        if len(values) > 1
-    )
-    conflicts = tuple(
-        {
-            (conflict.field, conflict.values): conflict
-            for conflict in (*decision.conflicts, *drawing_conflicts)
-        }.values()
-    )
-    return replace(
-        decision,
-        candidate_requirements=candidates,
-        conflicts=conflicts,
-        reason_codes=(*decision.reason_codes, "drawing_candidates_added"),
     )
 
 
@@ -1284,7 +1407,8 @@ def _apply_send_policy(
             (*decision.reason_codes, "quote_acceptance_requires_owner_confirmation"),
         )
     if any(
-        reason in {"model_unavailable", "model_format_invalid"}
+        reason
+        in {"model_unavailable", "model_output_truncated", "model_format_invalid"}
         for reason in decision.reason_codes
     ):
         return (

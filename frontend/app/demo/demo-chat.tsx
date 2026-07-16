@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DemoAttachment,
   DemoClientSession,
+  DemoDiagnostics,
   DemoGateway,
   DemoMessage,
   DemoSummary,
@@ -14,6 +15,7 @@ const SAMPLE = "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，
 const FIELD_LABELS: Record<string, string> = {
   part_name_or_use: "零件 / 用途",
   material: "材料",
+  process: "加工工艺",
   quantity: "数量",
   tolerance: "公差 / 质量",
   surface_treatment: "表面处理",
@@ -30,6 +32,107 @@ const VERDICTS: Array<[DemoVerdict, string]> = [
   ["partial", "部分符合"],
   ["incorrect", "不符合"],
 ];
+
+const DIAGNOSTIC_STATUS_LABELS: Record<DemoDiagnostics["status"], string> = {
+  completed: "正常完成",
+  degraded: "降级完成",
+  fallback: "安全回退",
+};
+const FAILURE_STAGE_LABELS: Record<string, string> = {
+  input_policy: "输入安全策略",
+  drawing_validation: "图纸上下文校验",
+  model_call: "模型调用",
+  response_validation: "响应校验",
+  factory_tool: "工厂资料查询",
+  factory_tool_validation: "工厂资料结果校验",
+  planning: "任务规划",
+  budget: "预算门禁",
+  policy: "执行策略",
+  agent_step: "Agent 步骤",
+  verification: "步骤校验",
+  agent_loop: "Agent 循环",
+  send_policy: "发送策略",
+};
+const FALLBACK_CODE_LABELS: Record<string, string> = {
+  model_unavailable: "模型暂不可用",
+  model_output_truncated: "模型输出被截断",
+  model_format_invalid: "模型格式无效",
+  token_budget_exhausted: "Token 预算已用尽",
+  model_call_budget_exhausted: "模型调用预算已用尽",
+  model_token_estimator_failed: "Token 估算失败",
+  duration_budget_exhausted: "运行时长预算已用尽",
+  skill_step_budget_exhausted: "Skill 步骤预算已用尽",
+  tool_call_budget_exhausted: "Tool 调用预算已用尽",
+};
+const STEP_NODE_LABELS: Record<string, string> = {
+  customer_message_received: "收到客户消息",
+  input_risk_evaluated: "输入风险校验",
+  drawing_context_validated: "图纸上下文校验",
+  model_input_minimized: "输入最小化",
+  loop_budget_evaluated: "循环预算校验",
+  model_requested: "模型请求",
+  model_completed: "模型完成",
+  model_response_validated: "响应校验",
+  factory_tool_route_evaluated: "工厂资料路由",
+  factory_tool_requested: "工厂资料请求",
+  factory_tool_completed: "工厂资料返回",
+  factory_tool_result_validated: "工厂资料校验",
+  planner_decision_validated: "任务规划校验",
+  step_policy_evaluated: "步骤策略校验",
+  tool_policy_evaluated: "Tool 策略校验",
+  skill_step_executed: "Skill 步骤执行",
+  step_verified: "步骤结果校验",
+  loop_completed: "Agent 循环完成",
+  send_policy_evaluated: "发送策略",
+  conversation_outcome_produced: "会话结果",
+};
+const STEP_STATUS_LABELS: Record<string, string> = {
+  succeeded: "成功",
+  failed: "失败",
+  superseded: "已替代",
+  unknown: "状态未知",
+};
+const STEP_ERROR_CODE_LABELS: Record<string, string> = {
+  input_policy_failed: "输入策略失败",
+  drawing_validation_failed: "图纸校验失败",
+  model_call_failed: "模型调用失败",
+  response_validation_failed: "响应校验失败",
+  factory_tool_failed: "工厂 Tool 失败",
+  factory_tool_validation_failed: "Tool 结果校验失败",
+  planning_failed: "计划校验失败",
+  budget_failed: "预算门禁失败",
+  policy_failed: "策略门禁失败",
+  agent_step_failed: "Agent 步骤失败",
+  verification_failed: "步骤验证失败",
+  agent_loop_failed: "Agent 循环失败",
+  send_policy_failed: "发送策略失败",
+  agent_failed: "Agent 内部失败",
+};
+
+function DiagnosticPanel({ diagnostics }: { diagnostics: DemoDiagnostics }) {
+  const fallbackLabel = diagnostics.fallbackCode
+    ? FALLBACK_CODE_LABELS[diagnostics.fallbackCode] ?? "未知安全回退"
+    : null;
+  return <details className={`dc-diagnostics ${diagnostics.status}`}>
+    <summary><span>本轮诊断</span><strong>{DIAGNOSTIC_STATUS_LABELS[diagnostics.status]}</strong></summary>
+    <div className="dc-diagnostic-grid">
+      <span>模型调用<strong>{diagnostics.modelCallCount} 次</strong></span>
+      <span>运行模式<strong>{diagnostics.modelMode === "thinking" ? "深度思考" : diagnostics.modelMode === "standard" ? "标准" : "未调用"}</strong></span>
+      <span>模型用量<strong>{diagnostics.inputTokens} 入 / {diagnostics.outputTokens} 出</strong></span>
+      <span>格式修复<strong>{diagnostics.formatRetryUsed ? "已触发" : "未触发"}</strong></span>
+      <span>深度复核<strong>{diagnostics.thinkingReviewUsed ? "已触发" : "未触发"}</strong></span>
+      <span>降级模式<strong>{diagnostics.degradedMode ? "是" : "否"}</strong></span>
+    </div>
+    {(diagnostics.failureStage || fallbackLabel) && <div className="dc-diagnostic-alert">
+      {diagnostics.failureStage && <span>失败节点：{FAILURE_STAGE_LABELS[diagnostics.failureStage] ?? "未知节点"}</span>}
+      {fallbackLabel && <strong>{fallbackLabel}</strong>}
+    </div>}
+    {diagnostics.steps.length > 0 && <ol className="dc-diagnostic-steps">{diagnostics.steps.map((step, index) => <li key={`${step.node}:${step.attempt ?? index}:${index}`}>
+      <span>{STEP_NODE_LABELS[step.node] ?? "其他节点"}</span>
+      <small>{STEP_STATUS_LABELS[step.status] ?? "状态未知"}{step.errorCode ? ` · ${STEP_ERROR_CODE_LABELS[step.errorCode] ?? "安全错误"}` : ""}{step.attempt !== null ? ` · 第 ${step.attempt} 次` : ""}{step.durationMs !== null ? ` · ${step.durationMs} ms` : ""}</small>
+    </li>)}</ol>}
+  </details>;
+}
 
 function SummaryCard({ summary }: { summary: DemoSummary }) {
   return <section className="dc-summary" aria-label="Agent 识别结果">
@@ -77,6 +180,7 @@ function Message({ message, busy, evaluate }: { message: DemoMessage; busy: bool
     <p>{message.body}</p>
     <AttachmentList attachments={message.attachments} />
     {message.summary && <SummaryCard summary={message.summary} />}
+    {message.sender === "agent" && message.diagnostics && <DiagnosticPanel diagnostics={message.diagnostics} />}
     {message.sender === "agent" && <Feedback message={message} busy={busy} submit={(verdict, note) => evaluate(message.runId!, verdict, note)} />}
   </article>;
 }
@@ -207,4 +311,5 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
 
 const CSS = String.raw`
 .demo-chat{--forest:#153c32;--forest2:#0d2a23;--orange:#e2753f;--paper:#f4f1ea;--surface:#fffefb;--ink:#18241f;--muted:#718079;--line:#dce3dd;min-height:100vh;padding:clamp(12px,3vw,34px);display:grid;place-items:center;background:radial-gradient(circle at 15% 10%,#2d6754 0,transparent 30%),radial-gradient(circle at 85% 85%,#304c40 0,transparent 25%),var(--forest2);color:var(--ink);font:14px Inter,"PingFang SC","Microsoft YaHei",sans-serif}.demo-chat *{box-sizing:border-box}.demo-chat button,.demo-chat textarea,.demo-chat input{font:inherit}.demo-chat button{cursor:pointer}.demo-chat button:disabled{cursor:not-allowed;opacity:.52}.dc-frame{width:min(980px,100%);height:min(900px,calc(100vh - clamp(24px,6vw,68px)));min-height:640px;display:grid;grid-template-rows:auto auto minmax(0,1fr) auto;border:1px solid #ffffff24;border-radius:22px;background:var(--paper);box-shadow:0 28px 90px #07181288;overflow:hidden}.dc-topbar{min-height:76px;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:18px;color:#fff;background:linear-gradient(110deg,var(--forest),#1c4c3e)}.dc-brand{display:flex;align-items:center;gap:11px}.dc-brand>i{width:40px;height:40px;display:grid;place-items:center;border-radius:12px;background:var(--orange);box-shadow:0 8px 25px #e2753f44;font-style:normal;font-weight:900}.dc-brand strong,.dc-brand span{display:block}.dc-brand strong{font-size:16px;letter-spacing:.04em}.dc-brand span{margin-top:3px;color:#adc3ba;font-size:8px;letter-spacing:.16em;text-transform:uppercase}.dc-top-actions{display:flex;align-items:center;gap:9px}.dc-top-actions>span{display:flex;align-items:center;gap:6px;color:#c7d8d1;font-size:10px}.dc-top-actions>span b{width:7px;height:7px;border-radius:50%;background:#70d69f;box-shadow:0 0 0 4px #70d69f1f}.dc-top-actions button{padding:9px 12px;border:1px solid #ffffff22;border-radius:9px;color:#fff;background:#ffffff0d;font-size:10px}.dc-notice{padding:11px 18px;display:flex;gap:12px;align-items:center;border-bottom:1px solid #ead6c7;color:#70482f;background:#fff2e9;font-size:9px;line-height:1.45}.dc-notice strong{flex:0 0 auto;color:#a34e23}.dc-stream{padding:20px clamp(14px,3vw,28px);overflow-y:auto;scrollbar-color:#aebbb4 transparent}.dc-message{width:min(78%,710px);margin:0 0 15px}.dc-message>header{margin:0 4px 6px;display:flex;gap:12px;align-items:center;color:#829088;font-size:8px}.dc-message>header time{margin-left:auto}.dc-message>p{margin:0;padding:13px 15px;border:1px solid var(--line);border-radius:5px 15px 15px;color:#293730;background:var(--surface);box-shadow:0 4px 15px #19342b0a;line-height:1.7;white-space:pre-wrap}.dc-message.customer{margin-left:auto}.dc-message.customer>header{flex-direction:row-reverse}.dc-message.customer>header time{margin:0 auto 0 0}.dc-message.customer>p{border-color:#cfe2d9;border-radius:15px 5px 15px;background:#e7f3ed}.dc-message.welcome>p{border-left:3px solid var(--orange)}.dc-summary{margin-top:8px;padding:12px;border:1px solid #d8e3dd;border-radius:12px;background:#fff;box-shadow:0 5px 18px #17352b0a}.dc-summary>div{display:grid;grid-template-columns:92px 1fr;gap:8px;padding:8px 0;border-bottom:1px solid #edf1ee}.dc-summary>div>span,.dc-summary footer>span{color:#75847c;font-size:8px;font-weight:800}.dc-tags{display:flex;gap:5px;flex-wrap:wrap}.dc-tags b{padding:4px 6px;border-radius:5px;color:#256a50;background:#e7f4ee;font-size:8px;font-weight:700}.dc-tags b em{margin-left:5px;color:#173e31;font-style:normal}.dc-tags b.conflict{color:#984338;background:#fbecea}.dc-tags.missing b{color:#86551d;background:#fff1de}.dc-tags.gaps b{color:#765794;background:#f1ecf8}.dc-tags small{color:#95a098;font-size:8px}.dc-summary footer{padding-top:10px;display:flex;align-items:center;justify-content:space-between;gap:12px}.dc-summary footer strong{color:#9c4c26;font-size:9px}.dc-feedback{margin-top:7px;padding:9px 11px;border:1px dashed #cbd7d1;border-radius:10px;background:#ffffffa6}.dc-feedback>span{display:block;margin-bottom:7px;color:#718079;font-size:8px}.dc-feedback>div{display:flex;gap:5px}.dc-feedback button{padding:5px 8px;border:1px solid var(--line);border-radius:6px;color:#5f6f67;background:#fff;font-size:8px}.dc-feedback button.active{border-color:#6ca68f;color:#22664e;background:#e8f4ef}.dc-feedback input{width:100%;margin-top:7px;padding:7px 8px;border:1px solid var(--line);border-radius:6px;background:#fff;font-size:8px}.dc-attachments{margin-top:7px;display:grid;gap:6px}.dc-attachments article{padding:8px 10px;display:flex;align-items:center;gap:9px;border:1px solid #d7e1dc;border-radius:9px;background:#fff}.dc-attachments i{width:32px;height:32px;display:grid;place-items:center;border-radius:7px;color:#526f63;background:#eaf1ed;font-size:7px;font-style:normal;font-weight:900}.dc-attachments strong,.dc-attachments small{display:block}.dc-attachments strong{font-size:8px}.dc-attachments small{margin-top:4px;color:#849189;font-size:7px}.dc-samples{max-width:590px;margin:2px auto 18px;text-align:center}.dc-samples span{display:block;margin-bottom:8px;color:#849087;font-size:8px}.dc-samples button{width:100%;padding:10px 12px;border:1px dashed #9fb5aa;border-radius:10px;color:#315f4d;background:#f7faf8;font-size:9px}.dc-thinking{width:max-content;margin:4px 0 16px;display:flex;gap:9px;align-items:center;color:#68776f;font-size:9px}.dc-thinking i{width:8px;height:8px;border-radius:50%;background:var(--orange);box-shadow:14px 0 #d99a77,28px 0 #e6c5b2;animation:dots 1.1s infinite alternate}.dc-thinking span{margin-left:29px}@keyframes dots{to{opacity:.35;transform:translateY(-2px)}}.dc-error{margin:0 18px 8px;padding:9px 11px;border:1px solid #efc9c3;border-radius:8px;color:#963f35;background:#fff0ee;font-size:9px}.dc-error button{float:right;border:0;background:transparent}.dc-compose{padding:12px 16px 13px;border-top:1px solid #d5ddd8;background:#fff}.dc-compose>div:not(.dc-file-queue){display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:9px;align-items:end}.dc-compose textarea{width:100%;min-height:46px;max-height:120px;padding:10px 12px;resize:none;border:1px solid #cbd6d0;border-radius:11px;color:var(--ink);background:#fbfcfa;line-height:1.5}.dc-upload{height:46px;padding:0 11px;display:flex;align-items:center;gap:6px;border:1px solid #cbd6d0;border-radius:11px;color:#486558;background:#f8faf8;font-size:9px;font-weight:700;cursor:pointer}.dc-upload input{position:absolute;width:1px;height:1px;opacity:0}.dc-upload span{font-size:17px;font-weight:400}.dc-send{height:46px;padding:0 15px;border:0;border-radius:11px;color:#fff;background:linear-gradient(135deg,#22644e,#153f34);box-shadow:0 8px 18px #153f3428;font-size:9px;font-weight:800}.dc-send span{margin-left:5px}.dc-compose>small{display:block;margin-top:7px;color:#8b9690;font-size:7px;text-align:center}.dc-file-queue{margin:0 0 8px;display:flex;gap:6px;flex-wrap:wrap}.dc-file-queue>span{padding:6px 7px;border-radius:6px;color:#49675a;background:#edf4f0;font-size:8px}.dc-file-queue button{margin-left:7px;border:0;color:#809087;background:transparent}.demo-chat button:focus-visible,.demo-chat textarea:focus-visible,.demo-chat input:focus-visible{outline:3px solid #e2753f3d;outline-offset:2px}@media(max-width:650px){.demo-chat{padding:0;place-items:stretch}.dc-frame{height:100vh;min-height:560px;border:0;border-radius:0}.dc-topbar{min-height:68px;padding:12px}.dc-top-actions>span{display:none}.dc-notice{align-items:flex-start;flex-direction:column;gap:3px}.dc-stream{padding:15px 11px}.dc-message{width:91%}.dc-summary>div{grid-template-columns:1fr}.dc-summary>div>span{margin-bottom:2px}.dc-compose{padding:9px}.dc-compose>div:not(.dc-file-queue){grid-template-columns:auto 1fr}.dc-upload{width:45px;padding:0;justify-content:center}.dc-upload{font-size:0}.dc-upload span{font-size:20px}.dc-send{grid-column:2;padding:0 12px;height:36px;justify-self:end}.dc-compose textarea{grid-row:1 / span 2}.dc-compose>small{line-height:1.4}.dc-feedback>div{flex-wrap:wrap}}
+.dc-diagnostics{margin-top:7px;border:1px solid #d6dfda;border-radius:10px;color:#526159;background:#f8faf9}.dc-diagnostics>summary{padding:9px 11px;display:flex;align-items:center;gap:8px;cursor:pointer;list-style:none;font-size:8px;font-weight:800}.dc-diagnostics>summary::-webkit-details-marker{display:none}.dc-diagnostics>summary:before{content:"＋";color:#7b8b83}.dc-diagnostics[open]>summary:before{content:"－"}.dc-diagnostics>summary strong{margin-left:auto;color:#267154}.dc-diagnostics.degraded>summary strong{color:#9a641e}.dc-diagnostics.fallback>summary strong{color:#a34737}.dc-diagnostic-grid{padding:0 11px 9px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.dc-diagnostic-grid span{padding:7px;border-radius:6px;color:#7a8880;background:#fff;font-size:7px}.dc-diagnostic-grid strong{display:block;margin-top:3px;color:#34443c;font-size:8px}.dc-diagnostic-alert{margin:0 11px 9px;padding:7px 8px;display:flex;justify-content:space-between;gap:8px;border-radius:6px;color:#814b32;background:#fff0e8;font-size:7px}.dc-diagnostic-alert strong{font-size:7px}.dc-diagnostic-steps{margin:0 11px 10px;padding:0;list-style:none;border-top:1px solid #e3e9e5}.dc-diagnostic-steps li{padding:6px 0;display:flex;align-items:center;gap:8px;border-bottom:1px solid #e9eeeb;font-size:7px}.dc-diagnostic-steps li small{margin-left:auto;color:#829087;font-size:7px}@media(max-width:650px){.dc-diagnostic-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.dc-diagnostic-alert,.dc-diagnostic-steps li{align-items:flex-start;flex-direction:column}.dc-diagnostic-steps li small{margin-left:0}}
 `;

@@ -87,6 +87,10 @@ export interface DemoSnapshot {
   messageLimit: number;
   messages: DemoMessage[];
   closed: boolean;
+  linkedConversationId: string | null;
+  linkedMessageId: string | null;
+  linkedInquiryId: string | null;
+  processingStatus: "idle" | "pending" | "running" | "completed" | "failed";
 }
 
 export interface DemoClientSession {
@@ -99,7 +103,7 @@ export interface DemoGateway {
   loadSession(token: string): Promise<DemoSnapshot>;
   clearSession(token: string): Promise<void>;
   deleteAttachment(token: string, attachmentId: string): Promise<void>;
-  sendMessage(token: string, input: { body: string; attachmentIds: string[] }): Promise<DemoSnapshot>;
+  sendMessage(token: string, input: { body: string; attachmentIds: string[]; clientMessageId: string }): Promise<DemoSnapshot>;
   uploadAttachment(token: string, file: File): Promise<DemoAttachment>;
   evaluate(token: string, input: { runId: string; verdict: DemoVerdict; note: string }): Promise<DemoSnapshot>;
 }

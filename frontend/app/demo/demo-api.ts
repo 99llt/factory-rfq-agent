@@ -151,12 +151,25 @@ function mapMessage(raw: Json): DemoMessage {
 }
 
 function mapSnapshot(raw: Json): DemoSnapshot {
+  const processingStatus = raw.processing_status === "pending"
+    ? "pending"
+    : raw.processing_status === "running"
+      ? "running"
+      : raw.processing_status === "failed"
+        ? "failed"
+        : raw.processing_status === "completed"
+          ? "completed"
+          : "idle";
   return {
     sessionId: String(raw.session_id),
     expiresAt: String(raw.expires_at),
     messageLimit: Number(raw.message_limit),
     messages: ((raw.messages as Json[] | undefined) ?? []).map(mapMessage),
     closed: Boolean(raw.closed),
+    linkedConversationId: nullableString(raw.linked_conversation_id),
+    linkedMessageId: nullableString(raw.linked_message_id),
+    linkedInquiryId: nullableString(raw.linked_inquiry_id),
+    processingStatus,
   };
 }
 
@@ -189,7 +202,11 @@ export function createDemoGateway(rawBaseUrl: string): DemoGateway {
       return mapSnapshot(await request<Json>(baseUrl, "/api/v1/demo/messages", {
         method: "POST",
         headers: { ...auth(token), "Content-Type": "application/json" },
-        body: json({ body: input.body, attachment_ids: input.attachmentIds }),
+        body: json({
+          body: input.body,
+          attachment_ids: input.attachmentIds,
+          client_message_id: input.clientMessageId,
+        }),
       }));
     },
     async uploadAttachment(token, file) {

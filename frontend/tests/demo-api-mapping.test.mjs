@@ -111,3 +111,41 @@ test("演示 API 只映射允许公开的节点诊断字段", async () => {
     globalThis.fetch = previousFetch;
   }
 });
+
+test("演示消息携带稳定幂等编号并映射正式链路关联状态", async () => {
+  const { createDemoGateway } = await loadDemoApi();
+  const previousFetch = globalThis.fetch;
+  let submitted = null;
+  globalThis.fetch = async (_url, init) => {
+    submitted = JSON.parse(String(init.body));
+    return new Response(JSON.stringify({
+      session_id: "session-1",
+      expires_at: "2026-07-17T08:00:00+08:00",
+      message_limit: 30,
+      closed: false,
+      linked_conversation_id: "conversation-1",
+      linked_message_id: "message-1",
+      linked_inquiry_id: null,
+      processing_status: "pending",
+      messages: [],
+    }), { status: 202, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    const snapshot = await createDemoGateway("http://127.0.0.1:8010").sendMessage(
+      "token",
+      { body: "test", attachmentIds: [], clientMessageId: "client-message-1" },
+    );
+    assert.deepEqual(submitted, {
+      body: "test",
+      attachment_ids: [],
+      client_message_id: "client-message-1",
+    });
+    assert.equal(snapshot.linkedConversationId, "conversation-1");
+    assert.equal(snapshot.linkedMessageId, "message-1");
+    assert.equal(snapshot.linkedInquiryId, null);
+    assert.equal(snapshot.processingStatus, "pending");
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});

@@ -22,9 +22,12 @@ async function loadDemoChat() {
   });
   const componentModule = { exports: {} };
   const localRequire = createRequire(componentUrl);
+  const testRequire = (specifier) => specifier === "./demo-polling"
+    ? { pollPendingDemoSession: async () => undefined }
+    : localRequire(specifier);
   const execute = new Function("require", "module", "exports", "__filename", "__dirname", compiled.outputText);
   execute(
-    localRequire,
+    testRequire,
     componentModule,
     componentModule.exports,
     fileURLToPath(componentUrl),
@@ -50,6 +53,10 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
         expiresAt: "2026-07-17T08:00:00+08:00",
         messageLimit: 30,
         closed: false,
+        linkedConversationId: null,
+        linkedMessageId: null,
+        linkedInquiryId: null,
+        processingStatus: "idle",
         messages: [{
           id: "agent-message",
           sender: "agent",
@@ -99,6 +106,7 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
     "6061-T6 铝合金定位块",
     "上传图纸",
     "仅上传脱敏或已获授权的测试图纸",
+    "归档图纸会保留用于验证",
     "已识别要求",
     "待客户补充",
     "工厂资料缺口",
@@ -115,4 +123,30 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
     "模型调用失败",
   ]) assert.match(html, new RegExp(text));
   assert.doesNotMatch(html, /demo-secret-must-not-render|老板待办|运行记录|Token|raw-prompt-must-not-render|customer-text-must-not-render|reasoning-must-not-render|exception-must-not-render/);
+});
+
+test("测试询盘明确显示已进入 Worker 队列并提供老板后台入口", async () => {
+  const DemoChat = await loadDemoChat();
+  const html = renderToStaticMarkup(React.createElement(DemoChat, {
+    gateway,
+    initialSession: {
+      token: "demo-token",
+      snapshot: {
+        sessionId: "demo-session",
+        expiresAt: "2026-07-17T08:00:00+08:00",
+        messageLimit: 30,
+        closed: false,
+        linkedConversationId: "conversation-1",
+        linkedMessageId: "message-1",
+        linkedInquiryId: "inquiry-1",
+        processingStatus: "pending",
+        messages: [],
+      },
+    },
+  }));
+
+  assert.match(html, /已进入正式询单队列/);
+  assert.match(html, /询单 inquiry-1/);
+  assert.match(html, /打开老板后台/);
+  assert.match(html, /href="\/"/);
 });

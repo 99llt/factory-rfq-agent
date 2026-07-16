@@ -20,6 +20,7 @@ from factory_rfq.agent.contracts import (
 )
 from factory_rfq.agent.main import ConversationAgent, InquiryAgent
 from factory_rfq.agent.orchestration.loop import BoundedAgentLoop
+from factory_rfq.agent.orchestration.planning import DefaultAgentExecutionPlanCompiler
 from factory_rfq.agent.orchestration.policy import DefaultAgentPolicyGate
 from factory_rfq.agent.orchestration.verifier import DefaultAgentStepVerifier
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
@@ -415,6 +416,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         skill=conversation_skill,
         factory_tool=factory_tool,
         factory_routing=factory_routing,
+        execution_plan_compiler=DefaultAgentExecutionPlanCompiler(),
         planning_loop=planning_loop,
         clock=clock,
     )

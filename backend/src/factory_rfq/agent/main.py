@@ -12,6 +12,7 @@ from factory_rfq.agent.contracts import (
     REQUIRED_INTAKE_FIELDS,
     AgentAction,
     AgentContextMismatchError,
+    AgentExecutionPlanCompiler,
     AgentLoopOutcome,
     AgentLoopRequest,
     AgentNodeName,
@@ -264,13 +265,23 @@ class ConversationAgent:
         skill: ConversationSkill,
         factory_tool: FactoryInquiryTool | None = None,
         factory_routing: FactoryInquiryRoutingSkill | None = None,
+        execution_plan_compiler: AgentExecutionPlanCompiler | None = None,
         planning_loop: AgentPlanningLoop | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
+        if (
+            planning_loop is not None
+            and factory_routing is not None
+            and execution_plan_compiler is None
+        ):
+            raise ValueError(
+                "A planning Agent with deterministic Tool routes requires a plan compiler."
+            )
         self._model = model
         self._skill = skill
         self._factory_tool = factory_tool
         self._factory_routing = factory_routing
+        self._execution_plan_compiler = execution_plan_compiler
         self._planning_loop = planning_loop
         self._clock = clock or (lambda: datetime.now(UTC))
 
@@ -501,6 +512,14 @@ class ConversationAgent:
             )
             else ()
         )
+        if self._execution_plan_compiler is not None:
+            decision = replace(
+                decision,
+                planner_decision=self._execution_plan_compiler.compile(
+                    decision.planner_decision,
+                    factory_requests,
+                ),
+            )
         factory_request = next(iter(factory_requests), None)
         trace.record(
             AgentNodeName.FACTORY_TOOL_ROUTE_EVALUATED,

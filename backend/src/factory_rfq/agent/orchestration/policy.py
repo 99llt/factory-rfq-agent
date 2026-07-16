@@ -6,46 +6,15 @@ from factory_rfq.agent.contracts import (
     AgentLoopBudget,
     AgentLoopUsage,
     AgentPolicyCheck,
-    AutoQuoteReadinessRequest,
     ConversationRiskSignal,
-    FactoryInquiryRequest,
-    FactoryQueryKind,
-    KnowledgeLookupRequest,
     PlannedSkillName,
     PlanPolicyCheck,
     PolicyDecision,
     PolicyDisposition,
-    ReferenceLookupRequest,
-    ServiceAvailabilityRequest,
     SkillPolicyCheck,
     ToolPolicyCheck,
+    factory_request_owner_skill,
 )
-
-_TOOL_ALLOWLIST = {
-    PlannedSkillName.PROCESS_ASSESSMENT: frozenset(
-        {
-            FactoryQueryKind.MATERIAL,
-            FactoryQueryKind.MACHINE,
-            FactoryQueryKind.PROCESS_CAPABILITY,
-        }
-    ),
-    PlannedSkillName.QUALITY_ASSESSMENT: frozenset(
-        {FactoryQueryKind.QUALITY_BOUNDARY}
-    ),
-    PlannedSkillName.DELIVERY_ASSESSMENT: frozenset(
-        {FactoryQueryKind.CAPACITY, FactoryQueryKind.DELIVERY}
-    ),
-    PlannedSkillName.QUOTE_READINESS: frozenset(
-        {
-            FactoryQueryKind.MATERIAL_PRICE,
-            FactoryQueryKind.COST,
-            FactoryQueryKind.AUTO_QUOTE_READINESS,
-        }
-    ),
-    PlannedSkillName.RESPONSE_COMPOSITION: frozenset(
-        {FactoryQueryKind.KNOWLEDGE}
-    ),
-}
 
 
 class DefaultAgentPolicyGate:
@@ -93,7 +62,7 @@ class DefaultAgentPolicyGate:
                 reason_codes=("planned_tool_budget_exceeded",),
             )
         owners = tuple(
-            _TOOL_OWNER[_query_kind_from_request(tool_request)]
+            factory_request_owner_skill(tool_request)
             for tool_request in request.factory_requests
         )
         if len(set(owners)) != len(owners):
@@ -176,8 +145,7 @@ class DefaultAgentPolicyGate:
                 disposition=PolicyDisposition.DENY,
                 reason_codes=("tool_context_mismatch",),
             )
-        query_kind = _query_kind(check)
-        if query_kind not in _TOOL_ALLOWLIST[check.step.skill]:
+        if factory_request_owner_skill(check.request) is not check.step.skill:
             return PolicyDecision(
                 disposition=PolicyDisposition.DENY,
                 reason_codes=("tool_not_allowed_for_skill",),
@@ -186,24 +154,3 @@ class DefaultAgentPolicyGate:
             disposition=PolicyDisposition.ALLOW,
             reason_codes=("read_only_tool_allowed",),
         )
-
-
-def _query_kind(check: ToolPolicyCheck) -> FactoryQueryKind:
-    return _query_kind_from_request(check.request)
-
-
-def _query_kind_from_request(request: FactoryInquiryRequest) -> FactoryQueryKind:
-    if isinstance(request, KnowledgeLookupRequest):
-        return FactoryQueryKind.KNOWLEDGE
-    if isinstance(request, ReferenceLookupRequest | ServiceAvailabilityRequest):
-        return request.kind
-    if isinstance(request, AutoQuoteReadinessRequest):
-        return FactoryQueryKind.AUTO_QUOTE_READINESS
-    raise TypeError("Unsupported factory request contract.")
-
-
-_TOOL_OWNER = {
-    kind: skill
-    for skill, kinds in _TOOL_ALLOWLIST.items()
-    for kind in kinds
-}

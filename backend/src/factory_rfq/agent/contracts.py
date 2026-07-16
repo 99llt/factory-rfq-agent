@@ -987,6 +987,26 @@ def factory_query_kind(request: FactoryInquiryRequest) -> FactoryQueryKind:
     return FactoryQueryKind.AUTO_QUOTE_READINESS
 
 
+_FACTORY_QUERY_OWNER = {
+    FactoryQueryKind.MATERIAL: PlannedSkillName.PROCESS_ASSESSMENT,
+    FactoryQueryKind.MACHINE: PlannedSkillName.PROCESS_ASSESSMENT,
+    FactoryQueryKind.PROCESS_CAPABILITY: PlannedSkillName.PROCESS_ASSESSMENT,
+    FactoryQueryKind.QUALITY_BOUNDARY: PlannedSkillName.QUALITY_ASSESSMENT,
+    FactoryQueryKind.CAPACITY: PlannedSkillName.DELIVERY_ASSESSMENT,
+    FactoryQueryKind.DELIVERY: PlannedSkillName.DELIVERY_ASSESSMENT,
+    FactoryQueryKind.MATERIAL_PRICE: PlannedSkillName.QUOTE_READINESS,
+    FactoryQueryKind.COST: PlannedSkillName.QUOTE_READINESS,
+    FactoryQueryKind.AUTO_QUOTE_READINESS: PlannedSkillName.QUOTE_READINESS,
+    FactoryQueryKind.KNOWLEDGE: PlannedSkillName.RESPONSE_COMPOSITION,
+}
+
+
+def factory_request_owner_skill(request: FactoryInquiryRequest) -> PlannedSkillName:
+    """Return the only Skill allowed to own one typed, read-only Tool request."""
+
+    return _FACTORY_QUERY_OWNER[factory_query_kind(request)]
+
+
 def factory_result_validation_error(
     request: FactoryInquiryRequest,
     result: FactoryInquiryResult,
@@ -1162,6 +1182,17 @@ class AgentStepVerifier(Protocol):
     def verifier_version(self) -> str: ...
 
     def verify(self, check: AgentVerificationCheck) -> VerificationDecision: ...
+
+
+class AgentExecutionPlanCompiler(Protocol):
+    @property
+    def compiler_version(self) -> str: ...
+
+    def compile(
+        self,
+        model_plan: PlannerDecision,
+        factory_requests: tuple[FactoryInquiryRequest, ...],
+    ) -> PlannerDecision: ...
 
 
 class AgentPlanningLoop(Protocol):

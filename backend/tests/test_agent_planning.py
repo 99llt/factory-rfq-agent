@@ -39,6 +39,7 @@ from factory_rfq.agent.contracts import (
 )
 from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.orchestration.loop import BoundedAgentLoop
+from factory_rfq.agent.orchestration.planning import DefaultAgentExecutionPlanCompiler
 from factory_rfq.agent.orchestration.policy import DefaultAgentPolicyGate
 from factory_rfq.agent.orchestration.verifier import DefaultAgentStepVerifier
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
@@ -476,6 +477,7 @@ class AgentPlanningTests(unittest.TestCase):
             skill=ConversationIntakeSkill(),
             factory_tool=tool,
             factory_routing=FactoryInquiryRoutingSkill(),
+            execution_plan_compiler=DefaultAgentExecutionPlanCompiler(),
             planning_loop=loop,
             clock=lambda: datetime(2026, 7, 16, tzinfo=UTC),
         )
@@ -491,7 +493,59 @@ class AgentPlanningTests(unittest.TestCase):
 
         self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
         self.assertEqual(len(outcome.questions), 3)
-        self.assertEqual(tool.requests, [])
+        self.assertEqual(len(tool.requests), 1)
+        self.assertNotIn("planned_tool_owner_skill_missing", outcome.reason_codes)
+
+    def test_deterministic_factory_route_compiles_its_missing_owner_skill(self) -> None:
+        model = _FrozenModel(
+            {
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "part_name_or_use", "value": "定位块"},
+                    {"field": "material", "value": "6061-T6"},
+                    {"field": "process", "value": "CNC铣削"},
+                    {"field": "quantity", "value": "100"},
+                    {"field": "tolerance", "value": "±0.05mm"},
+                    {"field": "surface_treatment", "value": "黑色阳极氧化"},
+                    {"field": "requested_delivery_date", "value": "15天"},
+                ],
+                "negotiation": {},
+                "questions": ["请上传图纸。"],
+                "draft_response": "资料已记录，请上传图纸。",
+                "reason_codes": ["drawing_missing"],
+                "next_skills": ["response_composition"],
+            }
+        )
+        tool = _FactoryTool()
+        loop = BoundedAgentLoop(
+            skills={skill: _StaticSkill(skill) for skill in PlannedSkillName},
+            policy_gate=DefaultAgentPolicyGate(),
+            verifier=DefaultAgentStepVerifier(),
+            factory_tool=tool,
+            budget=AgentLoopBudget(),
+        )
+        agent = ConversationAgent(
+            model=model,
+            skill=ConversationIntakeSkill(),
+            factory_tool=tool,
+            factory_routing=FactoryInquiryRoutingSkill(),
+            execution_plan_compiler=DefaultAgentExecutionPlanCompiler(),
+            planning_loop=loop,
+            clock=lambda: datetime(2026, 7, 16, tzinfo=UTC),
+        )
+
+        outcome = agent.handle(
+            ConversationTurn(
+                run_id="run-compiled-tool-owner",
+                inquiry_id="inquiry-compiled-tool-owner",
+                message_id="message-compiled-tool-owner",
+                message_text="我要做100个6061-T6铝合金定位块",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(len(tool.requests), 1)
         self.assertNotIn("planned_tool_owner_skill_missing", outcome.reason_codes)
 
     def test_loop_stops_before_skills_when_the_model_token_budget_is_exhausted(self) -> None:

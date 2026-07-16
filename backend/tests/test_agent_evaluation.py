@@ -16,6 +16,7 @@ from factory_rfq.agent.contracts import (
 )
 from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.orchestration.loop import BoundedAgentLoop
+from factory_rfq.agent.orchestration.planning import DefaultAgentExecutionPlanCompiler
 from factory_rfq.agent.orchestration.policy import DefaultAgentPolicyGate
 from factory_rfq.agent.orchestration.verifier import DefaultAgentStepVerifier
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
@@ -141,6 +142,9 @@ def _offline_application(case: EvaluationCase) -> ConversationAgent:
         factory_tool=factory_tool,
         factory_routing=(
             FactoryInquiryRoutingSkill() if factory_tool is not None else None
+        ),
+        execution_plan_compiler=(
+            DefaultAgentExecutionPlanCompiler() if factory_tool is not None else None
         ),
         planning_loop=BoundedAgentLoop(
             skills=skills,

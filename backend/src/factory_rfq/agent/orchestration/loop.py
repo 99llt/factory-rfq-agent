@@ -20,10 +20,8 @@ from factory_rfq.agent.contracts import (
     AgentStepVerifier,
     ConversationAction,
     FactoryDataStatus,
-    FactoryInquiryRequest,
     FactoryInquiryResult,
     FactoryInquiryTool,
-    FactoryQueryKind,
     PlannedAgentSkill,
     PlannedSkillName,
     PlanPolicyCheck,
@@ -34,6 +32,7 @@ from factory_rfq.agent.contracts import (
     ToolVerificationCheck,
     VerificationDisposition,
     factory_query_kind,
+    factory_request_owner_skill,
 )
 
 
@@ -161,7 +160,7 @@ class BoundedAgentLoop:
                 (
                     candidate
                     for candidate in pending_factory_requests
-                    if _owner_skill(candidate) is step.skill
+                    if factory_request_owner_skill(candidate) is step.skill
                 ),
                 None,
             )
@@ -505,29 +504,6 @@ class BoundedAgentLoop:
         )
         _record_loop_completed(recorder, outcome)
         return outcome
-
-
-def _owner_skill(request: FactoryInquiryRequest) -> PlannedSkillName:
-    query_kind = factory_query_kind(request)
-    if query_kind in {
-        FactoryQueryKind.MATERIAL,
-        FactoryQueryKind.MACHINE,
-        FactoryQueryKind.PROCESS_CAPABILITY,
-    }:
-        return PlannedSkillName.PROCESS_ASSESSMENT
-    if query_kind is FactoryQueryKind.QUALITY_BOUNDARY:
-        return PlannedSkillName.QUALITY_ASSESSMENT
-    if query_kind in {FactoryQueryKind.CAPACITY, FactoryQueryKind.DELIVERY}:
-        return PlannedSkillName.DELIVERY_ASSESSMENT
-    if query_kind in {
-        FactoryQueryKind.MATERIAL_PRICE,
-        FactoryQueryKind.COST,
-        FactoryQueryKind.AUTO_QUOTE_READINESS,
-    }:
-        return PlannedSkillName.QUOTE_READINESS
-    return PlannedSkillName.RESPONSE_COMPOSITION
-
-
 def _record(
     recorder: AgentNodeRecorder | None,
     node: AgentNodeName,

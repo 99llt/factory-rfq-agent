@@ -9,25 +9,10 @@ import type {
 
 type Json = Record<string, unknown>;
 
-const configuredBaseUrl = (
-  process.env.NEXT_PUBLIC_FACTORY_DEMO_API_URL
-  ?? ""
-).replace(/\/$/, "");
-
-if (process.env.NODE_ENV === "production" && !configuredBaseUrl) {
-  throw new Error("NEXT_PUBLIC_FACTORY_DEMO_API_URL is required for a production demo build.");
-}
-
-function baseUrl(): string {
-  if (configuredBaseUrl) return configuredBaseUrl;
-  if (typeof window !== "undefined") return `${window.location.protocol}//${window.location.hostname}:8010`;
-  return "http://127.0.0.1:8010";
-}
-
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(baseUrl: string, path: string, init: RequestInit = {}): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${baseUrl()}${path}`, init);
+    response = await fetch(`${baseUrl}${path}`, init);
   } catch (error) {
     throw new Error(error instanceof Error ? `无法连接演示服务：${error.message}` : "无法连接演示服务");
   }
@@ -118,44 +103,48 @@ async function fileSha256(file: File): Promise<string> {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export const demoGateway: DemoGateway = {
-  async createSession(): Promise<DemoClientSession> {
-    const raw = await request<Json>("/api/v1/demo/sessions", { method: "POST" });
-    return { token: String(raw.session_token), snapshot: mapSnapshot(raw.snapshot as Json) };
-  },
-  async loadSession(token) {
-    return mapSnapshot(await request<Json>("/api/v1/demo/session", { headers: auth(token) }));
-  },
-  async clearSession(token) {
-    await request<void>("/api/v1/demo/session", { method: "DELETE", headers: auth(token) });
-  },
-  async deleteAttachment(token, attachmentId) {
-    await request<void>(`/api/v1/demo/attachments/${encodeURIComponent(attachmentId)}`, {
-      method: "DELETE",
-      headers: auth(token),
-    });
-  },
-  async sendMessage(token, input) {
-    return mapSnapshot(await request<Json>("/api/v1/demo/messages", {
-      method: "POST",
-      headers: { ...auth(token), "Content-Type": "application/json" },
-      body: json({ body: input.body, attachment_ids: input.attachmentIds }),
-    }));
-  },
-  async uploadAttachment(token, file) {
-    const form = new FormData();
-    form.append("file", file, file.name);
-    return mapAttachment(await request<Json>("/api/v1/demo/attachments", {
-      method: "POST",
-      headers: { ...auth(token), "X-Content-SHA256": await fileSha256(file) },
-      body: form,
-    }));
-  },
-  async evaluate(token, input) {
-    return mapSnapshot(await request<Json>("/api/v1/demo/feedback", {
-      method: "POST",
-      headers: { ...auth(token), "Content-Type": "application/json" },
-      body: json({ run_id: input.runId, verdict: input.verdict, note: input.note }),
-    }));
-  },
-};
+export function createDemoGateway(rawBaseUrl: string): DemoGateway {
+  const baseUrl = rawBaseUrl.replace(/\/$/, "");
+  if (!/^https?:\/\//.test(baseUrl)) throw new Error("Demo API URL must be absolute.");
+  return {
+    async createSession(): Promise<DemoClientSession> {
+      const raw = await request<Json>(baseUrl, "/api/v1/demo/sessions", { method: "POST" });
+      return { token: String(raw.session_token), snapshot: mapSnapshot(raw.snapshot as Json) };
+    },
+    async loadSession(token) {
+      return mapSnapshot(await request<Json>(baseUrl, "/api/v1/demo/session", { headers: auth(token) }));
+    },
+    async clearSession(token) {
+      await request<void>(baseUrl, "/api/v1/demo/session", { method: "DELETE", headers: auth(token) });
+    },
+    async deleteAttachment(token, attachmentId) {
+      await request<void>(baseUrl, `/api/v1/demo/attachments/${encodeURIComponent(attachmentId)}`, {
+        method: "DELETE",
+        headers: auth(token),
+      });
+    },
+    async sendMessage(token, input) {
+      return mapSnapshot(await request<Json>(baseUrl, "/api/v1/demo/messages", {
+        method: "POST",
+        headers: { ...auth(token), "Content-Type": "application/json" },
+        body: json({ body: input.body, attachment_ids: input.attachmentIds }),
+      }));
+    },
+    async uploadAttachment(token, file) {
+      const form = new FormData();
+      form.append("file", file, file.name);
+      return mapAttachment(await request<Json>(baseUrl, "/api/v1/demo/attachments", {
+        method: "POST",
+        headers: { ...auth(token), "X-Content-SHA256": await fileSha256(file) },
+        body: form,
+      }));
+    },
+    async evaluate(token, input) {
+      return mapSnapshot(await request<Json>(baseUrl, "/api/v1/demo/feedback", {
+        method: "POST",
+        headers: { ...auth(token), "Content-Type": "application/json" },
+        body: json({ run_id: input.runId, verdict: input.verdict, note: input.note }),
+      }));
+    },
+  };
+}

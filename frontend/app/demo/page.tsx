@@ -17,6 +17,16 @@ export async function generateMetadata(): Promise<Metadata> {
   };
 }
 
-export default function DemoPage() {
-  return <DemoApp />;
+export default async function DemoPage() {
+  const incoming = await headers();
+  const configured = process.env.FACTORY_DEMO_BROWSER_API_URL
+    ?? process.env.NEXT_PUBLIC_FACTORY_DEMO_API_URL;
+  if (process.env.NODE_ENV === "production" && !configured) {
+    throw new Error("FACTORY_DEMO_BROWSER_API_URL is required for a production demo.");
+  }
+  const host = incoming.get("x-forwarded-host") ?? incoming.get("host") ?? "127.0.0.1:3010";
+  const hostname = host.replace(/:\d+$/, "");
+  const protocol = incoming.get("x-forwarded-proto") ?? (hostname === "localhost" || hostname === "127.0.0.1" ? "http" : "https");
+  const apiBaseUrl = (configured ?? `${protocol}://${hostname}:8010`).replace(/\/$/, "");
+  return <DemoApp apiBaseUrl={apiBaseUrl} />;
 }

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import unittest
+from base64 import b64decode
 from collections.abc import Iterator
 from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import BinaryIO
 from unittest.mock import patch
 
@@ -34,6 +36,40 @@ DRAWING_TEXT = """\
 螺纹：M6×1-6H
 表面处理：黑色阳极氧化
 """
+
+
+SOLIDWORKS_STYLE_TITLE_BLOCK_PDF = b64decode(
+    "JVBERi0xLjMKJZOMi54gUmVwb3J0TGFiIEdlbmVyYXRlZCBQREYgZG9jdW1lbnQgKG9wZW5zb3VyY2UpCjEgMCBv"
+    "YmoKPDwKL0YxIDIgMCBSCj4+CmVuZG9iagoyIDAgb2JqCjw8Ci9CYXNlRm9udCAvSGVsdmV0aWNhIC9FbmNvZGlu"
+    "ZyAvV2luQW5zaUVuY29kaW5nIC9OYW1lIC9GMSAvU3VidHlwZSAvVHlwZTEgL1R5cGUgL0ZvbnQKPj4KZW5kb2Jq"
+    "CjMgMCBvYmoKPDwKL0NvbnRlbnRzIDcgMCBSIC9NZWRpYUJveCBbIDAgMCA1OTUuMjc1NiA4NDEuODg5OCBdIC9Q"
+    "YXJlbnQgNiAwIFIgL1Jlc291cmNlcyA8PAovRm9udCAxIDAgUiAvUHJvY1NldCBbIC9QREYgL1RleHQgL0ltYWdl"
+    "QiAvSW1hZ2VDIC9JbWFnZUkgXQo+PiAvUm90YXRlIDAgL1RyYW5zIDw8Cgo+PiAKICAvVHlwZSAvUGFnZQo+Pgpl"
+    "bmRvYmoKNCAwIG9iago8PAovUGFnZU1vZGUgL1VzZU5vbmUgL1BhZ2VzIDYgMCBSIC9UeXBlIC9DYXRhbG9nCj4+"
+    "CmVuZG9iago1IDAgb2JqCjw8Ci9BdXRob3IgKGFub255bW91cykgL0NyZWF0aW9uRGF0ZSAoRDoyMDAwMDEwMTAw"
+    "MDAwMCswMCcwMCcpIC9DcmVhdG9yIChhbm9ueW1vdXMpIC9LZXl3b3JkcyAoKSAvTW9kRGF0ZSAoRDoyMDAwMDEw"
+    "MTAwMDAwMCswMCcwMCcpIC9Qcm9kdWNlciAoUmVwb3J0TGFiIFBERiBMaWJyYXJ5IC0gXChvcGVuc291cmNlXCkp"
+    "IAogIC9TdWJqZWN0ICh1bnNwZWNpZmllZCkgL1RpdGxlICh1bnRpdGxlZCkgL1RyYXBwZWQgL0ZhbHNlCj4+CmVu"
+    "ZG9iago2IDAgb2JqCjw8Ci9Db3VudCAxIC9LaWRzIFsgMyAwIFIgXSAvVHlwZSAvUGFnZXMKPj4KZW5kb2JqCjcg"
+    "MCBvYmoKPDwKL0ZpbHRlciBbIC9BU0NJSTg1RGVjb2RlIC9GbGF0ZURlY29kZSBdIC9MZW5ndGggNzAxCj4+CnN0"
+    "cmVhbQpHYXMxXDlpJ091J1lPMEFONzg1Nz91M20qMChfT3ImPSQ/NFEmKm1xXVdrbU4qI2cyMT1TaEBcUy4wPGFs"
+    "bWJYIm5oY3BzMUc5P3VGR1x1MFsoclJYN3FWbGlVOnUxVDlWSzI5ZkQ4ZCcvMytEN18rUCdNZDkwXzZoKzxHPUFR"
+    "ZTA0czY0LkJWT2FiXl5TaD9zRnNvY1NnZj1Pcmc6O0hHTyVRRSdBQVtFK0s9WU5WLzJPZidUUGgjOV1CJj5bWm5Y"
+    "MkQobSs9YzUzZWM9NVEjYCxXO1tqLWwhdWxSclMnbC43PzVHRihMNF8mKWBKJl1Fa20rZm9WMmYnI2NpLFddOWk7"
+    "L2tCUCg1WmZyNWlAUU1rQDRiXjhNYVlnVDRUdVZGYG91K0daZCEyX1FRLCdCbm5TKmNUJmM0cF9aPyFSUkJlZENV"
+    "bFlGTCNCN2IkSGBHOCxxRCFAPGVZOHUiYy1UIU5gI19tWT4mUnA+ImBcZUlDSlRpXUpNcGFCU188SlZCcldNQ05J"
+    "YCshK149Pk9rOFtjU0VFTjxqNFE1ZjdAV09tTFpGKS0tJmoycjtsLy9FW0xCXCFaWkBeRVcpL1ZVbjg3O09FSWVU"
+    "VmU/Qmp0X1xALVRqQl5NN1dOQkxjbnJmJ2V0WyMtSmZHPzEvUSNbJyR0WmglOThEIUk+ZDFfV3NCb14zPCInZGFQ"
+    "bG1fMFtAJEkiKUFPPHMqNltuMldcYiViYzlSQlZTLEFjPihnbHFqVS1rQmJQViFHcm5ySV1cLS9JUjBOIWEtcWFY"
+    "X1U3aFMyIU11YGE0LDM0Xys2Pm0xUCY6cC9xajtdbkRBKyk1TGxdLkxZSnNAKVktWmoibE1RR289ZyQ7QDpHSklZ"
+    "KEhrXTtYbGF0c0BfUj1vRD4+LCtJLCpwWidsM2UyNituN2dHSj0vIlJSIiV+PmVuZHN0cmVhbQplbmRvYmoKeHJl"
+    "ZgowIDgKMDAwMDAwMDAwMCA2NTUzNSBmIAowMDAwMDAwMDYxIDAwMDAwIG4gCjAwMDAwMDAwOTIgMDAwMDAgbiAK"
+    "MDAwMDAwMDE5OSAwMDAwMCBuIAowMDAwMDAwNDAyIDAwMDAwIG4gCjAwMDAwMDA0NzAgMDAwMDAgbiAKMDAwMDAw"
+    "MDczMSAwMDAwMCBuIAowMDAwMDAwNzkwIDAwMDAwIG4gCnRyYWlsZXIKPDwKL0lEIApbPDFjMTc4MTk4ZmJkZmE1"
+    "MWIyNTk5NWQ4OWQ0MTAyMDQzPjwxYzE3ODE5OGZiZGZhNTFiMjU5OTVkODlkNDEwMjA0Mz5dCiUgUmVwb3J0TGFi"
+    "IGdlbmVyYXRlZCBQREYgZG9jdW1lbnQgLS0gZGlnZXN0IChvcGVuc291cmNlKQoKL0luZm8gNSAwIFIKL1Jvb3Qg"
+    "NCAwIFIKL1NpemUgOAo+PgpzdGFydHhyZWYKMTU4MQolJUVPRgo="
+)
 
 
 class MemoryDrawingFiles:
@@ -147,6 +183,548 @@ class _FakePdfReader:
 
 
 class DrawingUnderstandingTests(unittest.TestCase):
+    def test_solidworks_style_title_table_produces_addressable_core_facts(self) -> None:
+        payload = SOLIDWORKS_STYLE_TITLE_BLOCK_PDF
+        request = _request(filename="solidworks-export.pdf", payload=payload)
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=UniversalDrawingParser(),
+        ).analyze(request)
+
+        facts = {(fact.kind, fact.value): fact for fact in result.facts}
+        expected = {
+            (DrawingFactKind.DRAWING_NUMBER, "PTV.000.100.001"),
+            (DrawingFactKind.PART_NAME, "Synthetic Lens Housing"),
+            (DrawingFactKind.MATERIAL, "6061 Alloy"),
+            (DrawingFactKind.SURFACE_ROUGHNESS, "Ra 2.5"),
+        }
+        self.assertTrue(expected.issubset(facts))
+        self.assertIn("pdf_spatial_text_augmentation", result.warnings)
+        self.assertNotIn("drawing_text_budget_exceeded", result.blocker_codes)
+        for key in expected:
+            with self.subTest(fact=key):
+                self.assertEqual(facts[key].evidence.kind, DrawingEvidenceKind.PDF_TEXT)
+                self.assertEqual(facts[key].evidence.page, 1)
+
+    def test_solidworks_style_notes_are_classified_and_require_the_3d_model(self) -> None:
+        payload = SOLIDWORKS_STYLE_TITLE_BLOCK_PDF
+        request = _request(filename="solidworks-export.pdf", payload=payload)
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=UniversalDrawingParser(),
+        ).analyze(request)
+
+        facts = {(fact.kind, fact.value) for fact in result.facts}
+        notes = [
+            fact.value
+            for fact in result.facts
+            if fact.kind is DrawingFactKind.TECHNICAL_NOTE
+        ]
+        self.assertEqual(len(notes), 6)
+        self.assertIn(
+            (DrawingFactKind.GENERAL_TOLERANCE, "H12; h12; IT12/2"),
+            facts,
+        )
+        self.assertTrue(
+            any(
+                kind is DrawingFactKind.SURFACE_TREATMENT and "sandblast" in value
+                for kind, value in facts
+            )
+        )
+        self.assertTrue(
+            any(
+                kind is DrawingFactKind.INSPECTION_REQUIREMENT
+                and "contact spots are not allowed" in value
+                for kind, value in facts
+            )
+        )
+        self.assertIn("drawing_requires_3d_model", result.blocker_codes)
+        self.assertEqual(result.disposition, DrawingDisposition.REVIEW_REQUIRED)
+
+    def test_multistart_and_chamfered_metric_threads_keep_the_complete_callout(self) -> None:
+        payload = b"synthetic-solidworks-thread-callouts"
+        request = _request(filename="thread-callouts.pdf", payload=payload)
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StaticTextDrawingParser(
+                "M42x4(P1)-6g\n"
+                "M43x0.5-6H/0.4x45\n"
+                "2xM2,5-6H/0,25x45*"
+            ),
+        ).analyze(request)
+
+        threads = {
+            fact.value for fact in result.facts if fact.kind is DrawingFactKind.THREAD
+        }
+        self.assertEqual(
+            threads,
+            {
+                "M42×4(P1)-6g",
+                "M43×0.5-6H/0.4×45°",
+                "2×M2,5-6H/0,25×45°*",
+            },
+        )
+
+    def test_composite_note_and_thread_evidence_bboxes_cover_every_fragment(self) -> None:
+        payload = b"synthetic-composite-evidence"
+        request = _request(filename="composite-evidence.pdf", payload=payload)
+
+        class CompositeEvidenceParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                lines = (
+                    "2xM2,5-6H/0,25x45",
+                    "*",
+                    "1.",
+                    "The sharp edges should be blunted.",
+                )
+                boxes = (
+                    (0.10, 0.10, 0.20, 0.02),
+                    (0.31, 0.10, 0.01, 0.02),
+                    (0.10, 0.20, 0.02, 0.02),
+                    (0.13, 0.20, 0.20, 0.02),
+                )
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="composite-evidence-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="\n".join(lines),
+                            regions=tuple(
+                                ParsedDrawingRegion(
+                                    line=index,
+                                    text=text,
+                                    normalized_bbox=box,
+                                )
+                                for index, (text, box) in enumerate(
+                                    zip(lines, boxes, strict=True),
+                                    start=1,
+                                )
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=CompositeEvidenceParser(),
+        ).analyze(request)
+
+        thread = next(fact for fact in result.facts if fact.kind is DrawingFactKind.THREAD)
+        note = next(
+            fact for fact in result.facts if fact.kind is DrawingFactKind.TECHNICAL_NOTE
+        )
+        self.assertEqual(thread.evidence.normalized_bbox, (0.10, 0.10, 0.22, 0.02))
+        self.assertEqual(note.evidence.normalized_bbox, (0.10, 0.20, 0.23, 0.02))
+
+    def test_labeled_thread_with_marker_keeps_label_value_and_marker_bbox(self) -> None:
+        payload = b"synthetic-labeled-thread-evidence"
+        request = _request(filename="labeled-thread.pdf", payload=payload)
+
+        class LabeledThreadParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                lines = ("Thread", "2xM2,5-6H/0,25x45", "*")
+                boxes = (
+                    (0.10, 0.10, 0.10, 0.02),
+                    (0.10, 0.13, 0.20, 0.02),
+                    (0.31, 0.13, 0.01, 0.02),
+                )
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="labeled-thread-evidence-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="\n".join(lines),
+                            regions=tuple(
+                                ParsedDrawingRegion(
+                                    line=index,
+                                    text=text,
+                                    normalized_bbox=box,
+                                )
+                                for index, (text, box) in enumerate(
+                                    zip(lines, boxes, strict=True),
+                                    start=1,
+                                )
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=LabeledThreadParser(),
+        ).analyze(request)
+
+        thread = next(fact for fact in result.facts if fact.kind is DrawingFactKind.THREAD)
+        self.assertEqual(thread.evidence.text, "Thread\n2xM2,5-6H/0,25x45 | *")
+        self.assertEqual(thread.evidence.normalized_bbox, (0.10, 0.10, 0.22, 0.05))
+
+    def test_textual_plus_slash_minus_stays_an_unresolved_annotation(self) -> None:
+        payload = b"synthetic-textual-plus-minus"
+        request = _request(filename="textual-plus-minus.pdf", payload=payload)
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StaticTextDrawingParser("Ø10 +/-0.02 mm"),
+        ).analyze(request)
+
+        self.assertFalse(
+            any(
+                fact.kind is DrawingFactKind.DIMENSIONAL_TOLERANCE
+                for fact in result.facts
+            )
+        )
+        unresolved = [
+            fact
+            for fact in result.facts
+            if fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION
+        ]
+        self.assertEqual([fact.value for fact in unresolved], ["Ø10 +/-0.02 mm"])
+        self.assertIn(
+            "drawing_annotation_requires_visual_review",
+            result.blocker_codes,
+        )
+
+    def test_spatial_dimension_and_gdt_candidates_fail_closed_with_evidence(self) -> None:
+        payload = b"synthetic-spatial-dimension-candidates"
+        request = _request(filename="spatial-dimensions.pdf", payload=payload)
+
+        class SpatialCandidateParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                lines = (
+                    "45.5",
+                    "0.05",
+                    "46.5",
+                    "-",
+                    "0.1",
+                    "0.05",
+                    "C",
+                    "0.05",
+                    "C",
+                    "46.5",
+                    "-",
+                    "0.1",
+                    "42",
+                    "±",
+                    "0.02",
+                )
+                boxes = (
+                    (0.10, 0.10, 0.05, 0.02),
+                    (0.155, 0.10, 0.04, 0.02),
+                    (0.10, 0.20, 0.05, 0.02),
+                    (0.15, 0.205, 0.01, 0.01),
+                    (0.16, 0.205, 0.03, 0.01),
+                    (0.10, 0.30, 0.04, 0.02),
+                    (0.145, 0.30, 0.02, 0.02),
+                    (0.10, 0.40, 0.04, 0.02),
+                    (0.145, 0.40, 0.02, 0.02),
+                    (0.10, 0.50, 0.05, 0.02),
+                    (0.15, 0.505, 0.01, 0.01),
+                    (0.16, 0.505, 0.03, 0.01),
+                    (0.10, 0.60, 0.03, 0.02),
+                    (0.13, 0.605, 0.01, 0.01),
+                    (0.14, 0.605, 0.03, 0.01),
+                )
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="spatial-candidate-fixture-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="\n".join(lines),
+                            regions=tuple(
+                                ParsedDrawingRegion(
+                                    line=index,
+                                    text=text,
+                                    normalized_bbox=box,
+                                )
+                                for index, (text, box) in enumerate(
+                                    zip(lines, boxes, strict=True),
+                                    start=1,
+                                )
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=SpatialCandidateParser(),
+        ).analyze(request)
+
+        facts = {(fact.kind, fact.value) for fact in result.facts}
+        expected = {
+            (
+                DrawingFactKind.UNRESOLVED_ANNOTATION,
+                "dimension text cluster | nominal 45.5 | adjacent 0.05",
+            ),
+            (
+                DrawingFactKind.UNRESOLVED_ANNOTATION,
+                "dimension text cluster | nominal 46.5 | sign - | deviation 0.1",
+            ),
+            (
+                DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                "symbol unresolved | 42 ±0.02",
+            ),
+        }
+        self.assertTrue(expected.issubset(facts))
+        self.assertIn(
+            "drawing_annotation_requires_visual_review",
+            result.blocker_codes,
+        )
+        self.assertIn(
+            "possible_geometric_tolerance_graphics_require_visual_review",
+            result.blocker_codes,
+        )
+        self.assertIn(
+            "dimension_symbol_requires_visual_review",
+            result.blocker_codes,
+        )
+        self.assertIn("drawing_unit_not_declared", result.blocker_codes)
+        self.assertFalse(
+            any(
+                fact.kind is DrawingFactKind.GEOMETRIC_TOLERANCE
+                for fact in result.facts
+            )
+        )
+        repeated_signed_dimension = [
+            fact
+            for fact in result.facts
+            if fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION
+            and fact.value
+            == "dimension text cluster | nominal 46.5 | sign - | deviation 0.1"
+        ]
+        self.assertEqual(len(repeated_signed_dimension), 2)
+        self.assertEqual(
+            len({fact.evidence.line for fact in repeated_signed_dimension}),
+            2,
+        )
+        repeated_control_frame_cluster = [
+            fact
+            for fact in result.facts
+            if fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION
+            and fact.value
+            == "possible control-frame text cluster | value 0.05 | datum-like C"
+        ]
+        self.assertEqual(len(repeated_control_frame_cluster), 2)
+        self.assertEqual(
+            len({fact.evidence.line for fact in repeated_control_frame_cluster}),
+            2,
+        )
+        for key in expected:
+            matching_fact = next(
+                fact
+                for fact in result.facts
+                if (fact.kind, fact.value) == key
+            )
+            self.assertIsNotNone(matching_fact.evidence.normalized_bbox)
+
+    def test_unlabeled_standard_code_is_not_guessed_as_a_drawing_number(self) -> None:
+        payload = b"synthetic-standard-code"
+        request = _request(filename="standard.pdf", payload=payload)
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StaticTextDrawingParser("ASME.Y14.5"),
+        ).analyze(request)
+
+        self.assertFalse(
+            any(fact.kind is DrawingFactKind.DRAWING_NUMBER for fact in result.facts)
+        )
+
+    def test_empty_general_tolerance_cell_does_not_borrow_a_nearby_value(self) -> None:
+        payload = b"synthetic-empty-title-cell"
+        request = _request(filename="empty-title-cell.pdf", payload=payload)
+
+        class EmptyTitleCellParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="empty-title-cell-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="General tolerances\nDRW.000.111.222",
+                            regions=(
+                                ParsedDrawingRegion(
+                                    line=1,
+                                    text="General tolerances",
+                                    normalized_bbox=(0.70, 0.80, 0.12, 0.02),
+                                ),
+                                ParsedDrawingRegion(
+                                    line=2,
+                                    text="DRW.000.111.222",
+                                    normalized_bbox=(0.70, 0.825, 0.14, 0.02),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=EmptyTitleCellParser(),
+        ).analyze(request)
+
+        self.assertFalse(
+            any(fact.kind is DrawingFactKind.GENERAL_TOLERANCE for fact in result.facts)
+        )
+
+    def test_empty_title_cell_does_not_steal_the_next_fields_value(self) -> None:
+        payload = b"synthetic-empty-title-owner"
+        request = _request(filename="title-owner.pdf", payload=payload)
+
+        class TitleOwnerParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                lines = ("DRAWING NO.", "MATERIAL", "6061 Alloy")
+                boxes = (
+                    (0.70, 0.10, 0.10, 0.01),
+                    (0.70, 0.13, 0.10, 0.01),
+                    (0.70, 0.15, 0.12, 0.01),
+                )
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="title-owner-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="\n".join(lines),
+                            regions=tuple(
+                                ParsedDrawingRegion(
+                                    line=index,
+                                    text=text,
+                                    normalized_bbox=box,
+                                )
+                                for index, (text, box) in enumerate(
+                                    zip(lines, boxes, strict=True),
+                                    start=1,
+                                )
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=TitleOwnerParser(),
+        ).analyze(request)
+
+        facts = {(fact.kind, fact.value) for fact in result.facts}
+        self.assertNotIn(
+            (DrawingFactKind.DRAWING_NUMBER, "6061 Alloy"),
+            facts,
+        )
+        self.assertIn((DrawingFactKind.MATERIAL, "6061 Alloy"), facts)
+
+    def test_empty_material_cell_rejects_a_nearby_drawing_code(self) -> None:
+        payload = b"synthetic-empty-material-cell"
+        request = _request(filename="empty-material.pdf", payload=payload)
+
+        class EmptyMaterialParser:
+            def __init__(self, value: str) -> None:
+                self._value = value
+
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="empty-material-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text=f"Material\n{self._value}",
+                            regions=(
+                                ParsedDrawingRegion(
+                                    line=1,
+                                    text="Material",
+                                    normalized_bbox=(0.70, 0.80, 0.10, 0.02),
+                                ),
+                                ParsedDrawingRegion(
+                                    line=2,
+                                    text=self._value,
+                                    normalized_bbox=(0.70, 0.825, 0.14, 0.02),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+        drawing_codes = (
+            "DRW.000.111.222",
+            "AL-DRW-001",
+            "TI-DWG-002",
+            "SS-PTV-003",
+        )
+        for drawing_code in drawing_codes:
+            with self.subTest(drawing_code=drawing_code):
+                result = DrawingUnderstandingApplication(
+                    files=MemoryDrawingFiles({request.storage_key: payload}),
+                    parser=EmptyMaterialParser(drawing_code),
+                ).analyze(request)
+
+                self.assertFalse(
+                    any(
+                        fact.kind is DrawingFactKind.MATERIAL
+                        for fact in result.facts
+                    )
+                )
+
+    def test_structured_material_identifier_is_accepted_from_title_cell(self) -> None:
+        payload = b"synthetic-structured-material"
+        request = _request(filename="material.pdf", payload=payload)
+
+        class StructuredMaterialParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="structured-material-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="Material\nAL-6061-T6",
+                            regions=(
+                                ParsedDrawingRegion(
+                                    line=1,
+                                    text="Material",
+                                    normalized_bbox=(0.70, 0.80, 0.10, 0.02),
+                                ),
+                                ParsedDrawingRegion(
+                                    line=2,
+                                    text="AL-6061-T6",
+                                    normalized_bbox=(0.70, 0.825, 0.14, 0.02),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StructuredMaterialParser(),
+        ).analyze(request)
+
+        self.assertIn(
+            (DrawingFactKind.MATERIAL, "AL-6061-T6"),
+            {(fact.kind, fact.value) for fact in result.facts},
+        )
+
     def test_noisy_ocr_title_values_are_normalized_or_rejected_without_hiding_conflicts(
         self,
     ) -> None:
@@ -301,6 +879,205 @@ class DrawingUnderstandingTests(unittest.TestCase):
         self.assertEqual(dimension.evidence.normalized_bbox, (0.1, 0.2, 0.3, 0.04))
         self.assertIn("ocr_facts_require_owner_review", result.blocker_codes)
         self.assertIn("pdf_ocr_augmentation", result.warnings)
+
+    def test_pdf_metadata_title_supplies_trusted_drawing_identity(self) -> None:
+        payload = b"synthetic-solidworks-pdf-metadata"
+        request = _request(filename="metadata.pdf", payload=payload)
+        reader = _FakePdfReader(_FakePdfPage("Ra 2.5"))
+        reader.metadata = SimpleNamespace(
+            title="SYN.123.456.789 - Synthetic Lens Housing",
+            producer="SOLIDWORKS PDF Publisher",
+        )
+
+        with patch("pypdf.PdfReader", return_value=reader):
+            result = DrawingUnderstandingApplication(
+                files=MemoryDrawingFiles({request.storage_key: payload}),
+                parser=UniversalDrawingParser(),
+            ).analyze(request)
+
+        facts = {(fact.kind, fact.value): fact for fact in result.facts}
+        self.assertIn((DrawingFactKind.DRAWING_NUMBER, "SYN.123.456.789"), facts)
+        self.assertIn((DrawingFactKind.PART_NAME, "Synthetic Lens Housing"), facts)
+        self.assertEqual(
+            facts[
+                (DrawingFactKind.DRAWING_NUMBER, "SYN.123.456.789")
+            ].evidence.kind,
+            DrawingEvidenceKind.CAD_PROPERTY,
+        )
+        self.assertIn("pdf_document_metadata_augmentation", result.warnings)
+
+    def test_non_solidworks_pdf_title_is_not_treated_as_drawing_identity(self) -> None:
+        payload = b"synthetic-untrusted-pdf-metadata"
+        request = _request(filename="metadata.pdf", payload=payload)
+        reader = _FakePdfReader(_FakePdfPage("Ra 2.5"))
+        reader.metadata = SimpleNamespace(
+            title="AL-6061-T6 - Bracket",
+            producer="Generic PDF Writer",
+        )
+
+        with patch("pypdf.PdfReader", return_value=reader):
+            result = DrawingUnderstandingApplication(
+                files=MemoryDrawingFiles({request.storage_key: payload}),
+                parser=UniversalDrawingParser(),
+            ).analyze(request)
+
+        self.assertFalse(
+            any(
+                fact.kind in {DrawingFactKind.DRAWING_NUMBER, DrawingFactKind.PART_NAME}
+                for fact in result.facts
+            )
+        )
+        self.assertNotIn("pdf_document_metadata_augmentation", result.warnings)
+
+    def test_pdf_spatial_fragment_limit_blocks_partial_layout_inference(self) -> None:
+        class FragmentedPdfPage:
+            mediabox = SimpleNamespace(width=100, height=100)
+
+            def extract_text(  # type: ignore[no-untyped-def]
+                self,
+                *,
+                extraction_mode=None,
+                visitor_text=None,
+            ):
+                if extraction_mode == "layout":
+                    return "Material\n6061-T6"
+                if visitor_text is not None:
+                    identity = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+                    for index in range(3):
+                        visitor_text(
+                            str(index),
+                            identity,
+                            identity,
+                            None,
+                            10.0,
+                        )
+                return "Material\n6061-T6"
+
+        payload = b"synthetic-fragment-heavy-pdf"
+        request = _request(filename="fragmented.pdf", payload=payload)
+        reader = _FakePdfReader(FragmentedPdfPage())
+
+        with patch("pypdf.PdfReader", return_value=reader):
+            result = DrawingUnderstandingApplication(
+                files=MemoryDrawingFiles({request.storage_key: payload}),
+                parser=UniversalDrawingParser(max_pdf_text_regions=2),
+            ).analyze(request)
+
+        self.assertIn(
+            "pdf_spatial_text_region_limit_exceeded",
+            result.blocker_codes,
+        )
+        self.assertFalse(
+            any(fact.kind is DrawingFactKind.MATERIAL for fact in result.facts)
+        )
+
+    def test_application_skips_spatial_inference_over_its_region_budget(self) -> None:
+        payload = b"synthetic-spatial-budget"
+        request = _request(filename="spatial-budget.pdf", payload=payload)
+
+        class RegionHeavyParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                lines = ("10", "+", "0.1")
+                boxes = (
+                    (0.10, 0.10, 0.03, 0.02),
+                    (0.13, 0.10, 0.01, 0.01),
+                    (0.14, 0.10, 0.03, 0.01),
+                )
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="region-heavy-v1",
+                    pages=(
+                        ParsedDrawingPage(
+                            page=1,
+                            text="\n".join(lines),
+                            regions=tuple(
+                                ParsedDrawingRegion(
+                                    line=index,
+                                    text=text,
+                                    normalized_bbox=box,
+                                )
+                                for index, (text, box) in enumerate(
+                                    zip(lines, boxes, strict=True),
+                                    start=1,
+                                )
+                            ),
+                        ),
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=RegionHeavyParser(),
+            max_spatial_regions=2,
+        ).analyze(request)
+
+        self.assertIn(
+            "drawing_spatial_analysis_budget_exceeded",
+            result.blocker_codes,
+        )
+        self.assertFalse(
+            any(
+                fact.kind is DrawingFactKind.DIMENSIONAL_TOLERANCE
+                for fact in result.facts
+            )
+        )
+
+    def test_application_enforces_a_document_wide_spatial_work_budget(self) -> None:
+        payload = b"synthetic-document-spatial-budget"
+        request = _request(filename="document-budget.pdf", payload=payload)
+        lines = ("10", "±", "0.1")
+        boxes = (
+            (0.10, 0.10, 0.03, 0.02),
+            (0.13, 0.10, 0.01, 0.01),
+            (0.14, 0.10, 0.03, 0.01),
+        )
+
+        class MultiPageSpatialParser:
+            def parse(self, *, filename: str, media_type: str, stream: BinaryIO):  # type: ignore[no-untyped-def]
+                del filename, media_type
+                stream.read()
+                return ParsedDrawingDocument(
+                    disposition="parsed",
+                    parser_version="document-spatial-budget-v1",
+                    pages=tuple(
+                        ParsedDrawingPage(
+                            page=page_number,
+                            text="\n".join(lines),
+                            regions=tuple(
+                                ParsedDrawingRegion(
+                                    line=index,
+                                    text=text,
+                                    normalized_bbox=box,
+                                )
+                                for index, (text, box) in enumerate(
+                                    zip(lines, boxes, strict=True),
+                                    start=1,
+                                )
+                            ),
+                        )
+                        for page_number in (1, 2)
+                    ),
+                )
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=MultiPageSpatialParser(),
+            max_spatial_regions=10,
+            max_spatial_relationships=10,
+        ).analyze(request)
+
+        self.assertIn(
+            "drawing_spatial_analysis_budget_exceeded",
+            result.blocker_codes,
+        )
+        self.assertFalse(
+            any(
+                fact.kind is DrawingFactKind.DIMENSIONAL_TOLERANCE
+                for fact in result.facts
+            )
+        )
 
     def test_mixed_pdf_without_ocr_retains_detected_facts_and_requires_review(
         self,
@@ -497,6 +1274,23 @@ class DrawingUnderstandingTests(unittest.TestCase):
                 self.assertTrue(fact.evidence.text.strip())
                 self.assertIn(fact.evidence.text, DRAWING_TEXT)
 
+    def test_repeated_multivalue_facts_keep_each_occurrence_evidence(self) -> None:
+        payload = b"synthetic-repeated-roughness"
+        request = _request(filename="roughness.pdf", payload=payload)
+
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StaticTextDrawingParser("Ra 1.6", "Ra 1.6"),
+        ).analyze(request)
+
+        roughness = [
+            fact
+            for fact in result.facts
+            if fact.kind is DrawingFactKind.SURFACE_ROUGHNESS
+        ]
+        self.assertEqual(len(roughness), 2)
+        self.assertEqual({fact.evidence.page for fact in roughness}, {1, 2})
+
     def test_conflicting_critical_facts_are_retained_and_require_review(self) -> None:
         payload = b"synthetic-conflicting-pdf"
         request = _request(filename="conflicting.pdf", payload=payload)
@@ -672,7 +1466,7 @@ class DrawingUnderstandingTests(unittest.TestCase):
         self.assertIn((DrawingFactKind.GENERAL_TOLERANCE, "ISO 2768-mK"), values)
         self.assertIn((DrawingFactKind.DIMENSIONAL_TOLERANCE, "Ø10 ±0.02 mm"), values)
         self.assertIn((DrawingFactKind.SURFACE_ROUGHNESS, "Ra 1.6 μm"), values)
-        self.assertIn((DrawingFactKind.THREAD, "M6×1-6H"), values)
+        self.assertIn((DrawingFactKind.THREAD, "4×M6×1-6H"), values)
         self.assertIn((DrawingFactKind.GEOMETRIC_TOLERANCE, "位置度 0.05 A B"), values)
 
     def test_leading_decimal_tolerance_is_normalized_without_losing_ocr_evidence(
@@ -740,6 +1534,20 @@ class DrawingUnderstandingTests(unittest.TestCase):
         self.assertEqual([fact.value for fact in result.facts], ["6061-T6"])
         self.assertLess(len(repr(result)), 2_000)
 
+    def test_pdf_layout_whitespace_does_not_trigger_the_semantic_line_budget(self) -> None:
+        payload = b"synthetic-layout-whitespace"
+        request = _request(filename="layout.pdf", payload=payload)
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StaticTextDrawingParser(f"MATERIAL: 6061-T6{' ' * 5_000}"),
+        ).analyze(request)
+
+        self.assertNotIn("drawing_text_budget_exceeded", result.blocker_codes)
+        self.assertEqual(
+            [fact.value for fact in result.facts if fact.kind is DrawingFactKind.MATERIAL],
+            ["6061-T6"],
+        )
+
     def test_title_block_label_and_value_on_adjacent_lines_are_paired(self) -> None:
         payload = b"synthetic-title-block"
         request = _request(filename="title-block.pdf", payload=payload)
@@ -793,10 +1601,11 @@ class DrawingUnderstandingTests(unittest.TestCase):
 
         material = next(fact for fact in result.facts if fact.kind is DrawingFactKind.MATERIAL)
         self.assertEqual(material.evidence.line, 2)
-        self.assertEqual(material.evidence.normalized_bbox, (0.4, 0.1, 0.2, 0.03))
+        self.assertEqual(material.evidence.text, "MATERIAL\n6061-T6")
+        self.assertEqual(material.evidence.normalized_bbox, (0.1, 0.1, 0.5, 0.03))
         self.assertEqual(material.confidence, 0.81)
 
-    def test_adjacent_value_without_a_region_does_not_reuse_the_label_bbox(self) -> None:
+    def test_spatial_label_without_a_locatable_value_fails_closed(self) -> None:
         payload = b"synthetic-partial-title-regions"
         request = _request(filename="title-block.png", media_type="image/png", payload=payload)
 
@@ -826,10 +1635,9 @@ class DrawingUnderstandingTests(unittest.TestCase):
             parser=UniversalDrawingParser(ocr=PartialRegionOcr()),
         ).analyze(request)
 
-        material = next(fact for fact in result.facts if fact.kind is DrawingFactKind.MATERIAL)
-        self.assertEqual(material.evidence.line, 2)
-        self.assertIsNone(material.evidence.normalized_bbox)
-        self.assertEqual(material.confidence, 0.72)
+        self.assertFalse(
+            any(fact.kind is DrawingFactKind.MATERIAL for fact in result.facts)
+        )
 
 
 def _request(

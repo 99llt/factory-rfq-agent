@@ -48,6 +48,7 @@ const DRAWING_FACTS: Record<string, string> = {
   general_tolerance: "一般公差",
   dimensional_tolerance: "尺寸公差",
   geometric_tolerance: "形位公差",
+  unresolved_annotation: "待视觉确认的图纸标注",
   surface_roughness: "表面粗糙度",
   thread: "螺纹",
   surface_treatment: "表面处理",

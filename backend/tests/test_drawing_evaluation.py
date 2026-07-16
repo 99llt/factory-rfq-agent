@@ -67,7 +67,7 @@ class DrawingEvaluationTests(unittest.TestCase):
         self.assertEqual(report.recall, 1.0)
         self.assertIsNone(report.precision)
         self.assertIsNone(report.exact_case_rate)
-        self.assertEqual(report.evidence_bbox_count, 1)
+        self.assertGreaterEqual(report.evidence_bbox_count, 1)
 
     def test_dataset_case_cannot_escape_its_root(self) -> None:
         with TemporaryDirectory() as directory:

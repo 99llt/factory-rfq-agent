@@ -472,7 +472,7 @@ class NegotiationDetails:
 
 @dataclass(frozen=True, slots=True)
 class DrawingFactCandidate:
-    """Small verified drawing fact; raw OCR and file bytes never cross this seam."""
+    """Small bounded drawing candidate; raw OCR and file bytes never cross this seam."""
 
     kind: str
     value: str

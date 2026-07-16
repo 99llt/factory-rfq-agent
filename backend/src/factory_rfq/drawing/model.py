@@ -25,6 +25,7 @@ class DrawingFactKind(StrEnum):
     GENERAL_TOLERANCE = "general_tolerance"
     DIMENSIONAL_TOLERANCE = "dimensional_tolerance"
     GEOMETRIC_TOLERANCE = "geometric_tolerance"
+    UNRESOLVED_ANNOTATION = "unresolved_annotation"
     SURFACE_ROUGHNESS = "surface_roughness"
     THREAD = "thread"
     SURFACE_TREATMENT = "surface_treatment"
@@ -188,6 +189,7 @@ class ParsedDrawingPage:
     text: str
     kind: DrawingEvidenceKind = DrawingEvidenceKind.PDF_TEXT
     regions: tuple[ParsedDrawingRegion, ...] = ()
+    spatial_analysis_discarded: bool = False
 
     def __post_init__(self) -> None:
         if self.page < 1:

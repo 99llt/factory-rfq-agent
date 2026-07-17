@@ -112,7 +112,7 @@ class DrawingVisionConfig:
     base_url: str
     model_id: str
     api_profile: DrawingVisionApiProfile = DrawingVisionApiProfile.GENERIC
-    timeout_seconds: float = 45.0
+    timeout_seconds: float = 90.0
     max_output_tokens: int = 4_000
 
     def __post_init__(self) -> None:

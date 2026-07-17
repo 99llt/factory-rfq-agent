@@ -236,6 +236,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(outbound["thinking"], {"type": "disabled"})
         self.assertEqual(outbound["response_format"], {"type": "json_object"})
         self.assertEqual(outbound["max_completion_tokens"], 4_000)
+        self.assertEqual(transport.requests[0].timeout_seconds, 90.0)
 
     def test_visual_provider_calls_stop_at_the_per_task_page_budget(self) -> None:
         ids = count(1)

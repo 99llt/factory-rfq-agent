@@ -119,6 +119,8 @@ powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 
 `FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK`、`FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK` 和 `FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK` 控制单任务硬上限。独立 Demo 另用 `FACTORY_DEMO_DAILY_VISION_CALL_BUDGET` 控制每日供应商调用池；每次新建或显式重试图纸任务都按单任务调用上限预留最坏成本，幂等查询和复用中的同一任务不会重复扣减。默认是每任务 16 次、每日 1000 次。
 
+外部视觉请求默认等待 90 秒；超时仍按供应商失败处理，不会把不完整响应冻结为图纸事实。
+
 正式生产环境还必须提供 HTTPS 地址、固定模型修订、哈希匹配且已通过全部门槛的盲测结果，以及与模型 ID/修订/地址/API profile 一致的盲态映射证明，否则会拒绝启动。K2.6 当前只是独立 Demo 的人工验证基线，不等于已晋级生产；更换模型或 profile 都必须重新盲测并更换整组视觉配置。不要把密钥写入仓库。原始图纸保留在询盘归档；当前适配器直接发送内存 Base64，不创建厂商文件对象。
 
 数据库迁移 `0006_drawing_analysis_tasks` 创建任务表和报告表。报告表有数据库触发器，禁止更新和删除；任务采用 PostgreSQL `FOR UPDATE SKIP LOCKED` 并发领取。

@@ -749,7 +749,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
         ),
-        prompt_version="drawing-vision-v3",
+        prompt_version="drawing-vision-v4",
         verifier_version="drawing-verifier-v3",
         policy_version=(
             "drawing-review-policy-v4:vision-budget-"

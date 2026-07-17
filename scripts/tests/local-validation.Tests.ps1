@@ -16,24 +16,28 @@ Describe "Local validation runtime" {
         $StartSource | Should Match 'backend\[dev,cad\]'
     }
 
-    It "plans one standalone demo with inquiry and drawing workers" {
+    It "plans the customer demo and owner backend as one validation runtime" {
         $Command = Get-Command -Name $StartScript
         (@($Command.Parameters.Keys) -contains "PlanOnly") | Should Be $true
+        (@($Command.Parameters.Keys) -contains "OwnerApiPort") | Should Be $true
 
         $Output = & powershell -NoProfile -ExecutionPolicy Bypass -File $StartScript `
             -PlanOnly `
             -DemoApiPort 18010 `
+            -OwnerApiPort 18000 `
             -FrontendPort 13010 2>&1
         $ExitCode = $LASTEXITCODE
 
         $ExitCode | Should Be 0
         $Plan = ($Output -join [Environment]::NewLine) | ConvertFrom-Json
         $Plan.mode | Should Be "local_validation"
-        @($Plan.processes).Count | Should Be 4
-        @($Plan.processes.role) | Should Be @("trial_worker", "drawing_worker", "demo_api", "frontend")
+        @($Plan.processes).Count | Should Be 5
+        @($Plan.processes.role) | Should Be @("trial_worker", "drawing_worker", "demo_api", "owner_api", "frontend")
         @($Plan.processes | Where-Object { $_.role -eq "frontend" }).Count | Should Be 1
         $Plan.demo_url | Should Be "http://127.0.0.1:13010/demo"
         $Plan.demo_api_url | Should Be "http://127.0.0.1:18010"
+        $Plan.owner_api_url | Should Be "http://127.0.0.1:18000"
+        $Plan.usage_url | Should Be "http://127.0.0.1:13010/usage"
         $Plan.browser_api_url | Should Be "http://<browser-host>:18010"
 
         $Worker = @($Plan.processes | Where-Object { $_.role -eq "trial_worker" })[0]
@@ -42,6 +46,8 @@ Describe "Local validation runtime" {
         $DrawingWorker.command | Should Be "python -m factory_rfq.drawing.worker_cli --poll-seconds 1"
         $DemoApi = @($Plan.processes | Where-Object { $_.role -eq "demo_api" })[0]
         $DemoApi.command | Should Be "python -m uvicorn factory_rfq.demo.app:app --host 0.0.0.0 --port 18010"
+        $OwnerApi = @($Plan.processes | Where-Object { $_.role -eq "owner_api" })[0]
+        $OwnerApi.command | Should Be "python -m uvicorn factory_rfq.api.app:app --host 127.0.0.1 --port 18000"
         $Frontend = @($Plan.processes | Where-Object { $_.role -eq "frontend" })[0]
         $Frontend.command | Should Be "node vinext dev --hostname 0.0.0.0 --port 13010"
         @($Plan.processes | Where-Object { $_.window_style -ne "Hidden" }).Count | Should Be 0

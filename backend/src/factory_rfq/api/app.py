@@ -4,7 +4,7 @@ from collections.abc import Callable
 from hashlib import sha256
 from typing import Annotated, Protocol
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
@@ -75,6 +75,7 @@ from factory_rfq.knowledge import (
     UnresolvedStructuredConflict,
 )
 from factory_rfq.security import ActorAuthenticator, AuthenticationError
+from factory_rfq.usage import TokenUsageModule
 
 
 class InquiryApplication(Protocol):
@@ -243,6 +244,7 @@ def create_app(
     knowledge_worker: KnowledgeProcessingWorker | None = None,
     knowledge_search: KnowledgeSearchModule | None = None,
     owner_sessions: OwnerSessionIssuer | None = None,
+    model_usage: TokenUsageModule | None = None,
     owner_actor_id: str | None = None,
     cors_origins: tuple[str, ...] | None = None,
     readiness: Callable[[], bool] | None = None,
@@ -254,6 +256,7 @@ def create_app(
     document_worker: KnowledgeProcessingWorker | None
     search: KnowledgeSearchModule | None
     required_owner_id: str | None
+    usage_query: TokenUsageModule | None
     drawing_analyzer: DrawingUnderstanding | None
     package_analyzer: DrawingAnalysisModule | None
     if module is None:
@@ -268,6 +271,7 @@ def create_app(
         document_worker = knowledge_worker or owned_runtime.knowledge_worker
         search = knowledge_search or owned_runtime.knowledge_search
         session_issuer = owner_sessions or owned_runtime.owner_sessions
+        usage_query = model_usage or owned_runtime.model_usage
         allowed_origins = (
             owned_runtime.settings.cors_origins if cors_origins is None else cors_origins
         )
@@ -284,6 +288,7 @@ def create_app(
         document_worker = knowledge_worker
         search = knowledge_search
         session_issuer = owner_sessions
+        usage_query = model_usage
         allowed_origins = () if cors_origins is None else cors_origins
         required_owner_id = owner_actor_id
         readiness_check = readiness or (lambda: True)
@@ -608,6 +613,17 @@ def create_app(
                 detail="Owner credentials are invalid.",
             ) from error
         return {"access_token": token, "token_type": "bearer"}
+
+    @api.get("/api/v1/owner/model-usage", tags=["owner"])
+    def get_owner_model_usage(
+        days: Annotated[int, Query(ge=1, le=90)] = 7,
+        actor: Actor = Depends(authenticated_owner),
+    ) -> object:
+        del actor
+        if usage_query is None:
+            raise HTTPException(status_code=503, detail="Model usage accounting is not configured.")
+        return jsonable_encoder(usage_query.summary(days=days))
+
     @api.get("/api/v1/knowledge/documents", tags=["knowledge"])
     def list_knowledge_documents() -> object:
         if knowledge_documents is None:

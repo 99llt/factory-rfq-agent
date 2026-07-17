@@ -17,7 +17,7 @@ Copy-Item .env.demo.example .env.demo
 powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 ```
 
-启动脚本只提供独立 Demo，并管理 `trial_worker`、`drawing_worker`、`demo_api`、`frontend` 四个进程。`trial_worker` 是 Demo 的后台持久询盘队列内核，不是可访问的内部测试台。访问 `http://127.0.0.1:3010/demo` 或同页入口 `http://127.0.0.1:3010/`；停止时运行：
+启动脚本管理 `trial_worker`、`drawing_worker`、`demo_api`、`owner_api`、`frontend` 五个进程；`owner_api` 仍属于同一套单体后端并仅监听本机。客户入口是 `http://127.0.0.1:3010/demo`，老板在运行服务的电脑上打开 `http://127.0.0.1:3010/usage`；停止时运行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1

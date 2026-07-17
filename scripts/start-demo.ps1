@@ -1,6 +1,7 @@
 param(
     [Alias("BackendPort")]
     [int]$DemoApiPort = 8010,
+    [int]$OwnerApiPort = 8000,
     [int]$FrontendPort = 3010,
     [string]$PublicApiUrl = "",
     [switch]$SkipInstall,
@@ -23,8 +24,9 @@ else {
     "http://<browser-host>:$DemoApiPort"
 }
 
-if (@($DemoApiPort, $FrontendPort | Select-Object -Unique).Count -ne 2) {
-    throw "Demo API and frontend ports must be different."
+$ServicePorts = @($DemoApiPort, $OwnerApiPort, $FrontendPort)
+if (@($ServicePorts | Select-Object -Unique).Count -ne $ServicePorts.Count) {
+    throw "Demo API, owner API, and frontend ports must be different."
 }
 
 $ProcessSpecs = @(
@@ -59,6 +61,16 @@ $ProcessSpecs = @(
         error_log = "validation-demo-api.err.log"
     }
     [ordered]@{
+        role = "owner_api"
+        tool = "python"
+        arguments = @("-m", "uvicorn", "factory_rfq.api.app:app", "--host", "127.0.0.1", "--port", "$OwnerApiPort")
+        port = $OwnerApiPort
+        command = "python -m uvicorn factory_rfq.api.app:app --host 127.0.0.1 --port $OwnerApiPort"
+        window_style = "Hidden"
+        output_log = "validation-owner-api.out.log"
+        error_log = "validation-owner-api.err.log"
+    }
+    [ordered]@{
         role = "frontend"
         tool = "node"
         arguments = @("vinext", "dev", "--hostname", "0.0.0.0", "--port", "$FrontendPort")
@@ -73,7 +85,9 @@ $ProcessSpecs = @(
 $Plan = [ordered]@{
     mode = "local_validation"
     demo_url = "http://127.0.0.1:$FrontendPort/demo"
+    usage_url = "http://127.0.0.1:$FrontendPort/usage"
     demo_api_url = "http://127.0.0.1:$DemoApiPort"
+    owner_api_url = "http://127.0.0.1:$OwnerApiPort"
     browser_api_url = $BrowserApiUrl
     state_file = $StateFile
     processes = @($ProcessSpecs | ForEach-Object {
@@ -142,6 +156,7 @@ function Wait-ForValidationRuntime {
 
     $Pending = [ordered]@{
         demo_api = "http://127.0.0.1:$DemoApiPort/health"
+        owner_api = "http://127.0.0.1:$OwnerApiPort/health"
         frontend = "http://127.0.0.1:$FrontendPort/"
     }
     $Deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
@@ -188,6 +203,9 @@ Normalize-ProcessPathCasing
 if (-not $env:FACTORY_DRAWING_VISION_API_KEY -or -not $env:FACTORY_DRAWING_VISION_MODEL) {
     throw "FACTORY_DRAWING_VISION_API_KEY and FACTORY_DRAWING_VISION_MODEL are required so the standalone demo cannot silently fall back to local-only parsing."
 }
+if (-not $env:FACTORY_OWNER_PASSWORD -or -not $env:FACTORY_OWNER_SESSION_KEY) {
+    throw "FACTORY_OWNER_PASSWORD and FACTORY_OWNER_SESSION_KEY are required for the owner backend."
+}
 
 $PythonCommand = Get-Command "python" -ErrorAction SilentlyContinue
 $NodeCommand = Get-Command "node" -ErrorAction SilentlyContinue
@@ -210,6 +228,18 @@ $NpmPath = Join-Path $NodeBin "npm.cmd"
 $VinextCli = Join-Path $Root "frontend\node_modules\vinext\dist\cli.js"
 $env:PYTHONPATH = Join-Path $Root "backend\src"
 $env:FACTORY_DEMO_API_PORT = "$DemoApiPort"
+$env:FACTORY_OWNER_API_PORT = "$OwnerApiPort"
+$ConfiguredCorsOrigins = @(
+    ($env:FACTORY_CORS_ORIGINS -split ",") |
+        ForEach-Object { $_.Trim() } |
+        Where-Object { $_ }
+)
+$CorsOrigins = @(
+    $ConfiguredCorsOrigins
+    "http://127.0.0.1:$FrontendPort"
+    "http://localhost:$FrontendPort"
+)
+$env:FACTORY_CORS_ORIGINS = (@($CorsOrigins | Select-Object -Unique) -join ",")
 if ($PublicApiUrl) {
     $env:NEXT_PUBLIC_FACTORY_DEMO_API_URL = $BrowserApiUrl
     $env:FACTORY_DEMO_BROWSER_API_URL = $BrowserApiUrl
@@ -287,7 +317,9 @@ try {
         })
         endpoints = [ordered]@{
             demo = $Plan.demo_url
+            usage = $Plan.usage_url
             demo_api = $Plan.demo_api_url
+            owner_api = $Plan.owner_api_url
         }
     }
     $State | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $StateFile -Encoding UTF8
@@ -307,6 +339,7 @@ catch {
 
 Write-Host "Factory RFQ local validation started."
 Write-Host "Customer demo: $($Plan.demo_url)"
+Write-Host "Owner Token usage: $($Plan.usage_url)"
 Write-Host "LAN demo: http://<this-computer-ip>:$FrontendPort/demo"
 if ($PublicApiUrl) { Write-Host "Public demo API: $($Plan.demo_api_url) -> $PublicApiUrl" }
 Write-Host "Stop: powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1"

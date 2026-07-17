@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -16,6 +17,16 @@ from urllib import request as urllib_request
 from urllib.parse import urlparse
 
 from PIL import Image, ImageOps
+
+from factory_rfq.usage import (
+    ModelCallStatus,
+    ModelOperation,
+    ModelUsageRecorder,
+    ProviderCallUsage,
+    ProviderTokenUsage,
+    openai_response_request_id,
+    openai_token_usage,
+)
 
 from .analysis_module import (
     DrawingAnalysisIssue,
@@ -32,6 +43,8 @@ from .analysis_module import (
 )
 from .application import DrawingFileSource, contains_untrusted_drawing_instruction
 from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
+
+LOGGER = logging.getLogger(__name__)
 
 _IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"})
 _CRITICAL_FACTS = frozenset(
@@ -192,6 +205,8 @@ class DrawingVisionCompletion:
     model_id: str
     candidates: tuple[DrawingVisionCandidate, ...]
     instruction_regions: tuple[DrawingVisionInstructionRegion, ...] = ()
+    token_usage: ProviderTokenUsage = ProviderTokenUsage()
+    provider_request_id: str | None = None
 
 
 class DrawingVisionRecheckOutcome(StrEnum):
@@ -264,9 +279,12 @@ class OpenAICompatibleDrawingVisionModel:
         *,
         config: DrawingVisionConfig,
         transport: VisionHttpTransport | None = None,
+        usage_recorder: ModelUsageRecorder | None = None,
     ) -> None:
         self._config = config
         self._transport = transport or UrllibVisionHttpTransport()
+        self._usage_recorder = usage_recorder
+        self._provider = urlparse(config.base_url).hostname or "vision-provider"
 
     @property
     def model_id(self) -> str:
@@ -285,14 +303,78 @@ class OpenAICompatibleDrawingVisionModel:
         try:
             response = self._transport.post(request)
         except (OSError, TimeoutError) as error:
+            self._record_usage(
+                image=image,
+                status=ModelCallStatus.FAILED,
+                tokens=ProviderTokenUsage(),
+                provider_request_id=None,
+            )
             raise DrawingVisionProviderError(
                 "Drawing vision transport failed."
             ) from error
         if not 200 <= response.status_code < 300:
+            tokens, request_id = _usage_from_response_body(response.body)
+            self._record_usage(
+                image=image,
+                status=ModelCallStatus.FAILED,
+                tokens=tokens,
+                provider_request_id=request_id,
+            )
             raise DrawingVisionProviderError(
                 "Drawing vision service returned a non-success status."
             )
-        return _completion(response.body, page=image.page, configured_model=self.model_id)
+        try:
+            completion = _completion(
+                response.body,
+                page=image.page,
+                configured_model=self.model_id,
+            )
+        except DrawingVisionProviderError:
+            tokens, request_id = _usage_from_response_body(response.body)
+            self._record_usage(
+                image=image,
+                status=ModelCallStatus.FAILED,
+                tokens=tokens,
+                provider_request_id=request_id,
+            )
+            raise
+        self._record_usage(
+            image=image,
+            status=ModelCallStatus.SUCCEEDED,
+            tokens=completion.token_usage,
+            provider_request_id=completion.provider_request_id,
+        )
+        return completion
+
+    def _record_usage(
+        self,
+        *,
+        image: RenderedDrawingPage,
+        status: ModelCallStatus,
+        tokens: ProviderTokenUsage,
+        provider_request_id: str | None,
+    ) -> None:
+        if self._usage_recorder is None:
+            return
+        region = "full" if image.source_region is None else "crop"
+        try:
+            self._usage_recorder.record(
+                ProviderCallUsage.from_tokens(
+                    operation=ModelOperation.DRAWING_VISION,
+                    provider=self._provider,
+                    model_id=self.model_id,
+                    status=status,
+                    tokens=tokens,
+                    provider_request_id=provider_request_id,
+                    correlation_ref=(
+                        f"drawing:{image.attachment_id}:page:{image.page}:{region}"
+                    ),
+                )
+            )
+        except Exception:
+            LOGGER.exception(
+                "Model usage accounting failed after a drawing vision provider call."
+            )
 
 
 class PdfiumDrawingPageRenderer:
@@ -575,7 +657,10 @@ def _request_payload(
 
 def _completion(body: str, *, page: int, configured_model: str) -> DrawingVisionCompletion:
     try:
-        envelope = cast(dict[str, Any], json.loads(body))
+        decoded = json.loads(body)
+        if not isinstance(decoded, dict):
+            raise TypeError("Drawing vision response envelope must be an object.")
+        envelope = cast(dict[str, Any], decoded)
         choices = cast(list[dict[str, Any]], envelope["choices"])
         content = cast(str, choices[0]["message"]["content"])
         payload = cast(dict[str, Any], json.loads(content))
@@ -607,7 +692,20 @@ def _completion(body: str, *, page: int, configured_model: str) -> DrawingVision
         model_id=model_id if isinstance(model_id, str) and model_id else configured_model,
         candidates=candidates,
         instruction_regions=instruction_regions,
+        token_usage=openai_token_usage(envelope),
+        provider_request_id=openai_response_request_id(envelope),
     )
+
+
+def _usage_from_response_body(body: str) -> tuple[ProviderTokenUsage, str | None]:
+    try:
+        decoded = json.loads(body)
+    except json.JSONDecodeError:
+        return ProviderTokenUsage(), None
+    if not isinstance(decoded, dict):
+        return ProviderTokenUsage(), None
+    envelope = cast(dict[str, object], decoded)
+    return openai_token_usage(envelope), openai_response_request_id(envelope)
 
 
 def _candidate(value: dict[str, Any], *, page: int) -> DrawingVisionCandidate:

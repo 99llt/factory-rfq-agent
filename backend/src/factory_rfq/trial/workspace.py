@@ -872,6 +872,15 @@ class TrialWorkspace:
         state = self._load()
         return tuple(state.runs[run_id] for run_id in reversed(state.run_ids_in_order))
 
+    def list_run_views(self) -> tuple[AgentRunView, ...]:
+        """Load the append-only log once for cross-run diagnostics and accounting."""
+
+        state = self._load()
+        return tuple(
+            self._run_view(state, state.runs[run_id])
+            for run_id in reversed(state.run_ids_in_order)
+        )
+
     def list_owner_tasks(self) -> tuple[OwnerTask, ...]:
         state = self._load()
         return tuple(reversed(tuple(state.owner_tasks.values())))

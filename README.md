@@ -89,7 +89,7 @@ Copy-Item .env.demo.example .env.demo
 powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 ```
 
-该命令统一启动四个进程：`trial_worker`、`drawing_worker`、`demo_api` 和 `frontend`。其中 `trial_worker` 只是 Demo 使用的持久询盘队列内核，不是公开测试台，也没有独立网页入口。打开 `http://127.0.0.1:3010/demo`（`http://127.0.0.1:3010/` 为同一入口）。停止：
+该命令统一启动五个进程：`trial_worker`、`drawing_worker`、`demo_api`、`owner_api` 和 `frontend`。其中 `owner_api` 是同一套单体后端的老板接口，不是新增微服务，并且默认只监听本机 `127.0.0.1`。客户入口为 `http://127.0.0.1:3010/demo`（根路径为同一入口），老板在运行服务的电脑上打开 `http://127.0.0.1:3010/usage`。首次使用前需在 `.env.demo` 配置 `FACTORY_OWNER_PASSWORD` 和 `FACTORY_OWNER_SESSION_KEY`。停止：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1

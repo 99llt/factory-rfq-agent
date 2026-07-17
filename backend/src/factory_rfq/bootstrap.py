@@ -111,6 +111,11 @@ from factory_rfq.trial.flow import (
 )
 from factory_rfq.trial.jsonl import JsonlTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
+from factory_rfq.usage import (
+    JsonlModelUsageStore,
+    TokenUsageModule,
+    TrialWorkspaceUsageSource,
+)
 
 
 class ConfigurationError(ValueError):
@@ -189,6 +194,7 @@ class AppSettings:
     drawing_vision_mapping_sha256: str = ""
     embedding_device: str | None = None
     trial_event_path: str = "./data/trial-events.jsonl"
+    model_usage_path: str = "./data/model-usage.jsonl"
     trial_code_version: str = "development"
     trial_worker_id: str = ""
     cors_origins: tuple[str, ...] = (
@@ -294,6 +300,10 @@ class AppSettings:
             trial_event_path=values.get(
                 "FACTORY_TRIAL_EVENT_PATH",
                 "./data/trial-events.jsonl",
+            ),
+            model_usage_path=values.get(
+                "FACTORY_MODEL_USAGE_PATH",
+                "./data/model-usage.jsonl",
             ),
             trial_code_version=values.get("FACTORY_TRIAL_CODE_VERSION", "development"),
             trial_worker_id=values.get("FACTORY_TRIAL_WORKER_ID", ""),
@@ -558,6 +568,7 @@ class Runtime:
     knowledge_documents: KnowledgeDocumentModule
     knowledge_worker: KnowledgeProcessingWorker | None
     knowledge_search: KnowledgeSearchModule | None
+    model_usage: TokenUsageModule
 
     def readiness(self) -> bool:
         try:
@@ -616,6 +627,12 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
 
     def clock() -> datetime:
         return datetime.now(UTC)
+
+    model_usage_store = JsonlModelUsageStore(
+        Path(resolved.model_usage_path),
+        clock=clock,
+        id_factory=lambda: str(uuid4()),
+    )
 
     core = InquiryModule(
         repository=persistence,
@@ -750,7 +767,8 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                         base_url=resolved.drawing_vision_base_url,
                         model_id=resolved.drawing_vision_model,
                         api_profile=resolved.drawing_vision_api_profile,
-                    )
+                    ),
+                    usage_recorder=model_usage_store,
                 ),
                 approved_cohorts=approved_drawing_cohorts,
                 max_pages_per_task=resolved.drawing_vision_max_pages_per_task,
@@ -768,6 +786,10 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
     trial_workspace = TrialWorkspace(
         event_store=JsonlTrialEventStore(Path(resolved.trial_event_path)),
         id_factory=lambda: str(uuid4()),
+    )
+    model_usage = TokenUsageModule(
+        sources=(TrialWorkspaceUsageSource(trial_workspace), model_usage_store),
+        clock=clock,
     )
     inbound_policy = InboundMessagePolicy()
     trial_worker = TrialWorker(
@@ -864,6 +886,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         knowledge_documents=knowledge_documents,
         knowledge_worker=knowledge_worker,
         knowledge_search=knowledge_search,
+        model_usage=model_usage,
     )
 
 

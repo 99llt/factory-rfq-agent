@@ -32,6 +32,7 @@ from .vision import (
     DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
     DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
     DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
+    DrawingVisionApiProfile,
     DrawingVisionConfig,
     DrawingVisionError,
     DrawingVisionModel,
@@ -70,6 +71,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--api-key-env", required=True)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument(
+        "--api-profile",
+        choices=tuple(profile.value for profile in DrawingVisionApiProfile),
+        default=DrawingVisionApiProfile.GENERIC.value,
+    )
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--shadow-data-attested", action="store_true")
     args = parser.parse_args(argv)
@@ -85,6 +91,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             api_key=api_key,
             base_url=args.base_url,
             model_id=args.model,
+            api_profile=DrawingVisionApiProfile(args.api_profile),
         )
     )
     lines: list[str] = []

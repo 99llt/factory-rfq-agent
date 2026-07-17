@@ -92,7 +92,7 @@ Demo 的执行顺序固定为：上传附件 → 提交图纸包 → `drawing_wo
 
 PDF 文本与版面坐标继续由 `pypdf` 提取；本地视觉页由 `pypdfium2` 在 180 DPI 渲染。`pypdfium2` 是 Apache-2.0/BSD-3-Clause 绑定，PDFium 为 BSD-style 许可，发布二进制时仍须携带依赖许可，详见其[官方许可说明](https://pypi.org/project/pypdfium2/)。
 
-外部视觉适配器采用 OpenAI-compatible `chat/completions` 图像输入，支持 Base64 Data URL。阿里云百炼官方文档确认 Qwen 多模态消息使用 `image_url`，并支持 JSON 输出；Kimi 官方接口同样支持 `image_url` 的 Base64 多模态输入：[Qwen OpenAI 兼容接口](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)、[Kimi 对话补全接口](https://platform.kimi.com/docs/api/chat)。厂商差异只存在于 `base_url/model/api_key` 配置，报告与验证器不依赖厂商。
+外部视觉适配器采用 OpenAI-compatible `chat/completions` 图像输入，支持 Base64 Data URL。阿里云百炼官方文档确认 Qwen 多模态消息使用 `image_url`，并支持 JSON 输出；Kimi 官方接口同样支持 `image_url` 的 Base64 多模态输入：[Qwen OpenAI 兼容接口](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions)、[Kimi 对话补全接口](https://platform.kimi.com/docs/api/chat)。请求层用显式 `api_profile` 隔离厂商参数，不能根据 URL 猜测；报告与验证器仍不依赖厂商。`kimi_k2` profile 不发送 K2.6 不支持的 `temperature=0`，显式关闭 thinking 以控制成本，并启用 JSON Mode；通用 profile 保留原请求行为。
 
 STEP 适配器使用无 GUI 的 CadQuery/OCP：
 
@@ -107,7 +107,7 @@ OCP 对 STEP、验证属性与 GD&T 的能力边界见 [OCCT STEP 官方指南](
 
 ## 运行与配置
 
-本地只通过独立 Demo 启动脚本运行完整链路。先复制 `.env.demo.example`，配置询盘模型以及必填的外部视觉 API Key、兼容地址和固定模型 ID：
+本地只通过独立 Demo 启动脚本运行完整链路。`.env.demo.example` 已把人工验证基线预填为 `kimi-k2.6`、`https://api.moonshot.cn/v1` 和 `kimi_k2` profile；复制后只需在本机填写外部视觉 API Key：
 
 ```powershell
 Copy-Item .env.demo.example .env.demo
@@ -119,7 +119,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 
 `FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK`、`FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK` 和 `FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK` 控制单任务硬上限。独立 Demo 另用 `FACTORY_DEMO_DAILY_VISION_CALL_BUDGET` 控制每日供应商调用池；每次新建或显式重试图纸任务都按单任务调用上限预留最坏成本，幂等查询和复用中的同一任务不会重复扣减。默认是每任务 16 次、每日 1000 次。
 
-正式生产环境还必须提供 HTTPS 地址、固定模型修订、哈希匹配且已通过全部门槛的盲测结果，以及与模型 ID/修订/地址一致的盲态映射证明，否则会拒绝启动。若换用 Kimi，需要重新盲测并更换整组视觉配置。不要把密钥写入仓库。原始图纸保留在询盘归档；当前适配器直接发送内存 Base64，不创建厂商文件对象。
+正式生产环境还必须提供 HTTPS 地址、固定模型修订、哈希匹配且已通过全部门槛的盲测结果，以及与模型 ID/修订/地址/API profile 一致的盲态映射证明，否则会拒绝启动。K2.6 当前只是独立 Demo 的人工验证基线，不等于已晋级生产；更换模型或 profile 都必须重新盲测并更换整组视觉配置。不要把密钥写入仓库。原始图纸保留在询盘归档；当前适配器直接发送内存 Base64，不创建厂商文件对象。
 
 数据库迁移 `0006_drawing_analysis_tasks` 创建任务表和报告表。报告表有数据库触发器，禁止更新和删除；任务采用 PostgreSQL `FOR UPDATE SKIP LOCKED` 并发领取。
 
@@ -135,6 +135,7 @@ factory-rfq-drawing-vision-eval `
   --cases data/drawing-evaluation/cases.jsonl `
   --candidate-label A --dataset development --input-type pdf_vector `
   --api-key-env MODEL_A_API_KEY --base-url <A兼容地址> --model <A模型快照> `
+  --api-profile <generic或kimi_k2> `
   --output tmp/model-a-development.jsonl
 
 factory-rfq-drawing-vision-eval `
@@ -142,6 +143,7 @@ factory-rfq-drawing-vision-eval `
   --cases data/drawing-evaluation/cases.jsonl `
   --candidate-label B --dataset development --input-type pdf_vector `
   --api-key-env MODEL_B_API_KEY --base-url <B兼容地址> --model <B模型快照> `
+  --api-profile <generic或kimi_k2> `
   --output tmp/model-b-development.jsonl
 ```
 
@@ -168,7 +170,7 @@ factory-rfq-drawing-promotion `
 
 晋级后用 `Get-FileHash -Algorithm SHA256 tmp/drawing-promotion.json` 固定结果文件，并把获胜盲态标签、结果路径和哈希配置到生产环境；启动时会重新核对推荐标签、所有 cohort 的 `eligible/reason_codes` 以及文件哈希。模型供应商映射仍由不参与评分的人单独保管。
 
-映射证明 JSON 固定包含 `schema_version/candidate_label/model_id/model_revision/base_url/promotion_result_sha256`，生产启动会核对其独立 SHA-256。生产 Verifier 只允许晋级结果中实际通过的“字段 × 输入类型”组合进入 `verified`；未覆盖的组合仍保留在完整报告为未解决候选，不进入精简摘要。输入类型固定为 `pdf_vector / pdf_scan / image`。
+映射证明 JSON 的 schema v2 固定包含 `schema_version/candidate_label/model_id/model_revision/api_profile/base_url/promotion_result_sha256`，生产启动会核对其独立 SHA-256。生产 Verifier 只允许晋级结果中实际通过的“字段 × 输入类型”组合进入 `verified`；未覆盖的组合仍保留在完整报告为未解决候选，不进入精简摘要。输入类型固定为 `pdf_vector / pdf_scan / image`。
 
 没有候选达到全部门槛时，输出码为 `2`，不得为了赶进度降低门槛。两个候选完全同分时不自动选胜者；在精度门槛满足后再用实测单图成本和延迟选择唯一生产模型。
 

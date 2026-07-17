@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from factory_rfq.drawing.evaluation import load_evaluation_cases
 from factory_rfq.drawing.model import DrawingFactKind
@@ -10,11 +15,12 @@ from factory_rfq.drawing.promotion import (
     DrawingPromotionGate,
 )
 from factory_rfq.drawing.vision import (
+    DrawingVisionApiProfile,
     DrawingVisionCandidate,
     DrawingVisionCompletion,
     RenderedDrawingPage,
 )
-from factory_rfq.drawing.vision_evaluation_cli import _analyze_case
+from factory_rfq.drawing.vision_evaluation_cli import _analyze_case, main
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -60,6 +66,49 @@ def _perfect_observations(
 
 
 class DrawingPromotionTests(unittest.TestCase):
+    def test_blind_evaluation_cli_forwards_the_provider_api_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cases = root / "cases.jsonl"
+            output = root / "observations.jsonl"
+            cases.write_text("", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"KIMI_TEST_KEY": "test-key"}),
+                patch(
+                    "factory_rfq.drawing.vision_evaluation_cli."
+                    "OpenAICompatibleDrawingVisionModel"
+                ) as model_type,
+                redirect_stdout(StringIO()),
+            ):
+                exit_code = main(
+                    (
+                        "--dataset-root",
+                        str(root),
+                        "--cases",
+                        str(cases),
+                        "--candidate-label",
+                        "A",
+                        "--dataset",
+                        "development",
+                        "--input-type",
+                        "pdf_vector",
+                        "--api-key-env",
+                        "KIMI_TEST_KEY",
+                        "--base-url",
+                        "https://api.moonshot.cn/v1",
+                        "--model",
+                        "kimi-k2.6",
+                        "--api-profile",
+                        "kimi_k2",
+                        "--output",
+                        str(output),
+                    )
+                )
+
+        self.assertEqual(exit_code, 0)
+        config = model_type.call_args.kwargs["config"]
+        self.assertIs(config.api_profile, DrawingVisionApiProfile.KIMI_K2)
+
     def test_blind_evaluation_scores_the_same_evidence_verifier_used_in_runtime(
         self,
     ) -> None:

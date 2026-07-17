@@ -63,6 +63,13 @@ class DrawingVisionBudgetExceeded(DrawingVisionError):
     """A task exhausted its page, recheck, or provider-call allowance."""
 
 
+class DrawingVisionApiProfile(StrEnum):
+    """Provider request dialect layered over the shared chat-completions API."""
+
+    GENERIC = "generic"
+    KIMI_K2 = "kimi_k2"
+
+
 @dataclass(frozen=True, slots=True)
 class VisionHttpRequest:
     url: str
@@ -104,12 +111,15 @@ class DrawingVisionConfig:
     api_key: str = field(repr=False)
     base_url: str
     model_id: str
+    api_profile: DrawingVisionApiProfile = DrawingVisionApiProfile.GENERIC
     timeout_seconds: float = 45.0
     max_output_tokens: int = 4_000
 
     def __post_init__(self) -> None:
         if not self.api_key.strip():
             raise ValueError("Drawing vision API key must not be empty.")
+        if not isinstance(self.api_profile, DrawingVisionApiProfile):
+            raise ValueError("Drawing vision API profile must be a supported enum value.")
         parsed_url = urlparse(self.base_url)
         if parsed_url.scheme not in {"https", "http"} or not parsed_url.netloc:
             raise ValueError("Drawing vision base URL must be HTTP(S).")
@@ -535,7 +545,7 @@ def _request_payload(
         + ". Omit anything without a precise visible region."
     )
     image_url = "data:image/png;base64," + base64.b64encode(image.png_bytes).decode("ascii")
-    return {
+    payload: dict[str, object] = {
         "model": config.model_id,
         "messages": [
             {
@@ -553,9 +563,14 @@ def _request_payload(
                 ],
             },
         ],
-        "temperature": 0,
         "max_completion_tokens": config.max_output_tokens,
     }
+    if config.api_profile is DrawingVisionApiProfile.KIMI_K2:
+        payload["thinking"] = {"type": "disabled"}
+        payload["response_format"] = {"type": "json_object"}
+    else:
+        payload["temperature"] = 0
+    return payload
 
 
 def _completion(body: str, *, page: int, configured_model: str) -> DrawingVisionCompletion:

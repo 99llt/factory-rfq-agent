@@ -65,6 +65,7 @@ from factory_rfq.drawing.vision import (
     DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
     DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
     DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
+    DrawingVisionApiProfile,
     DrawingVisionConfig,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
@@ -169,6 +170,9 @@ class AppSettings:
     )
     drawing_vision_model: str = ""
     drawing_vision_model_revision: str = ""
+    drawing_vision_api_profile: DrawingVisionApiProfile = (
+        DrawingVisionApiProfile.GENERIC
+    )
     drawing_vision_max_pages_per_task: int = (
         DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK
     )
@@ -244,6 +248,9 @@ class AppSettings:
             drawing_vision_model_revision=values.get(
                 "FACTORY_DRAWING_VISION_MODEL_REVISION",
                 "",
+            ),
+            drawing_vision_api_profile=_parse_drawing_vision_api_profile(
+                values.get("FACTORY_DRAWING_VISION_API_PROFILE", "generic")
             ),
             drawing_vision_max_pages_per_task=int(
                 values.get(
@@ -474,10 +481,11 @@ def _validate_drawing_vision_mapping(settings: AppSettings) -> None:
         max_bytes=100_000,
     )
     expected = {
-        "schema_version": 1,
+        "schema_version": 2,
         "candidate_label": settings.drawing_vision_candidate_label,
         "model_id": settings.drawing_vision_model,
         "model_revision": settings.drawing_vision_model_revision,
+        "api_profile": settings.drawing_vision_api_profile.value,
         "base_url": settings.drawing_vision_base_url.rstrip("/"),
         "promotion_result_sha256": settings.drawing_vision_promotion_result_sha256,
     }
@@ -710,6 +718,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         model_version=(
             (
                 f"{resolved.drawing_vision_model}@{resolved.drawing_vision_model_revision}"
+                f":profile:{resolved.drawing_vision_api_profile.value}"
                 f":promotion:{resolved.drawing_vision_promotion_result_sha256}"
                 f":mapping:{resolved.drawing_vision_mapping_sha256}"
             )
@@ -740,6 +749,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                         api_key=resolved.drawing_vision_api_key,
                         base_url=resolved.drawing_vision_base_url,
                         model_id=resolved.drawing_vision_model,
+                        api_profile=resolved.drawing_vision_api_profile,
                     )
                 ),
                 approved_cohorts=approved_drawing_cohorts,
@@ -895,6 +905,16 @@ def _parse_bool(value: str) -> bool:
     if normalized in {"0", "false", "no", "off"}:
         return False
     raise ConfigurationError(f"Invalid boolean value: {value}")
+
+
+def _parse_drawing_vision_api_profile(value: str) -> DrawingVisionApiProfile:
+    try:
+        return DrawingVisionApiProfile(value.strip().casefold())
+    except ValueError as error:
+        supported = ", ".join(profile.value for profile in DrawingVisionApiProfile)
+        raise ConfigurationError(
+            "FACTORY_DRAWING_VISION_API_PROFILE must be one of: " + supported
+        ) from error
 
 
 def _database_append_only_guards(connection: Connection) -> frozenset[tuple[str, str]]:

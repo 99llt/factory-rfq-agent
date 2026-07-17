@@ -32,6 +32,7 @@ from factory_rfq.drawing.model import (
     DrawingFactKind,
 )
 from factory_rfq.drawing.vision import (
+    DrawingVisionApiProfile,
     DrawingVisionBudgetExceeded,
     DrawingVisionCandidate,
     DrawingVisionCompletion,
@@ -67,9 +68,11 @@ class StaticVisionTransport:
         content: dict[str, object],
         *,
         followups: tuple[dict[str, object], ...] = (),
+        response_model: str = "qwen-vision-test-snapshot",
     ) -> None:
         self._content = content
         self._followups = followups
+        self._response_model = response_model
         self.requests: list[VisionHttpRequest] = []
 
     def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
@@ -85,7 +88,7 @@ class StaticVisionTransport:
             status_code=200,
             body=json.dumps(
                 {
-                    "model": "qwen-vision-test-snapshot",
+                    "model": self._response_model,
                     "choices": [
                         {
                             "message": {
@@ -193,6 +196,47 @@ def _nist_package(package_id: str) -> DrawingPackage:
 
 
 class DrawingAnalysisModuleTests(unittest.TestCase):
+    def test_drawing_vision_config_rejects_untyped_api_profile(self) -> None:
+        with self.assertRaisesRegex(ValueError, "API profile"):
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                api_profile="kimi_k2",  # type: ignore[arg-type]
+            )
+
+    def test_kimi_k2_profile_uses_supported_low_cost_json_request(self) -> None:
+        transport = StaticVisionTransport(
+            {"candidates": []},
+            response_model="kimi-k2.6",
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                api_profile=DrawingVisionApiProfile.KIMI_K2,
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(completion.model_id, "kimi-k2.6")
+        outbound = json.loads(transport.requests[0].body)
+        self.assertNotIn("temperature", outbound)
+        self.assertEqual(outbound["thinking"], {"type": "disabled"})
+        self.assertEqual(outbound["response_format"], {"type": "json_object"})
+        self.assertEqual(outbound["max_completion_tokens"], 4_000)
+
     def test_visual_provider_calls_stop_at_the_per_task_page_budget(self) -> None:
         ids = count(1)
         repository = InMemoryDrawingAnalysisRepository()
@@ -1341,6 +1385,9 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         outbound = json.loads(transport.requests[0].body)
         image_content = outbound["messages"][1]["content"][0]
         self.assertTrue(image_content["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertEqual(outbound["temperature"], 0)
+        self.assertNotIn("thinking", outbound)
+        self.assertNotIn("response_format", outbound)
 
     def test_conflicting_critical_visual_candidate_forces_a_crop_recheck_and_blocks(
         self,

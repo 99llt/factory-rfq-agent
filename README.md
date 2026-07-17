@@ -78,11 +78,11 @@ factory-rfq-knowledge-worker
 
 外部视觉成本采用双重硬限制：默认每个已接受图纸任务最多发送 12 个完整页面、4 次局部复查，供应商调用总数不超过 16；Demo 创建或显式重试任务时按 16 次最坏成本从独立每日视觉预算中预留。若 Worker 在调用后崩溃或租约失效，自动领取不会再次调用供应商，任务会失败并要求显式重试；重试会重新预留预算。默认每日池为 1000 次，可在 `.env.demo` 中下调；超过任一上限时停止继续调用并生成阻断问题，不会在后台无界追加费用。
 
-首次运行先复制演示配置并填写外部视觉模型；`FACTORY_DRAWING_VISION_API_KEY` 和 `FACTORY_DRAWING_VISION_MODEL` 缺失时启动会失败，不会静默退回本地解析：
+首次运行先复制演示配置。模板已预填 Kimi K2.6、Moonshot 地址和对应 API profile，只需在本机填写 `FACTORY_DRAWING_VISION_API_KEY`；Key 或模型缺失时启动会失败，不会静默退回本地解析：
 
 ```powershell
 Copy-Item .env.demo.example .env.demo
-# 编辑 .env.demo，填入外部视觉 API 地址、Key 和固定模型 ID
+# 编辑 .env.demo，只在本机填入 Kimi API Key
 ```
 
 ```powershell
@@ -149,6 +149,7 @@ FACTORY_DEEPSEEK_BASE_URL=https://api.deepseek.com
 FACTORY_DRAWING_VISION_API_KEY=<从密钥系统注入，不要提交到仓库>
 FACTORY_DRAWING_VISION_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 FACTORY_DRAWING_VISION_MODEL=<盲测晋级后的固定模型快照>
+FACTORY_DRAWING_VISION_API_PROFILE=generic
 FACTORY_DRAWING_VISION_MODEL_REVISION=<厂商固定构建或修订号>
 FACTORY_DRAWING_VISION_CANDIDATE_LABEL=<A或B>
 FACTORY_DRAWING_VISION_PROMOTION_RESULT_PATH=<盲测晋级结果JSON路径>

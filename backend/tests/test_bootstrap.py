@@ -15,10 +15,30 @@ from factory_rfq.agent.contracts import AgentAction, AgentTrigger, AgentTriggerK
 from factory_rfq.bootstrap import AppSettings, ConfigurationError, build_runtime
 from factory_rfq.domain.commands import AssessRisk, ConfirmRequirements, ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, RequirementSet
+from factory_rfq.drawing.vision import DrawingVisionApiProfile
 from factory_rfq.persistence import Base
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_drawing_vision_api_profile_is_loaded_from_environment(self) -> None:
+        settings = AppSettings.from_mapping(
+            {"FACTORY_DRAWING_VISION_API_PROFILE": "kimi_k2"}
+        )
+
+        self.assertIs(
+            settings.drawing_vision_api_profile,
+            DrawingVisionApiProfile.KIMI_K2,
+        )
+
+    def test_unknown_drawing_vision_api_profile_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            ConfigurationError,
+            "FACTORY_DRAWING_VISION_API_PROFILE",
+        ):
+            AppSettings.from_mapping(
+                {"FACTORY_DRAWING_VISION_API_PROFILE": "unknown-provider"}
+            )
+
     def test_runtime_composes_the_agent_from_separate_skill_and_tool_layers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "agent-runtime.db"
@@ -181,10 +201,11 @@ class BootstrapTests(unittest.TestCase):
             mapping.write_text(
                 json.dumps(
                     {
-                        "schema_version": 1,
+                        "schema_version": 2,
                         "candidate_label": "A",
                         "model_id": "qwen-fixed-snapshot",
                         "model_revision": "provider-build-2026-07-01",
+                        "api_profile": "generic",
                         "base_url": "https://vision.example/v1",
                         "promotion_result_sha256": digest,
                     },
@@ -226,6 +247,13 @@ class BootstrapTests(unittest.TestCase):
             wrong_model = replace(settings, drawing_vision_model="another-model")
             with self.assertRaisesRegex(ConfigurationError, "mapping"):
                 wrong_model.validate()
+
+            wrong_profile = replace(
+                settings,
+                drawing_vision_api_profile=DrawingVisionApiProfile.KIMI_K2,
+            )
+            with self.assertRaisesRegex(ConfigurationError, "mapping"):
+                wrong_profile.validate()
 
     def test_two_runtime_instances_share_the_same_durable_database(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

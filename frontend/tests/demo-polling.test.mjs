@@ -92,3 +92,72 @@ test("cancelled polling never applies a late response", async () => {
   assert.equal(calls, 0);
   assert.deepEqual(observed, []);
 });
+
+test("drawing analysis polling waits through queued and running states", async () => {
+  const { pollDemoDrawingAnalysis } = await loadDemoPolling();
+  const replies = [
+    { id: "analysis-1", status: "running", summary: null },
+    { id: "analysis-1", status: "succeeded", summary: { technicalStatus: "verified", facts: [], issues: [] } },
+  ];
+  const observed = [];
+
+  const completed = await pollDemoDrawingAnalysis({
+    gateway: {
+      async loadDrawingAnalysis() { return replies.shift(); },
+    },
+    token: "demo-token",
+    analysis: { id: "analysis-1", status: "queued", summary: null },
+    wait: async () => {},
+    onUpdate(next) { observed.push(next.status); },
+  });
+
+  assert.deepEqual(observed, ["running", "succeeded"]);
+  assert.equal(completed.status, "succeeded");
+});
+
+test("drawing analysis polling fails immediately on a permanent client error", async () => {
+  const { pollDemoDrawingAnalysis } = await loadDemoPolling();
+  let calls = 0;
+  const expired = Object.assign(new Error("演示会话已失效"), { status: 401 });
+
+  await assert.rejects(
+    pollDemoDrawingAnalysis({
+      gateway: {
+        async loadDrawingAnalysis() {
+          calls += 1;
+          throw expired;
+        },
+      },
+      token: "expired-token",
+      analysis: { id: "analysis-1", status: "queued", summary: null },
+      wait: async () => {},
+    }),
+    expired,
+  );
+
+  assert.equal(calls, 1);
+});
+
+test("inquiry polling fails immediately on a permanent client error", async () => {
+  const { pollPendingDemoSession } = await loadDemoPolling();
+  let calls = 0;
+  const invalid = Object.assign(new Error("请求无效"), { status: 422 });
+
+  await assert.rejects(
+    pollPendingDemoSession({
+      gateway: {
+        async loadSession() {
+          calls += 1;
+          throw invalid;
+        },
+      },
+      token: "demo-token",
+      signal: new AbortController().signal,
+      wait: async () => {},
+      onSnapshot() {},
+    }),
+    invalid,
+  );
+
+  assert.equal(calls, 1);
+});

@@ -19,8 +19,12 @@ async function loadDemoApi() {
   });
   const loaded = { exports: {} };
   const execute = new Function("require", "module", "exports", "__filename", "__dirname", compiled.outputText);
+  const localRequire = createRequire(moduleUrl);
+  const testRequire = (specifier) => specifier === "./demo-pending"
+    ? { fileSha256: async () => "a".repeat(64) }
+    : localRequire(specifier);
   execute(
-    createRequire(moduleUrl),
+    testRequire,
     loaded,
     loaded.exports,
     fileURLToPath(moduleUrl),
@@ -145,6 +149,97 @@ test("演示消息携带稳定幂等编号并映射正式链路关联状态", as
     assert.equal(snapshot.linkedMessageId, "message-1");
     assert.equal(snapshot.linkedInquiryId, null);
     assert.equal(snapshot.processingStatus, "pending");
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("独立演示提交包级图纸分析并只映射安全摘要", async () => {
+  const { createDemoGateway } = await loadDemoApi();
+  const previousFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(JSON.stringify({
+      id: "public-analysis-1",
+      status: "succeeded",
+      error_code: null,
+      reused: false,
+      attachments: [
+        { attachment_id: "demo-pdf", filename: "定位块.pdf", role: "primary_drawing" },
+        { attachment_id: "demo-step", filename: "定位块.step", role: "companion_model" },
+      ],
+      summary: {
+        technical_status: "verified",
+        facts: [{
+          kind: "material",
+          value: "6061-T6",
+          confidence: 0.99,
+          technical_status: "verified",
+          evidence_refs: [{
+            attachment_id: "demo-pdf",
+            page: 1,
+            ref: `drawing:${"a".repeat(64)}:page:1:region:0.1,0.2,0.3,0.04`,
+            normalized_bbox: [0.1, 0.2, 0.3, 0.04],
+          }],
+        }],
+        issues: [],
+      },
+      task_id: "private-task-must-not-map",
+      report_id: "private-report-must-not-map",
+      fingerprint: "private-fingerprint-must-not-map",
+    }), { status: 200, headers: { "Content-Type": "application/json" } });
+  };
+
+  try {
+    const result = await createDemoGateway("http://127.0.0.1:8010").startDrawingAnalysis(
+      "demo-token",
+      {
+        clientAnalysisId: "analysis-command-1",
+        attachments: [
+          { attachmentId: "demo-pdf", role: "primary_drawing" },
+          { attachmentId: "demo-step", role: "companion_model" },
+        ],
+      },
+    );
+
+    assert.equal(new URL(calls[0].url).pathname, "/api/v1/demo/drawing-analyses");
+    assert.deepEqual(JSON.parse(String(calls[0].init.body)), {
+      client_analysis_id: "analysis-command-1",
+      attachments: [
+        { attachment_id: "demo-pdf", role: "primary_drawing" },
+        { attachment_id: "demo-step", role: "companion_model" },
+      ],
+    });
+    assert.equal(result.id, "public-analysis-1");
+    assert.equal(result.status, "succeeded");
+    assert.equal(result.attachments[0].filename, "定位块.pdf");
+    assert.equal(result.summary.technicalStatus, "verified");
+    assert.equal(result.summary.facts[0].evidenceRefs[0].attachmentId, "demo-pdf");
+    assert.doesNotMatch(JSON.stringify(result), /private-task|private-report|fingerprint/);
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test("演示 API 错误保留 HTTP 状态供轮询判断是否重试", async () => {
+  const { createDemoGateway } = await loadDemoApi();
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ detail: "演示会话已失效" }),
+    { status: 401, headers: { "Content-Type": "application/json" } },
+  );
+
+  try {
+    await assert.rejects(
+      createDemoGateway("http://127.0.0.1:8010").loadDrawingAnalysis(
+        "expired-token",
+        "analysis-1",
+      ),
+      (error) => error instanceof Error
+        && error.message === "演示会话已失效"
+        && error.status === 401,
+    );
   } finally {
     globalThis.fetch = previousFetch;
   }

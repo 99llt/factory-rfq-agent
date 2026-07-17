@@ -1,5 +1,1 @@
-import { TrialApp } from "./trial-app";
-
-export default function Home() {
-  return <TrialApp />;
-}
+export { default, generateMetadata } from "./demo/page";

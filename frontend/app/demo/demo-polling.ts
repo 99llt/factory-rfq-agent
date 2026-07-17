@@ -1,4 +1,4 @@
-import type { DemoGateway, DemoSnapshot } from "./demo-contracts";
+import type { DemoDrawingAnalysis, DemoGateway, DemoSnapshot } from "./demo-contracts";
 
 type PollWait = (delayMs: number) => Promise<void>;
 
@@ -8,6 +8,13 @@ function isProcessing(snapshot: DemoSnapshot): boolean {
 
 function waitInBrowser(delayMs: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, delayMs));
+}
+
+function isRetryablePollingError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null || !("status" in error)) return true;
+  const status = (error as { status?: unknown }).status;
+  if (status === null || status === undefined) return true;
+  return typeof status === "number" && (status === 429 || status >= 500);
 }
 
 export async function pollPendingDemoSession({
@@ -32,8 +39,9 @@ export async function pollPendingDemoSession({
     let snapshot: DemoSnapshot;
     try {
       snapshot = await gateway.loadSession(token);
-    } catch {
-      // The queued inquiry still exists. Retry after a transient network failure.
+    } catch (error) {
+      if (!isRetryablePollingError(error)) throw error;
+      // The queued inquiry still exists. Retry after a transient network/server failure.
       continue;
     }
 
@@ -41,4 +49,36 @@ export async function pollPendingDemoSession({
     onSnapshot(snapshot);
     if (!isProcessing(snapshot)) return;
   }
+}
+
+export async function pollDemoDrawingAnalysis({
+  gateway,
+  token,
+  analysis,
+  onUpdate,
+  wait = waitInBrowser,
+  intervalMs = 1000,
+  maxAttempts = 300,
+}: {
+  gateway: Pick<DemoGateway, "loadDrawingAnalysis">;
+  token: string;
+  analysis: DemoDrawingAnalysis;
+  onUpdate?: (analysis: DemoDrawingAnalysis) => void;
+  wait?: PollWait;
+  intervalMs?: number;
+  maxAttempts?: number;
+}): Promise<DemoDrawingAnalysis> {
+  let current = analysis;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    if (current.status === "succeeded" || current.status === "failed") return current;
+    await wait(intervalMs);
+    try {
+      current = await gateway.loadDrawingAnalysis(token, current.id);
+      onUpdate?.(current);
+    } catch (error) {
+      if (!isRetryablePollingError(error)) throw error;
+      // A transient network/server failure must not orphan the analysis task.
+    }
+  }
+  throw new Error("图纸分析等待超时，请稍后重试。");
 }

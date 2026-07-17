@@ -2,13 +2,23 @@ import type {
   DemoAttachment,
   DemoClientSession,
   DemoDiagnostics,
+  DemoDrawingAnalysis,
+  DemoDrawingTechnicalStatus,
   DemoGateway,
   DemoMessage,
   DemoSnapshot,
   DemoSummary,
 } from "./demo-contracts";
+import { fileSha256 } from "./demo-pending";
 
 type Json = Record<string, unknown>;
+
+export class DemoApiError extends Error {
+  constructor(message: string, readonly status: number | null) {
+    super(message);
+    this.name = "DemoApiError";
+  }
+}
 
 const nonNegativeInteger = (value: unknown): number => {
   const parsed = Number(value);
@@ -49,7 +59,10 @@ async function request<T>(baseUrl: string, path: string, init: RequestInit = {})
   try {
     response = await fetch(`${baseUrl}${path}`, init);
   } catch (error) {
-    throw new Error(error instanceof Error ? `无法连接演示服务：${error.message}` : "无法连接演示服务");
+    throw new DemoApiError(
+      error instanceof Error ? `无法连接演示服务：${error.message}` : "无法连接演示服务",
+      null,
+    );
   }
   if (!response.ok) {
     let message = `演示服务请求失败（${response.status}）`;
@@ -57,7 +70,7 @@ async function request<T>(baseUrl: string, path: string, init: RequestInit = {})
       const payload = await response.json() as Json;
       if (typeof payload.detail === "string") message = payload.detail;
     } catch { /* keep the stable fallback */ }
-    throw new Error(message);
+    throw new DemoApiError(message, response.status);
   }
   if (response.status === 204) return undefined as T;
   return response.json() as Promise<T>;
@@ -87,7 +100,6 @@ function mapAttachment(raw: Json): DemoAttachment {
     filename: String(raw.filename),
     mediaType: String(raw.media_type),
     sizeBytes: Number(raw.size_bytes),
-    sha256: String(raw.sha256),
     analysis: analysis ? {
       disposition: String(analysis.disposition),
       requiresOwnerReview: Boolean(analysis.requires_owner_review),
@@ -102,6 +114,61 @@ function mapAttachment(raw: Json): DemoAttachment {
       warnings: ((analysis.warnings as unknown[]) ?? []).map(String),
       parserVersion: String(analysis.parser_version),
       pagesProcessed: Number(analysis.pages_processed),
+    } : null,
+  };
+}
+
+function drawingTechnicalStatus(value: unknown): DemoDrawingTechnicalStatus {
+  if (value === "verified" || value === "conflict" || value === "unsupported") return value;
+  return "uncertain";
+}
+
+function mapDrawingAnalysis(raw: Json): DemoDrawingAnalysis {
+  const summary = raw.summary as Json | null;
+  const rawStatus = raw.status;
+  const status = rawStatus === "running" || rawStatus === "succeeded" || rawStatus === "failed"
+    ? rawStatus
+    : "queued";
+  return {
+    id: String(raw.id),
+    status,
+    errorCode: nullableString(raw.error_code),
+    reused: Boolean(raw.reused),
+    attachments: ((raw.attachments as Json[] | undefined) ?? []).map((item) => ({
+      attachmentId: String(item.attachment_id),
+      filename: String(item.filename),
+      role: item.role === "supplementary_drawing" || item.role === "companion_model"
+        ? item.role
+        : "primary_drawing",
+    })),
+    summary: summary ? {
+      technicalStatus: drawingTechnicalStatus(summary.technical_status),
+      facts: ((summary.facts as Json[] | undefined) ?? []).map((fact) => ({
+        kind: String(fact.kind),
+        value: String(fact.value),
+        confidence: Number(fact.confidence),
+        technicalStatus: drawingTechnicalStatus(fact.technical_status),
+        evidenceRefs: ((fact.evidence_refs as Json[] | undefined) ?? []).map((evidence) => {
+          const bbox = evidence.normalized_bbox;
+          return {
+            attachmentId: String(evidence.attachment_id),
+            page: nonNegativeInteger(evidence.page),
+            ref: String(evidence.ref),
+            normalizedBbox: Array.isArray(bbox) && bbox.length === 4
+              ? bbox.map(Number) as [number, number, number, number]
+              : null,
+          };
+        }),
+      })),
+      issues: ((summary.issues as Json[] | undefined) ?? []).map((issue) => ({
+        code: String(issue.code),
+        technicalStatus: drawingTechnicalStatus(issue.technical_status),
+        severity: issue.severity === "blocker" || issue.severity === "info" ? issue.severity : "warning",
+        affectedField: nullableString(issue.affected_field),
+        attachmentId: nullableString(issue.attachment_id),
+        candidateValues: ((issue.candidate_values as unknown[]) ?? []).map(String),
+        evidenceRefs: ((issue.evidence_refs as unknown[]) ?? []).map(String),
+      })),
     } : null,
   };
 }
@@ -142,6 +209,9 @@ function mapMessage(raw: Json): DemoMessage {
     runId: raw.run_id === null ? null : String(raw.run_id),
     summary: mapSummary(raw.summary as Json | null),
     attachments: ((raw.attachments as Json[] | undefined) ?? []).map(mapAttachment),
+    drawingAnalysis: raw.drawing_analysis
+      ? mapDrawingAnalysis(raw.drawing_analysis as Json)
+      : null,
     feedback: feedback ? {
       verdict: feedback.verdict === "incorrect" ? "incorrect" : feedback.verdict === "partial" ? "partial" : "correct",
       note: String(feedback.note ?? ""),
@@ -173,11 +243,6 @@ function mapSnapshot(raw: Json): DemoSnapshot {
   };
 }
 
-async function fileSha256(file: File): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
 export function createDemoGateway(rawBaseUrl: string): DemoGateway {
   const baseUrl = rawBaseUrl.replace(/\/$/, "");
   if (!/^https?:\/\//.test(baseUrl)) throw new Error("Demo API URL must be absolute.");
@@ -206,6 +271,7 @@ export function createDemoGateway(rawBaseUrl: string): DemoGateway {
           body: input.body,
           attachment_ids: input.attachmentIds,
           client_message_id: input.clientMessageId,
+          ...(input.drawingAnalysisId ? { drawing_analysis_id: input.drawingAnalysisId } : {}),
         }),
       }));
     },
@@ -217,6 +283,26 @@ export function createDemoGateway(rawBaseUrl: string): DemoGateway {
         headers: { ...auth(token), "X-Content-SHA256": await fileSha256(file) },
         body: form,
       }));
+    },
+    async startDrawingAnalysis(token, input) {
+      return mapDrawingAnalysis(await request<Json>(baseUrl, "/api/v1/demo/drawing-analyses", {
+        method: "POST",
+        headers: { ...auth(token), "Content-Type": "application/json" },
+        body: json({
+          client_analysis_id: input.clientAnalysisId,
+          attachments: input.attachments.map((item) => ({
+            attachment_id: item.attachmentId,
+            role: item.role,
+          })),
+        }),
+      }));
+    },
+    async loadDrawingAnalysis(token, analysisId) {
+      return mapDrawingAnalysis(await request<Json>(
+        baseUrl,
+        `/api/v1/demo/drawing-analyses/${encodeURIComponent(analysisId)}`,
+        { headers: auth(token) },
+      ));
     },
     async evaluate(token, input) {
       return mapSnapshot(await request<Json>(baseUrl, "/api/v1/demo/feedback", {

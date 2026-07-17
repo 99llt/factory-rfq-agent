@@ -100,6 +100,7 @@ class ReceiveCustomerMessage:
     received_at: datetime
     safety: MessageSafety = MessageSafety.NORMAL
     attachments: tuple[ArchivedAttachmentRef, ...] = ()
+    drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
     channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
 
     def __post_init__(self) -> None:
@@ -114,6 +115,17 @@ class ReceiveCustomerMessage:
             )
         if len(set(attachment_ids)) != len(attachment_ids):
             raise ValueError("customer message attachments must not be duplicated")
+        analysis_ids = tuple(item.attachment_id for item in self.drawing_analyses)
+        if len(set(analysis_ids)) != len(analysis_ids):
+            raise ValueError("customer message drawing analyses must not be duplicated")
+        attachments_by_id = {item.id: item for item in self.attachments}
+        if any(
+            analysis.attachment_id not in attachments_by_id
+            or attachments_by_id[analysis.attachment_id].sha256
+            != analysis.attachment_sha256
+            for analysis in self.drawing_analyses
+        ):
+            raise ValueError("drawing analyses must match the customer message attachments")
 
 
 @dataclass(frozen=True, slots=True)

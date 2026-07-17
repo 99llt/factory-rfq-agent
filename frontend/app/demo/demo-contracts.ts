@@ -27,7 +27,6 @@ export interface DemoAttachment {
   filename: string;
   mediaType: string;
   sizeBytes: number;
-  sha256: string;
   analysis: {
     disposition: string;
     requiresOwnerReview: boolean;
@@ -37,6 +36,50 @@ export interface DemoAttachment {
     parserVersion: string;
     pagesProcessed: number;
   } | null;
+}
+
+export type DemoDrawingRole = "primary_drawing" | "supplementary_drawing" | "companion_model";
+export type DemoDrawingTaskStatus = "queued" | "running" | "succeeded" | "failed";
+export type DemoDrawingTechnicalStatus = "verified" | "uncertain" | "conflict" | "unsupported";
+
+export interface DemoDrawingEvidenceRef {
+  attachmentId: string;
+  page: number;
+  ref: string;
+  normalizedBbox: [number, number, number, number] | null;
+}
+
+export interface DemoDrawingSummaryFact {
+  kind: string;
+  value: string;
+  confidence: number;
+  technicalStatus: DemoDrawingTechnicalStatus;
+  evidenceRefs: DemoDrawingEvidenceRef[];
+}
+
+export interface DemoDrawingIssue {
+  code: string;
+  technicalStatus: DemoDrawingTechnicalStatus;
+  severity: "info" | "warning" | "blocker";
+  affectedField: string | null;
+  attachmentId: string | null;
+  candidateValues: string[];
+  evidenceRefs: string[];
+}
+
+export interface DemoDrawingAnalysisSummary {
+  technicalStatus: DemoDrawingTechnicalStatus;
+  facts: DemoDrawingSummaryFact[];
+  issues: DemoDrawingIssue[];
+}
+
+export interface DemoDrawingAnalysis {
+  id: string;
+  status: DemoDrawingTaskStatus;
+  errorCode: string | null;
+  reused: boolean;
+  attachments: Array<{ attachmentId: string; filename: string; role: DemoDrawingRole }>;
+  summary: DemoDrawingAnalysisSummary | null;
 }
 
 export interface DemoFeedback {
@@ -77,6 +120,7 @@ export interface DemoMessage {
   runId: string | null;
   summary: DemoSummary | null;
   attachments: DemoAttachment[];
+  drawingAnalysis: DemoDrawingAnalysis | null;
   feedback: DemoFeedback | null;
   diagnostics: DemoDiagnostics | null;
 }
@@ -103,7 +147,9 @@ export interface DemoGateway {
   loadSession(token: string): Promise<DemoSnapshot>;
   clearSession(token: string): Promise<void>;
   deleteAttachment(token: string, attachmentId: string): Promise<void>;
-  sendMessage(token: string, input: { body: string; attachmentIds: string[]; clientMessageId: string }): Promise<DemoSnapshot>;
+  sendMessage(token: string, input: { body: string; attachmentIds: string[]; clientMessageId: string; drawingAnalysisId?: string | null }): Promise<DemoSnapshot>;
   uploadAttachment(token: string, file: File): Promise<DemoAttachment>;
+  startDrawingAnalysis(token: string, input: { clientAnalysisId: string; attachments: Array<{ attachmentId: string; role: DemoDrawingRole }> }): Promise<DemoDrawingAnalysis>;
+  loadDrawingAnalysis(token: string, analysisId: string): Promise<DemoDrawingAnalysis>;
   evaluate(token: string, input: { runId: string; verdict: DemoVerdict; note: string }): Promise<DemoSnapshot>;
 }

@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "智询台 · 工厂询单客服后台",
-  description: "机加工工厂内部询单、报价、双审核与知识治理工作台。",
+  title: "工厂询单助手 · 客户演示",
+  description: "模拟客户发送机加工询盘，体验需求提取、图纸理解、澄清追问与安全转人工。",
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

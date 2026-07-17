@@ -46,10 +46,21 @@ _CRITICAL_FACTS = frozenset(
 _VISION_FACTS = tuple(
     item for item in DrawingFactKind if not item.value.startswith("cad_")
 )
+DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK = 12
+DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK = 4
+DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK = 16
 
 
 class DrawingVisionError(RuntimeError):
     """Fail-closed visual model or rendering failure."""
+
+
+class DrawingVisionProviderError(DrawingVisionError):
+    """Retryable external visual-model transport or response failure."""
+
+
+class DrawingVisionBudgetExceeded(DrawingVisionError):
+    """A task exhausted its page, recheck, or provider-call allowance."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +205,47 @@ class DrawingPageRenderer(Protocol):
     def render(self, attachment: DrawingPackageAttachment) -> tuple[RenderedDrawingPage, ...]: ...
 
 
+class _BudgetedDrawingVisionModel:
+    """Count every provider attempt, including crop rechecks, for one task."""
+
+    def __init__(
+        self,
+        *,
+        delegate: DrawingVisionModel,
+        max_pages: int,
+        max_rechecks: int,
+        max_provider_calls: int,
+    ) -> None:
+        self._delegate = delegate
+        self._max_pages = max_pages
+        self._max_rechecks = max_rechecks
+        self._max_provider_calls = max_provider_calls
+        self._pages = 0
+        self._rechecks = 0
+        self._provider_calls = 0
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        is_recheck = image.source_region is not None
+        if self._provider_calls >= self._max_provider_calls:
+            raise DrawingVisionBudgetExceeded(
+                "Drawing vision provider-call budget was exhausted."
+            )
+        if is_recheck and self._rechecks >= self._max_rechecks:
+            raise DrawingVisionBudgetExceeded(
+                "Drawing vision crop-recheck budget was exhausted."
+            )
+        if not is_recheck and self._pages >= self._max_pages:
+            raise DrawingVisionBudgetExceeded(
+                "Drawing vision page budget was exhausted."
+            )
+        self._provider_calls += 1
+        if is_recheck:
+            self._rechecks += 1
+        else:
+            self._pages += 1
+        return self._delegate.analyze(image)
+
+
 class OpenAICompatibleDrawingVisionModel:
     """One Qwen/Kimi-compatible image call with strict local response validation."""
 
@@ -223,9 +275,13 @@ class OpenAICompatibleDrawingVisionModel:
         try:
             response = self._transport.post(request)
         except (OSError, TimeoutError) as error:
-            raise DrawingVisionError("Drawing vision transport failed.") from error
+            raise DrawingVisionProviderError(
+                "Drawing vision transport failed."
+            ) from error
         if not 200 <= response.status_code < 300:
-            raise DrawingVisionError("Drawing vision service returned a non-success status.")
+            raise DrawingVisionProviderError(
+                "Drawing vision service returned a non-success status."
+            )
         return _completion(response.body, page=image.page, configured_model=self.model_id)
 
 
@@ -333,11 +389,25 @@ class EvidenceVerifiedDrawingPackageProcessor:
         renderer: DrawingPageRenderer,
         vision: DrawingVisionModel,
         approved_cohorts: frozenset[tuple[DrawingFactKind, str]] | None = None,
+        max_pages_per_task: int = DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
+        max_rechecks_per_task: int = DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
+        max_provider_calls_per_task: int = (
+            DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK
+        ),
     ) -> None:
+        if max_pages_per_task < 1:
+            raise ValueError("Drawing vision task page budget must be positive.")
+        if max_rechecks_per_task < 0:
+            raise ValueError("Drawing vision task recheck budget cannot be negative.")
+        if max_provider_calls_per_task < 1:
+            raise ValueError("Drawing vision task provider-call budget must be positive.")
         self._deterministic = deterministic
         self._renderer = renderer
         self._vision = vision
         self._approved_cohorts = approved_cohorts
+        self._max_pages_per_task = max_pages_per_task
+        self._max_rechecks_per_task = max_rechecks_per_task
+        self._max_provider_calls_per_task = max_provider_calls_per_task
 
     def process(
         self,
@@ -347,6 +417,10 @@ class EvidenceVerifiedDrawingPackageProcessor:
         completed_at: datetime,
         heartbeat: Callable[[], None] | None = None,
     ) -> DrawingAnalysisReport:
+        if task.attempt_count > 1:
+            raise DrawingVisionBudgetExceeded(
+                "A reclaimed lease cannot start a second visual provider budget."
+            )
         report = self._deterministic.process(
             task,
             report_id=report_id,
@@ -357,6 +431,12 @@ class EvidenceVerifiedDrawingPackageProcessor:
         issues = list(report.issues)
         attachments = list(report.attachments)
         agreed_fields: set[tuple[str, DrawingFactKind]] = set()
+        budgeted_vision = _BudgetedDrawingVisionModel(
+            delegate=self._vision,
+            max_pages=self._max_pages_per_task,
+            max_rechecks=self._max_rechecks_per_task,
+            max_provider_calls=self._max_provider_calls_per_task,
+        )
         for attachment in task.package.attachments:
             if attachment.role is DrawingAttachmentRole.COMPANION_MODEL:
                 continue
@@ -390,12 +470,12 @@ class EvidenceVerifiedDrawingPackageProcessor:
                 for page in pages:
                     if heartbeat is not None:
                         heartbeat()
-                    completion = self._vision.analyze(page)
+                    completion = budgeted_vision.analyze(page)
                     model_id = completion.model_id
                     _merge_completion(
                         completion=completion,
                         page=page,
-                        vision=self._vision,
+                        vision=budgeted_vision,
                         facts=facts,
                         issues=issues,
                         agreed_fields=agreed_fields,
@@ -403,6 +483,18 @@ class EvidenceVerifiedDrawingPackageProcessor:
                         approved_fields=approved_fields,
                     )
                 _mark_visual_adapter(attachments, attachment.attachment_id, model_id)
+            except DrawingVisionProviderError:
+                raise
+            except DrawingVisionBudgetExceeded as error:
+                issues.append(
+                    DrawingAnalysisIssue(
+                        code=_vision_failure_code(error),
+                        technical_status=DrawingTechnicalStatus.UNSUPPORTED,
+                        severity=DrawingIssueSeverity.BLOCKER,
+                        attachment_id=attachment.attachment_id,
+                    )
+                )
+                break
             except DrawingVisionError as error:
                 issues.append(
                     DrawingAnalysisIssue(
@@ -474,12 +566,18 @@ def _completion(body: str, *, page: int, configured_model: str) -> DrawingVision
         payload = cast(dict[str, Any], json.loads(content))
         raw_candidates = cast(list[dict[str, Any]], payload["candidates"])
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:
-        raise DrawingVisionError("Drawing vision response is not valid JSON data.") from error
+        raise DrawingVisionProviderError(
+            "Drawing vision response is not valid JSON data."
+        ) from error
     if not isinstance(raw_candidates, list) or len(raw_candidates) > 100:
-        raise DrawingVisionError("Drawing vision response has an invalid candidate list.")
+        raise DrawingVisionProviderError(
+            "Drawing vision response has an invalid candidate list."
+        )
     raw_instruction_regions = payload.get("instruction_regions", [])
     if not isinstance(raw_instruction_regions, list) or len(raw_instruction_regions) > 50:
-        raise DrawingVisionError("Drawing vision response has an invalid instruction-risk list.")
+        raise DrawingVisionProviderError(
+            "Drawing vision response has an invalid instruction-risk list."
+        )
     candidates = tuple(_candidate(item, page=page) for item in raw_candidates)
     instruction_regions = tuple(
         _instruction_region(cast(dict[str, Any], item), page=page)
@@ -487,7 +585,9 @@ def _completion(body: str, *, page: int, configured_model: str) -> DrawingVision
     )
     model_id = envelope.get("model")
     if isinstance(model_id, str) and model_id and model_id != configured_model:
-        raise DrawingVisionError("Drawing vision response model identity does not match.")
+        raise DrawingVisionProviderError(
+            "Drawing vision response model identity does not match."
+        )
     return DrawingVisionCompletion(
         model_id=model_id if isinstance(model_id, str) and model_id else configured_model,
         candidates=candidates,
@@ -516,7 +616,7 @@ def _candidate(value: dict[str, Any], *, page: int) -> DrawingVisionCandidate:
             needs_recheck=value.get("needs_recheck", False) is True,
         )
     except (KeyError, TypeError, ValueError) as error:
-        raise DrawingVisionError(
+        raise DrawingVisionProviderError(
             "Drawing vision candidate violates the evidence contract."
         ) from error
 
@@ -543,7 +643,7 @@ def _instruction_region(
             confidence=_number(value["confidence"]),
         )
     except (KeyError, TypeError, ValueError) as error:
-        raise DrawingVisionError(
+        raise DrawingVisionProviderError(
             "Drawing vision instruction-risk region violates the evidence contract."
         ) from error
 
@@ -1006,6 +1106,8 @@ def _attachment_input_type(
 
 
 def _vision_failure_code(error: Exception) -> str:
+    if isinstance(error, DrawingVisionBudgetExceeded):
+        return "visual_analysis_budget_exceeded"
     if isinstance(error, DrawingVisionError):
         return "visual_analysis_failed"
     return "visual_analysis_internal_error"

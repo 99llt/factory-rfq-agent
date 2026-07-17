@@ -30,6 +30,15 @@ from factory_rfq.agent.contracts import (
     RequirementField,
     SendPolicyDisposition,
 )
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisSummary,
+    DrawingAttachmentRole,
+    DrawingTaskStatus,
+    validate_drawing_attachment_roles,
+)
+from factory_rfq.drawing.vision import (
+    DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
+)
 from factory_rfq.files import Scanner
 from factory_rfq.trial.contracts import (
     AgentRunStatus,
@@ -50,10 +59,17 @@ from .drawing import (
     DemoDrawingAnalysis,
     DemoDrawingAnalyzer,
     DemoDrawingFact,
+    DemoUploadError,
     DemoUploadStore,
     present_attachment,
 )
-from .trial_channel import DemoChannelView, WorkspaceDemoChannel
+from .trial_channel import (
+    DemoChannelConflict,
+    DemoChannelError,
+    DemoChannelView,
+    DemoDrawingTaskView,
+    WorkspaceDemoChannel,
+)
 
 __all__ = [
     "DemoDrawingAnalysis",
@@ -86,6 +102,10 @@ class DemoLimits:
     max_agent_runs_per_source_per_minute: int = 12
     max_session_creations_per_source_per_minute: int = 10
     max_agent_runs_per_day: int = 500
+    max_drawing_vision_provider_calls_per_task: int = (
+        DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK
+    )
+    max_drawing_vision_provider_calls_per_day: int = 1_000
     max_active_sessions: int = 1_000
     max_source_buckets: int = 2_048
 
@@ -99,10 +119,19 @@ class DemoLimits:
             self.max_agent_runs_per_source_per_minute,
             self.max_session_creations_per_source_per_minute,
             self.max_agent_runs_per_day,
+            self.max_drawing_vision_provider_calls_per_task,
+            self.max_drawing_vision_provider_calls_per_day,
             self.max_active_sessions,
             self.max_source_buckets,
         ) < 1:
             raise ValueError("Demo message limits must be positive.")
+        if (
+            self.max_drawing_vision_provider_calls_per_task
+            > self.max_drawing_vision_provider_calls_per_day
+        ):
+            raise ValueError(
+                "The daily drawing vision budget must cover at least one task."
+            )
 
 
 @dataclass(slots=True)
@@ -228,6 +257,18 @@ class _DemoTraceCollector:
 
 
 @dataclass(slots=True)
+class DemoDrawingTaskLink:
+    id: str
+    client_analysis_id: str
+    task_id: str
+    attachments: tuple[tuple[DemoAttachment, DrawingAttachmentRole], ...]
+    status: DrawingTaskStatus
+    summary: DrawingAnalysisSummary | None = None
+    error_code: str | None = None
+    reused: bool = False
+
+
+@dataclass(slots=True)
 class DemoSession:
     id: str
     secret_hash: str
@@ -244,6 +285,11 @@ class DemoSession:
     linked_work_item_id: str | None = None
     linked_receipts: dict[str, MessageReceipt] = field(default_factory=dict)
     linked_attachments_by_message: dict[str, tuple[DemoAttachment, ...]] = field(
+        default_factory=dict
+    )
+    drawing_tasks_by_id: dict[str, DemoDrawingTaskLink] = field(default_factory=dict)
+    drawing_task_id_by_client_id: dict[str, str] = field(default_factory=dict)
+    linked_drawing_task_by_message: dict[str, DemoDrawingTaskLink] = field(
         default_factory=dict
     )
     lock: Any = field(default_factory=RLock, repr=False)
@@ -365,7 +411,9 @@ class SqliteDailyBudget:
                 "(day TEXT PRIMARY KEY, used INTEGER NOT NULL)"
             )
 
-    def reserve(self, *, day: str, limit: int) -> bool:
+    def reserve(self, *, day: str, limit: int, units: int = 1) -> bool:
+        if units < 1:
+            raise ValueError("Daily budget reservation units must be positive.")
         with closing(
             sqlite3.connect(self._path, timeout=5, isolation_level=None)
         ) as connection:
@@ -375,13 +423,13 @@ class SqliteDailyBudget:
                 (day,),
             ).fetchone()
             used = int(row[0]) if row is not None else 0
-            if used >= limit:
+            if used + units > limit:
                 connection.rollback()
                 return False
             connection.execute(
-                "INSERT INTO demo_daily_budget(day, used) VALUES(?, 1) "
-                "ON CONFLICT(day) DO UPDATE SET used = used + 1",
-                (day,),
+                "INSERT INTO demo_daily_budget(day, used) VALUES(?, ?) "
+                "ON CONFLICT(day) DO UPDATE SET used = used + ?",
+                (day, units, units),
             )
             connection.execute("DELETE FROM demo_daily_budget WHERE day <> ?", (day,))
             connection.commit()
@@ -415,9 +463,18 @@ class DemoConversationService:
             on_remove=self._uploads.delete_session,
             max_sessions=self._limits.max_active_sessions,
         )
-        self._drawing_analyzer = drawing_analyzer or CurrentDrawingAnalyzer(self._uploads)
+        self._drawing_analyzer = (
+            drawing_analyzer
+            if drawing_analyzer is not None
+            else CurrentDrawingAnalyzer(self._uploads)
+            if trial_channel is None
+            else None
+        )
         self._budget_lock = RLock()
         self._daily_budget = SqliteDailyBudget(root / "demo-budget.sqlite3")
+        self._drawing_vision_daily_budget = SqliteDailyBudget(
+            root / "demo-drawing-vision-budget.sqlite3"
+        )
         self._source_session_times: dict[str, list[datetime]] = {}
         self._source_agent_times: dict[str, list[datetime]] = {}
 
@@ -458,14 +515,15 @@ class DemoConversationService:
                 content=content,
                 declared_sha256=declared_sha256,
             )
-            try:
-                attachment.analysis = self._drawing_analyzer.analyze(attachment)
-            except Exception:
-                self._uploads.delete_attachment(
-                    session_id=session.id,
-                    attachment_id=attachment.id,
-                )
-                raise
+            if self._drawing_analyzer is not None:
+                try:
+                    attachment.analysis = self._drawing_analyzer.analyze(attachment)
+                except Exception:
+                    self._uploads.delete_attachment(
+                        session_id=session.id,
+                        attachment_id=attachment.id,
+                    )
+                    raise
             return present_attachment(attachment)
 
     def delete_attachment(self, token: str, *, attachment_id: str) -> None:
@@ -474,6 +532,110 @@ class DemoConversationService:
                 session_id=session.id,
                 attachment_id=attachment_id,
             )
+
+    def start_drawing_analysis(
+        self,
+        token: str,
+        *,
+        client_analysis_id: str,
+        attachments: tuple[tuple[str, DrawingAttachmentRole], ...],
+        source_key: str = "unknown",
+    ) -> dict[str, object]:
+        client_analysis_id = client_analysis_id.strip()
+        if not client_analysis_id:
+            raise DemoChannelError("client_analysis_id 不能为空。")
+        with self._sessions.locked(token) as session:
+            if self._trial_channel is None:
+                raise DemoSessionError("异步图纸分析仅在独立演示链路中可用。")
+            existing_id = session.drawing_task_id_by_client_id.get(client_analysis_id)
+            if existing_id is not None:
+                existing = session.drawing_tasks_by_id[existing_id]
+                requested = tuple((item_id, role) for item_id, role in attachments)
+                original = tuple((item.id, role) for item, role in existing.attachments)
+                if requested != original:
+                    raise DemoChannelConflict(
+                        "同一个图纸分析编号不能用于不同附件，请刷新后重试。"
+                    )
+                self._refresh_drawing_task(existing)
+                if existing.status is DrawingTaskStatus.FAILED:
+                    assert self._trial_channel is not None
+                    self._reserve_agent_budget(session, source_key=source_key)
+                    self._reserve_drawing_vision_budget()
+                    self._update_drawing_task(
+                        existing,
+                        self._trial_channel.submit_drawing_analysis(
+                            session_id=session.id,
+                            client_analysis_id=client_analysis_id,
+                            attachments=existing.attachments,
+                            open_attachment=self._uploads.open_read,
+                        ),
+                    )
+                return _present_drawing_task(existing)
+            attachment_ids = tuple(item_id for item_id, _ in attachments)
+            if len(set(attachment_ids)) != len(attachment_ids):
+                raise DemoUploadError("图纸分析附件不能重复。")
+            resolved = self._uploads.resolve(
+                session_id=session.id,
+                attachment_ids=attachment_ids,
+            )
+            manifest = tuple(
+                (attachment, role)
+                for attachment, (_, role) in zip(resolved, attachments, strict=True)
+            )
+            try:
+                validate_drawing_attachment_roles(
+                    tuple((role, attachment.filename) for attachment, role in manifest)
+                )
+            except ValueError as error:
+                raise DemoChannelError(str(error)) from error
+            self._reserve_agent_budget(session, source_key=source_key)
+            self._reserve_drawing_vision_budget()
+            view = self._trial_channel.submit_drawing_analysis(
+                session_id=session.id,
+                client_analysis_id=client_analysis_id,
+                attachments=manifest,
+                open_attachment=self._uploads.open_read,
+            )
+            public_id = str(uuid4())
+            link = DemoDrawingTaskLink(
+                id=public_id,
+                client_analysis_id=client_analysis_id,
+                task_id=view.receipt.task_id,
+                attachments=manifest,
+                status=view.receipt.status,
+                summary=view.summary,
+                error_code=view.receipt.error_code,
+                reused=view.receipt.reused,
+            )
+            session.drawing_tasks_by_id[public_id] = link
+            session.drawing_task_id_by_client_id[client_analysis_id] = public_id
+            return _present_drawing_task(link)
+
+    def drawing_analysis(self, token: str, *, analysis_id: str) -> dict[str, object]:
+        with self._sessions.locked(token) as session:
+            link = session.drawing_tasks_by_id.get(analysis_id)
+            if link is None:
+                raise DemoUploadError("图纸分析不存在或不属于当前会话。")
+            return self._refresh_drawing_task(link)
+
+    def _refresh_drawing_task(self, link: DemoDrawingTaskLink) -> dict[str, object]:
+        assert self._trial_channel is not None
+        self._update_drawing_task(
+            link,
+            self._trial_channel.view_drawing_analysis(link.task_id),
+        )
+        return _present_drawing_task(link)
+
+    @staticmethod
+    def _update_drawing_task(
+        link: DemoDrawingTaskLink,
+        view: DemoDrawingTaskView,
+    ) -> None:
+        link.task_id = view.receipt.task_id
+        link.status = view.receipt.status
+        link.summary = view.summary
+        link.error_code = view.receipt.error_code
+        link.reused = view.receipt.reused
 
     def evaluate_response(
         self,
@@ -515,6 +677,7 @@ class DemoConversationService:
         attachment_ids: tuple[str, ...] = (),
         source_key: str = "unknown",
         client_message_id: str | None = None,
+        drawing_analysis_id: str | None = None,
     ) -> dict[str, object]:
         with self._sessions.locked(token) as session:
             return self._send_message_for(
@@ -523,6 +686,7 @@ class DemoConversationService:
                 attachment_ids=attachment_ids,
                 source_key=source_key,
                 client_message_id=client_message_id,
+                drawing_analysis_id=drawing_analysis_id,
             )
 
     def _send_message_for(
@@ -533,6 +697,7 @@ class DemoConversationService:
         attachment_ids: tuple[str, ...],
         source_key: str,
         client_message_id: str | None,
+        drawing_analysis_id: str | None,
     ) -> dict[str, object]:
         if self._trial_channel is not None:
             return self._enqueue_linked_message(
@@ -541,7 +706,10 @@ class DemoConversationService:
                 attachment_ids=attachment_ids,
                 source_key=source_key,
                 client_message_id=client_message_id or str(uuid4()),
+                drawing_analysis_id=drawing_analysis_id,
             )
+        if drawing_analysis_id is not None:
+            raise DemoSessionError("当前演示处理器不能绑定异步图纸分析。")
         if session.closed:
             raise DemoSessionError("This demo conversation is closed. Start a new session.")
         if session.customer_message_count >= self._limits.max_messages:
@@ -629,7 +797,11 @@ class DemoConversationService:
         attachment_ids: tuple[str, ...],
         source_key: str,
         client_message_id: str,
+        drawing_analysis_id: str | None,
     ) -> dict[str, object]:
+        client_message_id = client_message_id.strip()
+        if not client_message_id:
+            raise DemoSessionError("client_message_id 不能为空。")
         is_retry = client_message_id in session.linked_receipts
         if not is_retry and session.customer_message_count >= self._limits.max_messages:
             raise DemoLimitExceeded("This demo conversation reached its 30-message limit.")
@@ -642,6 +814,23 @@ class DemoConversationService:
             session_id=session.id,
             attachment_ids=attachment_ids,
         )
+        drawing_task: DemoDrawingTaskLink | None = None
+        if attachments:
+            if drawing_analysis_id is None:
+                if self._drawing_analyzer is None:
+                    raise DemoSessionError("请先完成图纸视觉分析。")
+            else:
+                drawing_task = session.drawing_tasks_by_id.get(drawing_analysis_id)
+                if drawing_task is None:
+                    raise DemoUploadError("图纸分析不存在或不属于当前会话。")
+                self._refresh_drawing_task(drawing_task)
+                if drawing_task.status is not DrawingTaskStatus.SUCCEEDED:
+                    raise DemoSessionError("图纸视觉分析尚未完成，请稍后重试。")
+                analyzed_ids = tuple(item.id for item, _ in drawing_task.attachments)
+                if analyzed_ids != attachment_ids:
+                    raise DemoSessionError("图纸分析结果与本次附件不匹配。")
+        elif drawing_analysis_id is not None:
+            raise DemoSessionError("无附件消息不能绑定图纸分析结果。")
         if not is_retry:
             self._reserve_agent_budget(session, source_key=source_key)
         assert self._trial_channel is not None
@@ -652,12 +841,17 @@ class DemoConversationService:
             safety=prepared.safety,
             attachments=attachments,
             open_attachment=self._uploads.open_read,
+            drawing_analysis_task_id=(
+                drawing_task.task_id if drawing_task is not None else None
+            ),
         )
         session.linked_receipts[client_message_id] = receipt
         session.linked_conversation_id = receipt.conversation_id
         session.linked_message_id = receipt.message_id
         session.linked_work_item_id = receipt.work_item_id
         session.linked_attachments_by_message[receipt.message_id] = attachments
+        if drawing_task is not None:
+            session.linked_drawing_task_by_message[receipt.message_id] = drawing_task
         return self.snapshot_for(session)
 
     def _reserve_source_session(self, source_key: str) -> None:
@@ -690,6 +884,15 @@ class DemoConversationService:
             session.agent_run_times.append(now)
             source_times.append(now)
             self._source_agent_times[bucket] = source_times
+
+    def _reserve_drawing_vision_budget(self) -> None:
+        now = self._clock()
+        if not self._drawing_vision_daily_budget.reserve(
+            day=now.date().isoformat(),
+            limit=self._limits.max_drawing_vision_provider_calls_per_day,
+            units=self._limits.max_drawing_vision_provider_calls_per_task,
+        ):
+            raise DemoLimitExceeded("今天的图纸视觉调用预算已用完，请明天再试。")
 
     def _prune_source_limits(self, now: datetime) -> None:
         for mapping in (self._source_session_times, self._source_agent_times):
@@ -769,6 +972,7 @@ class DemoConversationService:
         timeline: list[tuple[datetime, dict[str, object]]] = []
         for message in conversation.messages:
             attachments = session.linked_attachments_by_message.get(message.id, ())
+            drawing_task = session.linked_drawing_task_by_message.get(message.id)
             timeline.append(
                 (
                     message.received_at,
@@ -781,6 +985,11 @@ class DemoConversationService:
                         "summary": None,
                         "diagnostics": None,
                         "attachments": [present_attachment(item) for item in attachments],
+                        "drawing_analysis": (
+                            _present_drawing_task(drawing_task)
+                            if drawing_task is not None
+                            else None
+                        ),
                         "feedback": None,
                     },
                 )
@@ -804,6 +1013,7 @@ class DemoConversationService:
                             _present_linked_diagnostics(run) if run is not None else None
                         ),
                         "attachments": [],
+                        "drawing_analysis": None,
                         "feedback": feedback_by_response.get(response.id),
                     },
                 )
@@ -1161,6 +1371,120 @@ def _safe_int(value: str | None) -> int | None:
     return int(value)
 
 
+def _present_drawing_task(link: DemoDrawingTaskLink) -> dict[str, object]:
+    return {
+        "id": link.id,
+        "status": link.status.value,
+        "error_code": (
+            "drawing_analysis_failed"
+            if link.status is DrawingTaskStatus.FAILED
+            else None
+        ),
+        "reused": link.reused,
+        "attachments": [
+            {
+                "attachment_id": attachment.id,
+                "filename": attachment.filename,
+                "role": role.value,
+            }
+            for attachment, role in link.attachments
+        ],
+        "summary": (
+            _present_drawing_summary(link.summary, link.attachments)
+            if link.summary is not None
+            else None
+        ),
+    }
+
+
+def _present_drawing_summary(
+    summary: DrawingAnalysisSummary,
+    attachments: tuple[tuple[DemoAttachment, DrawingAttachmentRole], ...],
+) -> dict[str, object]:
+    public_ids = {
+        attachment.authoritative_ref.id: attachment.id
+        for attachment, _ in attachments
+        if attachment.authoritative_ref is not None
+    }
+    return {
+        "technical_status": summary.technical_status.value,
+        "facts": [
+            {
+                "kind": fact.kind.value,
+                "value": fact.value,
+                "confidence": fact.confidence,
+                "technical_status": fact.technical_status.value,
+                "evidence_refs": [
+                    {
+                        "attachment_id": public_ids.get(
+                            evidence.attachment_id,
+                            "unknown",
+                        ),
+                        "page": evidence.page,
+                        "ref": _public_fact_evidence_ref(
+                            public_ids.get(evidence.attachment_id, "unknown"),
+                            evidence.page,
+                            evidence.normalized_bbox,
+                        ),
+                        "normalized_bbox": (
+                            list(evidence.normalized_bbox)
+                            if evidence.normalized_bbox is not None
+                            else None
+                        ),
+                    }
+                    for evidence in fact.evidence_refs
+                ],
+            }
+            for fact in summary.facts
+        ],
+        "issues": [
+            {
+                "code": issue.code,
+                "technical_status": issue.technical_status.value,
+                "severity": issue.severity.value,
+                "affected_field": (
+                    issue.affected_field.value
+                    if issue.affected_field is not None
+                    else None
+                ),
+                "attachment_id": (
+                    public_ids.get(issue.attachment_id, "unknown")
+                    if issue.attachment_id is not None
+                    else None
+                ),
+                "candidate_values": list(issue.candidate_values),
+                "evidence_refs": [
+                    _public_issue_evidence_ref(reference)
+                    for reference in issue.evidence_refs
+                ],
+            }
+            for issue in summary.issues
+        ],
+    }
+
+
+def _public_fact_evidence_ref(
+    attachment_id: str,
+    page: int,
+    normalized_bbox: tuple[float, float, float, float] | None,
+) -> str:
+    locator = f"attachment:{attachment_id}:page:{page}"
+    if normalized_bbox is None:
+        return locator
+    coordinates = ",".join(format(value, ".6g") for value in normalized_bbox)
+    return f"{locator}:bbox:{coordinates}"
+
+
+def _public_issue_evidence_ref(reference: str) -> str:
+    parts = reference.split(":")
+    try:
+        page_index = parts.index("page")
+        page = int(parts[page_index + 1])
+    except (ValueError, IndexError):
+        return "evidence"
+    return f"page:{page}"
+
+
 def _present_message(message: DemoMessage) -> dict[str, object]:
     return {
         "id": message.id,
@@ -1171,5 +1495,6 @@ def _present_message(message: DemoMessage) -> dict[str, object]:
         "summary": message.summary,
         "diagnostics": message.diagnostics,
         "attachments": [present_attachment(item) for item in message.attachments],
+        "drawing_analysis": None,
         "feedback": message.feedback,
     }

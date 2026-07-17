@@ -354,7 +354,6 @@ def present_attachment(attachment: DemoAttachment) -> dict[str, object]:
         "filename": attachment.filename,
         "media_type": attachment.media_type,
         "size_bytes": attachment.size_bytes,
-        "sha256": attachment.sha256,
         "analysis": (
             {
                 "disposition": analysis.disposition,
@@ -365,7 +364,10 @@ def present_attachment(attachment: DemoAttachment) -> dict[str, object]:
                         "value": fact.value,
                         "requirement_field": fact.requirement_field,
                         "confidence": fact.confidence,
-                        "evidence_ref": fact.evidence_ref,
+                        "evidence_ref": _public_evidence_ref(
+                            attachment.id,
+                            fact.evidence_ref,
+                        ),
                         "requires_owner_confirmation": fact.requires_owner_confirmation,
                     }
                     for fact in analysis.facts
@@ -379,3 +381,19 @@ def present_attachment(attachment: DemoAttachment) -> dict[str, object]:
             else None
         ),
     }
+
+
+def _public_evidence_ref(attachment_id: str, reference: str) -> str:
+    parts = reference.split(":")
+    locator = f"attachment:{attachment_id}"
+    try:
+        page_index = parts.index("page")
+        locator += f":page:{int(parts[page_index + 1])}"
+    except (ValueError, IndexError):
+        return locator
+    try:
+        line_index = parts.index("line")
+        locator += f":line:{int(parts[line_index + 1])}"
+    except (ValueError, IndexError):
+        pass
+    return locator

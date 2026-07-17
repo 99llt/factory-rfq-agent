@@ -1,4 +1,4 @@
-"""Filesystem object store used only by the single-machine internal trial."""
+"""Filesystem object store used only by the single-machine Demo runtime."""
 
 from __future__ import annotations
 

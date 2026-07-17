@@ -62,6 +62,9 @@ from factory_rfq.drawing.analysis_module import (
 from factory_rfq.drawing.cad import CadEnrichedDrawingPackageProcessor, OcpStepAdapter
 from factory_rfq.drawing.promotion import DrawingPromotionGate
 from factory_rfq.drawing.vision import (
+    DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
+    DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
+    DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
     DrawingVisionConfig,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
@@ -101,9 +104,7 @@ from factory_rfq.security import (
     OwnerSessionManager,
 )
 from factory_rfq.trial.flow import (
-    ConversationReplayRunner,
     InboundMessagePolicy,
-    TrialOwnerOperations,
     TrialWorker,
     TrialWorkerVersions,
 )
@@ -168,6 +169,15 @@ class AppSettings:
     )
     drawing_vision_model: str = ""
     drawing_vision_model_revision: str = ""
+    drawing_vision_max_pages_per_task: int = (
+        DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK
+    )
+    drawing_vision_max_rechecks_per_task: int = (
+        DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK
+    )
+    drawing_vision_max_provider_calls_per_task: int = (
+        DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK
+    )
     drawing_vision_candidate_label: str = ""
     drawing_vision_promotion_result_path: str = ""
     drawing_vision_promotion_result_sha256: str = ""
@@ -234,6 +244,24 @@ class AppSettings:
             drawing_vision_model_revision=values.get(
                 "FACTORY_DRAWING_VISION_MODEL_REVISION",
                 "",
+            ),
+            drawing_vision_max_pages_per_task=int(
+                values.get(
+                    "FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK",
+                    str(DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK),
+                )
+            ),
+            drawing_vision_max_rechecks_per_task=int(
+                values.get(
+                    "FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK",
+                    str(DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK),
+                )
+            ),
+            drawing_vision_max_provider_calls_per_task=int(
+                values.get(
+                    "FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK",
+                    str(DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK),
+                )
             ),
             drawing_vision_candidate_label=values.get(
                 "FACTORY_DRAWING_VISION_CANDIDATE_LABEL",
@@ -309,6 +337,18 @@ class AppSettings:
             raise ConfigurationError("FACTORY_DRAWING_VISION_BASE_URL must be HTTP(S).")
         if self.drawing_vision_api_key and not self.drawing_vision_model.strip():
             raise ConfigurationError("FACTORY_DRAWING_VISION_MODEL must not be empty.")
+        if self.drawing_vision_max_pages_per_task < 1:
+            raise ConfigurationError(
+                "FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK must be positive."
+            )
+        if self.drawing_vision_max_rechecks_per_task < 0:
+            raise ConfigurationError(
+                "FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK cannot be negative."
+            )
+        if self.drawing_vision_max_provider_calls_per_task < 1:
+            raise ConfigurationError(
+                "FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK must be positive."
+            )
         if not self.trial_event_path.strip():
             raise ConfigurationError("FACTORY_TRIAL_EVENT_PATH must not be empty.")
         if not self.trial_code_version.strip():
@@ -499,9 +539,7 @@ class Runtime:
     agent: AgentApplication
     conversation_agent: ConversationApplication
     trial_workspace: TrialWorkspace
-    trial_owner_operations: TrialOwnerOperations
     trial_worker: TrialWorker
-    trial_replay_runner: ConversationReplayRunner
     authenticator: ActorAuthenticator
     owner_sessions: OwnerSessionManager | None
     file_archive: FileArchive | None
@@ -680,7 +718,12 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         ),
         prompt_version="drawing-vision-v2",
         verifier_version="drawing-verifier-v3",
-        policy_version="drawing-review-policy-v2",
+        policy_version=(
+            "drawing-review-policy-v3:vision-budget-"
+            f"{resolved.drawing_vision_max_pages_per_task}-"
+            f"{resolved.drawing_vision_max_rechecks_per_task}-"
+            f"{resolved.drawing_vision_max_provider_calls_per_task}"
+        ),
     )
     drawing_worker: DrawingAnalysisWorker | None = None
     if drawing_understanding is not None and file_archive is not None:
@@ -700,6 +743,11 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                     )
                 ),
                 approved_cohorts=approved_drawing_cohorts,
+                max_pages_per_task=resolved.drawing_vision_max_pages_per_task,
+                max_rechecks_per_task=resolved.drawing_vision_max_rechecks_per_task,
+                max_provider_calls_per_task=(
+                    resolved.drawing_vision_max_provider_calls_per_task
+                ),
             )
         drawing_worker = DrawingAnalysisWorker(
             repository=drawing_repository,
@@ -734,18 +782,6 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         worker_id=resolved.trial_worker_id.strip() or f"trial-worker-pid-{os.getpid()}",
         inbound_policy=inbound_policy,
         drawing_understanding=drawing_understanding,
-    )
-    trial_owner_operations = TrialOwnerOperations(
-        workspace=trial_workspace,
-        inquiries=inquiries,
-        clock=clock,
-        owner_actor_id=resolved.owner_actor_id,
-        quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
-    )
-    trial_replay_runner = ConversationReplayRunner(
-        agent=conversation_agent,
-        clock=clock,
-        inbound_policy=inbound_policy,
     )
     owner_sessions = (
         OwnerSessionManager(
@@ -807,9 +843,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         agent=agent,
         conversation_agent=conversation_agent,
         trial_workspace=trial_workspace,
-        trial_owner_operations=trial_owner_operations,
         trial_worker=trial_worker,
-        trial_replay_runner=trial_replay_runner,
         authenticator=authenticator,
         owner_sessions=owner_sessions,
         file_archive=file_archive,

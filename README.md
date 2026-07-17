@@ -2,7 +2,7 @@
 
 面向单家机加工工厂的询单、报价与双审核系统。采用模块化单体：询单核心持有权威业务状态，网页后台、渠道、RAG、模型、数据库和文件存储通过 Adapter 接入。
 
-当前可运行的文字试运行纵向链路、启动方法和人工用例见 [文字询单 Agent 内部试运行](docs/specs/text-trial-agent.md)。它使用独立 Worker 调用 DeepSeek V4 Pro（无 Key 时明确降级为本地规则），并记录逐节点日志、人工标注和无副作用重放。
+当前统一运行入口是独立客户 Demo：访客在 `/` 或 `/demo` 提交文字询盘和图纸，Demo API 把图纸交给 `DrawingVisionAgent`，再把已核验摘要交给询盘 Agent。原内部询盘测试台不再提供网页或启动脚本；持久队列、节点日志和重放能力只作为 Demo 的后台实现保留。
 
 ## 当前完成范围
 
@@ -16,7 +16,7 @@
 - 要求修订、文件处理、人工待办、计价运行、报价发送、客户决定和生产交接等过程实体及追加式历史；
 - 版本化材料、机台、成本、产能和质量能力模型；未知或过期数据默认转人工；
 - 覆盖完整询单命令链的 FastAPI 接口；内存 Adapter 仅用于快速测试。
-- 固定老板使用的文字询盘试运行台：测试询盘、询单处理、老板待办、运行记录四个入口均接真实 FastAPI/独立 Worker 链路，不使用前端演示数据；文字链路已通过只读 Tool 接入已发布材料、材料价、机台、工艺、质量和 RAG，成本、产能、交期 Provider 缺失时会明确转人工，绝不补造数据。
+- 独立客户 Demo 通过 Demo API、询盘 Worker 和图纸 Worker 接真实 Agent 链路，不使用前端演示数据；文字链路已通过只读 Tool 接入已发布材料、材料价、机台、工艺、质量和 RAG，成本、产能、交期 Provider 缺失时会明确转人工，绝不补造数据。
 - 类型化 Planner、工艺/质量/交期/报价准备/回复五类 Skill、统一 Tool Policy Gate、逐步 Verifier，以及带 Skill/Tool/模型 Token 硬预算的受控 Agent Loop；一次询盘可让至多三个不同 Skill 分别读取工厂证据，未经验证的 Evidence 不进入日志，每一步都可回放，不在黑盒中运行。
 
 当前生产配置固定使用 `ManualOnlyRiskPolicy`：在录入并由工厂批准真实能力、成本、产能和质量规则前，系统只做资料收集与人工辅助，不向客户自动给出正式价格或交期。业务资料收集见 [业务资料收集清单](docs/business-data-collection-checklist.md)。
@@ -38,13 +38,13 @@ backend/
 docs/
   adr/            # 重要架构决策
   research/       # 行业与开源项目调研
-frontend/         # React/TypeScript 内部客服工作台
+frontend/         # React/TypeScript 独立客户 Demo
 CONTEXT.md        # 项目统一领域语言
 ```
 
-## 老板内测知识库
+## 知识资料管理
 
-知识资料接口首版不登录，只适合老板电脑或受信内网，不能直接暴露到公网。上传时先选工艺技术、质量规范、设备材料、报价商务、包装物流或其他大类；后台 Worker 再做格式清洗、DeepSeek 细分类、本地 BGE 向量化和结构化候选提取。所有 AI 结果必须审核后才能发布。
+知识资料管理是独立的管理子系统，不是询盘测试台。首版接口不登录，只适合管理员电脑或受信内网，不能直接暴露到公网。上传时先选工艺技术、质量规范、设备材料、报价商务、包装物流或其他大类；后台 Worker 再做格式清洗、DeepSeek 细分类、本地 BGE 向量化和结构化候选提取。所有 AI 结果必须审核后才能发布。
 
 PostgreSQL 会通过迁移启用 `pgvector`，知识向量固定使用 `BAAI/bge-small-zh-v1.5` 的 512 维输出。材料、材料价格、设备能力、工艺能力、质量边界写入独立台账；适合语义检索的段落进入 RAG。后台问答只读取已发布版本，没有足够证据时拒答并返回来源。
 
@@ -58,7 +58,7 @@ PostgreSQL 会通过迁移启用 `pgvector`，知识向量固定使用 `BAAI/bge
 - `POST /documents/{id}/retry`、`/deactivate`：重试失败任务或停用资料；
 - `POST /answers/preview`：测试带来源的 RAG 回答。
 
-前端启动后直接访问 `http://127.0.0.1:3000/knowledge`。网页支持上传资料、自动刷新处理状态、逐段审核 RAG、处理结构化台账冲突、发布/停用、上传新版本，以及带引用的问答验证。知识资料页面首版无需登录，仅限老板电脑或可信内网。
+管理前端支持上传资料、自动刷新处理状态、逐段审核 RAG、处理结构化台账冲突、发布/停用、上传新版本，以及带引用的问答验证。知识资料页面首版无需登录，仅限管理员电脑或可信内网；它不属于独立客户 Demo 的公开入口。
 
 安装知识处理依赖并启动任务 Worker：
 
@@ -74,28 +74,30 @@ factory-rfq-knowledge-worker
 
 ### 独立客户演示入口
 
-演示页只有客户聊天界面，访客可以自由输入文字询盘或上传测试图纸，并真实调用当前询单 Agent。每个浏览器使用独立匿名会话；页面会话和临时上传副本最多保留 24 小时，也可以立即清空。一旦消息成功进入正式测试队列，为支持老板复核、节点日志和重放，测试询单与已接受图纸的归档副本会继续保留；“重新开始”不会删除这部分审计记录。只允许上传脱敏或已获授权并同意留存的测试资料。演示链路不会发送正式报价或触发生产放行。
+演示页只有客户聊天界面，访客可以自由输入文字询盘或上传测试图纸，并真实调用当前询单 Agent。图纸先由外部视觉 API、确定性解析器和 Verifier 异步分析；只有已核验事实进入询盘上下文。每个浏览器使用独立匿名会话；尚未提交分析的页面临时上传副本最多保留 24 小时，也可以立即清空。图纸一旦提交给 DrawingVisionAgent，就会先写入 accepted 归档；为支持证据复核、失败诊断和重放，即使分析失败、尚未发送询盘或点击“重新开始”，该归档及验证记录也会继续保留。只允许上传脱敏或已获授权并明确同意上述留存规则的测试资料。演示链路不会发送正式报价或触发生产放行。
+
+外部视觉成本采用双重硬限制：默认每个已接受图纸任务最多发送 12 个完整页面、4 次局部复查，供应商调用总数不超过 16；Demo 创建或显式重试任务时按 16 次最坏成本从独立每日视觉预算中预留。若 Worker 在调用后崩溃或租约失效，自动领取不会再次调用供应商，任务会失败并要求显式重试；重试会重新预留预算。默认每日池为 1000 次，可在 `.env.demo` 中下调；超过任一上限时停止继续调用并生成阻断问题，不会在后台无界追加费用。
+
+首次运行先复制演示配置并填写外部视觉模型；`FACTORY_DRAWING_VISION_API_KEY` 和 `FACTORY_DRAWING_VISION_MODEL` 缺失时启动会失败，不会静默退回本地解析：
+
+```powershell
+Copy-Item .env.demo.example .env.demo
+# 编辑 .env.demo，填入外部视觉 API 地址、Key 和固定模型 ID
+```
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 ```
 
-打开 `http://127.0.0.1:3010/demo`。停止：
+该命令统一启动四个进程：`trial_worker`、`drawing_worker`、`demo_api` 和 `frontend`。其中 `trial_worker` 只是 Demo 使用的持久询盘队列内核，不是公开测试台，也没有独立网页入口。打开 `http://127.0.0.1:3010/demo`（`http://127.0.0.1:3010/` 为同一入口）。停止：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1
 ```
 
-同一局域网演示时，访问 `http://<本机IP>:3010/demo`；未显式配置 API 地址时，网页会自动请求同一台机器的 `8010` 端口。使用 HTTPS 隧道或公网域名时，通过 `-PublicApiUrl https://<演示API地址>` 启动；托管环境设置运行时变量 `FACTORY_DEMO_BROWSER_API_URL`，页面会把当前 Agent 地址注入客户端，不会固化旧通道。
+同一局域网演示时，访问 `http://<本机IP>:3010/demo`；启动脚本会把本次选择的 `-DemoApiPort` 注入网页，默认是 `8010`，自定义端口也不会回落到旧地址。使用 HTTPS 隧道或公网域名时，通过 `-PublicApiUrl https://<演示API地址>` 启动；托管环境设置运行时变量 `FACTORY_DEMO_BROWSER_API_URL`，页面会把当前 Agent 地址注入客户端，不会固化旧通道。
 
-公开分享时，网页和 `factory_rfq.demo.app:app` 都必须使用公网 HTTPS 地址，并将构建时的 `NEXT_PUBLIC_FACTORY_DEMO_API_URL` 指向演示 API。不要把本机 `127.0.0.1` 地址用于公网网页。上传在落盘与解析前会经过 Defender（Windows）或 ClamAV（其他系统）扫描；扫描不可用时拒绝上传。页面临时文件最长保留 24 小时，服务重启会提前清空失效会话文件；已提升到正式测试队列的询单、节点日志和 accepted 归档不在此自动清理范围内。当前没有面向公众的数据删除工作流，因此仅适合内部试运行，不能作为无需告知留存规则的公开客服服务。
-
-```powershell
-python -m pip install -e "backend[dev,knowledge]"
-$env:FACTORY_DATABASE_URL = "postgresql+psycopg://user:password@localhost/factory_rfq"
-python -m alembic -c backend/alembic.ini upgrade head
-python -m uvicorn factory_rfq.api.app:app --reload
-```
+公开分享时，网页和 `factory_rfq.demo.app:app` 都必须使用公网 HTTPS 地址，并将构建时的 `NEXT_PUBLIC_FACTORY_DEMO_API_URL` 指向演示 API。不要把本机 `127.0.0.1` 地址用于公网网页。上传在落盘与解析前会经过 Defender（Windows）或 ClamAV（其他系统）扫描；扫描不可用时拒绝上传。未提交分析的页面临时文件最长保留 24 小时，服务重启会提前清空失效会话文件；从提交 DrawingVisionAgent 分析开始形成的 accepted 归档、验证记录，以及后续询单和节点日志不在此自动清理范围内。当前没有面向公众的数据删除工作流，因此仅适合受控演示，不能作为无需告知留存规则的公开客服服务。
 
 测试：
 
@@ -122,7 +124,7 @@ python -m unittest tests.test_agent_evaluation -v
 
 评测用例位于 `backend/evals/cases/v1/`，当前离线覆盖缺资料、高精度、急交期、议价、辱骂、Prompt Injection、前后矛盾和成本服务不可用；失败报告会指出具体动作、Skill、Tool、原因码或预算断言。
 
-接口文档启动后位于 `http://127.0.0.1:8000/docs`。
+独立 Demo API 文档启动后位于 `http://127.0.0.1:8010/docs`。
 
 生产环境还必须配置 JWT、对象存储和扫描服务：
 

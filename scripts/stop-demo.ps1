@@ -1,14 +1,10 @@
-param(
-    [string]$StateFile = "",
-    [string]$OtherStateFile = ""
-)
+param([string]$StateFile = "")
 
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 . (Join-Path $PSScriptRoot "process-supervision.ps1")
 
 if (-not $StateFile) { $StateFile = Join-Path $Root ".runtime\demo-processes.json" }
-if (-not $OtherStateFile) { $OtherStateFile = Join-Path $Root ".runtime\trial-processes.json" }
 
 if (-not (Test-Path -LiteralPath $StateFile)) {
     Write-Host "Customer demo is not running."
@@ -23,9 +19,8 @@ $Records = if ($HasSchemaVersion -and $State.schema_version -eq 2 -and $State.pr
 else {
     Convert-LegacyProcessState -State $State
 }
-$ProtectedProcessIds = @(Get-ManagedProcessIdsFromStateFile -Path $OtherStateFile)
 foreach ($Record in $Records) {
-    Stop-ManagedProcessRecord -Record $Record -ProtectedProcessIds $ProtectedProcessIds | Out-Null
+    Stop-ManagedProcessRecord -Record $Record -ProtectedProcessIds @() | Out-Null
 }
 Remove-Item -LiteralPath $StateFile
 Write-Host "Customer demo stopped."

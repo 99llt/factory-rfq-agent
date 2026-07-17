@@ -23,7 +23,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
 from factory_rfq.agent.contracts import ConversationApplication
-from factory_rfq.bootstrap import Runtime, build_runtime
+from factory_rfq.bootstrap import ConfigurationError, Runtime, build_runtime
+from factory_rfq.drawing.analysis_module import DrawingAttachmentRole
 from factory_rfq.files import ClamAVScanner, Scanner, WindowsDefenderScanner
 
 from .drawing import DemoDrawingAnalyzer, DemoUploadError
@@ -43,6 +44,24 @@ class DemoMessagePayload(BaseModel):
     body: str = Field(min_length=1, max_length=20_000)
     attachment_ids: list[str] = Field(default_factory=list, max_length=3)
     client_message_id: str | None = Field(default=None, min_length=1, max_length=200)
+    drawing_analysis_id: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class DemoDrawingAttachmentPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_id: str = Field(min_length=1, max_length=200)
+    role: DrawingAttachmentRole
+
+
+class DemoDrawingAnalysisPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    client_analysis_id: str = Field(min_length=1, max_length=200)
+    attachments: list[DemoDrawingAttachmentPayload] = Field(
+        min_length=1,
+        max_length=3,
+    )
 
 
 class DemoFeedbackPayload(BaseModel):
@@ -67,11 +86,36 @@ def create_demo_app(
     runtime: Runtime | None = None
     if agent is None and trial_channel is None:
         runtime = build_runtime()
+        if not (
+            runtime.settings.drawing_vision_api_key.strip()
+            and runtime.settings.drawing_vision_model.strip()
+        ):
+            runtime.close()
+            raise ConfigurationError(
+                "The standalone demo requires an external drawing vision API."
+            )
+        provider_call_cap = (
+            runtime.settings.drawing_vision_max_provider_calls_per_task
+        )
+        if limits is None:
+            limits = DemoLimits(
+                max_drawing_vision_provider_calls_per_task=provider_call_cap,
+                max_drawing_vision_provider_calls_per_day=max(
+                    1_000,
+                    provider_call_cap,
+                ),
+            )
+        elif limits.max_drawing_vision_provider_calls_per_task < provider_call_cap:
+            runtime.close()
+            raise ConfigurationError(
+                "Demo vision cost reservation cannot be lower than the processor call cap."
+            )
         trial_channel = WorkspaceDemoChannel(
             workspace=runtime.trial_workspace,
             clock=clock or (lambda: datetime.now(UTC)),
             file_archive=runtime.file_archive,
             attachment_registry=runtime.attachment_registry,
+            drawing_analysis=runtime.drawing_analysis,
         )
     service = DemoConversationService(
         agent=agent,
@@ -160,6 +204,7 @@ def create_demo_app(
                 attachment_ids=tuple(payload.attachment_ids),
                 source_key=_source_key(request, trust_proxy_headers=trust_proxy_headers),
                 client_message_id=payload.client_message_id,
+                drawing_analysis_id=payload.drawing_analysis_id,
             )
         )
         if isinstance(snapshot, dict) and snapshot.get("processing_status") in {
@@ -200,6 +245,47 @@ def create_demo_app(
         token: str = Depends(session_token),
     ) -> None:
         _call(lambda: service.delete_attachment(token, attachment_id=attachment_id))
+
+    @app.post(
+        "/api/v1/demo/drawing-analyses",
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["demo"],
+    )
+    def start_drawing_analysis(
+        payload: DemoDrawingAnalysisPayload,
+        request: Request,
+        response: Response,
+        token: str = Depends(session_token),
+    ) -> object:
+        result = _call(
+            lambda: service.start_drawing_analysis(
+                token,
+                client_analysis_id=payload.client_analysis_id,
+                attachments=tuple(
+                    (item.attachment_id, item.role) for item in payload.attachments
+                ),
+                source_key=_source_key(
+                    request,
+                    trust_proxy_headers=trust_proxy_headers,
+                ),
+            )
+        )
+        if isinstance(result, dict) and result.get("status") in {"succeeded", "failed"}:
+            response.status_code = status.HTTP_200_OK
+        return result
+
+    @app.get("/api/v1/demo/drawing-analyses/{analysis_id}", tags=["demo"])
+    def get_drawing_analysis(
+        analysis_id: str,
+        response: Response,
+        token: str = Depends(session_token),
+    ) -> object:
+        result = _call(
+            lambda: service.drawing_analysis(token, analysis_id=analysis_id)
+        )
+        if isinstance(result, dict) and result.get("status") in {"queued", "running"}:
+            response.status_code = status.HTTP_202_ACCEPTED
+        return result
 
     @app.post("/api/v1/demo/feedback", tags=["demo"])
     def evaluate_response(

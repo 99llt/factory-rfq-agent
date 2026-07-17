@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from itertools import count
@@ -31,15 +32,18 @@ from factory_rfq.drawing.model import (
     DrawingFactKind,
 )
 from factory_rfq.drawing.vision import (
+    DrawingVisionBudgetExceeded,
     DrawingVisionCandidate,
     DrawingVisionCompletion,
     DrawingVisionConfig,
+    DrawingVisionProviderError,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
     PdfiumDrawingPageRenderer,
     RenderedDrawingPage,
     VisionHttpRequest,
     VisionHttpResponse,
+    _BudgetedDrawingVisionModel,
     _merge_completion,
 )
 from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
@@ -94,6 +98,27 @@ class StaticVisionTransport:
         )
 
 
+class FailOnceVisionTransport:
+    def __init__(self) -> None:
+        self.requests: list[VisionHttpRequest] = []
+
+    def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
+        self.requests.append(request)
+        if len(self.requests) == 1:
+            raise TimeoutError("provider timeout")
+        return VisionHttpResponse(
+            status_code=200,
+            body=json.dumps(
+                {
+                    "model": "qwen-vision-test-snapshot",
+                    "choices": [
+                        {"message": {"content": json.dumps({"candidates": []})}}
+                    ],
+                }
+            ),
+        )
+
+
 class UnexpectedVisionModel:
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         del image
@@ -107,6 +132,39 @@ class FixedVisionModel:
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         del image
         return self._completion
+
+
+class CountingVisionModel:
+    def __init__(self) -> None:
+        self.images: list[RenderedDrawingPage] = []
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        return DrawingVisionCompletion(
+            model_id="counting-vision-test",
+            candidates=(),
+        )
+
+
+class MultiPageRenderer:
+    def __init__(self, page_count: int) -> None:
+        self._page_count = page_count
+
+    def render(
+        self,
+        attachment: DrawingPackageAttachment,
+    ) -> tuple[RenderedDrawingPage, ...]:
+        return tuple(
+            RenderedDrawingPage(
+                attachment_id=attachment.attachment_id,
+                attachment_sha256=attachment.sha256,
+                page=page,
+                png_bytes=b"synthetic-png",
+                width=100,
+                height=100,
+            )
+            for page in range(1, self._page_count + 1)
+        )
 
 
 def _nist_package(package_id: str) -> DrawingPackage:
@@ -135,6 +193,227 @@ def _nist_package(package_id: str) -> DrawingPackage:
 
 
 class DrawingAnalysisModuleTests(unittest.TestCase):
+    def test_visual_provider_calls_stop_at_the_per_task_page_budget(self) -> None:
+        ids = count(1)
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="counting-vision-test",
+            prompt_version="drawing-vision-v1",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        model = CountingVisionModel()
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=LegacyDrawingPackageProcessor(
+                    DrawingUnderstandingApplication(
+                        files=FixtureFileSource(
+                            {"accepted/nist-ftc-06": NIST_PDF}
+                        ),
+                        parser=UniversalDrawingParser(),
+                    )
+                ),
+                renderer=MultiPageRenderer(page_count=2),
+                vision=model,
+                max_pages_per_task=3,
+                max_rechecks_per_task=1,
+                max_provider_calls_per_task=4,
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+
+        package = _nist_package("vision-budget-package")
+        primary = package.attachments[0]
+        module.submit(
+            replace(
+                package,
+                attachments=(
+                    primary,
+                    replace(
+                        primary,
+                        attachment_id="attachment-supplement",
+                        role=DrawingAttachmentRole.SUPPLEMENTARY_DRAWING,
+                    ),
+                ),
+            )
+        )
+        report = worker.run_once()
+
+        assert report is not None
+        self.assertEqual(
+            [image.attachment_id for image in model.images],
+            ["attachment-nist", "attachment-nist", "attachment-supplement"],
+        )
+        budget_issue = next(
+            issue
+            for issue in report.issues
+            if issue.code == "visual_analysis_budget_exceeded"
+        )
+        self.assertEqual(budget_issue.severity.value, "blocker")
+        self.assertEqual(budget_issue.attachment_id, "attachment-supplement")
+
+    def test_visual_recheck_and_total_provider_call_budgets_are_independent(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+        crop = replace(page, source_region=(0.1, 0.1, 0.5, 0.5))
+
+        recheck_delegate = CountingVisionModel()
+        recheck_budget = _BudgetedDrawingVisionModel(
+            delegate=recheck_delegate,
+            max_pages=5,
+            max_rechecks=1,
+            max_provider_calls=5,
+        )
+        recheck_budget.analyze(page)
+        recheck_budget.analyze(crop)
+        with self.assertRaises(DrawingVisionBudgetExceeded):
+            recheck_budget.analyze(crop)
+        self.assertEqual(len(recheck_delegate.images), 2)
+
+        total_delegate = CountingVisionModel()
+        total_budget = _BudgetedDrawingVisionModel(
+            delegate=total_delegate,
+            max_pages=5,
+            max_rechecks=5,
+            max_provider_calls=2,
+        )
+        total_budget.analyze(page)
+        total_budget.analyze(crop)
+        with self.assertRaises(DrawingVisionBudgetExceeded):
+            total_budget.analyze(page)
+        self.assertEqual(len(total_delegate.images), 2)
+
+    def test_stale_lease_cannot_receive_a_fresh_visual_provider_budget(self) -> None:
+        repository = InMemoryDrawingAnalysisRepository(
+            lease_policy=DrawingTaskLeasePolicy(
+                timeout=timedelta(seconds=1),
+                max_attempts=3,
+            ),
+            lease_token_factory=iter(("lease-1", "lease-2")).__next__,
+        )
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: "drawing-stale-budget",
+            analyzer_version="package-analysis-v2",
+            model_version="counting-vision-test",
+            prompt_version="drawing-vision-v1",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        model = CountingVisionModel()
+        processor = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=LegacyDrawingPackageProcessor(
+                DrawingUnderstandingApplication(
+                    files=FixtureFileSource({"accepted/nist-ftc-06": NIST_PDF}),
+                    parser=UniversalDrawingParser(),
+                )
+            ),
+            renderer=MultiPageRenderer(page_count=1),
+            vision=model,
+            max_pages_per_task=1,
+            max_rechecks_per_task=0,
+            max_provider_calls_per_task=1,
+        )
+        module.submit(_nist_package("stale-vision-budget-package"))
+        first_lease = repository.claim_next(at=NOW)
+        assert first_lease is not None
+        processor.process(
+            first_lease,
+            report_id="report-first-lease",
+            completed_at=NOW,
+        )
+        self.assertEqual(len(model.images), 1)
+
+        reclaimed = repository.claim_next(at=NOW + timedelta(seconds=2))
+        assert reclaimed is not None
+        self.assertEqual(reclaimed.attempt_count, 2)
+        with self.assertRaises(DrawingVisionBudgetExceeded):
+            processor.process(
+                reclaimed,
+                report_id="report-reclaimed-lease",
+                completed_at=NOW + timedelta(seconds=2),
+            )
+        self.assertEqual(len(model.images), 1)
+
+    def test_provider_failure_marks_task_failed_and_same_task_can_be_requeued(self) -> None:
+        ids = count(1)
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="qwen-vision-test-snapshot",
+            prompt_version="drawing-vision-v1",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        transport = FailOnceVisionTransport()
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=LegacyDrawingPackageProcessor(
+                    DrawingUnderstandingApplication(
+                        files=FixtureFileSource(
+                            {"accepted/nist-ftc-06": NIST_PDF}
+                        ),
+                        parser=UniversalDrawingParser(),
+                    )
+                ),
+                renderer=PdfiumDrawingPageRenderer(
+                    files=FixtureFileSource(
+                        {"accepted/nist-ftc-06": NIST_PDF}
+                    )
+                ),
+                vision=OpenAICompatibleDrawingVisionModel(
+                    config=DrawingVisionConfig(
+                        api_key="test-key",
+                        base_url="https://vision.invalid/v1",
+                        model_id="qwen-vision-test-snapshot",
+                    ),
+                    transport=transport,
+                ),
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        package = _nist_package("provider-retry-package")
+
+        receipt = module.submit(package)
+        with self.assertRaises(DrawingVisionProviderError):
+            worker.run_once()
+        self.assertEqual(
+            module.get_receipt(receipt.task_id).status,
+            DrawingTaskStatus.FAILED,
+        )
+
+        retried = module.submit(package)
+        self.assertEqual(retried.task_id, receipt.task_id)
+        self.assertEqual(retried.status, DrawingTaskStatus.QUEUED)
+        report = worker.run_once()
+
+        self.assertIsNotNone(report)
+        self.assertEqual(
+            module.get_receipt(receipt.task_id).status,
+            DrawingTaskStatus.SUCCEEDED,
+        )
+        self.assertGreaterEqual(len(transport.requests), 2)
+
     def test_unpromoted_field_and_input_cohort_cannot_verify_a_fact(self) -> None:
         facts = [
             PackageDrawingFact(

@@ -1,7 +1,6 @@
 param(
     [Alias("BackendPort")]
     [int]$DemoApiPort = 8010,
-    [int]$OwnerApiPort = 8000,
     [int]$FrontendPort = 3010,
     [string]$PublicApiUrl = "",
     [switch]$SkipInstall,
@@ -13,27 +12,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$EnvironmentFile = Join-Path $Root ".env.trial"
+$EnvironmentFile = Join-Path $Root ".env.demo"
 $RuntimeDirectory = Join-Path $Root ".runtime"
 $StateFile = Join-Path $RuntimeDirectory "demo-processes.json"
-$OtherStateFile = Join-Path $RuntimeDirectory "trial-processes.json"
 . (Join-Path $PSScriptRoot "process-supervision.ps1")
+$BrowserApiUrl = if ($PublicApiUrl) {
+    $PublicApiUrl.TrimEnd("/")
+}
+else {
+    "http://<browser-host>:$DemoApiPort"
+}
 
-if (@($DemoApiPort, $OwnerApiPort, $FrontendPort | Select-Object -Unique).Count -ne 3) {
-    throw "Demo API, owner API, and frontend ports must be different."
+if (@($DemoApiPort, $FrontendPort | Select-Object -Unique).Count -ne 2) {
+    throw "Demo API and frontend ports must be different."
 }
 
 $ProcessSpecs = @(
-    [ordered]@{
-        role = "owner_api"
-        tool = "python"
-        arguments = @("-m", "uvicorn", "factory_rfq.api.app:app", "--host", "127.0.0.1", "--port", "$OwnerApiPort")
-        port = $OwnerApiPort
-        command = "python -m uvicorn factory_rfq.api.app:app --host 127.0.0.1 --port $OwnerApiPort"
-        window_style = "Hidden"
-        output_log = "validation-owner-api.out.log"
-        error_log = "validation-owner-api.err.log"
-    }
     [ordered]@{
         role = "trial_worker"
         tool = "python"
@@ -43,6 +37,16 @@ $ProcessSpecs = @(
         window_style = "Hidden"
         output_log = "validation-worker.out.log"
         error_log = "validation-worker.err.log"
+    }
+    [ordered]@{
+        role = "drawing_worker"
+        tool = "python"
+        arguments = @("-m", "factory_rfq.drawing.worker_cli", "--poll-seconds", "1")
+        port = $null
+        command = "python -m factory_rfq.drawing.worker_cli --poll-seconds 1"
+        window_style = "Hidden"
+        output_log = "validation-drawing-worker.out.log"
+        error_log = "validation-drawing-worker.err.log"
     }
     [ordered]@{
         role = "demo_api"
@@ -68,10 +72,9 @@ $ProcessSpecs = @(
 
 $Plan = [ordered]@{
     mode = "local_validation"
-    owner_url = "http://127.0.0.1:$FrontendPort/"
     demo_url = "http://127.0.0.1:$FrontendPort/demo"
-    owner_api_url = "http://127.0.0.1:$OwnerApiPort"
     demo_api_url = "http://127.0.0.1:$DemoApiPort"
+    browser_api_url = $BrowserApiUrl
     state_file = $StateFile
     processes = @($ProcessSpecs | ForEach-Object {
         [ordered]@{
@@ -91,7 +94,7 @@ function Import-LocalEnvironment {
     param([Parameter(Mandatory = $true)][string]$Path)
 
     if (-not (Test-Path -LiteralPath $Path)) {
-        throw "Missing .env.trial. Copy .env.trial.example to .env.trial and set the owner password/session key."
+        throw "Missing .env.demo. Copy .env.demo.example to .env.demo and configure the external model API keys."
     }
     Get-Content -LiteralPath $Path | ForEach-Object {
         $Line = $_.Trim()
@@ -118,12 +121,6 @@ function Resolve-CommandPath {
     throw "Cannot resolve the executable path for $Command."
 }
 
-function Add-RequiredCorsOrigins {
-    param([Parameter(Mandatory = $true)][string[]]$Origins)
-    $Configured = @($env:FACTORY_CORS_ORIGINS -split "," | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    $env:FACTORY_CORS_ORIGINS = (@($Configured + $Origins) | Select-Object -Unique) -join ","
-}
-
 function Normalize-ProcessPathCasing {
     $PathKeys = @(
         [Environment]::GetEnvironmentVariables().Keys |
@@ -137,15 +134,6 @@ function Normalize-ProcessPathCasing {
     [Environment]::SetEnvironmentVariable("Path", $PathValue, "Process")
 }
 
-function Remove-LocalDemoApiOverride {
-    foreach ($Name in @("NEXT_PUBLIC_FACTORY_DEMO_API_URL", "FACTORY_DEMO_BROWSER_API_URL")) {
-        $Value = [Environment]::GetEnvironmentVariable($Name, "Process")
-        if ($Value -match '^http://(?:127\.0\.0\.1|localhost)(?::\d+)?/?$') {
-            [Environment]::SetEnvironmentVariable($Name, $null, "Process")
-        }
-    }
-}
-
 function Wait-ForValidationRuntime {
     param(
         [Parameter(Mandatory = $true)][hashtable]$ProcessesByRole,
@@ -153,7 +141,6 @@ function Wait-ForValidationRuntime {
     )
 
     $Pending = [ordered]@{
-        owner_api = "http://127.0.0.1:$OwnerApiPort/health"
         demo_api = "http://127.0.0.1:$DemoApiPort/health"
         frontend = "http://127.0.0.1:$FrontendPort/"
     }
@@ -178,9 +165,11 @@ function Wait-ForValidationRuntime {
         if ($Pending.Count -gt 0) { Start-Sleep -Milliseconds 400 }
     }
 
-    $Worker = $ProcessesByRole["trial_worker"]
-    $Worker.Refresh()
-    if ($Worker.HasExited) { throw "trial_worker exited during startup. See .runtime validation logs." }
+    foreach ($WorkerRole in @("trial_worker", "drawing_worker")) {
+        $Worker = $ProcessesByRole[$WorkerRole]
+        $Worker.Refresh()
+        if ($Worker.HasExited) { throw "$WorkerRole exited during startup. See .runtime validation logs." }
+    }
     if ($Pending.Count -gt 0) {
         throw "Local validation startup timed out waiting for: $(@($Pending.Keys) -join ', ')."
     }
@@ -196,8 +185,8 @@ function Wait-ForValidationRuntime {
 
 Import-LocalEnvironment -Path $EnvironmentFile
 Normalize-ProcessPathCasing
-if (-not $env:FACTORY_OWNER_PASSWORD -or -not $env:FACTORY_OWNER_SESSION_KEY) {
-    throw "FACTORY_OWNER_PASSWORD and FACTORY_OWNER_SESSION_KEY are required."
+if (-not $env:FACTORY_DRAWING_VISION_API_KEY -or -not $env:FACTORY_DRAWING_VISION_MODEL) {
+    throw "FACTORY_DRAWING_VISION_API_KEY and FACTORY_DRAWING_VISION_MODEL are required so the standalone demo cannot silently fall back to local-only parsing."
 }
 
 $PythonCommand = Get-Command "python" -ErrorAction SilentlyContinue
@@ -220,23 +209,19 @@ $NodeBin = Split-Path -Parent $NodePath
 $NpmPath = Join-Path $NodeBin "npm.cmd"
 $VinextCli = Join-Path $Root "frontend\node_modules\vinext\dist\cli.js"
 $env:PYTHONPATH = Join-Path $Root "backend\src"
-$env:NEXT_PUBLIC_FACTORY_API_URL = "http://127.0.0.1:$OwnerApiPort"
-Add-RequiredCorsOrigins -Origins @(
-    "http://127.0.0.1:$FrontendPort",
-    "http://localhost:$FrontendPort"
-)
+$env:FACTORY_DEMO_API_PORT = "$DemoApiPort"
 if ($PublicApiUrl) {
-    $NormalizedPublicApiUrl = $PublicApiUrl.TrimEnd("/")
-    $env:NEXT_PUBLIC_FACTORY_DEMO_API_URL = $NormalizedPublicApiUrl
-    $env:FACTORY_DEMO_BROWSER_API_URL = $NormalizedPublicApiUrl
+    $env:NEXT_PUBLIC_FACTORY_DEMO_API_URL = $BrowserApiUrl
+    $env:FACTORY_DEMO_BROWSER_API_URL = $BrowserApiUrl
 }
 else {
-    Remove-LocalDemoApiOverride
+    [Environment]::SetEnvironmentVariable("NEXT_PUBLIC_FACTORY_DEMO_API_URL", $null, "Process")
+    [Environment]::SetEnvironmentVariable("FACTORY_DEMO_BROWSER_API_URL", $null, "Process")
 }
 $env:FACTORY_DEMO_DATA_DIR = Join-Path $Root "data\demo"
 
 if (-not $SkipInstall) {
-    & $PythonPath -m pip install -e "$Root\backend[dev]"
+    & $PythonPath -m pip install -e "$Root\backend[dev,cad]"
     if ($LASTEXITCODE -ne 0) { throw "Backend dependency installation failed." }
     if (-not (Test-Path -LiteralPath $NpmPath)) { throw "npm is required to install frontend dependencies." }
     Push-Location (Join-Path $Root "frontend")
@@ -260,7 +245,7 @@ if (-not (Test-Path -LiteralPath $VinextCli)) {
     throw "Frontend dependencies are missing. Run without -SkipInstall once."
 }
 New-Item -ItemType Directory -Force -Path $RuntimeDirectory | Out-Null
-foreach ($ExistingState in @($StateFile, $OtherStateFile)) {
+foreach ($ExistingState in @($StateFile)) {
     if (Test-Path -LiteralPath $ExistingState) {
         throw "A local runtime state file already exists at '$ExistingState'. Stop that runtime before starting validation."
     }
@@ -301,9 +286,7 @@ try {
             New-ManagedProcessRecord -Role $_.spec.role -Process $_.process -Executable $_.executable
         })
         endpoints = [ordered]@{
-            owner = $Plan.owner_url
             demo = $Plan.demo_url
-            owner_api = $Plan.owner_api_url
             demo_api = $Plan.demo_api_url
         }
     }
@@ -323,9 +306,7 @@ catch {
 }
 
 Write-Host "Factory RFQ local validation started."
-Write-Host "Owner console: $($Plan.owner_url)"
 Write-Host "Customer demo: $($Plan.demo_url)"
-Write-Host "Owner API docs: $($Plan.owner_api_url)/docs"
 Write-Host "LAN demo: http://<this-computer-ip>:$FrontendPort/demo"
 if ($PublicApiUrl) { Write-Host "Public demo API: $($Plan.demo_api_url) -> $PublicApiUrl" }
 Write-Host "Stop: powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1"

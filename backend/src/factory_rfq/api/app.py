@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import UTC, datetime
 from hashlib import sha256
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Protocol
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 
-from factory_rfq.api.trial_presenter import TrialPresenter
 from factory_rfq.application.inquiry_module import InquiryModule, InquiryNotFound
 from factory_rfq.bootstrap import RejectingAuthenticator, Runtime, build_runtime
 from factory_rfq.domain.commands import (
@@ -77,21 +75,6 @@ from factory_rfq.knowledge import (
     UnresolvedStructuredConflict,
 )
 from factory_rfq.security import ActorAuthenticator, AuthenticationError
-from factory_rfq.trial.contracts import (
-    EvaluationVerdict,
-    ReceiveCustomerMessage,
-    ReplayRunner,
-    ResponseEvaluationInput,
-    TrialAgentAction,
-)
-from factory_rfq.trial.flow import (
-    InboundMessagePolicy,
-    TrialCommandRejected,
-    TrialFlowError,
-    TrialOwnerOperations,
-    quote_amount_to_minor,
-)
-from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
 
 
 class InquiryApplication(Protocol):
@@ -214,14 +197,6 @@ class OwnerSessionPayload(BaseModel):
     password: str = Field(min_length=1, max_length=512)
 
 
-class TrialMessagePayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    conversation_id: str | None = None
-    body: str = Field(min_length=1, max_length=20_000)
-    attachment_ids: list[str] = Field(default_factory=list, max_length=5)
-
-
 class DrawingAnalysisPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -256,44 +231,6 @@ class DrawingAnalysisTaskPayload(BaseModel):
     )
 
 
-class TrialInquiryMutationPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    inquiry_id: str = Field(min_length=1)
-    expected_version: int = Field(ge=1)
-
-
-class TrialEvaluationPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    run_id: str = Field(min_length=1)
-    verdict: EvaluationVerdict
-    expected_action: TrialAgentAction | None = None
-    expected_fields: tuple[str, ...] = ()
-    expected_candidates: tuple[tuple[str, str], ...] = ()
-    issue_tags: tuple[str, ...] = ()
-    note: str = Field(default="", max_length=4000)
-
-
-class TrialReplayPayload(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    run_id: str = Field(min_length=1)
-    mode: Literal["dry-run"] = "dry-run"
-    target_version: Literal["current"] = "current"
-
-
-class TrialManualQuotePayload(TrialInquiryMutationPayload):
-    amount: str = Field(min_length=1, max_length=32)
-    currency: str = Field(default="CNY", min_length=3, max_length=3)
-    valid_days: int = Field(default=7, ge=1, le=365)
-    note: str = Field(default="", max_length=4000)
-
-
-class TrialOwnerDecisionPayload(TrialInquiryMutationPayload):
-    note: str = Field(default="", max_length=4000)
-
-
 def create_app(
     module: InquiryModule | InquiryApplication | None = None,
     *,
@@ -306,12 +243,7 @@ def create_app(
     knowledge_worker: KnowledgeProcessingWorker | None = None,
     knowledge_search: KnowledgeSearchModule | None = None,
     owner_sessions: OwnerSessionIssuer | None = None,
-    trial_workspace: TrialWorkspace | None = None,
-    trial_owner_operations: TrialOwnerOperations | None = None,
-    trial_replay_runner: ReplayRunner | None = None,
-    trial_inbound_policy: InboundMessagePolicy | None = None,
-    trial_owner_actor_id: str | None = None,
-    trial_clock: Callable[[], datetime] | None = None,
+    owner_actor_id: str | None = None,
     cors_origins: tuple[str, ...] | None = None,
     readiness: Callable[[], bool] | None = None,
 ) -> FastAPI:
@@ -321,10 +253,7 @@ def create_app(
     knowledge_documents: KnowledgeDocumentModule | None
     document_worker: KnowledgeProcessingWorker | None
     search: KnowledgeSearchModule | None
-    trial_space: TrialWorkspace | None
-    owner_operations: TrialOwnerOperations | None
-    replay_runner: ReplayRunner | None
-    required_trial_owner_id: str | None
+    required_owner_id: str | None
     drawing_analyzer: DrawingUnderstanding | None
     package_analyzer: DrawingAnalysisModule | None
     if module is None:
@@ -342,10 +271,7 @@ def create_app(
         allowed_origins = (
             owned_runtime.settings.cors_origins if cors_origins is None else cors_origins
         )
-        trial_space = trial_workspace or owned_runtime.trial_workspace
-        owner_operations = trial_owner_operations or owned_runtime.trial_owner_operations
-        replay_runner = trial_replay_runner or owned_runtime.trial_replay_runner
-        required_trial_owner_id = trial_owner_actor_id or owned_runtime.settings.owner_actor_id
+        required_owner_id = owner_actor_id or owned_runtime.settings.owner_actor_id
         readiness_check = readiness or owned_runtime.readiness
     else:
         inquiry_module = module
@@ -359,21 +285,8 @@ def create_app(
         search = knowledge_search
         session_issuer = owner_sessions
         allowed_origins = () if cors_origins is None else cors_origins
-        trial_space = trial_workspace
-        owner_operations = trial_owner_operations
-        replay_runner = trial_replay_runner
-        required_trial_owner_id = trial_owner_actor_id
+        required_owner_id = owner_actor_id
         readiness_check = readiness or (lambda: True)
-    inbound_policy = trial_inbound_policy or InboundMessagePolicy()
-    trial_presenter = (
-        TrialPresenter(
-            workspace=trial_space,
-            inquiries=inquiry_module,
-            clock=trial_clock,
-        )
-        if trial_space is not None
-        else None
-    )
     api = FastAPI(
         title="Factory RFQ API",
         version="0.1.0",
@@ -423,19 +336,25 @@ def create_app(
         context: CommandContext = Depends(authenticated_command),
     ) -> CommandContext:
         if context.actor.role is not ActorRole.OWNER or (
-            required_trial_owner_id is not None
-            and context.actor.id != required_trial_owner_id
+            required_owner_id is not None
+            and context.actor.id != required_owner_id
         ):
-            raise HTTPException(status_code=403, detail="Only the fixed owner can use trial APIs.")
+            raise HTTPException(
+                status_code=403,
+                detail="Only the configured owner can use owner APIs.",
+            )
         return context
 
     def authenticated_owner(
         actor: Actor = Depends(authenticated_actor),
     ) -> Actor:
         if actor.role is not ActorRole.OWNER or (
-            required_trial_owner_id is not None and actor.id != required_trial_owner_id
+            required_owner_id is not None and actor.id != required_owner_id
         ):
-            raise HTTPException(status_code=403, detail="Only the fixed owner can use trial APIs.")
+            raise HTTPException(
+                status_code=403,
+                detail="Only the configured owner can use owner APIs.",
+            )
         return actor
 
     def versioned_command(
@@ -689,404 +608,6 @@ def create_app(
                 detail="Owner credentials are invalid.",
             ) from error
         return {"access_token": token, "token_type": "bearer"}
-
-    @api.post(
-        "/api/v1/trial/messages",
-        status_code=status.HTTP_202_ACCEPTED,
-        tags=["trial"],
-    )
-    def receive_trial_message(
-        payload: TrialMessagePayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_space is None or trial_presenter is None:
-            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
-        try:
-            prepared = inbound_policy.prepare(payload.body)
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        source_message_id = f"trial-channel:{context.command_id}"
-        conversations = trial_space.list_conversations()
-        for conversation in conversations:
-            duplicate = next(
-                (
-                    message
-                    for message in conversation.messages
-                    if message.source_message_id == source_message_id
-                ),
-                None,
-            )
-            if duplicate is None:
-                continue
-            if (
-                duplicate.redacted_text != prepared.redacted_text
-                or tuple(item.id for item in duplicate.attachments)
-                != tuple(payload.attachment_ids)
-                or (
-                    payload.conversation_id is not None
-                    and payload.conversation_id != conversation.id
-                )
-            ):
-                raise _trial_idempotency_conflict()
-            return jsonable_encoder(
-                trial_presenter.snapshot(conversation_id=conversation.id)
-            )
-
-        customer_ref = "trial-customer"
-        requested_conversation = None
-        if payload.conversation_id is not None:
-            try:
-                requested_conversation = trial_space.view_conversation(
-                    payload.conversation_id
-                )
-            except KeyError as error:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Trial conversation not found.",
-                ) from error
-            customer_ref = requested_conversation.customer_ref
-            latest_for_customer = next(
-                (item for item in conversations if item.customer_ref == customer_ref),
-                None,
-            )
-            if (
-                latest_for_customer is not None
-                and latest_for_customer.id != requested_conversation.id
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "conversation_conflict",
-                        "message": "The requested conversation is not the current conversation.",
-                    },
-                )
-        if payload.attachment_ids and registry is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Attachment registry is required for trial drawing messages.",
-            )
-        try:
-            attachments = (
-                registry.resolve_accepted(
-                    tuple(payload.attachment_ids),
-                    actor=context.actor,
-                    customer_ref=customer_ref,
-                )
-                if registry is not None
-                else ()
-            )
-        except AttachmentForbidden as error:
-            raise _attachment_error(error, status.HTTP_403_FORBIDDEN) from error
-        except (AttachmentNotFound, AttachmentNotAccepted) as error:
-            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
-        except AttachmentRegistrationConflict as error:
-            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
-        try:
-            receipt = trial_space.receive_customer_message(
-                ReceiveCustomerMessage(
-                    source_message_id=source_message_id,
-                    customer_ref=customer_ref,
-                    redacted_text=prepared.redacted_text,
-                    received_at=datetime.now(UTC),
-                    safety=prepared.safety,
-                    attachments=attachments,
-                )
-            )
-        except TrialIdempotencyConflict as error:
-            raise _trial_idempotency_conflict() from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        if (
-            requested_conversation is not None
-            and receipt.conversation_id != requested_conversation.id
-            and receipt.reopened_from_conversation_id != requested_conversation.id
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "conversation_conflict",
-                    "message": "The message resolved to a different current conversation.",
-                },
-            )
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=receipt.conversation_id)
-        )
-
-    @api.get("/api/v1/trial/workspace", tags=["trial"])
-    def get_trial_workspace(
-        actor: Actor = Depends(authenticated_owner),
-    ) -> object:
-        del actor
-        if trial_presenter is None:
-            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
-        return jsonable_encoder(trial_presenter.snapshot())
-
-    @api.post("/api/v1/trial/candidates/{candidate_id}/confirm", tags=["trial"])
-    def confirm_trial_candidate(
-        candidate_id: str,
-        payload: TrialInquiryMutationPayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_presenter is None or owner_operations is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Trial owner operations are not configured.",
-            )
-        try:
-            conversation, field, value, source_message_id = trial_presenter.candidate_for_id(
-                inquiry_id=payload.inquiry_id,
-                candidate_id=candidate_id,
-            )
-            owner_operations.confirm_candidate(
-                conversation_id=conversation.id,
-                field=field,
-                value=value,
-                source_message_id=source_message_id,
-                expected_version=payload.expected_version,
-                command_id=context.command_id,
-            )
-        except KeyError as error:
-            raise HTTPException(status_code=404, detail="Trial candidate not found.") from error
-        except TrialCommandRejected as error:
-            raise _trial_command_error(error) from error
-        except (TrialFlowError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=conversation.id)
-        )
-
-    @api.post("/api/v1/trial/evaluations", tags=["trial"])
-    def evaluate_trial_response(
-        payload: TrialEvaluationPayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_space is None or trial_presenter is None:
-            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
-        try:
-            conversation = trial_presenter.conversation_for_run(payload.run_id)
-            response_id = trial_presenter.response_id_for_run(payload.run_id)
-            trial_space.evaluate_response(
-                ResponseEvaluationInput(
-                    command_id=context.command_id,
-                    response_id=response_id,
-                    verdict=payload.verdict,
-                    expected_action=payload.expected_action,
-                    expected_fields=payload.expected_fields,
-                    expected_candidates=payload.expected_candidates,
-                    issue_tags=payload.issue_tags,
-                    note=payload.note,
-                    evaluated_at=datetime.now(UTC),
-                )
-            )
-        except KeyError as error:
-            raise HTTPException(
-                status_code=404,
-                detail="Completed Agent response not found.",
-            ) from error
-        except TrialIdempotencyConflict as error:
-            raise _trial_idempotency_conflict() from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=conversation.id)
-        )
-
-    @api.post("/api/v1/trial/replays", tags=["trial"])
-    def replay_trial_response(
-        payload: TrialReplayPayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        del context
-        if trial_space is None or trial_presenter is None or replay_runner is None:
-            raise HTTPException(status_code=503, detail="Trial replay is not configured.")
-        try:
-            conversation = trial_presenter.conversation_for_run(payload.run_id)
-            response_id = trial_presenter.response_id_for_run(payload.run_id)
-            if not any(
-                evaluation.response_id == response_id
-                for evaluation in conversation.evaluations
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="The Agent response must be evaluated before replay.",
-                )
-            report = trial_space.replay(
-                conversation.id,
-                runner=replay_runner,
-                target_response_id=response_id,
-            )
-            run = trial_space.view_run(payload.run_id).run
-        except KeyError as error:
-            raise HTTPException(
-                status_code=404,
-                detail="Completed Agent response not found.",
-            ) from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        comparison = _replay_comparison(
-            baseline_version=run.code_version,
-            replay_version=payload.target_version,
-            action_evaluated=report.action_evaluated,
-            action_matches=report.action_matches,
-            fields_evaluated=report.requested_fields_evaluated,
-            field_matches=report.requested_fields_matches,
-            candidates_evaluated=report.candidates_evaluated,
-            candidate_matches=report.candidate_matches,
-        )
-        return jsonable_encoder(
-            {
-                "snapshot": trial_presenter.snapshot(conversation_id=conversation.id),
-                "comparison": comparison,
-            }
-        )
-
-    @api.post("/api/v1/trial/quotes/manual", tags=["trial"])
-    def submit_trial_manual_quote(
-        payload: TrialManualQuotePayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_presenter is None or owner_operations is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Trial owner operations are not configured.",
-            )
-        try:
-            conversation = trial_presenter.conversation_for_inquiry(payload.inquiry_id)
-            owner_operations.submit_manual_quote(
-                conversation_id=conversation.id,
-                total_minor=quote_amount_to_minor(payload.amount),
-                currency=payload.currency,
-                valid_days=payload.valid_days,
-                note=payload.note,
-                expected_version=payload.expected_version,
-                command_id=context.command_id,
-            )
-        except KeyError as error:
-            raise HTTPException(status_code=404, detail="Trial inquiry not found.") from error
-        except TrialCommandRejected as error:
-            raise _trial_command_error(error) from error
-        except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
-        except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=conversation.id)
-        )
-
-    @api.post("/api/v1/trial/quote-reviews/{task_id}/approve", tags=["trial"])
-    def approve_trial_quote(
-        task_id: str,
-        payload: TrialOwnerDecisionPayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_presenter is None or owner_operations is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Trial owner operations are not configured.",
-            )
-        try:
-            conversation = trial_presenter.require_open_owner_task(
-                inquiry_id=payload.inquiry_id,
-                task_id=task_id,
-                kind="quote_review",
-            )
-            owner_operations.approve_quote(
-                conversation_id=conversation.id,
-                expected_version=payload.expected_version,
-                command_id=context.command_id,
-                note=payload.note,
-            )
-        except KeyError as error:
-            raise HTTPException(
-                status_code=404,
-                detail="Open quote review task not found.",
-            ) from error
-        except TrialCommandRejected as error:
-            raise _trial_command_error(error) from error
-        except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=conversation.id)
-        )
-
-    @api.post(
-        "/api/v1/trial/customer-acceptances/{task_id}/confirm",
-        tags=["trial"],
-    )
-    def confirm_trial_customer_acceptance(
-        task_id: str,
-        payload: TrialInquiryMutationPayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_presenter is None or owner_operations is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Trial owner operations are not configured.",
-            )
-        try:
-            conversation = trial_presenter.require_open_owner_task(
-                inquiry_id=payload.inquiry_id,
-                task_id=task_id,
-                kind="customer_acceptance",
-            )
-            owner_operations.confirm_customer_acceptance(
-                conversation_id=conversation.id,
-                owner_task_id=task_id,
-                expected_version=payload.expected_version,
-                command_id=context.command_id,
-            )
-        except KeyError as error:
-            raise HTTPException(
-                status_code=404,
-                detail="Open customer acceptance task not found.",
-            ) from error
-        except TrialCommandRejected as error:
-            raise _trial_command_error(error) from error
-        except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=conversation.id)
-        )
-
-    @api.post(
-        "/api/v1/trial/production-reviews/{task_id}/approve",
-        tags=["trial"],
-    )
-    def approve_trial_production(
-        task_id: str,
-        payload: TrialOwnerDecisionPayload,
-        context: CommandContext = Depends(authenticated_owner_command),
-    ) -> object:
-        if trial_presenter is None or owner_operations is None:
-            raise HTTPException(
-                status_code=503,
-                detail="Trial owner operations are not configured.",
-            )
-        try:
-            conversation = trial_presenter.require_open_owner_task(
-                inquiry_id=payload.inquiry_id,
-                task_id=task_id,
-                kind="production_review",
-            )
-            owner_operations.approve_production(
-                conversation_id=conversation.id,
-                expected_version=payload.expected_version,
-                command_id=context.command_id,
-                note=payload.note,
-            )
-        except KeyError as error:
-            raise HTTPException(
-                status_code=404,
-                detail="Open production review task not found.",
-            ) from error
-        except TrialCommandRejected as error:
-            raise _trial_command_error(error) from error
-        except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
-        return jsonable_encoder(
-            trial_presenter.snapshot(conversation_id=conversation.id)
-        )
-
     @api.get("/api/v1/knowledge/documents", tags=["knowledge"])
     def list_knowledge_documents() -> object:
         if knowledge_documents is None:
@@ -1461,70 +982,6 @@ def _http_error(result: Rejected) -> HTTPException:
         status_code=status_by_code.get(result.error.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
         detail={"code": result.error.code, "message": result.error.message},
     )
-
-
-def _trial_command_error(error: TrialCommandRejected) -> HTTPException:
-    status_by_code = {
-        "inquiry_not_found": status.HTTP_404_NOT_FOUND,
-        "stale_version": status.HTTP_409_CONFLICT,
-        "command_id_conflict": status.HTTP_409_CONFLICT,
-        "invalid_transition": status.HTTP_409_CONFLICT,
-        "actor_forbidden": status.HTTP_403_FORBIDDEN,
-    }
-    return HTTPException(
-        status_code=status_by_code.get(error.code, status.HTTP_422_UNPROCESSABLE_CONTENT),
-        detail={"code": error.code, "message": "Trial command was rejected."},
-    )
-
-
-def _trial_idempotency_conflict() -> HTTPException:
-    return HTTPException(
-        status_code=status.HTTP_409_CONFLICT,
-        detail={
-            "code": "idempotency_conflict",
-            "message": "Idempotency-Key was already used with a different message.",
-        },
-    )
-
-
-def _replay_comparison(
-    *,
-    baseline_version: str,
-    replay_version: str,
-    action_evaluated: int,
-    action_matches: int,
-    fields_evaluated: int,
-    field_matches: int,
-    candidates_evaluated: int,
-    candidate_matches: int,
-) -> dict[str, object]:
-    def dimension(label: str, matches: int, evaluated: int) -> dict[str, str]:
-        if evaluated == 0:
-            return {
-                "label": label,
-                "baseline": "未标注",
-                "current": "未比较",
-                "outcome": "same",
-            }
-        expected = f"{evaluated}/{evaluated}"
-        current = f"{matches}/{evaluated}"
-        return {
-            "label": label,
-            "baseline": expected,
-            "current": current,
-            "outcome": "same" if matches == evaluated else "regressed",
-        }
-
-    return {
-        "baseline_version": baseline_version,
-        "replay_version": replay_version,
-        "dimensions": [
-            dimension("动作匹配", action_matches, action_evaluated),
-            dimension("追问字段匹配", field_matches, fields_evaluated),
-            dimension("候选字段匹配", candidate_matches, candidates_evaluated),
-        ],
-    }
-
 
 def _archive_knowledge_upload(archive: FileArchive, file: UploadFile) -> ArchivedKnowledgeFile:
     digest = sha256()

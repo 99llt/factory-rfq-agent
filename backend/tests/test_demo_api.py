@@ -7,6 +7,8 @@ import unittest
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -29,7 +31,12 @@ from factory_rfq.agent.contracts import (
 from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
 from factory_rfq.demo.api import create_demo_app
-from factory_rfq.demo.service import DemoDrawingAnalysis, DemoDrawingFact, DemoLimits
+from factory_rfq.demo.service import (
+    DemoDrawingAnalysis,
+    DemoDrawingFact,
+    DemoLimits,
+    SqliteDailyBudget,
+)
 from factory_rfq.demo.trial_channel import WorkspaceDemoChannel
 from factory_rfq.files import ScannerUnavailable, ScanResult, ScanVerdict
 from factory_rfq.trial.memory import InMemoryTrialEventStore
@@ -177,6 +184,59 @@ class _MutableClock:
 
 
 class DemoApiTest(unittest.TestCase):
+    def test_daily_budget_atomically_reserves_multi_call_worst_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "vision-budget.sqlite3"
+            budget = SqliteDailyBudget(path)
+
+            self.assertTrue(budget.reserve(day="2026-07-17", limit=8, units=4))
+            self.assertTrue(budget.reserve(day="2026-07-17", limit=8, units=4))
+            self.assertFalse(budget.reserve(day="2026-07-17", limit=8, units=4))
+            self.assertFalse(
+                SqliteDailyBudget(path).reserve(
+                    day="2026-07-17",
+                    limit=8,
+                    units=4,
+                )
+            )
+
+    def test_default_demo_composition_requires_the_external_vision_api(self) -> None:
+        runtime = SimpleNamespace(
+            settings=SimpleNamespace(
+                drawing_vision_api_key="",
+                drawing_vision_model="",
+            ),
+            close=Mock(),
+        )
+        with (
+            patch("factory_rfq.demo.api.build_runtime", return_value=runtime),
+            self.assertRaisesRegex(ValueError, "external drawing vision API"),
+        ):
+            create_demo_app(scanner=_CleanScanner())
+        runtime.close.assert_called_once_with()
+
+    def test_demo_refuses_to_underreserve_the_runtime_visual_call_cap(self) -> None:
+        runtime = SimpleNamespace(
+            settings=SimpleNamespace(
+                drawing_vision_api_key="secret",
+                drawing_vision_model="vision-model",
+                drawing_vision_max_provider_calls_per_task=16,
+            ),
+            close=Mock(),
+        )
+        with (
+            patch("factory_rfq.demo.api.build_runtime", return_value=runtime),
+            self.assertRaisesRegex(ValueError, "cost reservation"),
+        ):
+            create_demo_app(
+                scanner=_CleanScanner(),
+                limits=DemoLimits(
+                    max_drawing_vision_provider_calls_per_task=8,
+                    max_drawing_vision_provider_calls_per_day=1_000,
+                ),
+            )
+        runtime.close.assert_called_once_with()
+
     def test_analyzed_drawing_fact_still_requires_owner_confirmation(self) -> None:
         analysis = DemoDrawingAnalysis(
             disposition="analyzed",
@@ -387,6 +447,8 @@ class DemoApiTest(unittest.TestCase):
             self.assertEqual(uploaded.status_code, 201)
             attachment = uploaded.json()
             self.assertEqual(attachment["analysis"]["facts"][0]["value"], "6061-T6")
+            self.assertNotIn(digest, uploaded.text)
+            self.assertNotIn("sha256", attachment)
             stored_files = list((root / "uploads").rglob("*.bin"))
             self.assertEqual(len(stored_files), 1)
 

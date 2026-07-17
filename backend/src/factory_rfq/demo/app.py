@@ -5,6 +5,10 @@ from pathlib import Path
 
 from fastapi import FastAPI
 
+from factory_rfq.drawing.vision import (
+    DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
+)
+
 from .api import create_demo_app
 from .service import DemoLimits
 
@@ -24,6 +28,15 @@ def create_environment_app() -> FastAPI:
             ),
             max_agent_runs_per_day=int(
                 os.environ.get("FACTORY_DEMO_DAILY_AGENT_BUDGET", "500")
+            ),
+            max_drawing_vision_provider_calls_per_task=int(
+                os.environ.get(
+                    "FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK",
+                    str(DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK),
+                )
+            ),
+            max_drawing_vision_provider_calls_per_day=int(
+                os.environ.get("FACTORY_DEMO_DAILY_VISION_CALL_BUDGET", "1000")
             ),
             max_active_sessions=int(
                 os.environ.get("FACTORY_DEMO_MAX_ACTIVE_SESSIONS", "1000")

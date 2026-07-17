@@ -114,7 +114,7 @@ class _State:
 
 
 class TrialWorkspace:
-    """Runs the internal test channel without touching authoritative inquiry state.
+    """Runs the observable Demo queue without touching authoritative inquiry state.
 
     Every mutation is one or more append-only events.  The facade rebuilds state
     before each command so an API process and one Worker process can share the same
@@ -169,10 +169,22 @@ class TrialWorkspace:
             if duplicate is not None:
                 original = state.messages[duplicate.message_id]
                 original_conversation = state.conversations[original.conversation_id]
+                original_analyses = tuple(
+                    state.drawing_analyses_by_message.get(original.id, {}).get(
+                        attachment.id
+                    )
+                    for attachment in original.attachments
+                    if attachment.id
+                    in state.drawing_analyses_by_message.get(original.id, {})
+                )
                 if (
                     original.redacted_text != command.redacted_text
                     or original_conversation.customer_ref != command.customer_ref
                     or original.attachments != command.attachments
+                    or (
+                        bool(command.drawing_analyses)
+                        and original_analyses != command.drawing_analyses
+                    )
                     or original_conversation.channel is not command.channel
                 ):
                     raise TrialIdempotencyConflict(
@@ -237,6 +249,14 @@ class TrialWorkspace:
                         ],
                     },
                 )
+            )
+            events.extend(
+                _drawing_analysis_event(
+                    message_id=message_id,
+                    analysis=analysis,
+                    recorded_at=command.received_at,
+                )
+                for analysis in command.drawing_analyses
             )
             work_item_id: str | None = None
             if accepted:
@@ -333,47 +353,10 @@ class TrialWorkspace:
                 raise TrialIdempotencyConflict(
                     "a frozen drawing analysis cannot be replaced with different content"
                 )
-            event = _event(
-                "drawing_analysis_recorded",
-                recorded_at,
-                {
-                    "message_id": message_id,
-                    "attachment_id": analysis.attachment_id,
-                    "attachment_sha256": analysis.attachment_sha256,
-                    "disposition": analysis.disposition,
-                    "facts": [
-                        {
-                            "kind": fact.kind,
-                            "value": fact.value,
-                            "confidence": str(fact.confidence),
-                            "evidence_ref": fact.evidence_ref,
-                            "requires_owner_confirmation": fact.requires_owner_confirmation,
-                            "evidence": (
-                                {
-                                    "attachment_id": fact.evidence.attachment_id,
-                                    "attachment_sha256": fact.evidence.attachment_sha256,
-                                    "ref": fact.evidence.ref,
-                                    "page": fact.evidence.page,
-                                    "line": fact.evidence.line,
-                                    "kind": fact.evidence.kind,
-                                    "excerpt": fact.evidence.excerpt,
-                                    "normalized_bbox": (
-                                        list(fact.evidence.normalized_bbox)
-                                        if fact.evidence.normalized_bbox is not None
-                                        else None
-                                    ),
-                                }
-                                if fact.evidence is not None
-                                else None
-                            ),
-                        }
-                        for fact in analysis.facts
-                    ],
-                    "blocker_codes": list(analysis.blocker_codes),
-                    "warnings": list(analysis.warnings),
-                    "parser_version": analysis.parser_version,
-                    "pages_processed": analysis.pages_processed,
-                },
+            event = _drawing_analysis_event(
+                message_id=message_id,
+                analysis=analysis,
+                recorded_at=recorded_at,
             )
             if self._commit(state, (event,)):
                 return analysis
@@ -1383,6 +1366,56 @@ def _same_evaluation(
         and existing.expected_candidates == command.expected_candidates
         and existing.issue_tags == command.issue_tags
         and existing.note == command.note
+    )
+
+
+def _drawing_analysis_event(
+    *,
+    message_id: str,
+    analysis: DrawingAnalysisSnapshot,
+    recorded_at: datetime,
+) -> StoredTrialEvent:
+    return _event(
+        "drawing_analysis_recorded",
+        recorded_at,
+        {
+            "message_id": message_id,
+            "attachment_id": analysis.attachment_id,
+            "attachment_sha256": analysis.attachment_sha256,
+            "disposition": analysis.disposition,
+            "facts": [
+                {
+                    "kind": fact.kind,
+                    "value": fact.value,
+                    "confidence": str(fact.confidence),
+                    "evidence_ref": fact.evidence_ref,
+                    "requires_owner_confirmation": fact.requires_owner_confirmation,
+                    "evidence": (
+                        {
+                            "attachment_id": fact.evidence.attachment_id,
+                            "attachment_sha256": fact.evidence.attachment_sha256,
+                            "ref": fact.evidence.ref,
+                            "page": fact.evidence.page,
+                            "line": fact.evidence.line,
+                            "kind": fact.evidence.kind,
+                            "excerpt": fact.evidence.excerpt,
+                            "normalized_bbox": (
+                                list(fact.evidence.normalized_bbox)
+                                if fact.evidence.normalized_bbox is not None
+                                else None
+                            ),
+                        }
+                        if fact.evidence is not None
+                        else None
+                    ),
+                }
+                for fact in analysis.facts
+            ],
+            "blocker_codes": list(analysis.blocker_codes),
+            "warnings": list(analysis.warnings),
+            "parser_version": analysis.parser_version,
+            "pages_processed": analysis.pages_processed,
+        },
     )
 
 

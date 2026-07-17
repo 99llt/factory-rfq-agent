@@ -1,4 +1,4 @@
-"""Append-only JSONL adapter for a single-machine internal trial.
+"""Append-only JSONL adapter for the single-machine Demo worker kernel.
 
 Each domain event is emitted with one ``os.write`` call in append mode.  This is a
 deliberately small local adapter, not a replacement for a production message broker

@@ -22,9 +22,23 @@ async function loadDemoChat() {
   });
   const componentModule = { exports: {} };
   const localRequire = createRequire(componentUrl);
-  const testRequire = (specifier) => specifier === "./demo-polling"
-    ? { pollPendingDemoSession: async () => undefined }
-    : localRequire(specifier);
+  const testRequire = (specifier) => {
+    if (specifier === "./demo-polling") {
+      return {
+        pollDemoDrawingAnalysis: async ({ analysis }) => analysis,
+        pollPendingDemoSession: async () => undefined,
+      };
+    }
+    if (specifier === "./demo-pending") {
+      return {
+        clearPendingDemoSend() {},
+        drawingFileSignature: async () => "signature",
+        loadPendingDemoSend: () => null,
+        savePendingDemoSend() {},
+      };
+    }
+    return localRequire(specifier);
+  };
   const execute = new Function("require", "module", "exports", "__filename", "__dirname", compiled.outputText);
   execute(
     testRequire,
@@ -106,7 +120,7 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
     "6061-T6 铝合金定位块",
     "上传图纸",
     "仅上传脱敏或已获授权的测试图纸",
-    "归档图纸会保留用于验证",
+    "归档图纸和验证记录会保留",
     "已识别要求",
     "待客户补充",
     "工厂资料缺口",
@@ -125,7 +139,7 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
   assert.doesNotMatch(html, /demo-secret-must-not-render|老板待办|运行记录|Token|raw-prompt-must-not-render|customer-text-must-not-render|reasoning-must-not-render|exception-must-not-render/);
 });
 
-test("测试询盘明确显示已进入 Worker 队列并提供老板后台入口", async () => {
+test("独立演示显示 Worker 状态但不再提供内部测试台入口", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -145,8 +159,86 @@ test("测试询盘明确显示已进入 Worker 队列并提供老板后台入口
     },
   }));
 
-  assert.match(html, /已进入正式询单队列/);
+  assert.match(html, /已进入独立演示处理队列/);
   assert.match(html, /询单 inquiry-1/);
-  assert.match(html, /打开老板后台/);
-  assert.match(html, /href="\/"/);
+  assert.doesNotMatch(html, /打开老板后台|同步老板后台|href="\/"/);
+});
+
+test("独立演示展示 DrawingVisionAgent 的技术状态和页码证据", async () => {
+  const DemoChat = await loadDemoChat();
+  const html = renderToStaticMarkup(React.createElement(DemoChat, {
+    gateway,
+    initialSession: {
+      token: "demo-token",
+      snapshot: {
+        sessionId: "demo-session",
+        expiresAt: "2026-07-17T08:00:00+08:00",
+        messageLimit: 30,
+        closed: false,
+        linkedConversationId: "conversation-1",
+        linkedMessageId: "message-1",
+        linkedInquiryId: "inquiry-1",
+        processingStatus: "completed",
+        messages: [{
+          id: "message-1",
+          sender: "customer",
+          body: "请按图评估。",
+          sentAt: "2026-07-17T08:00:00+08:00",
+          runId: null,
+          summary: null,
+          feedback: null,
+          diagnostics: null,
+          attachments: [{
+            id: "demo-pdf",
+            filename: "定位块.pdf",
+            mediaType: "application/pdf",
+            sizeBytes: 1024,
+            analysis: null,
+          }],
+          drawingAnalysis: {
+            id: "public-analysis",
+            status: "succeeded",
+            errorCode: null,
+            reused: false,
+            attachments: [{ attachmentId: "demo-pdf", filename: "定位块.pdf", role: "primary_drawing" }],
+            summary: {
+              technicalStatus: "conflict",
+              facts: [{
+                kind: "material",
+                value: "6061-T6",
+                confidence: 0.99,
+                technicalStatus: "verified",
+                evidenceRefs: [{
+                  attachmentId: "demo-pdf",
+                  page: 2,
+                  ref: "attachment:demo-pdf:page:2:bbox:0.1,0.2,0.3,0.04",
+                  normalizedBbox: [0.1, 0.2, 0.3, 0.04],
+                }],
+              }],
+              issues: [{
+                code: "drawing_fact_conflict",
+                technicalStatus: "conflict",
+                severity: "blocker",
+                affectedField: "material",
+                attachmentId: "demo-pdf",
+                candidateValues: ["6061-T6", "7075-T6"],
+                evidenceRefs: ["page:2"],
+              }],
+            },
+          },
+        }],
+      },
+    },
+  }));
+
+  assert.match(html, /DrawingVisionAgent/);
+  assert.match(html, /存在冲突/);
+  assert.match(html, /6061-T6/);
+  assert.match(html, /已核验/);
+  assert.match(html, /定位块.pdf · 第 2 页/);
+  assert.match(html, /区域 x 10% · y 20% · 宽 30% · 高 4%/);
+  assert.match(html, /阻断项/);
+  assert.match(html, /候选值：6061-T6 [/] 7075-T6/);
+  assert.match(html, /证据：第 2 页/);
+  assert.doesNotMatch(html, /task_id|report_id|fingerprint/);
 });

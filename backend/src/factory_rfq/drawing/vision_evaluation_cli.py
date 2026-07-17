@@ -29,6 +29,9 @@ from .model import DrawingFactKind
 from .parser import UniversalDrawingParser
 from .promotion import DrawingEvaluationObservation
 from .vision import (
+    DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
+    DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
+    DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
     DrawingVisionConfig,
     DrawingVisionError,
     DrawingVisionModel,
@@ -203,7 +206,12 @@ def _analyze_case(
             model="blind-candidate",
             prompt="drawing-vision-v2",
             verifier="drawing-verifier-v3",
-            policy="drawing-review-policy-v2",
+            policy=(
+                "drawing-review-policy-v3:vision-budget-"
+                f"{DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK}-"
+                f"{DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK}-"
+                f"{DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK}"
+            ),
         ),
         status=DrawingTaskStatus.RUNNING,
         created_at=datetime(2026, 1, 1, tzinfo=UTC),

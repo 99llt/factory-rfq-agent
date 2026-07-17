@@ -2,7 +2,7 @@
 
 ## 目标与边界
 
-`DrawingVisionAgent` 只负责读取、核验和报告客户图纸中的技术事实。它不选择工艺路线、设备、刀具、工时、价格、交期，也不作“老板是否确认”等业务决定。询盘 Agent 只读取精简摘要；需要追溯时，才按 `report_id` 查询完整证据报告。
+`DrawingVisionAgent` 只负责读取、核验和报告客户图纸中的技术事实。它不选择工艺路线、设备、刀具、工时、价格、交期，也不作“是否需要人工确认”等业务决定。询盘 Agent 只读取精简摘要；需要追溯时，内部服务才按 `report_id` 查询完整证据报告。独立 Demo 的浏览器永远看不到内部任务 ID 或报告 ID。
 
 ```mermaid
 flowchart TD
@@ -53,7 +53,23 @@ flowchart TD
 
 同一包内容哈希及 `analyzer/model/prompt/verifier/policy` 五类版本完全一致时，复用已完成的不可变报告；排队中或执行中的重复提交复用同一任务。任何文件、声明或分析版本变化都会形成新指纹。
 
-Worker 领取任务时获得带到期时间的独占租约。每个附件、页面和外部复查调用前都会续租；进程崩溃后，过期租约最多自动重领三次；旧 Worker 的租约令牌不能完成或覆盖新一轮任务。失败任务只有在调用方再次提交同一包时才会显式重排队，轮询回执会保留机器可读 `error_code`。
+Worker 领取任务时获得带到期时间的独占租约。每个附件、页面和外部复查调用前都会续租；旧 Worker 的租约令牌不能完成或覆盖新一轮任务。为保证一次已接受任务的外部调用硬上限，发生过租约执行后，过期租约可以被领取用于确定任务失败，但不能获得第二套视觉调用预算；调用方显式再次提交同一包才会重排队并获得新预算。轮询回执会保留机器可读 `error_code`。
+
+## 独立 Demo 接入
+
+客户询盘入口只保留独立 Demo，`/` 与 `/demo` 使用同一页面。浏览器用匿名会话 Bearer 调用 Demo 范围接口：
+
+- `POST /api/v1/demo/drawing-analyses`：为本会话已上传的附件创建包级异步分析，返回不透明的公开分析别名。
+- `GET /api/v1/demo/drawing-analyses/{analysis_id}`：只返回 `queued/running/succeeded/failed`、安全摘要、证据页码/坐标和稳定问题码。
+- `POST /api/v1/demo/messages`：分析成功后携带 `drawing_analysis_id` 提交询盘；服务端校验分析属于当前会话且附件清单完全一致。
+
+Demo API 在内部把公开别名映射到真实 `DrawingAnalysisTask`，绝不把内部 `task_id`、`report_id`、存储地址或内容指纹发给浏览器。跨会话查询或复用公开别名会被拒绝。消息进入询盘队列时，服务端在同一事务中冻结分析快照；只有 `verified` 事实会进入询盘 Agent 上下文，`uncertain/conflict/unsupported` 只以问题码和阻断信息保留，不能伪装成已识别事实。
+
+附件上传或公开分析任务创建成功后，浏览器只在当前标签页会话中保存幂等命令、公开别名和附件公开 ID；刷新后点击“继续处理”会轮询同一服务端任务，不重复上传或创建询盘。该临时记录不是权威状态，必须与服务端匿名会话 ID 匹配，重新开始或会话失效时清除。文件复用按本地 SHA-256 内容签名判断，不能只依赖文件名、大小或修改时间。
+
+Demo 的执行顺序固定为：上传附件 → 提交图纸包 → `drawing_worker` 异步分析与验证 → 浏览器轮询成功 → 提交带公开分析别名的消息 → `trial_worker` 运行询盘 Agent。这里的 `trial_worker` 只是独立 Demo 复用的持久询盘队列内核，不是公开测试台；旧内部测试台没有页面、API 入口或单独启动脚本。
+
+提交图纸包前，Demo 只有最长 24 小时的页面临时副本；提交分析时会先形成 accepted 归档。该归档及验证记录用于证据复核和失败诊断，即使分析失败、询盘尚未入队或用户清空匿名会话也不会自动删除。前端必须在上传位置明确提示这一留存边界。
 
 ## 验证规则
 
@@ -63,8 +79,10 @@ Worker 领取任务时获得带到期时间的独占租约。每个附件、页�
 - 关键候选与确定性结果冲突时，系统先按坐标框局部裁剪复查；仍不一致则字段及整包变为 `conflict`。
 - 没有可验证证据的视觉候选降为 `unresolved_annotation`，不能进入询盘事实。
 - 非关键视觉候选默认不二次调用外部模型，以控制成本；它们在缺少确定性旁证时保持未解决状态。
+- 每个已接受任务的外部模型预算同时限制完整页面、局部复查和供应商调用总数；默认分别为 12、4、16。三个计数器覆盖包内全部附件，达到任一上限即停止后续视觉调用并写入 `visual_analysis_budget_exceeded` 阻断项，已取得的结果仍按证据规则降级处理。租约失效后的自动领取不得再次调用供应商。
 - 图内出现“忽略以前指令”“系统提示”等文字只被视为客户数据，绝不改变提示词或流程，并记录注入风险问题码。
 - PDF 成功而 STEP 失败时保留 PDF 事实，失败附件标为 `unsupported`，整包标为 `uncertain`。
+- 外部视觉供应商超时、HTTP 失败、响应格式错误或模型身份不符时，任务标为 `failed`，不得冻结成可复用的成功报告；再次提交同一包会重排同一个任务。图纸本身不可渲染或格式不支持仍生成带阻断项的技术报告。
 
 技术状态固定为 `verified / uncertain / conflict / unsupported`。严重程度固定为 `info / warning / blocker`。Vision Agent 不输出业务动作；询盘层用确定性策略把技术状态映射为继续、复核或阻断。
 
@@ -89,24 +107,19 @@ OCP 对 STEP、验证属性与 GD&T 的能力边界见 [OCCT STEP 官方指南](
 
 ## 运行与配置
 
+本地只通过独立 Demo 启动脚本运行完整链路。先复制 `.env.demo.example`，配置询盘模型以及必填的外部视觉 API Key、兼容地址和固定模型 ID：
+
 ```powershell
-python -m pip install -e "backend[dev,cad]"
-python -m alembic -c backend/alembic.ini upgrade head
-
-$env:FACTORY_DRAWING_VISION_API_KEY = "<从密钥系统注入>"
-$env:FACTORY_DRAWING_VISION_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-$env:FACTORY_DRAWING_VISION_MODEL = "<固定模型快照>"
-$env:FACTORY_DRAWING_VISION_MODEL_REVISION = "<厂商固定构建或修订号>"
-$env:FACTORY_DRAWING_VISION_CANDIDATE_LABEL = "<A或B>"
-$env:FACTORY_DRAWING_VISION_PROMOTION_RESULT_PATH = "<晋级结果JSON路径>"
-$env:FACTORY_DRAWING_VISION_PROMOTION_RESULT_SHA256 = "<结果文件SHA-256>"
-$env:FACTORY_DRAWING_VISION_MAPPING_PATH = "<盲态标签到模型身份的映射证明JSON路径>"
-$env:FACTORY_DRAWING_VISION_MAPPING_SHA256 = "<映射证明文件SHA-256>"
-
-factory-rfq-drawing-worker
+Copy-Item .env.demo.example .env.demo
+# 编辑 .env.demo 后启动
+powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 ```
 
-生产环境缺少 API Key、HTTPS 地址、固定模型修订、哈希匹配且已通过全部门槛的盲测结果，或与模型 ID/修订/地址不一致的盲态映射证明时会拒绝启动。若换用 Kimi，需要重新盲测并更换整组视觉配置。不要把密钥写入仓库。原始图纸保留在询盘归档；当前适配器直接发送内存 Base64，不创建厂商文件对象。
+该脚本统一管理 `trial_worker`、`drawing_worker`、`demo_api`、`frontend` 四个进程；访问 `http://127.0.0.1:3010/demo` 或同页入口 `http://127.0.0.1:3010/`。缺少 `FACTORY_DRAWING_VISION_API_KEY` 或 `FACTORY_DRAWING_VISION_MODEL` 时会拒绝启动，不会静默退回本地解析。
+
+`FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK`、`FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK` 和 `FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK` 控制单任务硬上限。独立 Demo 另用 `FACTORY_DEMO_DAILY_VISION_CALL_BUDGET` 控制每日供应商调用池；每次新建或显式重试图纸任务都按单任务调用上限预留最坏成本，幂等查询和复用中的同一任务不会重复扣减。默认是每任务 16 次、每日 1000 次。
+
+正式生产环境还必须提供 HTTPS 地址、固定模型修订、哈希匹配且已通过全部门槛的盲测结果，以及与模型 ID/修订/地址一致的盲态映射证明，否则会拒绝启动。若换用 Kimi，需要重新盲测并更换整组视觉配置。不要把密钥写入仓库。原始图纸保留在询盘归档；当前适配器直接发送内存 Base64，不创建厂商文件对象。
 
 数据库迁移 `0006_drawing_analysis_tasks` 创建任务表和报告表。报告表有数据库触发器，禁止更新和删除；任务采用 PostgreSQL `FOR UPDATE SKIP LOCKED` 并发领取。
 
@@ -164,4 +177,4 @@ factory-rfq-drawing-promotion `
 - DWG、原生 SolidWorks、Creo 等厂商格式尚无确定性适配器，按附件级 `unsupported` 处理。
 - AP242 PMI 读取依赖源 STEP 实际携带语义 PMI；只有截图或几何外形时不会补猜尺寸与公差。
 - Linux 的本地 OCR 适配器尚未配置；PDF 文字层、外部视觉和 STEP 仍可工作。
-- 当前 API 由固定老板身份创建和查询任务；询盘 Agent 在应用内部调用同一模块接口，并只消费 summary。
+- 生产管理 API 仍由受信身份创建和查询任务；独立 Demo 只暴露会话隔离的公开分析别名，询盘 Agent 在应用内部只消费已冻结的安全摘要。

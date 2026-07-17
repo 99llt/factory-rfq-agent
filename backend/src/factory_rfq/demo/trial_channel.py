@@ -10,11 +10,26 @@ from typing import BinaryIO, Literal
 
 from factory_rfq.demo.drawing import DemoAttachment
 from factory_rfq.domain.model import Actor, ActorRole, ArchivedAttachmentRef
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAnalysisReceipt,
+    DrawingAnalysisReport,
+    DrawingAnalysisSummary,
+    DrawingAttachmentRole,
+    DrawingIssueSeverity,
+    DrawingPackage,
+    DrawingPackageAttachment,
+    DrawingTaskStatus,
+    DrawingTechnicalStatus,
+)
 from factory_rfq.files import ArchiveStatus, AttachmentRegistry, FileArchive
 from factory_rfq.trial.contracts import (
     AgentRunStatus,
     AgentRunView,
     ConversationView,
+    DrawingAnalysisSnapshot,
+    DrawingEvidenceSnapshot,
+    DrawingFactSnapshot,
     EvaluationVerdict,
     InboundChannel,
     MessageReceipt,
@@ -41,6 +56,13 @@ class DemoChannelView:
     processing_status: Literal["pending", "running", "completed", "failed"]
 
 
+@dataclass(frozen=True, slots=True)
+class DemoDrawingTaskView:
+    receipt: DrawingAnalysisReceipt
+    summary: DrawingAnalysisSummary | None = None
+    report: DrawingAnalysisReport | None = None
+
+
 class WorkspaceDemoChannel:
     """Queues demo messages without granting the public process owner authority."""
 
@@ -51,6 +73,7 @@ class WorkspaceDemoChannel:
         clock: Callable[[], datetime],
         file_archive: FileArchive | None = None,
         attachment_registry: AttachmentRegistry | None = None,
+        drawing_analysis: DrawingAnalysisModule | None = None,
     ) -> None:
         if (file_archive is None) is not (attachment_registry is None):
             raise ValueError("Demo channel archive and registry must be configured together.")
@@ -58,6 +81,62 @@ class WorkspaceDemoChannel:
         self._clock = clock
         self._file_archive = file_archive
         self._attachment_registry = attachment_registry
+        self._drawing_analysis = drawing_analysis
+
+    def submit_drawing_analysis(
+        self,
+        *,
+        session_id: str,
+        client_analysis_id: str,
+        attachments: tuple[tuple[DemoAttachment, DrawingAttachmentRole], ...],
+        open_attachment: Callable[[str], AbstractContextManager[BinaryIO]],
+    ) -> DemoDrawingTaskView:
+        if self._drawing_analysis is None:
+            raise DemoChannelError("图纸视觉分析服务暂不可用，请稍后重试。")
+        normalized_client_id = client_analysis_id.strip()
+        if not normalized_client_id or len(normalized_client_id) > 200:
+            raise DemoChannelError("client_analysis_id must contain 1 to 200 characters.")
+        if not attachments:
+            raise DemoChannelError("请至少上传一份主图。")
+        demo_attachments = tuple(item for item, _ in attachments)
+        archived = self._archive_attachments(
+            demo_attachments,
+            customer_ref=self.customer_ref(session_id),
+            open_attachment=open_attachment,
+        )
+        try:
+            package = DrawingPackage(
+                package_id=f"web-demo:{session_id}:{normalized_client_id}",
+                package_version=1,
+                customer_ref=self.customer_ref(session_id),
+                inquiry_id=f"web-demo:{session_id}",
+                inquiry_version=1,
+                attachments=tuple(
+                    DrawingPackageAttachment(
+                        attachment_id=reference.id,
+                        role=role,
+                        filename=reference.filename,
+                        media_type=reference.media_type,
+                        size_bytes=reference.size_bytes,
+                        sha256=reference.sha256,
+                        storage_key=reference.storage_key,
+                    )
+                    for reference, (_, role) in zip(
+                        archived,
+                        attachments,
+                        strict=True,
+                    )
+                ),
+                cloud_processing_allowed=True,
+            )
+        except ValueError as error:
+            raise DemoChannelError(str(error)) from error
+        return self._drawing_task_view(self._drawing_analysis.submit(package))
+
+    def view_drawing_analysis(self, task_id: str) -> DemoDrawingTaskView:
+        if self._drawing_analysis is None:
+            raise DemoChannelError("图纸视觉分析服务暂不可用，请稍后重试。")
+        return self._drawing_task_view(self._drawing_analysis.get_receipt(task_id))
 
     def enqueue(
         self,
@@ -68,6 +147,7 @@ class WorkspaceDemoChannel:
         safety: MessageSafety,
         attachments: tuple[DemoAttachment, ...] = (),
         open_attachment: Callable[[str], AbstractContextManager[BinaryIO]] | None = None,
+        drawing_analysis_task_id: str | None = None,
     ) -> MessageReceipt:
         normalized_client_id = client_message_id.strip()
         if not normalized_client_id or len(normalized_client_id) > 200:
@@ -78,6 +158,20 @@ class WorkspaceDemoChannel:
             customer_ref=customer_ref,
             open_attachment=open_attachment,
         )
+        drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
+        if archived:
+            if drawing_analysis_task_id is None:
+                raise DemoChannelError("请先完成图纸视觉分析。")
+            task = self.view_drawing_analysis(drawing_analysis_task_id)
+            if task.receipt.status is not DrawingTaskStatus.SUCCEEDED or task.report is None:
+                raise DemoChannelError("图纸视觉分析尚未完成。")
+            report_ids = tuple(item.attachment_id for item in task.report.attachments)
+            archived_ids = tuple(item.id for item in archived)
+            if set(report_ids) != set(archived_ids):
+                raise DemoChannelError("图纸分析结果与本次附件不匹配。")
+            drawing_analyses = _drawing_snapshots(task.report, archived)
+        elif drawing_analysis_task_id is not None:
+            raise DemoChannelError("无附件消息不能绑定图纸分析结果。")
         try:
             return self._workspace.receive_customer_message(
                 ReceiveCustomerMessage(
@@ -89,6 +183,7 @@ class WorkspaceDemoChannel:
                     received_at=self._clock(),
                     safety=safety,
                     attachments=archived,
+                    drawing_analyses=drawing_analyses,
                     channel=InboundChannel.CUSTOMER_DEMO,
                 )
             )
@@ -203,3 +298,108 @@ class WorkspaceDemoChannel:
                 attachment.authoritative_ref = registered.canonical_reference()
             resolved.append(attachment.authoritative_ref)
         return tuple(resolved)
+
+    def _drawing_task_view(
+        self,
+        receipt: DrawingAnalysisReceipt,
+    ) -> DemoDrawingTaskView:
+        if self._drawing_analysis is None:
+            raise DemoChannelError("图纸视觉分析服务暂不可用，请稍后重试。")
+        if receipt.status is not DrawingTaskStatus.SUCCEEDED:
+            return DemoDrawingTaskView(receipt=receipt)
+        return DemoDrawingTaskView(
+            receipt=receipt,
+            summary=self._drawing_analysis.get_summary(receipt.task_id),
+            report=self._drawing_analysis.get_report(receipt.task_id),
+        )
+
+
+def _drawing_snapshots(
+    report: DrawingAnalysisReport,
+    attachments: tuple[ArchivedAttachmentRef, ...],
+) -> tuple[DrawingAnalysisSnapshot, ...]:
+    attachments_by_id = {item.id: item for item in attachments}
+    primary_id = next(
+        item.attachment_id
+        for item in report.attachments
+        if item.role is DrawingAttachmentRole.PRIMARY_DRAWING
+    )
+    snapshots: list[DrawingAnalysisSnapshot] = []
+    for attachment_result in report.attachments:
+        attachment = attachments_by_id[attachment_result.attachment_id]
+        facts: list[DrawingFactSnapshot] = []
+        for fact in report.facts:
+            if fact.technical_status is not DrawingTechnicalStatus.VERIFIED:
+                continue
+            evidence = next(
+                (
+                    item
+                    for item in fact.evidence
+                    if item.attachment_id == attachment_result.attachment_id
+                ),
+                None,
+            )
+            if evidence is None:
+                continue
+            facts.append(
+                DrawingFactSnapshot(
+                    kind=fact.kind.value,
+                    value=fact.value,
+                    confidence=fact.confidence,
+                    evidence_ref=evidence.ref,
+                    requires_owner_confirmation=True,
+                    evidence=DrawingEvidenceSnapshot(
+                        attachment_id=evidence.attachment_id,
+                        attachment_sha256=evidence.attachment_sha256,
+                        ref=evidence.ref,
+                        page=evidence.page,
+                        line=evidence.line,
+                        kind=evidence.kind.value,
+                        excerpt=evidence.text[:500],
+                        normalized_bbox=evidence.normalized_bbox,
+                    ),
+                )
+            )
+        relevant_issues = tuple(
+            issue
+            for issue in report.issues
+            if issue.attachment_id == attachment_result.attachment_id
+            or (issue.attachment_id is None and attachment.id == primary_id)
+        )
+        blocker_codes = tuple(
+            dict.fromkeys(
+                issue.code
+                for issue in relevant_issues
+                if issue.severity is DrawingIssueSeverity.BLOCKER
+            )
+        )
+        if attachment_result.technical_status is not DrawingTechnicalStatus.VERIFIED:
+            blocker_codes = tuple(
+                dict.fromkeys(
+                    (
+                        *blocker_codes,
+                        "drawing_technical_status_"
+                        f"{attachment_result.technical_status.value}",
+                    )
+                )
+            )
+        warning_codes = tuple(
+            dict.fromkeys(
+                issue.code
+                for issue in relevant_issues
+                if issue.severity is not DrawingIssueSeverity.BLOCKER
+            )
+        )
+        snapshots.append(
+            DrawingAnalysisSnapshot(
+                attachment_id=attachment.id,
+                attachment_sha256=attachment.sha256,
+                disposition=attachment_result.disposition.value,
+                facts=tuple(facts),
+                blocker_codes=blocker_codes,
+                parser_version=attachment_result.parser_version,
+                warnings=warning_codes,
+                pages_processed=attachment_result.pages_processed,
+            )
+        )
+    return tuple(snapshots)

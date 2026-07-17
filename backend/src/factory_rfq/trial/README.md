@@ -1,7 +1,8 @@
-# Local trial workspace
+# Standalone Demo worker workspace
 
-This module connects an internal text channel to a Worker without granting the
-Agent authority over the RFQ aggregate.
+This module is the durable queued-worker kernel reused by the standalone customer
+Demo without granting the Agent authority over the RFQ aggregate. It does not
+register a trial HTTP API or user interface.
 
 The public application facade is `TrialWorkspace`:
 
@@ -13,7 +14,7 @@ The public application facade is `TrialWorkspace`:
 5. `replay` invokes a `ReplayRunner` in `dry_run` mode and appends no events.
 
 `JsonlTrialEventStore` is an append-only, fail-closed adapter for the local
-single-machine trial. It uses a sibling lock file so the API and one Worker process
+single-machine Demo. It uses a sibling lock file so the API and one Worker process
 can share the log. `InMemoryTrialEventStore` is intended for tests.
 
 Only already-redacted customer text may cross the boundary. Node summaries reject

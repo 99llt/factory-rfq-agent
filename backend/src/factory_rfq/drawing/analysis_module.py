@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from enum import StrEnum
 from hashlib import sha256
+from pathlib import PurePath
 from re import fullmatch
 from typing import Protocol
 from uuid import uuid4
@@ -31,6 +32,24 @@ class DrawingAttachmentRole(StrEnum):
     PRIMARY_DRAWING = "primary_drawing"
     SUPPLEMENTARY_DRAWING = "supplementary_drawing"
     COMPANION_MODEL = "companion_model"
+
+
+def validate_drawing_attachment_roles(
+    attachments: tuple[tuple[DrawingAttachmentRole, str], ...],
+) -> None:
+    """Reject role declarations that contradict the attachment filename."""
+
+    primary_count = sum(
+        role is DrawingAttachmentRole.PRIMARY_DRAWING for role, _ in attachments
+    )
+    if primary_count != 1:
+        raise ValueError("Drawing packages require exactly one primary drawing.")
+    for role, filename in attachments:
+        is_step = PurePath(filename).suffix.casefold() in {".step", ".stp"}
+        if is_step and role is not DrawingAttachmentRole.COMPANION_MODEL:
+            raise ValueError("STEP/STP files must use the companion_model role.")
+        if role is DrawingAttachmentRole.COMPANION_MODEL and not is_step:
+            raise ValueError("Only STEP/STP files can use the companion_model role.")
 
 
 class DrawingTaskStatus(StrEnum):
@@ -53,10 +72,13 @@ class DrawingIssueSeverity(StrEnum):
     BLOCKER = "blocker"
 
 
+DEFAULT_DRAWING_TASK_MAX_ATTEMPTS = 3
+
+
 @dataclass(frozen=True, slots=True)
 class DrawingTaskLeasePolicy:
     timeout: timedelta = timedelta(hours=2)
-    max_attempts: int = 3
+    max_attempts: int = DEFAULT_DRAWING_TASK_MAX_ATTEMPTS
 
     def __post_init__(self) -> None:
         if self.timeout <= timedelta(0) or self.max_attempts < 1:
@@ -122,11 +144,9 @@ class DrawingPackage:
         ids = tuple(item.attachment_id for item in self.attachments)
         if len(set(ids)) != len(ids):
             raise ValueError("Drawing package attachment ids must be unique.")
-        primary_count = sum(
-            item.role is DrawingAttachmentRole.PRIMARY_DRAWING for item in self.attachments
+        validate_drawing_attachment_roles(
+            tuple((item.role, item.filename) for item in self.attachments)
         )
-        if primary_count != 1:
-            raise ValueError("Drawing packages require exactly one primary drawing.")
 
 
 @dataclass(frozen=True, slots=True)

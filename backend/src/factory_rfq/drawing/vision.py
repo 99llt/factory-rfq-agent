@@ -886,11 +886,35 @@ def _bounded_evidence_bbox(value: list[object]) -> tuple[float, float, float, fl
     x, y, width, height = tuple(_number(item) for item in value)
     right = x + width
     bottom = y + height
-    if width > 0 and 1 < right <= 1 + _BBOX_ROUNDING_TOLERANCE:
-        width = round(1 - x, 12)
-    if height > 0 and 1 < bottom <= 1 + _BBOX_ROUNDING_TOLERANCE:
-        height = round(1 - y, 12)
-    return x, y, width, height
+    raw_bbox = (x, y, width, height)
+    if width <= 0 or height <= 0:
+        return raw_bbox
+
+    overflows = (
+        max(0.0, -x),
+        max(0.0, -y),
+        max(0.0, right - 1),
+        max(0.0, bottom - 1),
+    )
+    if not any(overflows):
+        return raw_bbox
+    if any(overflow > _BBOX_ROUNDING_TOLERANCE for overflow in overflows):
+        return raw_bbox
+
+    left = max(0.0, x)
+    top = max(0.0, y)
+    clipped_right = min(1.0, right)
+    clipped_bottom = min(1.0, bottom)
+    clipped_width = clipped_right - left
+    clipped_height = clipped_bottom - top
+    if clipped_width <= 0 or clipped_height <= 0:
+        return raw_bbox
+    return (
+        round(left, 12),
+        round(top, 12),
+        round(clipped_width, 12),
+        round(clipped_height, 12),
+    )
 
 
 def _vision_fact_kind(value: str) -> DrawingFactKind:

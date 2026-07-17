@@ -303,6 +303,46 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             (0.95, 0.95, 0.05, 0.05),
         )
 
+    def test_tiny_negative_bbox_rounding_is_clipped_to_the_image_edge(self) -> None:
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "part_name",
+                        "value": "bracket",
+                        "visible_text": "BRACKET",
+                        "bbox": [-0.005, -0.005, 0.10, 0.10],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    }
+                ]
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(len(completion.candidates), 1)
+        self.assertEqual(
+            completion.candidates[0].normalized_bbox,
+            (0.0, 0.0, 0.095, 0.095),
+        )
+
     def test_drawing_vision_config_rejects_untyped_api_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "API profile"):
             DrawingVisionConfig(

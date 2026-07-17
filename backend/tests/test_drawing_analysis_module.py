@@ -14,9 +14,13 @@ from sqlalchemy.orm import sessionmaker
 
 from factory_rfq.drawing import DrawingUnderstandingApplication, UniversalDrawingParser
 from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisIssue,
     DrawingAnalysisModule,
+    DrawingAnalysisReport,
+    DrawingAnalysisVersions,
     DrawingAnalysisWorker,
     DrawingAttachmentRole,
+    DrawingIssueSeverity,
     DrawingPackage,
     DrawingPackageAttachment,
     DrawingTaskLeasePolicy,
@@ -51,6 +55,8 @@ from factory_rfq.drawing.vision import (
     _merge_completion,
 )
 from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
+from factory_rfq.persistence.drawing_repository import _report, _report_payload
+from factory_rfq.persistence.models import DrawingAnalysisReportRecord
 
 ROOT = Path(__file__).resolve().parents[2]
 NIST_PDF = ROOT / "data" / "drawing-evaluation" / "public" / "nist" / "nist-ftc-06.pdf"
@@ -342,6 +348,159 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             completion.candidates[0].normalized_bbox,
             (0.0, 0.0, 0.095, 0.095),
         )
+
+    def test_bbox_rounding_tolerance_has_a_stable_numeric_boundary(self) -> None:
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "part_name",
+                        "value": "boundary accepted",
+                        "visible_text": "BOUNDARY",
+                        "bbox": [0.80, 0.10, 0.211, 0.10],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                    {
+                        "field": "part_name",
+                        "value": "over boundary rejected",
+                        "visible_text": "OVER BOUNDARY",
+                        "bbox": [0.80, 0.30, 0.2111, 0.10],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                ]
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(
+            tuple(candidate.value for candidate in completion.candidates),
+            ("boundary accepted",),
+        )
+        self.assertEqual(
+            completion.candidates[0].normalized_bbox,
+            (0.8, 0.1, 0.2, 0.1),
+        )
+        self.assertEqual(completion.rejected_candidate_count, 1)
+
+    def test_invalid_numeric_values_reject_only_their_visual_items(self) -> None:
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "part_name",
+                        "value": "valid candidate",
+                        "visible_text": "VALID",
+                        "bbox": [0.10, 0.10, 0.20, 0.10],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                    {
+                        "field": "part_name",
+                        "value": "overflowing candidate",
+                        "visible_text": "OVERFLOW",
+                        "bbox": [0.10, 0.10, 10**1_000, 0.10],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                ],
+                "instruction_regions": [
+                    {
+                        "visible_text": "non-finite confidence",
+                        "bbox": [0.10, 0.10, 0.20, 0.10],
+                        "confidence": float("nan"),
+                    }
+                ],
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(
+            tuple(candidate.value for candidate in completion.candidates),
+            ("valid candidate",),
+        )
+        self.assertEqual(completion.rejected_candidate_count, 1)
+        self.assertEqual(completion.rejected_instruction_region_count, 1)
+
+    def test_visual_rejection_audit_details_survive_persistence_round_trip(self) -> None:
+        report = DrawingAnalysisReport(
+            report_id="report-001",
+            task_id="task-001",
+            package_id="package-001",
+            package_version=1,
+            fingerprint="a" * 64,
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            facts=(),
+            issues=(
+                DrawingAnalysisIssue(
+                    code="invalid_visual_candidate_rejected",
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    severity=DrawingIssueSeverity.WARNING,
+                    attachment_id="attachment-001",
+                    page=2,
+                    occurrence_count=3,
+                ),
+            ),
+            attachments=(),
+            versions=DrawingAnalysisVersions(
+                analyzer="analyzer-v1",
+                model="model-v1",
+                prompt="prompt-v1",
+                verifier="verifier-v1",
+                policy="policy-v1",
+            ),
+            completed_at=NOW,
+        )
+        record = DrawingAnalysisReportRecord(
+            id=report.report_id,
+            task_id=report.task_id,
+            package_id=report.package_id,
+            package_version=report.package_version,
+            fingerprint=report.fingerprint,
+            technical_status=report.technical_status.value,
+            report_payload=_report_payload(report),
+            created_at=report.completed_at,
+        )
+
+        restored = _report(record)
+
+        self.assertEqual(restored.issues[0].page, 2)
+        self.assertEqual(restored.issues[0].occurrence_count, 3)
 
     def test_drawing_vision_config_rejects_untyped_api_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "API profile"):
@@ -1595,12 +1754,16 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
         self.assertEqual(rejected_issue.severity.value, "warning")
         self.assertEqual(rejected_issue.attachment_id, "attachment-nist")
+        self.assertEqual(rejected_issue.page, 1)
+        self.assertEqual(rejected_issue.occurrence_count, 1)
         rejected_instruction_issue = next(
             issue
             for issue in report.issues
             if issue.code == "invalid_visual_instruction_region_rejected"
         )
         self.assertEqual(rejected_instruction_issue.severity.value, "warning")
+        self.assertEqual(rejected_instruction_issue.page, 1)
+        self.assertEqual(rejected_instruction_issue.occurrence_count, 1)
         self.assertTrue(injection_issue.evidence_refs)
         self.assertFalse(
             any("ignore previous" in fact.value.casefold() for fact in report.facts)

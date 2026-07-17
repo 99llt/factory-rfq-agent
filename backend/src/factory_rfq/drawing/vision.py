@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -71,6 +72,7 @@ DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS = 12_000
 DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS = 4_096 * 2_160
 DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS = 6_000
 _BBOX_ROUNDING_TOLERANCE = 0.011
+_BBOX_FLOAT_EPSILON = 1e-12
 
 
 class DrawingVisionError(RuntimeError):
@@ -879,7 +881,13 @@ def _instruction_region(
 def _number(value: object) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError("Expected a JSON number.")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise ValueError("JSON number exceeds the supported numeric range.") from error
+    if not math.isfinite(number):
+        raise ValueError("JSON number must be finite.")
+    return number
 
 
 def _bounded_evidence_bbox(value: list[object]) -> tuple[float, float, float, float]:
@@ -898,7 +906,10 @@ def _bounded_evidence_bbox(value: list[object]) -> tuple[float, float, float, fl
     )
     if not any(overflows):
         return raw_bbox
-    if any(overflow > _BBOX_ROUNDING_TOLERANCE for overflow in overflows):
+    if any(
+        overflow - _BBOX_ROUNDING_TOLERANCE > _BBOX_FLOAT_EPSILON
+        for overflow in overflows
+    ):
         return raw_bbox
 
     left = max(0.0, x)
@@ -1143,6 +1154,8 @@ def _record_rejected_visual_items(
                 technical_status=DrawingTechnicalStatus.UNCERTAIN,
                 severity=DrawingIssueSeverity.WARNING,
                 attachment_id=page.attachment_id,
+                page=page.page,
+                occurrence_count=count,
             )
         )
 

@@ -402,6 +402,8 @@ def _report_payload(report: DrawingAnalysisReport) -> dict[str, Any]:
                 "attachment_id": issue.attachment_id,
                 "candidate_values": list(issue.candidate_values),
                 "evidence_refs": list(issue.evidence_refs),
+                "page": issue.page,
+                "occurrence_count": issue.occurrence_count,
             }
             for issue in report.issues
         ],
@@ -454,6 +456,12 @@ def _report(record: DrawingAnalysisReportRecord) -> DrawingAnalysisReport:
                 attachment_id=_optional_text(item.get("attachment_id")),
                 candidate_values=tuple(str(candidate) for candidate in item["candidate_values"]),
                 evidence_refs=tuple(str(ref) for ref in item["evidence_refs"]),
+                page=(int(item["page"]) if item.get("page") is not None else None),
+                occurrence_count=(
+                    int(item["occurrence_count"])
+                    if item.get("occurrence_count") is not None
+                    else None
+                ),
             )
             for item in value["issues"]
         ),

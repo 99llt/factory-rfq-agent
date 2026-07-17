@@ -217,10 +217,16 @@ class DrawingAnalysisIssue:
     attachment_id: str | None = None
     candidate_values: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
+    page: int | None = None
+    occurrence_count: int | None = None
 
     def __post_init__(self) -> None:
         if not self.code.strip():
             raise ValueError("Drawing analysis issue codes must not be empty.")
+        if self.page is not None and self.page < 1:
+            raise ValueError("Drawing analysis issue pages must be positive.")
+        if self.occurrence_count is not None and self.occurrence_count < 1:
+            raise ValueError("Drawing analysis issue occurrence counts must be positive.")
 
 
 @dataclass(frozen=True, slots=True)

@@ -37,6 +37,15 @@ from factory_rfq.domain.model import (
     ReviewDecision,
 )
 from factory_rfq.drawing import DrawingAnalysisRequest, DrawingAnalysisResult
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAnalysisNotReady,
+    DrawingAnalysisReportNotFound,
+    DrawingAnalysisTaskNotFound,
+    DrawingAttachmentRole,
+    DrawingPackage,
+    DrawingPackageAttachment,
+)
 from factory_rfq.files import (
     ArchiveSizeLimitExceeded,
     ArchiveStatus,
@@ -223,6 +232,30 @@ class DrawingAnalysisPayload(BaseModel):
     cloud_processing_allowed: bool = False
 
 
+class DrawingPackageAttachmentPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_id: str = Field(min_length=1)
+    role: DrawingAttachmentRole
+
+
+class DrawingAnalysisTaskPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    package_id: str = Field(min_length=1)
+    package_version: int = Field(ge=1)
+    customer_ref: str = Field(min_length=1)
+    inquiry_id: str = Field(min_length=1)
+    inquiry_version: int = Field(ge=1)
+    declared_part_ref: str | None = Field(default=None, min_length=1)
+    declared_revision: str | None = Field(default=None, min_length=1)
+    cloud_processing_allowed: bool = True
+    attachments: list[DrawingPackageAttachmentPayload] = Field(
+        min_length=1,
+        max_length=20,
+    )
+
+
 class TrialInquiryMutationPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -268,6 +301,7 @@ def create_app(
     file_archive: FileArchive | None = None,
     attachment_registry: AttachmentRegistry | None = None,
     drawing_understanding: DrawingUnderstanding | None = None,
+    drawing_analysis_module: DrawingAnalysisModule | None = None,
     knowledge_module: KnowledgeDocumentModule | None = None,
     knowledge_worker: KnowledgeProcessingWorker | None = None,
     knowledge_search: KnowledgeSearchModule | None = None,
@@ -292,6 +326,7 @@ def create_app(
     replay_runner: ReplayRunner | None
     required_trial_owner_id: str | None
     drawing_analyzer: DrawingUnderstanding | None
+    package_analyzer: DrawingAnalysisModule | None
     if module is None:
         owned_runtime = build_runtime()
         inquiry_module = owned_runtime.inquiries
@@ -299,6 +334,7 @@ def create_app(
         archive = file_archive or owned_runtime.file_archive
         registry = attachment_registry or owned_runtime.attachment_registry
         drawing_analyzer = drawing_understanding or owned_runtime.drawing_understanding
+        package_analyzer = drawing_analysis_module or owned_runtime.drawing_analysis
         knowledge_documents = knowledge_module or owned_runtime.knowledge_documents
         document_worker = knowledge_worker or owned_runtime.knowledge_worker
         search = knowledge_search or owned_runtime.knowledge_search
@@ -317,6 +353,7 @@ def create_app(
         archive = file_archive
         registry = attachment_registry
         drawing_analyzer = drawing_understanding
+        package_analyzer = drawing_analysis_module
         knowledge_documents = knowledge_module
         document_worker = knowledge_worker
         search = knowledge_search
@@ -518,6 +555,117 @@ def create_app(
         encoded = jsonable_encoder(result)
         encoded["requires_owner_review"] = result.requires_owner_review
         return encoded
+
+    @api.post(
+        "/api/v1/drawing-analysis-tasks",
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["drawings"],
+    )
+    def create_drawing_analysis_task(
+        payload: DrawingAnalysisTaskPayload,
+        context: CommandContext = Depends(authenticated_owner_command),
+    ) -> object:
+        if package_analyzer is None or registry is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Drawing analysis module and attachment registry must be configured.",
+            )
+        attachment_ids = tuple(item.attachment_id for item in payload.attachments)
+        try:
+            resolved = registry.resolve_accepted(
+                attachment_ids,
+                actor=context.actor,
+                customer_ref=payload.customer_ref,
+            )
+        except AttachmentForbidden as error:
+            raise _attachment_error(error, status.HTTP_403_FORBIDDEN) from error
+        except (AttachmentNotFound, AttachmentNotAccepted) as error:
+            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
+        except AttachmentRegistrationConflict as error:
+            raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
+        try:
+            package = DrawingPackage(
+                package_id=payload.package_id,
+                package_version=payload.package_version,
+                customer_ref=payload.customer_ref,
+                inquiry_id=payload.inquiry_id,
+                inquiry_version=payload.inquiry_version,
+                declared_part_ref=payload.declared_part_ref,
+                declared_revision=payload.declared_revision,
+                cloud_processing_allowed=payload.cloud_processing_allowed,
+                attachments=tuple(
+                    DrawingPackageAttachment(
+                        attachment_id=attachment.id,
+                        role=manifest.role,
+                        filename=attachment.filename,
+                        media_type=attachment.media_type,
+                        size_bytes=attachment.size_bytes,
+                        sha256=attachment.sha256,
+                        storage_key=attachment.storage_key,
+                    )
+                    for manifest, attachment in zip(
+                        payload.attachments,
+                        resolved,
+                        strict=True,
+                    )
+                ),
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return jsonable_encoder(package_analyzer.submit(package))
+
+    @api.get("/api/v1/drawing-analysis-tasks/{task_id}", tags=["drawings"])
+    def get_drawing_analysis_task(
+        task_id: str,
+        actor: Actor = Depends(authenticated_owner),
+    ) -> object:
+        del actor
+        if package_analyzer is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Drawing analysis module is not configured.",
+            )
+        try:
+            return jsonable_encoder(package_analyzer.get_receipt(task_id))
+        except DrawingAnalysisTaskNotFound as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @api.get(
+        "/api/v1/drawing-analysis-tasks/{task_id}/summary",
+        tags=["drawings"],
+    )
+    def get_drawing_analysis_summary(
+        task_id: str,
+        actor: Actor = Depends(authenticated_owner),
+    ) -> object:
+        del actor
+        if package_analyzer is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Drawing analysis module is not configured.",
+            )
+        try:
+            return jsonable_encoder(package_analyzer.get_summary(task_id))
+        except DrawingAnalysisNotReady as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except DrawingAnalysisTaskNotFound as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @api.get("/api/v1/drawing-analysis-reports/{report_id}", tags=["drawings"])
+    def get_drawing_analysis_report(
+        report_id: str,
+        actor: Actor = Depends(authenticated_owner),
+    ) -> object:
+        del actor
+        if package_analyzer is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Drawing analysis module is not configured.",
+            )
+        try:
+            return jsonable_encoder(package_analyzer.get_report_by_id(report_id))
+        except DrawingAnalysisReportNotFound as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
 
     @api.get("/health", tags=["system"])
     def health() -> object:

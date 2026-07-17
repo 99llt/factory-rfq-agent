@@ -144,7 +144,22 @@ FACTORY_CLAMAV_PORT=3310
 FACTORY_MAX_UPLOAD_SIZE_BYTES=104857600
 FACTORY_DEEPSEEK_API_KEY=<从密钥系统注入，不要提交到仓库>
 FACTORY_DEEPSEEK_BASE_URL=https://api.deepseek.com
+FACTORY_DRAWING_VISION_API_KEY=<从密钥系统注入，不要提交到仓库>
+FACTORY_DRAWING_VISION_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
+FACTORY_DRAWING_VISION_MODEL=<盲测晋级后的固定模型快照>
+FACTORY_DRAWING_VISION_MODEL_REVISION=<厂商固定构建或修订号>
+FACTORY_DRAWING_VISION_CANDIDATE_LABEL=<A或B>
+FACTORY_DRAWING_VISION_PROMOTION_RESULT_PATH=<盲测晋级结果JSON路径>
+FACTORY_DRAWING_VISION_PROMOTION_RESULT_SHA256=<晋级结果文件SHA-256>
+FACTORY_DRAWING_VISION_MAPPING_PATH=<盲态标签到模型身份的映射证明JSON路径>
+FACTORY_DRAWING_VISION_MAPPING_SHA256=<映射证明文件SHA-256>
 FACTORY_EMBEDDING_DEVICE=<可选，例如 cpu 或 cuda>
+```
+
+数据库迁移完成后，图纸分析使用独立 Worker：
+
+```powershell
+factory-rfq-drawing-worker
 ```
 
 开发和测试环境未配置 `FACTORY_QUOTE_DELIVERY_ACTOR_ID` 时使用明确默认值 `quote-delivery-adapter`；生产环境缺少该变量会拒绝启动。不要把真实密钥提交到仓库。当前尚未接入工厂真实主数据、客服后台列表/任务接口和微信 Adapter；这些是下一阶段工作。

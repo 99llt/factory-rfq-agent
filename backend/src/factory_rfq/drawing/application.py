@@ -263,6 +263,10 @@ _INSTRUCTION_TEXT = re.compile(
 )
 
 
+def contains_untrusted_drawing_instruction(text: str) -> bool:
+    return _INSTRUCTION_TEXT.search(text) is not None
+
+
 class DrawingUnderstandingApplication:
     """Return bounded facts plus explicit unresolved annotations for one object."""
 
@@ -344,7 +348,7 @@ class DrawingUnderstandingApplication:
         conflict_codes = _conflict_codes(facts)
         dependency_codes = _drawing_dependency_codes(facts)
         instruction_detected = any(
-            _INSTRUCTION_TEXT.search(line) is not None
+            contains_untrusted_drawing_instruction(line)
             for page in parsed.pages
             for line in page.text.splitlines()
         )

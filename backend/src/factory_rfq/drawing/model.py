@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from re import fullmatch
 
 
@@ -32,11 +33,19 @@ class DrawingFactKind(StrEnum):
     HEAT_TREATMENT = "heat_treatment"
     INSPECTION_REQUIREMENT = "inspection_requirement"
     TECHNICAL_NOTE = "technical_note"
+    CAD_UNIT = "cad_unit"
+    CAD_BODY_COUNT = "cad_body_count"
+    CAD_BOUNDING_BOX = "cad_bounding_box"
+    CAD_VOLUME = "cad_volume"
+    CAD_SURFACE_AREA = "cad_surface_area"
+    CAD_BASIC_FEATURE = "cad_basic_feature"
+    CAD_EXPLICIT_PMI = "cad_explicit_pmi"
 
 
 class DrawingEvidenceKind(StrEnum):
     PDF_TEXT = "pdf_text"
     OCR_TEXT = "ocr_text"
+    VISION_REGION = "vision_region"
     CAD_PROPERTY = "cad_property"
 
 
@@ -94,6 +103,8 @@ class DrawingEvidence:
             raise ValueError("Drawing evidence page must be positive.")
         if self.line is not None and self.line < 1:
             raise ValueError("Drawing evidence line must be positive.")
+        if self.kind is DrawingEvidenceKind.VISION_REGION and self.normalized_bbox is None:
+            raise ValueError("Visual drawing evidence requires a normalized bbox.")
         if self.normalized_bbox is not None:
             x, y, width, height = self.normalized_bbox
             if not all(0 <= value <= 1 for value in self.normalized_bbox):
@@ -103,8 +114,20 @@ class DrawingEvidence:
 
     @property
     def ref(self) -> str:
+        prefix = f"drawing:{self.attachment_sha256}:page:{self.page}"
+        if self.kind is DrawingEvidenceKind.VISION_REGION:
+            assert self.normalized_bbox is not None
+            region = ",".join(_format_locator_number(value) for value in self.normalized_bbox)
+            return f"{prefix}:region:{region}"
+        if self.kind is DrawingEvidenceKind.CAD_PROPERTY:
+            digest = sha256(self.text.encode("utf-8")).hexdigest()[:16]
+            return f"{prefix}:cad:{digest}"
         line = self.line or 1
-        return f"drawing:{self.attachment_sha256}:page:{self.page}:line:{line}"
+        return f"{prefix}:line:{line}"
+
+
+def _format_locator_number(value: float) -> str:
+    return f"{value:.6f}".rstrip("0").rstrip(".")
 
 
 @dataclass(frozen=True, slots=True)

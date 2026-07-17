@@ -280,6 +280,57 @@ class KnowledgeProcessingJobRecord(Base):
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
 
 
+class DrawingAnalysisTaskRecord(Base):
+    __tablename__ = "drawing_analysis_tasks"
+    __table_args__ = (
+        UniqueConstraint("fingerprint", name="uq_drawing_analysis_task_fingerprint"),
+        Index("ix_drawing_analysis_task_status_created", "status", "created_at"),
+        Index("ix_drawing_analysis_task_status_lease", "status", "lease_expires_at"),
+        Index("ix_drawing_analysis_task_package", "package_id", "package_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    package_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    package_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    inquiry_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    inquiry_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    customer_ref: Mapped[str] = mapped_column(String(255), nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    package_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    versions_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False)
+    attempt_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    report_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    error_code: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+
+
+class DrawingAnalysisReportRecord(Base):
+    __tablename__ = "drawing_analysis_reports"
+    __table_args__ = (
+        UniqueConstraint("task_id", name="uq_drawing_analysis_report_task"),
+        UniqueConstraint("fingerprint", name="uq_drawing_analysis_report_fingerprint"),
+        Index("ix_drawing_analysis_report_package", "package_id", "package_version"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    task_id: Mapped[str] = mapped_column(
+        String(64),
+        ForeignKey("drawing_analysis_tasks.id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    package_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    package_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    technical_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    report_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
 class KnowledgeChunkRecord(Base):
     __tablename__ = "knowledge_chunks"
     __table_args__ = (

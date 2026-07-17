@@ -19,6 +19,10 @@ from factory_rfq.drawing import (
     DrawingFact,
     DrawingFactKind,
 )
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    InMemoryDrawingAnalysisRepository,
+)
 from factory_rfq.files import (
     ArchiveResult,
     ArchiveStatus,
@@ -97,6 +101,17 @@ class ApiDrawingAnalysisTests(unittest.TestCase):
             customer_ref="trial-customer",
         )
         self.drawing = RecordingDrawingUnderstanding()
+        self.package_repository = InMemoryDrawingAnalysisRepository()
+        self.package_analysis = DrawingAnalysisModule(
+            repository=self.package_repository,
+            clock=lambda: datetime(2026, 7, 15, 10, 0, tzinfo=UTC),
+            id_factory=lambda: f"drawing-task-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="qwen-vision-test-snapshot",
+            prompt_version="drawing-vision-v1",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
         self.trial_workspace = TrialWorkspace(
             event_store=InMemoryTrialEventStore(),
             id_factory=lambda: f"trial-{next(ids):03d}",
@@ -107,6 +122,7 @@ class ApiDrawingAnalysisTests(unittest.TestCase):
                 authenticator=DrawingAuthenticator(),
                 attachment_registry=self.registry,
                 drawing_understanding=self.drawing,
+                drawing_analysis_module=self.package_analysis,
                 trial_workspace=self.trial_workspace,
                 trial_owner_actor_id="owner-001",
             )
@@ -141,6 +157,66 @@ class ApiDrawingAnalysisTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 403)
         self.assertEqual(self.drawing.requests, [])
+
+    def test_owner_can_queue_an_explicit_part_package_and_poll_its_status(self) -> None:
+        response = self.client.post(
+            "/api/v1/drawing-analysis-tasks",
+            headers={"Authorization": "Bearer owner", "Idempotency-Key": "package-001"},
+            json={
+                "package_id": "part-package-001",
+                "package_version": 1,
+                "customer_ref": "trial-customer",
+                "inquiry_id": "inquiry-001",
+                "inquiry_version": 3,
+                "declared_part_ref": "PART-001",
+                "declared_revision": "D",
+                "attachments": [
+                    {
+                        "attachment_id": "attachment-001",
+                        "role": "primary_drawing",
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(response.status_code, 202, response.text)
+        receipt = response.json()
+        self.assertEqual(receipt["status"], "queued")
+        self.assertFalse(receipt["reused"])
+
+        status_response = self.client.get(
+            f"/api/v1/drawing-analysis-tasks/{receipt['task_id']}",
+            headers={"Authorization": "Bearer owner"},
+        )
+        self.assertEqual(status_response.status_code, 200, status_response.text)
+        self.assertEqual(status_response.json()["status"], "queued")
+
+        summary_response = self.client.get(
+            f"/api/v1/drawing-analysis-tasks/{receipt['task_id']}/summary",
+            headers={"Authorization": "Bearer owner"},
+        )
+        self.assertEqual(summary_response.status_code, 409, summary_response.text)
+
+    def test_package_manifest_requires_exactly_one_primary_drawing(self) -> None:
+        response = self.client.post(
+            "/api/v1/drawing-analysis-tasks",
+            headers={"Authorization": "Bearer owner", "Idempotency-Key": "package-002"},
+            json={
+                "package_id": "part-package-invalid",
+                "package_version": 1,
+                "customer_ref": "trial-customer",
+                "inquiry_id": "inquiry-001",
+                "inquiry_version": 3,
+                "attachments": [
+                    {
+                        "attachment_id": "attachment-001",
+                        "role": "supplementary_drawing",
+                    }
+                ],
+            },
+        )
+
+        self.assertEqual(response.status_code, 422, response.text)
 
     def test_analyzer_identity_mismatch_is_not_exposed_as_the_requested_drawing(self) -> None:
         self.drawing.return_mismatched_identity = True

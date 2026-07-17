@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
+from re import fullmatch
+from typing import Any, cast
+from urllib.parse import urlparse
 from uuid import uuid4
 
 from sqlalchemy import Engine, create_engine, inspect, text
@@ -43,9 +48,24 @@ from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.model import Actor
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
 from factory_rfq.drawing import (
+    DrawingFactKind,
     DrawingUnderstandingApplication,
     UniversalDrawingParser,
     WindowsMediaOcrAdapter,
+)
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAnalysisWorker,
+    DrawingPackageProcessor,
+    LegacyDrawingPackageProcessor,
+)
+from factory_rfq.drawing.cad import CadEnrichedDrawingPackageProcessor, OcpStepAdapter
+from factory_rfq.drawing.promotion import DrawingPromotionGate
+from factory_rfq.drawing.vision import (
+    DrawingVisionConfig,
+    EvidenceVerifiedDrawingPackageProcessor,
+    OpenAICompatibleDrawingVisionModel,
+    PdfiumDrawingPageRenderer,
 )
 from factory_rfq.files import (
     AttachmentRegistry,
@@ -70,6 +90,7 @@ from factory_rfq.knowledge import (
 )
 from factory_rfq.persistence import (
     SqlAlchemyAttachmentRegistry,
+    SqlAlchemyDrawingAnalysisRepository,
     SqlAlchemyKnowledgeRepository,
     SqlAlchemyPersistence,
 )
@@ -94,7 +115,7 @@ class ConfigurationError(ValueError):
     pass
 
 
-_SCHEMA_HEAD = "0005_knowledge_document_system"
+_SCHEMA_HEAD = "0006_drawing_analysis_tasks"
 _NON_PRODUCTION_QUOTE_DELIVERY_ACTOR_ID = "quote-delivery-adapter"
 _APPEND_ONLY_GUARDS = frozenset(
     {
@@ -104,6 +125,8 @@ _APPEND_ONLY_GUARDS = frozenset(
         ("process_events", "process_events_no_delete"),
         ("archived_attachments", "archived_attachments_no_update"),
         ("archived_attachments", "archived_attachments_no_delete"),
+        ("drawing_analysis_reports", "drawing_analysis_reports_no_update"),
+        ("drawing_analysis_reports", "drawing_analysis_reports_no_delete"),
     }
 )
 
@@ -139,6 +162,17 @@ class AppSettings:
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-v4-pro"
+    drawing_vision_api_key: str = ""
+    drawing_vision_base_url: str = (
+        "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    )
+    drawing_vision_model: str = ""
+    drawing_vision_model_revision: str = ""
+    drawing_vision_candidate_label: str = ""
+    drawing_vision_promotion_result_path: str = ""
+    drawing_vision_promotion_result_sha256: str = ""
+    drawing_vision_mapping_path: str = ""
+    drawing_vision_mapping_sha256: str = ""
     embedding_device: str | None = None
     trial_event_path: str = "./data/trial-events.jsonl"
     trial_code_version: str = "development"
@@ -188,6 +222,39 @@ class AppSettings:
                 "https://api.deepseek.com",
             ),
             deepseek_model=values.get("FACTORY_DEEPSEEK_MODEL", "deepseek-v4-pro"),
+            drawing_vision_api_key=values.get("FACTORY_DRAWING_VISION_API_KEY", ""),
+            drawing_vision_base_url=values.get(
+                "FACTORY_DRAWING_VISION_BASE_URL",
+                "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            ),
+            drawing_vision_model=values.get(
+                "FACTORY_DRAWING_VISION_MODEL",
+                "",
+            ),
+            drawing_vision_model_revision=values.get(
+                "FACTORY_DRAWING_VISION_MODEL_REVISION",
+                "",
+            ),
+            drawing_vision_candidate_label=values.get(
+                "FACTORY_DRAWING_VISION_CANDIDATE_LABEL",
+                "",
+            ),
+            drawing_vision_promotion_result_path=values.get(
+                "FACTORY_DRAWING_VISION_PROMOTION_RESULT_PATH",
+                "",
+            ),
+            drawing_vision_promotion_result_sha256=values.get(
+                "FACTORY_DRAWING_VISION_PROMOTION_RESULT_SHA256",
+                "",
+            ),
+            drawing_vision_mapping_path=values.get(
+                "FACTORY_DRAWING_VISION_MAPPING_PATH",
+                "",
+            ),
+            drawing_vision_mapping_sha256=values.get(
+                "FACTORY_DRAWING_VISION_MAPPING_SHA256",
+                "",
+            ),
             embedding_device=values.get("FACTORY_EMBEDDING_DEVICE") or None,
             trial_event_path=values.get(
                 "FACTORY_TRIAL_EVENT_PATH",
@@ -237,11 +304,20 @@ class AppSettings:
             raise ConfigurationError("FACTORY_CORS_ORIGINS must list explicit origins.")
         if not self.deepseek_model.strip():
             raise ConfigurationError("FACTORY_DEEPSEEK_MODEL must not be empty.")
+        drawing_vision_url = urlparse(self.drawing_vision_base_url)
+        if drawing_vision_url.scheme not in {"https", "http"} or not drawing_vision_url.netloc:
+            raise ConfigurationError("FACTORY_DRAWING_VISION_BASE_URL must be HTTP(S).")
+        if self.drawing_vision_api_key and not self.drawing_vision_model.strip():
+            raise ConfigurationError("FACTORY_DRAWING_VISION_MODEL must not be empty.")
         if not self.trial_event_path.strip():
             raise ConfigurationError("FACTORY_TRIAL_EVENT_PATH must not be empty.")
         if not self.trial_code_version.strip():
             raise ConfigurationError("FACTORY_TRIAL_CODE_VERSION must not be empty.")
         if self.environment.lower() == "production":
+            if drawing_vision_url.scheme != "https":
+                raise ConfigurationError(
+                    "FACTORY_DRAWING_VISION_BASE_URL must use HTTPS in production."
+                )
             missing = [
                 name
                 for name, value in (
@@ -249,6 +325,38 @@ class AppSettings:
                     ("FACTORY_JWT_ISSUER", self.jwt_issuer),
                     ("FACTORY_JWT_AUDIENCE", self.jwt_audience),
                     ("FACTORY_S3_BUCKET", self.s3_bucket),
+                    (
+                        "FACTORY_DRAWING_VISION_API_KEY",
+                        self.drawing_vision_api_key,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_MODEL",
+                        self.drawing_vision_model,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_MODEL_REVISION",
+                        self.drawing_vision_model_revision,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_CANDIDATE_LABEL",
+                        self.drawing_vision_candidate_label,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_PROMOTION_RESULT_PATH",
+                        self.drawing_vision_promotion_result_path,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_PROMOTION_RESULT_SHA256",
+                        self.drawing_vision_promotion_result_sha256,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_MAPPING_PATH",
+                        self.drawing_vision_mapping_path,
+                    ),
+                    (
+                        "FACTORY_DRAWING_VISION_MAPPING_SHA256",
+                        self.drawing_vision_mapping_sha256,
+                    ),
                     (
                         "FACTORY_QUOTE_DELIVERY_ACTOR_ID",
                         self.quote_delivery_actor_id,
@@ -262,10 +370,125 @@ class AppSettings:
                 raise ConfigurationError(
                     "Production configuration is incomplete: " + ", ".join(missing)
                 )
+            _validate_drawing_vision_promotion(self)
+            _validate_drawing_vision_mapping(self)
         if self.effective_quote_delivery_actor_id == self.owner_actor_id:
             raise ConfigurationError(
                 "FACTORY_QUOTE_DELIVERY_ACTOR_ID must identify a dedicated non-owner subject."
             )
+
+
+def _validate_drawing_vision_promotion(
+    settings: AppSettings,
+) -> frozenset[tuple[DrawingFactKind, str]]:
+    payload = _hash_pinned_json(
+        path_value=settings.drawing_vision_promotion_result_path,
+        expected_hash=settings.drawing_vision_promotion_result_sha256,
+        artifact_name="Drawing vision promotion result",
+        max_bytes=1_000_000,
+    )
+    label = settings.drawing_vision_candidate_label
+    if label not in {"A", "B"} or payload.get("recommended_candidate") != label:
+        raise ConfigurationError(
+            "Configured drawing model does not match the promoted blind candidate."
+        )
+    if payload.get("mapping_revealed") is not False:
+        raise ConfigurationError("Drawing vision promotion result must remain blinded.")
+    candidates = payload.get("candidates")
+    if not isinstance(candidates, dict):
+        raise ConfigurationError("Drawing vision promotion result has no candidate scores.")
+    selected = candidates.get(label)
+    if not isinstance(selected, dict) or selected.get("eligible") is not True:
+        raise ConfigurationError("Configured drawing candidate did not pass promotion.")
+    cohorts = selected.get("cohorts")
+    if not isinstance(cohorts, list) or not cohorts:
+        raise ConfigurationError("Promoted drawing candidate has no scored cohorts.")
+    if any(
+        not isinstance(cohort, dict)
+        or cohort.get("eligible") is not True
+        or bool(cohort.get("reason_codes"))
+        or not _drawing_promotion_cohort_passes(cohort)
+        for cohort in cohorts
+    ):
+        raise ConfigurationError("A drawing candidate cohort did not pass promotion.")
+    approved: set[tuple[DrawingFactKind, str]] = set()
+    try:
+        for cohort in cast(list[dict[str, Any]], cohorts):
+            field = DrawingFactKind(str(cohort["field"]))
+            input_type = str(cohort["input_type"]).strip()
+            if not input_type:
+                raise ValueError("empty input type")
+            approved.add((field, input_type))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ConfigurationError("Drawing promotion cohort identity is invalid.") from error
+    if len(approved) != len(cohorts):
+        raise ConfigurationError("Drawing promotion cohorts must be unique.")
+    return frozenset(approved)
+
+
+def _validate_drawing_vision_mapping(settings: AppSettings) -> None:
+    payload = _hash_pinned_json(
+        path_value=settings.drawing_vision_mapping_path,
+        expected_hash=settings.drawing_vision_mapping_sha256,
+        artifact_name="Drawing vision candidate mapping",
+        max_bytes=100_000,
+    )
+    expected = {
+        "schema_version": 1,
+        "candidate_label": settings.drawing_vision_candidate_label,
+        "model_id": settings.drawing_vision_model,
+        "model_revision": settings.drawing_vision_model_revision,
+        "base_url": settings.drawing_vision_base_url.rstrip("/"),
+        "promotion_result_sha256": settings.drawing_vision_promotion_result_sha256,
+    }
+    if any(payload.get(key) != value for key, value in expected.items()):
+        raise ConfigurationError(
+            "Drawing vision candidate mapping does not match production configuration."
+        )
+
+
+def _hash_pinned_json(
+    *,
+    path_value: str,
+    expected_hash: str,
+    artifact_name: str,
+    max_bytes: int,
+) -> dict[str, Any]:
+    if fullmatch(r"[0-9a-f]{64}", expected_hash) is None:
+        raise ConfigurationError(f"{artifact_name} SHA-256 must be lowercase hexadecimal.")
+    try:
+        payload_bytes = Path(path_value).read_bytes()
+    except OSError as error:
+        raise ConfigurationError(f"{artifact_name} cannot be read.") from error
+    if len(payload_bytes) > max_bytes:
+        raise ConfigurationError(f"{artifact_name} is unexpectedly large.")
+    if sha256(payload_bytes).hexdigest() != expected_hash:
+        raise ConfigurationError(f"{artifact_name} SHA-256 does not match.")
+    try:
+        decoded = json.loads(payload_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ConfigurationError(f"{artifact_name} is not valid JSON.") from error
+    if not isinstance(decoded, dict):
+        raise ConfigurationError(f"{artifact_name} must be a JSON object.")
+    return cast(dict[str, Any], decoded)
+
+
+def _drawing_promotion_cohort_passes(cohort: dict[str, Any]) -> bool:
+    gate = DrawingPromotionGate()
+    try:
+        return (
+            int(cohort["development_case_count"]) >= gate.min_development_cases
+            and int(cohort["shadow_case_count"]) >= gate.min_shadow_cases
+            and float(cohort["precision"]) >= gate.min_precision
+            and float(cohort["recall"]) >= gate.min_recall
+            and float(cohort["evidence_rate"]) >= gate.min_evidence_rate
+            and float(cohort["unsupported_hallucination_rate"])
+            < gate.max_unsupported_hallucination_rate
+            and int(cohort["conflict_count"]) == 0
+            and int(cohort["recent_critical_false_value_count"]) == 0
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
 
 
 @dataclass(slots=True)
@@ -284,6 +507,8 @@ class Runtime:
     file_archive: FileArchive | None
     attachment_registry: AttachmentRegistry
     drawing_understanding: DrawingUnderstandingApplication | None
+    drawing_analysis: DrawingAnalysisModule
+    drawing_worker: DrawingAnalysisWorker | None
     knowledge_documents: KnowledgeDocumentModule
     knowledge_worker: KnowledgeProcessingWorker | None
     knowledge_search: KnowledgeSearchModule | None
@@ -302,6 +527,8 @@ class Runtime:
                     "process_instances",
                     "process_events",
                     "archived_attachments",
+                    "drawing_analysis_tasks",
+                    "drawing_analysis_reports",
                     "knowledge_documents",
                     "knowledge_document_versions",
                     "knowledge_processing_jobs",
@@ -329,6 +556,11 @@ class Runtime:
 def build_runtime(settings: AppSettings | None = None) -> Runtime:
     resolved = settings or AppSettings.from_environment()
     resolved.validate()
+    approved_drawing_cohorts = (
+        _validate_drawing_vision_promotion(resolved)
+        if resolved.environment.lower() == "production"
+        else None
+    )
     engine_options: dict[str, object] = {"pool_pre_ping": True}
     if resolved.database_url.startswith("sqlite"):
         engine_options["connect_args"] = {"check_same_thread": False}
@@ -431,6 +663,50 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         if file_archive is not None
         else None
     )
+    drawing_repository = SqlAlchemyDrawingAnalysisRepository(sessions)
+    drawing_analysis = DrawingAnalysisModule(
+        repository=drawing_repository,
+        clock=clock,
+        id_factory=lambda: str(uuid4()),
+        analyzer_version="package-analysis-v2",
+        model_version=(
+            (
+                f"{resolved.drawing_vision_model}@{resolved.drawing_vision_model_revision}"
+                f":promotion:{resolved.drawing_vision_promotion_result_sha256}"
+                f":mapping:{resolved.drawing_vision_mapping_sha256}"
+            )
+            if resolved.drawing_vision_api_key
+            else "external-vision-not-configured"
+        ),
+        prompt_version="drawing-vision-v2",
+        verifier_version="drawing-verifier-v3",
+        policy_version="drawing-review-policy-v2",
+    )
+    drawing_worker: DrawingAnalysisWorker | None = None
+    if drawing_understanding is not None and file_archive is not None:
+        drawing_processor: DrawingPackageProcessor = CadEnrichedDrawingPackageProcessor(
+            deterministic=LegacyDrawingPackageProcessor(drawing_understanding),
+            cad=OcpStepAdapter(files=file_archive),
+        )
+        if resolved.drawing_vision_api_key:
+            drawing_processor = EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=drawing_processor,
+                renderer=PdfiumDrawingPageRenderer(files=file_archive),
+                vision=OpenAICompatibleDrawingVisionModel(
+                    config=DrawingVisionConfig(
+                        api_key=resolved.drawing_vision_api_key,
+                        base_url=resolved.drawing_vision_base_url,
+                        model_id=resolved.drawing_vision_model,
+                    )
+                ),
+                approved_cohorts=approved_drawing_cohorts,
+            )
+        drawing_worker = DrawingAnalysisWorker(
+            repository=drawing_repository,
+            processor=drawing_processor,
+            clock=clock,
+            id_factory=lambda: str(uuid4()),
+        )
     trial_workspace = TrialWorkspace(
         event_store=JsonlTrialEventStore(Path(resolved.trial_event_path)),
         id_factory=lambda: str(uuid4()),
@@ -539,6 +815,8 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         file_archive=file_archive,
         attachment_registry=attachment_registry,
         drawing_understanding=drawing_understanding,
+        drawing_analysis=drawing_analysis,
+        drawing_worker=drawing_worker,
         knowledge_documents=knowledge_documents,
         knowledge_worker=knowledge_worker,
         knowledge_search=knowledge_search,

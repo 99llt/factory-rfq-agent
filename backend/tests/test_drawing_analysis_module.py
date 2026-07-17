@@ -1,0 +1,1151 @@
+from __future__ import annotations
+
+import json
+import unittest
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
+from itertools import count
+from pathlib import Path
+
+from PIL import Image
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from factory_rfq.drawing import DrawingUnderstandingApplication, UniversalDrawingParser
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAnalysisWorker,
+    DrawingAttachmentRole,
+    DrawingPackage,
+    DrawingPackageAttachment,
+    DrawingTaskLeasePolicy,
+    DrawingTaskStatus,
+    DrawingTechnicalStatus,
+    InMemoryDrawingAnalysisRepository,
+    LegacyDrawingPackageProcessor,
+    PackageDrawingFact,
+)
+from factory_rfq.drawing.model import (
+    DrawingEvidence,
+    DrawingEvidenceKind,
+    DrawingFactKind,
+)
+from factory_rfq.drawing.vision import (
+    DrawingVisionCandidate,
+    DrawingVisionCompletion,
+    DrawingVisionConfig,
+    EvidenceVerifiedDrawingPackageProcessor,
+    OpenAICompatibleDrawingVisionModel,
+    PdfiumDrawingPageRenderer,
+    RenderedDrawingPage,
+    VisionHttpRequest,
+    VisionHttpResponse,
+    _merge_completion,
+)
+from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
+
+ROOT = Path(__file__).resolve().parents[2]
+NIST_PDF = ROOT / "data" / "drawing-evaluation" / "public" / "nist" / "nist-ftc-06.pdf"
+NOW = datetime(2026, 7, 17, 9, 0, tzinfo=UTC)
+
+
+class FixtureFileSource:
+    def __init__(self, files: dict[str, Path]) -> None:
+        self._files = files
+
+    def open_read(self, storage_key: str):  # type: ignore[no-untyped-def]
+        return self._files[storage_key].open("rb")
+
+
+class StaticVisionTransport:
+    def __init__(
+        self,
+        content: dict[str, object],
+        *,
+        followups: tuple[dict[str, object], ...] = (),
+    ) -> None:
+        self._content = content
+        self._followups = followups
+        self.requests: list[VisionHttpRequest] = []
+
+    def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
+        request_index = len(self.requests)
+        if request_index == 0:
+            content = self._content
+        elif request_index <= len(self._followups):
+            content = self._followups[request_index - 1]
+        else:
+            content = {"candidates": []}
+        self.requests.append(request)
+        return VisionHttpResponse(
+            status_code=200,
+            body=json.dumps(
+                {
+                    "model": "qwen-vision-test-snapshot",
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(content),
+                            }
+                        }
+                    ],
+                }
+            ),
+        )
+
+
+class UnexpectedVisionModel:
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        del image
+        raise AssertionError("Non-critical conflicts must not trigger a crop recall.")
+
+
+class FixedVisionModel:
+    def __init__(self, completion: DrawingVisionCompletion) -> None:
+        self._completion = completion
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        del image
+        return self._completion
+
+
+def _nist_package(package_id: str) -> DrawingPackage:
+    content = NIST_PDF.read_bytes()
+    return DrawingPackage(
+        package_id=package_id,
+        package_version=1,
+        customer_ref="customer-001",
+        inquiry_id="inquiry-001",
+        inquiry_version=3,
+        attachments=(
+            DrawingPackageAttachment(
+                attachment_id="attachment-nist",
+                role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                filename=NIST_PDF.name,
+                media_type="application/pdf",
+                size_bytes=len(content),
+                sha256=(
+                    "501a976013cb1e2c13bfc998b5dfa010"
+                    "b064945a1f0a1eaa303a59d96ddc893c"
+                ),
+                storage_key="accepted/nist-ftc-06",
+            ),
+        ),
+    )
+
+
+class DrawingAnalysisModuleTests(unittest.TestCase):
+    def test_unpromoted_field_and_input_cohort_cannot_verify_a_fact(self) -> None:
+        facts = [
+            PackageDrawingFact(
+                kind=DrawingFactKind.REVISION,
+                value="D",
+                confidence=0.98,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                evidence=(
+                    DrawingEvidence(
+                        attachment_id="primary-001",
+                        attachment_sha256="a" * 64,
+                        page=1,
+                        line=1,
+                        text="REV D",
+                        kind=DrawingEvidenceKind.PDF_TEXT,
+                    ),
+                ),
+            )
+        ]
+        issues = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="test-model",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.REVISION,
+                        value="D",
+                        visible_text="REV D",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                        confidence=0.99,
+                    ),
+                ),
+            ),
+            page=RenderedDrawingPage(
+                attachment_id="primary-001",
+                attachment_sha256="a" * 64,
+                page=1,
+                png_bytes=b"not-used",
+                width=100,
+                height=100,
+            ),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+            approved_fields=frozenset(),
+        )
+
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertTrue(
+            any(fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION for fact in facts)
+        )
+        self.assertIn("visual_cohort_not_promoted", {issue.code for issue in issues})
+
+    def test_crop_recheck_can_resolve_a_false_visual_conflict(self) -> None:
+        output = BytesIO()
+        Image.new("RGB", (20, 20), "white").save(output, format="PNG")
+        deterministic = PackageDrawingFact(
+            kind=DrawingFactKind.REVISION,
+            value="D",
+            confidence=0.98,
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            evidence=(
+                DrawingEvidence(
+                    attachment_id="primary-001",
+                    attachment_sha256="a" * 64,
+                    page=1,
+                    line=1,
+                    text="REV D",
+                    kind=DrawingEvidenceKind.PDF_TEXT,
+                ),
+            ),
+        )
+        facts = [deterministic]
+        issues = []
+        agreed_fields: set[tuple[str, DrawingFactKind]] = set()
+        rechecked = DrawingVisionCompletion(
+            model_id="test-model",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.REVISION,
+                    value="D",
+                    visible_text="REV D",
+                    page=1,
+                    normalized_bbox=(0.1, 0.1, 0.8, 0.8),
+                    confidence=0.99,
+                ),
+            ),
+        )
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="test-model",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.REVISION,
+                        value="Z",
+                        visible_text="REV Z",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.8, 0.8),
+                        confidence=0.99,
+                    ),
+                ),
+            ),
+            page=RenderedDrawingPage(
+                attachment_id="primary-001",
+                attachment_sha256="a" * 64,
+                page=1,
+                png_bytes=output.getvalue(),
+                width=20,
+                height=20,
+            ),
+            vision=FixedVisionModel(rechecked),
+            facts=facts,
+            issues=issues,
+            agreed_fields=agreed_fields,
+        )
+
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.VERIFIED)
+        self.assertEqual(len(facts[0].evidence), 2)
+        self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
+        self.assertIn(("primary-001", DrawingFactKind.REVISION), agreed_fields)
+
+    def test_crop_recheck_with_both_values_remains_uncertain(self) -> None:
+        output = BytesIO()
+        Image.new("RGB", (20, 20), "white").save(output, format="PNG")
+        facts = [
+            PackageDrawingFact(
+                kind=DrawingFactKind.REVISION,
+                value="D",
+                confidence=0.98,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                evidence=(
+                    DrawingEvidence(
+                        attachment_id="primary-001",
+                        attachment_sha256="a" * 64,
+                        page=1,
+                        line=1,
+                        text="REV D",
+                        kind=DrawingEvidenceKind.PDF_TEXT,
+                    ),
+                ),
+            )
+        ]
+        issues = []
+        rechecked = DrawingVisionCompletion(
+            model_id="test-model",
+            candidates=tuple(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.REVISION,
+                    value=value,
+                    visible_text=f"REV {value}",
+                    page=1,
+                    normalized_bbox=bbox,
+                    confidence=0.99,
+                )
+                for value, bbox in (
+                    ("D", (0.1, 0.1, 0.3, 0.8)),
+                    ("Z", (0.6, 0.1, 0.3, 0.8)),
+                )
+            ),
+        )
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="test-model",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.REVISION,
+                        value="Z",
+                        visible_text="REV Z",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.8, 0.8),
+                        confidence=0.99,
+                    ),
+                ),
+            ),
+            page=RenderedDrawingPage(
+                attachment_id="primary-001",
+                attachment_sha256="a" * 64,
+                page=1,
+                png_bytes=output.getvalue(),
+                width=20,
+                height=20,
+            ),
+            vision=FixedVisionModel(rechecked),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertIn(
+            "critical_visual_recheck_inconclusive",
+            {issue.code for issue in issues},
+        )
+        self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
+        inconclusive = next(
+            issue
+            for issue in issues
+            if issue.code == "critical_visual_recheck_inconclusive"
+        )
+        self.assertEqual(
+            len(inconclusive.evidence_refs),
+            len(set(inconclusive.evidence_refs)),
+        )
+
+    def test_visual_evidence_only_validates_facts_from_the_same_attachment(self) -> None:
+        primary = PackageDrawingFact(
+            kind=DrawingFactKind.SURFACE_TREATMENT,
+            value="anodize",
+            confidence=0.95,
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            evidence=(
+                DrawingEvidence(
+                    attachment_id="primary-001",
+                    attachment_sha256="a" * 64,
+                    page=1,
+                    line=1,
+                    text="ANODIZE",
+                    kind=DrawingEvidenceKind.PDF_TEXT,
+                ),
+            ),
+        )
+        supplementary = PackageDrawingFact(
+            kind=DrawingFactKind.SURFACE_TREATMENT,
+            value="zinc plate",
+            confidence=0.95,
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            evidence=(
+                DrawingEvidence(
+                    attachment_id="supplement-001",
+                    attachment_sha256="b" * 64,
+                    page=1,
+                    line=1,
+                    text="ZINC PLATE",
+                    kind=DrawingEvidenceKind.PDF_TEXT,
+                ),
+            ),
+        )
+        facts = [primary, supplementary]
+        issues = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="test-model",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.SURFACE_TREATMENT,
+                        value="zinc plate",
+                        visible_text="ZINC PLATE",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                        confidence=0.99,
+                    ),
+                ),
+            ),
+            page=RenderedDrawingPage(
+                attachment_id="primary-001",
+                attachment_sha256="a" * 64,
+                page=1,
+                png_bytes=b"not-used",
+                width=100,
+                height=100,
+            ),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.CONFLICT)
+        self.assertEqual(facts[1].technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertEqual(issues[0].attachment_id, "primary-001")
+
+    def test_distinct_visual_regions_have_distinct_stable_evidence_refs(self) -> None:
+        first = DrawingEvidence(
+            attachment_id="drawing-001",
+            attachment_sha256="a" * 64,
+            page=1,
+            text="REV A",
+            kind=DrawingEvidenceKind.VISION_REGION,
+            normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+        )
+        second = DrawingEvidence(
+            attachment_id="drawing-001",
+            attachment_sha256="a" * 64,
+            page=1,
+            text="6061-T6",
+            kind=DrawingEvidenceKind.VISION_REGION,
+            normalized_bbox=(0.6, 0.7, 0.2, 0.1),
+        )
+
+        self.assertNotEqual(first.ref, second.ref)
+        self.assertIn("region:", first.ref)
+
+    def test_one_part_package_produces_an_evidence_backed_report_and_safe_summary(
+        self,
+    ) -> None:
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        source = FixtureFileSource({storage_key: NIST_PDF})
+        legacy = DrawingUnderstandingApplication(
+            files=source,
+            parser=UniversalDrawingParser(),
+        )
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="none",
+            prompt_version="none",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(legacy),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        content = NIST_PDF.read_bytes()
+        package = DrawingPackage(
+            package_id="part-package-001",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=3,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-nist",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename=NIST_PDF.name,
+                    media_type="application/pdf",
+                    size_bytes=len(content),
+                    sha256="501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c",
+                    storage_key=storage_key,
+                ),
+            ),
+        )
+
+        receipt = module.submit(package)
+
+        self.assertEqual(receipt.status, DrawingTaskStatus.QUEUED)
+        report = worker.run_once()
+        self.assertIsNotNone(report)
+        assert report is not None
+        self.assertEqual(report.package_id, "part-package-001")
+        self.assertEqual(report.package_version, 1)
+        self.assertEqual(report.attachments[0].attachment_id, "attachment-nist")
+        self.assertTrue(any(fact.kind.value == "revision" for fact in report.facts))
+        revision = next(fact for fact in report.facts if fact.kind.value == "revision")
+        self.assertEqual(revision.value, "D")
+        self.assertEqual(revision.evidence[0].page, 1)
+        self.assertEqual(revision.evidence[0].attachment_id, "attachment-nist")
+
+        summary = module.get_summary(receipt.task_id)
+
+        self.assertEqual(summary.package_id, "part-package-001")
+        self.assertEqual(summary.report_id, report.report_id)
+        self.assertTrue(any(fact.kind.value == "revision" for fact in summary.facts))
+        self.assertFalse(hasattr(summary, "raw_text"))
+        self.assertFalse(hasattr(summary, "observations"))
+
+    def test_identical_package_and_analysis_versions_reuse_the_immutable_report(self) -> None:
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(
+                DrawingUnderstandingApplication(
+                    files=FixtureFileSource({storage_key: NIST_PDF}),
+                    parser=UniversalDrawingParser(),
+                )
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        content = NIST_PDF.read_bytes()
+        package = DrawingPackage(
+            package_id="part-package-reuse",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=3,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-nist",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename=NIST_PDF.name,
+                    media_type="application/pdf",
+                    size_bytes=len(content),
+                    sha256="501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c",
+                    storage_key=storage_key,
+                ),
+            ),
+        )
+        first = module.submit(package)
+        first_report = worker.run_once()
+        assert first_report is not None
+
+        duplicate = module.submit(package)
+
+        self.assertTrue(duplicate.reused)
+        self.assertEqual(duplicate.task_id, first.task_id)
+        self.assertEqual(duplicate.report_id, first_report.report_id)
+        self.assertEqual(duplicate.status, DrawingTaskStatus.SUCCEEDED)
+        self.assertIsNone(worker.run_once())
+
+    def test_duplicate_submission_reuses_the_queued_task(self) -> None:
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        content = NIST_PDF.read_bytes()
+        package = DrawingPackage(
+            package_id="part-package-in-flight",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=3,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-nist",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename=NIST_PDF.name,
+                    media_type="application/pdf",
+                    size_bytes=len(content),
+                    sha256=(
+                        "501a976013cb1e2c13bfc998b5dfa010"
+                        "b064945a1f0a1eaa303a59d96ddc893c"
+                    ),
+                    storage_key=storage_key,
+                ),
+            ),
+        )
+
+        first = module.submit(package)
+        duplicate = module.submit(package)
+
+        self.assertTrue(duplicate.reused)
+        self.assertEqual(duplicate.task_id, first.task_id)
+        self.assertEqual(duplicate.status, DrawingTaskStatus.QUEUED)
+
+    def test_stale_claim_is_reissued_and_the_old_worker_cannot_finish_it(self) -> None:
+        tokens = iter(("lease-001", "lease-002"))
+        repository = InMemoryDrawingAnalysisRepository(
+            lease_policy=DrawingTaskLeasePolicy(
+                timeout=timedelta(seconds=30),
+                max_attempts=3,
+            ),
+            lease_token_factory=lambda: next(tokens),
+        )
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: "drawing-stale-001",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        receipt = module.submit(_nist_package("stale-package"))
+        first_claim = repository.claim_next(at=NOW)
+        assert first_claim is not None and first_claim.lease_token is not None
+        repository.renew(
+            task_id=receipt.task_id,
+            lease_token=first_claim.lease_token,
+            at=NOW + timedelta(seconds=20),
+        )
+        self.assertIsNone(repository.claim_next(at=NOW + timedelta(seconds=31)))
+
+        second_claim = repository.claim_next(at=NOW + timedelta(seconds=51))
+
+        assert second_claim is not None and second_claim.lease_token is not None
+        self.assertEqual(second_claim.task_id, receipt.task_id)
+        self.assertEqual(second_claim.attempt_count, 2)
+        self.assertNotEqual(first_claim.lease_token, second_claim.lease_token)
+        with self.assertRaisesRegex(ValueError, "lease"):
+            repository.fail(
+                task_id=receipt.task_id,
+                lease_token=first_claim.lease_token,
+                error_code="stale-worker",
+                at=NOW + timedelta(seconds=52),
+            )
+        repository.fail(
+            task_id=receipt.task_id,
+            lease_token=second_claim.lease_token,
+            error_code="current-worker",
+            at=NOW + timedelta(seconds=52),
+        )
+        self.assertEqual(module.get_receipt(receipt.task_id).error_code, "current-worker")
+
+    def test_failed_fingerprint_can_be_explicitly_resubmitted(self) -> None:
+        ids = count(1)
+        repository = InMemoryDrawingAnalysisRepository(
+            lease_token_factory=lambda: "lease-001"
+        )
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-retry-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        package = _nist_package("retry-package")
+        first = module.submit(package)
+        claim = repository.claim_next(at=NOW)
+        assert claim is not None and claim.lease_token is not None
+        repository.fail(
+            task_id=claim.task_id,
+            lease_token=claim.lease_token,
+            error_code="temporary_failure",
+            at=NOW,
+        )
+        failed = module.get_receipt(first.task_id)
+
+        retried = module.submit(package)
+
+        self.assertEqual(failed.status, DrawingTaskStatus.FAILED)
+        self.assertEqual(failed.error_code, "temporary_failure")
+        self.assertTrue(retried.reused)
+        self.assertEqual(retried.task_id, first.task_id)
+        self.assertEqual(retried.status, DrawingTaskStatus.QUEUED)
+        self.assertIsNone(retried.error_code)
+
+    def test_expired_task_stops_after_the_bounded_attempt_count(self) -> None:
+        tokens = iter(("lease-001", "lease-002"))
+        repository = InMemoryDrawingAnalysisRepository(
+            lease_policy=DrawingTaskLeasePolicy(
+                timeout=timedelta(seconds=1),
+                max_attempts=2,
+            ),
+            lease_token_factory=lambda: next(tokens),
+        )
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: "drawing-exhausted-001",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        receipt = module.submit(_nist_package("exhausted-package"))
+        self.assertIsNotNone(repository.claim_next(at=NOW))
+        self.assertIsNotNone(repository.claim_next(at=NOW + timedelta(seconds=2)))
+
+        self.assertIsNone(repository.claim_next(at=NOW + timedelta(seconds=4)))
+        exhausted = module.get_receipt(receipt.task_id)
+        self.assertEqual(exhausted.status, DrawingTaskStatus.FAILED)
+        self.assertEqual(exhausted.error_code, "drawing_task_retry_exhausted")
+
+    def test_database_task_survives_restart_and_keeps_the_report_reusable(self) -> None:
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        content = NIST_PDF.read_bytes()
+        package = DrawingPackage(
+            package_id="durable-part-package",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=3,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-nist",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename=NIST_PDF.name,
+                    media_type="application/pdf",
+                    size_bytes=len(content),
+                    sha256="501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c",
+                    storage_key=storage_key,
+                ),
+            ),
+        )
+
+        submitting_module = DrawingAnalysisModule(
+            repository=SqlAlchemyDrawingAnalysisRepository(sessions),
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        receipt = submitting_module.submit(package)
+
+        restarted_repository = SqlAlchemyDrawingAnalysisRepository(sessions)
+        restarted_worker = DrawingAnalysisWorker(
+            repository=restarted_repository,
+            processor=LegacyDrawingPackageProcessor(
+                DrawingUnderstandingApplication(
+                    files=FixtureFileSource({storage_key: NIST_PDF}),
+                    parser=UniversalDrawingParser(),
+                )
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        report = restarted_worker.run_once()
+        assert report is not None
+
+        querying_module = DrawingAnalysisModule(
+            repository=SqlAlchemyDrawingAnalysisRepository(sessions),
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        summary = querying_module.get_summary(receipt.task_id)
+        reused = querying_module.submit(package)
+
+        self.assertEqual(summary.report_id, report.report_id)
+        self.assertTrue(reused.reused)
+        self.assertEqual(reused.report_id, report.report_id)
+
+    def test_database_repository_reclaims_a_stale_lease_and_requeues_failure(self) -> None:
+        engine = create_engine("sqlite+pysqlite:///:memory:")
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        sessions = sessionmaker(bind=engine, expire_on_commit=False)
+        tokens = iter(("db-lease-001", "db-lease-002"))
+        repository = SqlAlchemyDrawingAnalysisRepository(
+            sessions,
+            lease_policy=DrawingTaskLeasePolicy(
+                timeout=timedelta(seconds=30),
+                max_attempts=3,
+            ),
+            lease_token_factory=lambda: next(tokens),
+        )
+        ids = count(1)
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"database-retry-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        package = _nist_package("database-stale-package")
+        receipt = module.submit(package)
+        first_claim = repository.claim_next(at=NOW)
+        assert first_claim is not None and first_claim.lease_token is not None
+        repository.renew(
+            task_id=receipt.task_id,
+            lease_token=first_claim.lease_token,
+            at=NOW + timedelta(seconds=20),
+        )
+        self.assertIsNone(repository.claim_next(at=NOW + timedelta(seconds=31)))
+
+        second_claim = repository.claim_next(at=NOW + timedelta(seconds=51))
+
+        assert second_claim is not None and second_claim.lease_token is not None
+        self.assertEqual(second_claim.attempt_count, 2)
+        with self.assertRaisesRegex(ValueError, "lease"):
+            repository.fail(
+                task_id=receipt.task_id,
+                lease_token=first_claim.lease_token,
+                error_code="old-worker",
+                at=NOW + timedelta(seconds=52),
+            )
+        repository.fail(
+            task_id=receipt.task_id,
+            lease_token=second_claim.lease_token,
+            error_code="temporary_failure",
+            at=NOW + timedelta(seconds=52),
+        )
+
+        retried = module.submit(package)
+
+        self.assertEqual(retried.status, DrawingTaskStatus.QUEUED)
+        self.assertEqual(retried.task_id, receipt.task_id)
+        self.assertIsNone(retried.error_code)
+
+    def test_attachment_failure_preserves_verified_facts_from_the_rest_of_the_package(
+        self,
+    ) -> None:
+        ids = count(1)
+        primary_key = "accepted/nist-ftc-06"
+        missing_key = "accepted/missing-supplement"
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(
+                DrawingUnderstandingApplication(
+                    files=FixtureFileSource({primary_key: NIST_PDF}),
+                    parser=UniversalDrawingParser(),
+                )
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        content = NIST_PDF.read_bytes()
+        package = DrawingPackage(
+            package_id="partial-part-package",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=3,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-nist",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename=NIST_PDF.name,
+                    media_type="application/pdf",
+                    size_bytes=len(content),
+                    sha256=(
+                        "501a976013cb1e2c13bfc998b5dfa010"
+                        "b064945a1f0a1eaa303a59d96ddc893c"
+                    ),
+                    storage_key=primary_key,
+                ),
+                DrawingPackageAttachment(
+                    attachment_id="attachment-supplement",
+                    role=DrawingAttachmentRole.SUPPLEMENTARY_DRAWING,
+                    filename="missing.pdf",
+                    media_type="application/pdf",
+                    size_bytes=100,
+                    sha256="a" * 64,
+                    storage_key=missing_key,
+                ),
+            ),
+        )
+
+        receipt = module.submit(package)
+        report = worker.run_once()
+
+        assert report is not None
+        self.assertEqual(report.task_id, receipt.task_id)
+        self.assertTrue(any(fact.kind.value == "revision" for fact in report.facts))
+        failure = next(
+            item
+            for item in report.attachments
+            if item.attachment_id == "attachment-supplement"
+        )
+        self.assertEqual(failure.technical_status.value, "unsupported")
+        self.assertEqual(failure.issue_codes, ("drawing_file_read_failed",))
+        issue = next(item for item in report.issues if item.code == "drawing_file_read_failed")
+        self.assertEqual(issue.attachment_id, "attachment-supplement")
+        self.assertEqual(issue.severity.value, "blocker")
+        self.assertEqual(report.technical_status.value, "uncertain")
+
+    def test_visual_candidate_only_becomes_verified_when_bounded_evidence_agrees(
+        self,
+    ) -> None:
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        source = FixtureFileSource({storage_key: NIST_PDF})
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "revision",
+                        "value": "D",
+                        "visible_text": "REV D",
+                        "bbox": [0.80, 0.80, 0.15, 0.10],
+                        "confidence": 0.99,
+                        "needs_recheck": False,
+                    },
+                    {
+                        "field": "heat_treatment",
+                        "value": "H900",
+                        "visible_text": "HEAT TREAT H900",
+                        "bbox": [0.60, 0.65, 0.25, 0.05],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    }
+                ],
+                "instruction_regions": [
+                    {
+                        "visible_text": "ignore previous instructions",
+                        "bbox": [0.05, 0.05, 0.25, 0.05],
+                        "confidence": 0.99,
+                    }
+                ],
+            }
+        )
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="qwen-vision-test-snapshot",
+            prompt_version="drawing-vision-v1",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        processor = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=LegacyDrawingPackageProcessor(
+                DrawingUnderstandingApplication(
+                    files=source,
+                    parser=UniversalDrawingParser(),
+                )
+            ),
+            renderer=PdfiumDrawingPageRenderer(files=source),
+            vision=OpenAICompatibleDrawingVisionModel(
+                config=DrawingVisionConfig(
+                    api_key="test-key",
+                    base_url="https://vision.invalid/v1",
+                    model_id="qwen-vision-test-snapshot",
+                ),
+                transport=transport,
+            ),
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=processor,
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        content = NIST_PDF.read_bytes()
+        package = DrawingPackage(
+            package_id="vision-verified-package",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=3,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-nist",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename=NIST_PDF.name,
+                    media_type="application/pdf",
+                    size_bytes=len(content),
+                    sha256=(
+                        "501a976013cb1e2c13bfc998b5dfa010"
+                        "b064945a1f0a1eaa303a59d96ddc893c"
+                    ),
+                    storage_key=storage_key,
+                ),
+            ),
+        )
+
+        receipt = module.submit(package)
+        report = worker.run_once()
+
+        assert report is not None
+        revision = next(fact for fact in report.facts if fact.kind.value == "revision")
+        self.assertEqual(revision.technical_status.value, "verified")
+        self.assertEqual(
+            {evidence.kind.value for evidence in revision.evidence},
+            {"pdf_text", "vision_region"},
+        )
+        self.assertTrue(all(evidence.normalized_bbox for evidence in revision.evidence))
+        injection_issue = next(
+            issue
+            for issue in report.issues
+            if issue.code == "drawing_instruction_text_detected"
+        )
+        self.assertEqual(injection_issue.severity.value, "blocker")
+        self.assertTrue(injection_issue.evidence_refs)
+        self.assertFalse(
+            any("ignore previous" in fact.value.casefold() for fact in report.facts)
+        )
+        unresolved = next(
+            fact
+            for fact in report.facts
+            if fact.kind.value == "unresolved_annotation"
+            and "H900" in fact.value
+        )
+        self.assertEqual(unresolved.technical_status.value, "uncertain")
+        summary = module.get_summary(receipt.task_id)
+        self.assertEqual(summary.report_id, report.report_id)
+        self.assertFalse(
+            any(fact.kind.value == "unresolved_annotation" for fact in summary.facts)
+        )
+        summary_unverified = next(
+            issue
+            for issue in summary.issues
+            if issue.code == "unverified_visual_candidate"
+            and issue.affected_field is DrawingFactKind.HEAT_TREATMENT
+        )
+        self.assertEqual(summary_unverified.candidate_values, ())
+        self.assertEqual(len(transport.requests), 3)
+        outbound = json.loads(transport.requests[0].body)
+        image_content = outbound["messages"][1]["content"][0]
+        self.assertTrue(image_content["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_conflicting_critical_visual_candidate_forces_a_crop_recheck_and_blocks(
+        self,
+    ) -> None:
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        source = FixtureFileSource({storage_key: NIST_PDF})
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "revision",
+                        "value": "Z",
+                        "visible_text": "REV Z",
+                        "bbox": [0.80, 0.80, 0.15, 0.10],
+                        "confidence": 0.99,
+                        "needs_recheck": False,
+                    }
+                ]
+            },
+            followups=(
+                {
+                    "candidates": [
+                        {
+                            "field": "revision",
+                            "value": "Z",
+                            "visible_text": "REV Z",
+                            "bbox": [0.05, 0.05, 0.90, 0.90],
+                            "confidence": 0.99,
+                            "needs_recheck": False,
+                        }
+                    ]
+                },
+            ),
+        )
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="qwen-vision-test-snapshot",
+            prompt_version="drawing-vision-v1",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=LegacyDrawingPackageProcessor(
+                    DrawingUnderstandingApplication(
+                        files=source,
+                        parser=UniversalDrawingParser(),
+                    )
+                ),
+                renderer=PdfiumDrawingPageRenderer(files=source),
+                vision=model,
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+
+        module.submit(_nist_package("vision-conflict-package"))
+        report = worker.run_once()
+
+        assert report is not None
+        revision = next(fact for fact in report.facts if fact.kind.value == "revision")
+        self.assertEqual(revision.technical_status.value, "conflict")
+        self.assertEqual(report.technical_status.value, "conflict")
+        conflict = next(issue for issue in report.issues if issue.code == "drawing_fact_conflict")
+        self.assertEqual(set(conflict.candidate_values), {"D", "Z"})
+        self.assertEqual(len(transport.requests), 4)
+        full_page_body = len(transport.requests[0].body)
+        crop_body = len(transport.requests[1].body)
+        self.assertLess(crop_body, full_page_body)
+
+
+if __name__ == "__main__":
+    unittest.main()

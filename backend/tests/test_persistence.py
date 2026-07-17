@@ -280,6 +280,8 @@ class PersistenceTests(unittest.TestCase):
                         "archived_attachments",
                         "audit_events",
                         "command_inbox",
+                        "drawing_analysis_reports",
+                        "drawing_analysis_tasks",
                         "inquiries",
                         "knowledge_chunks",
                         "knowledge_document_versions",
@@ -338,6 +340,23 @@ class PersistenceTests(unittest.TestCase):
                         "archived_attachments_no_update",
                     },
                     attachment_trigger_names,
+                )
+                with engine.connect() as connection:
+                    drawing_report_trigger_names = set(
+                        connection.scalars(
+                            text(
+                                "SELECT name FROM sqlite_master "
+                                "WHERE type = 'trigger' "
+                                "AND tbl_name = 'drawing_analysis_reports'"
+                            )
+                        )
+                    )
+                self.assertEqual(
+                    {
+                        "drawing_analysis_reports_no_delete",
+                        "drawing_analysis_reports_no_update",
+                    },
+                    drawing_report_trigger_names,
                 )
             finally:
                 engine.dispose()

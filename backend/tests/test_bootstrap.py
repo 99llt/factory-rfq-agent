@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 from alembic import command
@@ -118,6 +121,111 @@ class BootstrapTests(unittest.TestCase):
 
         with self.assertRaises(ConfigurationError):
             settings.validate()
+
+    def test_production_rejects_plain_http_for_the_external_drawing_model(self) -> None:
+        settings = AppSettings(
+            environment="production",
+            database_url="postgresql+psycopg://factory:secret@db/factory_rfq",
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="quote-delivery-001",
+            jwt_key="public-key",
+            jwt_algorithms=("RS256",),
+            jwt_issuer="https://identity.factory.example",
+            jwt_audience="factory-rfq",
+            s3_bucket="factory-rfq",
+            drawing_vision_api_key="secret-key",
+            drawing_vision_base_url="http://vision.example/v1",
+            drawing_vision_model="fixed-model-snapshot",
+        )
+
+        with self.assertRaisesRegex(ConfigurationError, "HTTPS"):
+            settings.validate()
+
+    def test_production_accepts_only_a_hash_pinned_promoted_drawing_candidate(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "drawing-promotion.json"
+            result.write_text(
+                json.dumps(
+                    {
+                        "candidates": {
+                            "A": {
+                                "eligible": True,
+                                "cohorts": [
+                                    {
+                                        "field": "revision",
+                                        "input_type": "pdf_vector",
+                                        "eligible": True,
+                                        "development_case_count": 150,
+                                        "shadow_case_count": 300,
+                                        "precision": 1.0,
+                                        "recall": 1.0,
+                                        "evidence_rate": 1.0,
+                                        "unsupported_hallucination_rate": 0.0,
+                                        "conflict_count": 0,
+                                        "recent_critical_false_value_count": 0,
+                                        "reason_codes": [],
+                                    }
+                                ],
+                            },
+                            "B": {"eligible": False, "cohorts": []},
+                        },
+                        "recommended_candidate": "A",
+                        "mapping_revealed": False,
+                    },
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            digest = sha256(result.read_bytes()).hexdigest()
+            mapping = Path(directory) / "drawing-model-mapping.json"
+            mapping.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "candidate_label": "A",
+                        "model_id": "qwen-fixed-snapshot",
+                        "model_revision": "provider-build-2026-07-01",
+                        "base_url": "https://vision.example/v1",
+                        "promotion_result_sha256": digest,
+                    },
+                    sort_keys=True,
+                ),
+                encoding="utf-8",
+            )
+            mapping_digest = sha256(mapping.read_bytes()).hexdigest()
+            settings = AppSettings(
+                environment="production",
+                database_url="postgresql+psycopg://factory:secret@db/factory_rfq",
+                owner_actor_id="owner-001",
+                quote_delivery_actor_id="quote-delivery-001",
+                jwt_key="public-key",
+                jwt_algorithms=("RS256",),
+                jwt_issuer="https://identity.factory.example",
+                jwt_audience="factory-rfq",
+                s3_bucket="factory-rfq",
+                drawing_vision_api_key="secret-key",
+                drawing_vision_base_url="https://vision.example/v1",
+                drawing_vision_model="qwen-fixed-snapshot",
+                drawing_vision_model_revision="provider-build-2026-07-01",
+                drawing_vision_candidate_label="A",
+                drawing_vision_promotion_result_path=str(result),
+                drawing_vision_promotion_result_sha256=digest,
+                drawing_vision_mapping_path=str(mapping),
+                drawing_vision_mapping_sha256=mapping_digest,
+            )
+
+            settings.validate()
+
+            altered = replace(
+                settings,
+                drawing_vision_promotion_result_sha256="0" * 64,
+            )
+            with self.assertRaisesRegex(ConfigurationError, "SHA-256"):
+                altered.validate()
+
+            wrong_model = replace(settings, drawing_vision_model="another-model")
+            with self.assertRaisesRegex(ConfigurationError, "mapping"):
+                wrong_model.validate()
 
     def test_two_runtime_instances_share_the_same_durable_database(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

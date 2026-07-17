@@ -105,7 +105,9 @@ from factory_rfq.security import (
     OwnerSessionManager,
 )
 from factory_rfq.trial.flow import (
+    ConversationReplayRunner,
     InboundMessagePolicy,
+    TrialOwnerOperations,
     TrialWorker,
     TrialWorkerVersions,
 )
@@ -557,7 +559,9 @@ class Runtime:
     agent: AgentApplication
     conversation_agent: ConversationApplication
     trial_workspace: TrialWorkspace
+    trial_owner_operations: TrialOwnerOperations
     trial_worker: TrialWorker
+    trial_replay_runner: ConversationReplayRunner
     authenticator: ActorAuthenticator
     owner_sessions: OwnerSessionManager | None
     file_archive: FileArchive | None
@@ -815,6 +819,18 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         inbound_policy=inbound_policy,
         drawing_understanding=drawing_understanding,
     )
+    trial_owner_operations = TrialOwnerOperations(
+        workspace=trial_workspace,
+        inquiries=inquiries,
+        clock=clock,
+        owner_actor_id=resolved.owner_actor_id,
+        quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
+    )
+    trial_replay_runner = ConversationReplayRunner(
+        agent=conversation_agent,
+        clock=clock,
+        inbound_policy=inbound_policy,
+    )
     owner_sessions = (
         OwnerSessionManager(
             owner_id=resolved.owner_actor_id,
@@ -875,7 +891,9 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         agent=agent,
         conversation_agent=conversation_agent,
         trial_workspace=trial_workspace,
+        trial_owner_operations=trial_owner_operations,
         trial_worker=trial_worker,
+        trial_replay_runner=trial_replay_runner,
         authenticator=authenticator,
         owner_sessions=owner_sessions,
         file_archive=file_archive,

@@ -31,9 +31,28 @@ test("server-renders the standalone customer inquiry demo at the root path", asy
   assertStandaloneDemo(html);
 });
 
-test("does not ship the retired internal test console", async () => {
+test("does not ship the deprecated root admin files", async () => {
   const appFiles = await readdir(new URL("../app", import.meta.url));
   assert.doesNotMatch(appFiles.join("\n"), /^(?:admin-console\.tsx|data\.ts)$/m);
+});
+
+test("server-renders the restored owner console login at /owner", async () => {
+  const response = await render("/owner");
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /<title>老板后台 \| 工厂询单 Agent<\/title>/i);
+  assert.match(html, /询单 Agent 老板后台/);
+  assert.match(html, /老板访问密码/);
+  assert.doesNotMatch(html, /你正在模拟客户询盘/);
+});
+
+test("/usage is a compatibility entry into the same owner console", async () => {
+  const response = await render("/usage");
+  assert.equal(response.status, 200);
+  const html = await response.text();
+  assert.match(html, /询单 Agent 老板后台/);
+  assert.match(html, /老板访问密码/);
+  assert.doesNotMatch(html, /进入用量后台/);
 });
 
 test("server-renders the no-login knowledge document workspace", async () => {

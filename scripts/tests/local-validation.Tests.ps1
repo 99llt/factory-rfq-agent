@@ -35,6 +35,8 @@ Describe "Local validation runtime" {
         @($Plan.processes.role) | Should Be @("trial_worker", "drawing_worker", "demo_api", "owner_api", "frontend")
         @($Plan.processes | Where-Object { $_.role -eq "frontend" }).Count | Should Be 1
         $Plan.demo_url | Should Be "http://127.0.0.1:13010/demo"
+        $Plan.owner_url | Should Be "http://127.0.0.1:13010/owner"
+        $Plan.knowledge_url | Should Be "http://127.0.0.1:13010/knowledge"
         $Plan.demo_api_url | Should Be "http://127.0.0.1:18010"
         $Plan.owner_api_url | Should Be "http://127.0.0.1:18000"
         $Plan.usage_url | Should Be "http://127.0.0.1:13010/usage"

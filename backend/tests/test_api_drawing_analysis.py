@@ -28,6 +28,8 @@ from factory_rfq.files import (
     ArchiveStatus,
     InMemoryAttachmentRegistry,
 )
+from factory_rfq.trial.memory import InMemoryTrialEventStore
+from factory_rfq.trial.workspace import TrialWorkspace
 
 
 class DrawingAuthenticator:
@@ -110,6 +112,10 @@ class ApiDrawingAnalysisTests(unittest.TestCase):
             verifier_version="drawing-verifier-v2",
             policy_version="drawing-review-policy-v1",
         )
+        self.trial_workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: f"trial-{next(ids):03d}",
+        )
         self.client = TestClient(
             create_app(
                 module=module,
@@ -117,6 +123,7 @@ class ApiDrawingAnalysisTests(unittest.TestCase):
                 attachment_registry=self.registry,
                 drawing_understanding=self.drawing,
                 drawing_analysis_module=self.package_analysis,
+                trial_workspace=self.trial_workspace,
                 owner_actor_id="owner-001",
             )
         )
@@ -233,10 +240,18 @@ class ApiDrawingAnalysisTests(unittest.TestCase):
         self.assertEqual(response.status_code, 403, response.text)
         self.assertEqual(self.drawing.requests, [])
 
-    def test_internal_trial_console_routes_are_not_registered(self) -> None:
-        paths = self.client.app.openapi()["paths"]
+    def test_trial_message_resolves_attachment_ids_to_canonical_references(self) -> None:
+        response = self.client.post(
+            "/api/v1/trial/messages",
+            headers={"Authorization": "Bearer owner", "Idempotency-Key": "trial-drawing-001"},
+            json={"body": "请按图报价", "attachment_ids": ["attachment-001"]},
+        )
 
-        self.assertFalse(any(path.startswith("/api/v1/trial/") for path in paths))
+        self.assertEqual(response.status_code, 202, response.text)
+        conversation_id = response.json()["inquiry"]["conversation_id"]
+        message = self.trial_workspace.view_conversation(conversation_id).messages[0]
+        self.assertEqual(tuple(item.id for item in message.attachments), ("attachment-001",))
+        self.assertEqual(message.attachments[0].sha256, "a" * 64)
 
 
 if __name__ == "__main__":

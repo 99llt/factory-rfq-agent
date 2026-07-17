@@ -2,7 +2,7 @@
 
 面向单家机加工工厂的询单、报价与双审核系统。采用模块化单体：询单核心持有权威业务状态，网页后台、渠道、RAG、模型、数据库和文件存储通过 Adapter 接入。
 
-当前统一运行入口是独立客户 Demo：访客在 `/` 或 `/demo` 提交文字询盘和图纸，Demo API 把图纸交给 `DrawingVisionAgent`，再把已核验摘要交给询盘 Agent。原内部询盘测试台不再提供网页或启动脚本；持久队列、节点日志和重放能力只作为 Demo 的后台实现保留。
+当前本地试运行明确分为三个入口：访客在 `/demo`（根路径 `/` 同页）提交文字询盘和图纸；老板在 `/owner` 确认询单、处理待办、审核报价与生产放行，并查看运行记录、评价重放和 Token 用量；资料在 `/knowledge` 上传、审核、发布并验证 RAG。三者接入同一套模块化单体和追加式试运行数据，不是三套互不相通的演示页面。`/usage` 仅是老板后台 Token 栏目的兼容入口，不算第四个平台。
 
 ## 当前完成范围
 
@@ -38,7 +38,7 @@ backend/
 docs/
   adr/            # 重要架构决策
   research/       # 行业与开源项目调研
-frontend/         # React/TypeScript 独立客户 Demo
+frontend/         # React/TypeScript 客户 Demo、老板后台与 RAG 资料界面
 CONTEXT.md        # 项目统一领域语言
 ```
 
@@ -72,7 +72,7 @@ factory-rfq-knowledge-worker
 
 ## 本地运行
 
-### 独立客户演示入口
+### 三个试运行入口
 
 演示页只有客户聊天界面，访客可以自由输入文字询盘或上传测试图纸，并真实调用当前询单 Agent。图纸先由外部视觉 API、确定性解析器和 Verifier 异步分析；只有已核验事实进入询盘上下文。每个浏览器使用独立匿名会话；尚未提交分析的页面临时上传副本最多保留 24 小时，也可以立即清空。图纸一旦提交给 DrawingVisionAgent，就会先写入 accepted 归档；为支持证据复核、失败诊断和重放，即使分析失败、尚未发送询盘或点击“重新开始”，该归档及验证记录也会继续保留。只允许上传脱敏或已获授权并明确同意上述留存规则的测试资料。演示链路不会发送正式报价或触发生产放行。
 
@@ -89,7 +89,14 @@ Copy-Item .env.demo.example .env.demo
 powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 ```
 
-该命令统一启动五个进程：`trial_worker`、`drawing_worker`、`demo_api`、`owner_api` 和 `frontend`。其中 `owner_api` 是同一套单体后端的老板接口，不是新增微服务，并且默认只监听本机 `127.0.0.1`。客户入口为 `http://127.0.0.1:3010/demo`（根路径为同一入口），老板在运行服务的电脑上打开 `http://127.0.0.1:3010/usage`。首次使用前需在 `.env.demo` 配置 `FACTORY_OWNER_PASSWORD` 和 `FACTORY_OWNER_SESSION_KEY`。停止：
+该命令统一启动五个进程：`trial_worker`、`drawing_worker`、`demo_api`、`owner_api` 和 `frontend`。其中 `owner_api` 是同一套单体后端的老板接口，不是新增微服务，并且默认只监听本机 `127.0.0.1`。首次使用前需在 `.env.demo` 配置 `FACTORY_OWNER_PASSWORD` 和 `FACTORY_OWNER_SESSION_KEY`。
+
+- 独立客户测试 Demo：`http://127.0.0.1:3010/demo`（根路径 `/` 是同一页面）；
+- 老板后台：`http://127.0.0.1:3010/owner`；
+- RAG 资料界面：`http://127.0.0.1:3010/knowledge`；
+- 旧地址 `http://127.0.0.1:3010/usage` 仍可进入同一老板后台的 Token 页面，只用于兼容收藏夹。
+
+客户从 Demo 提交的消息和已核验图纸结果由 Worker 写入同一个试运行工作区；老板登录 `/owner` 后可以看到对应询单、AgentRun、节点、Evidence、Token 记录和待确认项。停止：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1

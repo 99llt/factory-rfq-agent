@@ -87,7 +87,7 @@ test("未持有老板会话时只呈现密码登录，不调用网关", async ()
 });
 
 test("老板凭据只发送到显式配置或本机 API", async () => {
-  const source = await readFile(new URL("../app/usage/page.tsx", import.meta.url), "utf8");
+  const source = await readFile(new URL("../app/owner/owner-api-base.ts", import.meta.url), "utf8");
 
   assert.match(source, /FACTORY_OWNER_BROWSER_API_URL/);
   assert.match(source, /http:\/\/127\.0\.0\.1/);

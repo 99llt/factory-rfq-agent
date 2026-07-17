@@ -6,7 +6,12 @@
 
 ```mermaid
 flowchart LR
-    WEB["内部客服工作台（MVP 已建，待接真实列表与知识接口）"] --> HTTP["FastAPI Adapter"]
+    OWNER["老板后台 /owner"] --> HTTP["FastAPI Adapter"]
+    KWEB["RAG 资料界面 /knowledge"] --> HTTP
+    DEMO["独立客户测试 /demo"] --> DAPI["Demo API"]
+    DAPI --> WORK["询单 Worker / 图纸 Worker"]
+    WORK --> TWS["追加式 TrialWorkspace"]
+    HTTP --> TWS
     CH["微信/企微 Adapter（待接）"] --> HTTP
     HTTP --> AUTH["JWT 鉴权与接口权限"]
     AUTH --> DUR["DurableInquiryModule"]
@@ -43,7 +48,9 @@ flowchart LR
 - `adapters/memory.py`：单元测试和快速冒烟使用的 Repository Adapter。
 - `api/app.py`：把 HTTP 输入翻译为领域命令，不持有业务规则。
 - `knowledge/`：资料解析、异步处理、老板审核发布、RAG 检索和五类主数据读接口；不依赖询单权限模型。
-- `frontend/`：内部客服工作台；将询单附件、RAG 知识资料和结构化工厂主数据明确分区。当前以 fixture 展示完整工作流，权威写操作仍必须接入 FastAPI 命令接口。
+- `frontend/`：明确提供三个入口：`/demo` 是独立客户模拟渠道，`/owner` 是固定老板的询单确认、待办、双审核、运行诊断与 Token 后台，`/knowledge` 是独立 RAG 资料管理；`/usage` 只兼容进入老板后台的 Token 栏目。界面通过 API 读取真实试运行数据，不使用静态业务 fixture。
+
+本地试运行中，Demo 与老板后台共享追加式 `TrialWorkspace`：客户消息经 Worker 处理后，老板可在同一会话中查看询单候选、AgentRun、节点、Evidence、Token、人工评价和 dry-run 重放。该工作区用于接通与验证 Agent 链路；报价一审、客户接受和生产二审仍由服务端命令与固定老板权限控制，不能由模型或浏览器直接越过。
 
 ## 当前聚合模型
 

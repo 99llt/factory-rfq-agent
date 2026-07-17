@@ -85,6 +85,8 @@ $ProcessSpecs = @(
 $Plan = [ordered]@{
     mode = "local_validation"
     demo_url = "http://127.0.0.1:$FrontendPort/demo"
+    owner_url = "http://127.0.0.1:$FrontendPort/owner"
+    knowledge_url = "http://127.0.0.1:$FrontendPort/knowledge"
     usage_url = "http://127.0.0.1:$FrontendPort/usage"
     demo_api_url = "http://127.0.0.1:$DemoApiPort"
     owner_api_url = "http://127.0.0.1:$OwnerApiPort"
@@ -317,6 +319,8 @@ try {
         })
         endpoints = [ordered]@{
             demo = $Plan.demo_url
+            owner = $Plan.owner_url
+            knowledge = $Plan.knowledge_url
             usage = $Plan.usage_url
             demo_api = $Plan.demo_api_url
             owner_api = $Plan.owner_api_url
@@ -339,7 +343,9 @@ catch {
 
 Write-Host "Factory RFQ local validation started."
 Write-Host "Customer demo: $($Plan.demo_url)"
-Write-Host "Owner Token usage: $($Plan.usage_url)"
+Write-Host "Owner console: $($Plan.owner_url)"
+Write-Host "RAG knowledge: $($Plan.knowledge_url)"
+Write-Host "Compatibility Token URL: $($Plan.usage_url)"
 Write-Host "LAN demo: http://<this-computer-ip>:$FrontendPort/demo"
 if ($PublicApiUrl) { Write-Host "Public demo API: $($Plan.demo_api_url) -> $PublicApiUrl" }
 Write-Host "Stop: powershell -ExecutionPolicy Bypass -File scripts\stop-demo.ps1"

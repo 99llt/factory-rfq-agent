@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from itertools import count
 
 from fastapi.testclient import TestClient
@@ -12,6 +12,10 @@ from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.commands import ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
+from factory_rfq.trial.application import (
+    TrialCommandService,
+    TrialReplayRequiresEvaluation,
+)
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
@@ -89,6 +93,13 @@ class ApiTrialTests(unittest.TestCase):
             quote_delivery_actor_id="trial-quote-delivery",
         )
         self.replay_runner = MatchingReplayRunner()
+        self.commands = TrialCommandService(
+            workspace=self.workspace,
+            owner_operations=operations,
+            replay_runner=self.replay_runner,
+            inbound_policy=InboundMessagePolicy(),
+            clock=lambda: NOW + timedelta(seconds=1),
+        )
         self.client = TestClient(
             create_app(
                 module=self.inquiries,
@@ -98,7 +109,7 @@ class ApiTrialTests(unittest.TestCase):
                 trial_inbound_policy=InboundMessagePolicy(),
                 owner_actor_id="owner-001",
                 trial_replay_runner=self.replay_runner,
-                trial_clock=lambda: NOW,
+                trial_clock=lambda: NOW + timedelta(seconds=1),
             )
         )
 
@@ -388,6 +399,17 @@ class ApiTrialTests(unittest.TestCase):
         self.assertEqual(snapshot["metrics"]["p95_latency_ms"], 25)
         self.assertEqual(snapshot["runs"][0]["nodes"][0]["node_name"], "model_completed")
 
+    def test_application_rejects_a_candidate_outside_the_linked_conversation(self) -> None:
+        _, inquiry_id, _, version, _ = self._seed_candidate_conversation()
+
+        with self.assertRaises(KeyError):
+            self.commands.confirm_candidate(
+                inquiry_id=inquiry_id,
+                candidate_id="candidate-from-another-conversation",
+                expected_version=version,
+                command_id="reject-foreign-candidate",
+            )
+
     def test_response_evaluation_and_replay_are_visible_and_replay_is_read_only(self) -> None:
         _, _, _, _, run_id = self._seed_candidate_conversation()
         evaluation_payload = {
@@ -448,6 +470,14 @@ class ApiTrialTests(unittest.TestCase):
             headers={"Authorization": "Bearer owner"},
         )
         self.assertEqual(after.json(), baseline)
+
+    def test_application_replay_requires_an_evaluated_response(self) -> None:
+        _, _, _, _, run_id = self._seed_candidate_conversation()
+
+        with self.assertRaises(TrialReplayRequiresEvaluation):
+            self.commands.replay_response(run_id=run_id, target_version="current")
+
+        self.assertEqual(self.replay_runner.inputs, [])
 
     def test_latest_evaluation_replaces_the_metric_for_one_response(self) -> None:
         _, _, _, _, run_id = self._seed_candidate_conversation()
@@ -517,6 +547,17 @@ class ApiTrialTests(unittest.TestCase):
         quote_task = next(
             task for task in snapshot["owner_tasks"] if task["kind"] == "quote_review"
         )
+
+        inquiry_before_invalid_task = self.inquiries.get(inquiry_id)
+        with self.assertRaises(KeyError):
+            self.commands.approve_quote(
+                inquiry_id=inquiry_id,
+                task_id="authoritative:wrong-inquiry:quote_review:v1",
+                expected_version=version,
+                command_id="wrong-quote-review-task",
+                note="must not apply",
+            )
+        self.assertEqual(self.inquiries.get(inquiry_id), inquiry_before_invalid_task)
 
         approved = self.client.post(
             f"/api/v1/trial/quote-reviews/{quote_task['id']}/approve",

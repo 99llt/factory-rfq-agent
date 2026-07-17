@@ -50,6 +50,7 @@ from factory_rfq.domain.model import (
     Actor,
     ActorRole,
     Applied,
+    InquiryStatus,
     InquiryView,
     OperatingMode,
     QuoteMode,
@@ -75,6 +76,7 @@ from factory_rfq.trial.contracts import (
     NodeObservation,
     NodeStatus,
     OwnerTaskKind,
+    OwnerTaskStatus,
     ReplayInput,
     ReplayOutput,
     TrialAgentAction,
@@ -686,11 +688,17 @@ class TrialOwnerOperations:
         self,
         *,
         conversation_id: str,
+        owner_task_id: str,
         expected_version: int,
         command_id: str,
         note: str,
     ) -> InquiryView:
         inquiry = self._linked_inquiry(conversation_id)
+        if (
+            inquiry.status is not InquiryStatus.QUOTE_REVIEW_PENDING
+            or owner_task_id != authoritative_owner_task_id(inquiry, "quote_review")
+        ):
+            raise KeyError(owner_task_id)
         if inquiry.quote_draft is None:
             raise TrialFlowError("quote draft is required")
         quote_version = inquiry.quote_draft.version
@@ -737,6 +745,7 @@ class TrialOwnerOperations:
         expected_version: int,
         command_id: str,
     ) -> InquiryView:
+        inquiry = self._linked_inquiry(conversation_id)
         task = next(
             (item for item in self._workspace.list_owner_tasks() if item.id == owner_task_id),
             None,
@@ -745,11 +754,16 @@ class TrialOwnerOperations:
             task is None
             or task.conversation_id != conversation_id
             or task.kind is not OwnerTaskKind.QUOTE_ACCEPTANCE_CONFIRMATION
+            or task.status is not OwnerTaskStatus.OPEN
+            or inquiry.status
+            not in {
+                InquiryStatus.QUOTE_SENT,
+                InquiryStatus.SIMULATED_QUOTE_PRESENTED,
+            }
         ):
-            raise TrialFlowError("a quote-acceptance candidate task is required")
+            raise KeyError(owner_task_id)
         conversation = self._workspace.view_conversation(conversation_id)
         response = next(item for item in conversation.responses if item.id == task.response_id)
-        inquiry = self._linked_inquiry(conversation_id)
         if inquiry.quote_draft is None:
             raise TrialFlowError("sent quote is required")
         acceptance_message = next(
@@ -789,11 +803,21 @@ class TrialOwnerOperations:
         self,
         *,
         conversation_id: str,
+        owner_task_id: str,
         expected_version: int,
         command_id: str,
         note: str,
     ) -> InquiryView:
         inquiry = self._linked_inquiry(conversation_id)
+        if (
+            inquiry.status
+            not in {
+                InquiryStatus.PRODUCTION_REVIEW_PENDING,
+                InquiryStatus.SIMULATED_PRODUCTION_REVIEW_PENDING,
+            }
+            or owner_task_id != authoritative_owner_task_id(inquiry, "production_review")
+        ):
+            raise KeyError(owner_task_id)
         if inquiry.quote_draft is None:
             raise TrialFlowError("accepted quote is required")
         return _applied(
@@ -815,6 +839,12 @@ class TrialOwnerOperations:
         if conversation.inquiry_id is None:
             raise TrialFlowError("conversation is not linked to an inquiry")
         return self._inquiries.get(conversation.inquiry_id)
+
+
+def authoritative_owner_task_id(inquiry: InquiryView, kind: str) -> str:
+    """Stable identifier for a task derived from authoritative inquiry state."""
+
+    return f"authoritative:{inquiry.id}:{kind}:v{inquiry.version}"
 
 
 class ConversationReplayRunner:

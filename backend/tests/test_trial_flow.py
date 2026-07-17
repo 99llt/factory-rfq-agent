@@ -38,6 +38,7 @@ from factory_rfq.trial.flow import (
     TrialOwnerOperations,
     TrialWorker,
     TrialWorkerVersions,
+    authoritative_owner_task_id,
 )
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
@@ -343,6 +344,7 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(repeated_quote, inquiry)
         inquiry = operations.approve_quote(
             conversation_id=conversation.id,
+            owner_task_id=authoritative_owner_task_id(inquiry, "quote_review"),
             expected_version=inquiry.version,
             command_id="quote-review-001",
             note="报价审核通过",
@@ -377,6 +379,7 @@ class TrialFlowTests(unittest.TestCase):
         )
         inquiry = operations.approve_production(
             conversation_id=conversation.id,
+            owner_task_id=authoritative_owner_task_id(inquiry, "production_review"),
             expected_version=inquiry.version,
             command_id="production-review-001",
             note="生产条件已独立核对",

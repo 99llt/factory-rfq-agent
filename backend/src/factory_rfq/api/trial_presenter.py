@@ -26,6 +26,7 @@ from factory_rfq.trial.contracts import (
     OwnerTaskKind,
     OwnerTaskStatus,
 )
+from factory_rfq.trial.flow import authoritative_owner_task_id
 from factory_rfq.trial.workspace import TrialWorkspace
 
 
@@ -115,64 +116,6 @@ class TrialPresenter:
             "metrics": self._present_metrics(conversations, run_views),
             "worker_state": self._worker_state(conversations, run_views),
         }
-
-    def conversation_for_inquiry(self, inquiry_id: str) -> ConversationView:
-        for conversation in self._workspace.list_conversations():
-            if conversation.inquiry_id == inquiry_id:
-                return conversation
-        raise KeyError(inquiry_id)
-
-    def conversation_for_run(self, run_id: str) -> ConversationView:
-        run = self._workspace.view_run(run_id).run
-        return self._workspace.view_conversation(run.conversation_id)
-
-    def response_id_for_run(self, run_id: str) -> str:
-        conversation = self.conversation_for_run(run_id)
-        response = next((item for item in conversation.responses if item.run_id == run_id), None)
-        if response is None:
-            raise KeyError(run_id)
-        return response.id
-
-    def candidate_for_id(
-        self,
-        *,
-        inquiry_id: str,
-        candidate_id: str,
-    ) -> tuple[ConversationView, str, str, str]:
-        conversation = self.conversation_for_inquiry(inquiry_id)
-        for requirement in conversation.requirements:
-            for entry in requirement.history:
-                if entry.id == candidate_id:
-                    return (
-                        conversation,
-                        requirement.field,
-                        entry.value,
-                        entry.source_message_id,
-                    )
-        raise KeyError(candidate_id)
-
-    def require_open_owner_task(
-        self,
-        *,
-        inquiry_id: str,
-        task_id: str,
-        kind: str,
-    ) -> ConversationView:
-        conversation = self.conversation_for_inquiry(inquiry_id)
-        inquiry = self._inquiry_for(conversation)
-        task = next(
-            (
-                item
-                for item in self._present_owner_tasks(conversation, inquiry)
-                if item["id"] == task_id
-                and item["kind"] == kind
-                and item["state"] == "open"
-            ),
-            None,
-        )
-        if task is None:
-            raise KeyError(task_id)
-        return conversation
 
     @staticmethod
     def _select_conversation(
@@ -420,7 +363,7 @@ class TrialPresenter:
             kind, title, reason = synthesized
             tasks.append(
                 {
-                    "id": f"authoritative:{inquiry.id}:{kind}:v{inquiry.version}",
+                    "id": authoritative_owner_task_id(inquiry, kind),
                     "kind": kind,
                     "title": title,
                     "reason": reason,

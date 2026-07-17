@@ -45,6 +45,7 @@ from factory_rfq.drawing.vision import (
     VisionHttpRequest,
     VisionHttpResponse,
     _BudgetedDrawingVisionModel,
+    _completion,
     _merge_completion,
 )
 from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
@@ -196,6 +197,24 @@ def _nist_package(package_id: str) -> DrawingPackage:
 
 
 class DrawingAnalysisModuleTests(unittest.TestCase):
+    def test_drawing_vision_config_caps_output_at_6000_tokens(self) -> None:
+        with self.assertRaisesRegex(ValueError, "between 1 and 6000"):
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                max_output_tokens=6_001,
+            )
+
+    def test_truncated_vision_response_is_reported_as_incomplete(self) -> None:
+        body = json.dumps(
+            {
+                "choices": [{"finish_reason": "length"}],
+            }
+        )
+        with self.assertRaisesRegex(DrawingVisionProviderError, "6000-token"):
+            _completion(body, page=1, configured_model="kimi-k2.6")
+
     def test_drawing_vision_config_rejects_untyped_api_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "API profile"):
             DrawingVisionConfig(
@@ -235,7 +254,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertNotIn("temperature", outbound)
         self.assertEqual(outbound["thinking"], {"type": "disabled"})
         self.assertEqual(outbound["response_format"], {"type": "json_object"})
-        self.assertEqual(outbound["max_completion_tokens"], 4_000)
+        self.assertEqual(outbound["max_completion_tokens"], 6_000)
         self.assertEqual(transport.requests[0].timeout_seconds, 90.0)
 
     def test_visual_provider_calls_stop_at_the_per_task_page_budget(self) -> None:

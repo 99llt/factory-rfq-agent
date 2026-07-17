@@ -61,9 +61,15 @@ _VISION_FACTS = tuple(
 )
 DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK = 12
 DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK = 4
-DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK = 16
+DEFAULT_DRAWING_VISION_MAX_COMPLETION_ATTEMPTS_PER_TASK = 16
+# Backwards-compatible public setting name. This budget counts completion
+# attempts; Kimi performs at most one token estimate before each attempt.
+DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK = (
+    DEFAULT_DRAWING_VISION_MAX_COMPLETION_ATTEMPTS_PER_TASK
+)
 DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS = 12_000
 DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS = 4_096 * 2_160
+DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS = 6_000
 
 
 class DrawingVisionError(RuntimeError):
@@ -75,7 +81,7 @@ class DrawingVisionProviderError(DrawingVisionError):
 
 
 class DrawingVisionBudgetExceeded(DrawingVisionError):
-    """A task exhausted its page, recheck, or provider-call allowance."""
+    """A task exhausted its page, recheck, or completion-attempt allowance."""
 
 
 class DrawingVisionApiProfile(StrEnum):
@@ -129,7 +135,7 @@ class DrawingVisionConfig:
     api_profile: DrawingVisionApiProfile = DrawingVisionApiProfile.GENERIC
     timeout_seconds: float = 90.0
     max_input_tokens: int = DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS
-    max_output_tokens: int = 6_000
+    max_output_tokens: int = DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS
 
     def __post_init__(self) -> None:
         if not self.api_key.strip():
@@ -238,7 +244,7 @@ class DrawingPageRenderer(Protocol):
 
 
 class _BudgetedDrawingVisionModel:
-    """Count every provider attempt, including crop rechecks, for one task."""
+    """Count every completion attempt, including Kimi preflight and crop rechecks."""
 
     def __init__(
         self,
@@ -246,21 +252,21 @@ class _BudgetedDrawingVisionModel:
         delegate: DrawingVisionModel,
         max_pages: int,
         max_rechecks: int,
-        max_provider_calls: int,
+        max_completion_attempts: int,
     ) -> None:
         self._delegate = delegate
         self._max_pages = max_pages
         self._max_rechecks = max_rechecks
-        self._max_provider_calls = max_provider_calls
+        self._max_completion_attempts = max_completion_attempts
         self._pages = 0
         self._rechecks = 0
-        self._provider_calls = 0
+        self._completion_attempts = 0
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         is_recheck = image.source_region is not None
-        if self._provider_calls >= self._max_provider_calls:
+        if self._completion_attempts >= self._max_completion_attempts:
             raise DrawingVisionBudgetExceeded(
-                "Drawing vision provider-call budget was exhausted."
+                "Drawing vision completion-attempt budget was exhausted."
             )
         if is_recheck and self._rechecks >= self._max_rechecks:
             raise DrawingVisionBudgetExceeded(
@@ -270,7 +276,7 @@ class _BudgetedDrawingVisionModel:
             raise DrawingVisionBudgetExceeded(
                 "Drawing vision page budget was exhausted."
             )
-        self._provider_calls += 1
+        self._completion_attempts += 1
         if is_recheck:
             self._rechecks += 1
         else:
@@ -298,7 +304,10 @@ class OpenAICompatibleDrawingVisionModel:
         return self._config.model_id
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
-        payload = _request_payload(self._config, image)
+        provider_image = image
+        if self._config.api_profile is DrawingVisionApiProfile.KIMI_K2:
+            provider_image = _bounded_kimi_image(image)
+        payload = _request_payload(self._config, provider_image)
         if self._config.api_profile is DrawingVisionApiProfile.KIMI_K2:
             self._enforce_kimi_input_budget(payload)
         request = VisionHttpRequest(
@@ -314,7 +323,7 @@ class OpenAICompatibleDrawingVisionModel:
             response = self._transport.post(request)
         except (OSError, TimeoutError) as error:
             self._record_usage(
-                image=image,
+                image=provider_image,
                 status=ModelCallStatus.FAILED,
                 tokens=ProviderTokenUsage(),
                 provider_request_id=None,
@@ -325,7 +334,7 @@ class OpenAICompatibleDrawingVisionModel:
         if not 200 <= response.status_code < 300:
             tokens, request_id = _usage_from_response_body(response.body)
             self._record_usage(
-                image=image,
+                image=provider_image,
                 status=ModelCallStatus.FAILED,
                 tokens=tokens,
                 provider_request_id=request_id,
@@ -336,20 +345,20 @@ class OpenAICompatibleDrawingVisionModel:
         try:
             completion = _completion(
                 response.body,
-                page=image.page,
+                page=provider_image.page,
                 configured_model=self.model_id,
             )
         except DrawingVisionProviderError:
             tokens, request_id = _usage_from_response_body(response.body)
             self._record_usage(
-                image=image,
+                image=provider_image,
                 status=ModelCallStatus.FAILED,
                 tokens=tokens,
                 provider_request_id=request_id,
             )
             raise
         self._record_usage(
-            image=image,
+            image=provider_image,
             status=ModelCallStatus.SUCCEEDED,
             tokens=completion.token_usage,
             provider_request_id=completion.provider_request_id,
@@ -385,7 +394,8 @@ class OpenAICompatibleDrawingVisionModel:
         estimated_tokens = _input_token_estimate(response.body)
         if estimated_tokens > self._config.max_input_tokens:
             raise DrawingVisionBudgetExceeded(
-                "Drawing vision input exceeds the 12000-token per-call budget."
+                "Drawing vision input exceeds the "
+                f"{self._config.max_input_tokens}-token per-call budget."
             )
 
     def _record_usage(
@@ -429,7 +439,7 @@ class PdfiumDrawingPageRenderer:
         dpi: int = 180,
         max_pages: int = 20,
         max_bytes: int = 50 * 1024 * 1024,
-        max_pixels: int = DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
+        max_pixels: int = 24_000_000,
     ) -> None:
         if min(dpi, max_pages, max_bytes, max_pixels) < 1:
             raise ValueError("Drawing render limits must be positive.")
@@ -534,7 +544,9 @@ class EvidenceVerifiedDrawingPackageProcessor:
         if max_rechecks_per_task < 0:
             raise ValueError("Drawing vision task recheck budget cannot be negative.")
         if max_provider_calls_per_task < 1:
-            raise ValueError("Drawing vision task provider-call budget must be positive.")
+            raise ValueError(
+                "Drawing vision task completion-attempt budget must be positive."
+            )
         self._deterministic = deterministic
         self._renderer = renderer
         self._vision = vision
@@ -569,7 +581,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
             delegate=self._vision,
             max_pages=self._max_pages_per_task,
             max_rechecks=self._max_rechecks_per_task,
-            max_provider_calls=self._max_provider_calls_per_task,
+            max_completion_attempts=self._max_provider_calls_per_task,
         )
         for attachment in task.package.attachments:
             if attachment.role is DrawingAttachmentRole.COMPANION_MODEL:
@@ -695,9 +707,7 @@ def _request_payload(
     if config.api_profile is DrawingVisionApiProfile.KIMI_K2:
         payload["thinking"] = {"type": "disabled"}
         payload["response_format"] = {"type": "json_object"}
-        payload["prompt_cache_key"] = (
-            f"drawing:{image.attachment_sha256}:page:{image.page}"
-        )
+        payload["prompt_cache_key"] = f"drawing:{image.attachment_sha256}"
     else:
         payload["temperature"] = 0
     return payload
@@ -1195,6 +1205,28 @@ def _candidate_evidence(
         text=candidate.visible_text,
         kind=DrawingEvidenceKind.VISION_REGION,
         normalized_bbox=candidate.normalized_bbox,
+    )
+
+
+def _bounded_kimi_image(page: RenderedDrawingPage) -> RenderedDrawingPage:
+    if page.width * page.height <= DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS:
+        return page
+    with Image.open(BytesIO(page.png_bytes)) as image:
+        resized = image.convert("RGB")
+        resized.thumbnail(
+            _bounded_size(
+                resized.width,
+                resized.height,
+                DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
+            )
+        )
+        output = BytesIO()
+        resized.save(output, format="PNG", optimize=True)
+    return replace(
+        page,
+        png_bytes=output.getvalue(),
+        width=resized.width,
+        height=resized.height,
     )
 
 

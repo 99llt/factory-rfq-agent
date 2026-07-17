@@ -62,6 +62,9 @@ from factory_rfq.drawing.analysis_module import (
 from factory_rfq.drawing.cad import CadEnrichedDrawingPackageProcessor, OcpStepAdapter
 from factory_rfq.drawing.promotion import DrawingPromotionGate
 from factory_rfq.drawing.vision import (
+    DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
+    DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS,
+    DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS,
     DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
     DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK,
     DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
@@ -746,13 +749,16 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
         ),
-        prompt_version="drawing-vision-v2",
+        prompt_version="drawing-vision-v3",
         verifier_version="drawing-verifier-v3",
         policy_version=(
-            "drawing-review-policy-v3:vision-budget-"
+            "drawing-review-policy-v4:vision-budget-"
             f"{resolved.drawing_vision_max_pages_per_task}-"
             f"{resolved.drawing_vision_max_rechecks_per_task}-"
-            f"{resolved.drawing_vision_max_provider_calls_per_task}"
+            f"{resolved.drawing_vision_max_provider_calls_per_task}:"
+            f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
+            f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
+            f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}"
         ),
     )
     drawing_worker: DrawingAnalysisWorker | None = None

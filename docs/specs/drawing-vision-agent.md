@@ -117,7 +117,7 @@ powershell -ExecutionPolicy Bypass -File scripts\start-demo.ps1
 
 该脚本统一管理 `trial_worker`、`drawing_worker`、`demo_api`、`frontend` 四个进程；访问 `http://127.0.0.1:3010/demo` 或同页入口 `http://127.0.0.1:3010/`。缺少 `FACTORY_DRAWING_VISION_API_KEY` 或 `FACTORY_DRAWING_VISION_MODEL` 时会拒绝启动，不会静默退回本地解析。
 
-`FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK`、`FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK` 和 `FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK` 控制单任务硬上限。独立 Demo 另用 `FACTORY_DEMO_DAILY_VISION_CALL_BUDGET` 控制每日供应商调用池；每次新建或显式重试图纸任务都按单任务调用上限预留最坏成本，幂等查询和复用中的同一任务不会重复扣减。默认是每任务 16 次、每日 1000 次。
+`FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK`、`FACTORY_DRAWING_VISION_MAX_RECHECKS_PER_TASK` 和兼容保留的 `FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK` 控制单任务视觉完成尝试硬上限。Kimi 在每次完成尝试前最多发送 1 次 token 估算请求，所以默认 16 次完成尝试对应最多 32 个外部 HTTP 请求，但只有最多 16 次进入视觉生成。独立 Demo 另用 `FACTORY_DEMO_DAILY_VISION_CALL_BUDGET` 控制每日视觉完成尝试池；每次新建或显式重试图纸任务都按单任务完成尝试上限预留最坏生成成本，幂等查询和复用中的同一任务不会重复扣减。默认是每任务 16 次、每日 1000 次。
 
 外部视觉请求默认等待 90 秒；超时仍按供应商失败处理，不会把不完整响应冻结为图纸事实。
 

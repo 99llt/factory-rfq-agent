@@ -32,6 +32,7 @@ from factory_rfq.drawing.model import (
     DrawingFactKind,
 )
 from factory_rfq.drawing.vision import (
+    DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
     DrawingVisionApiProfile,
     DrawingVisionBudgetExceeded,
     DrawingVisionCandidate,
@@ -44,6 +45,7 @@ from factory_rfq.drawing.vision import (
     RenderedDrawingPage,
     VisionHttpRequest,
     VisionHttpResponse,
+    _bounded_kimi_image,
     _BudgetedDrawingVisionModel,
     _completion,
     _merge_completion,
@@ -305,18 +307,19 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(outbound["max_completion_tokens"], 6_000)
         self.assertEqual(
             outbound["prompt_cache_key"],
-            f"drawing:{'a' * 64}:page:1",
+            f"drawing:{'a' * 64}",
         )
         self.assertEqual(transport.requests[1].timeout_seconds, 90.0)
 
     def test_kimi_input_over_budget_stops_before_chat_completion(self) -> None:
-        transport = KimiVisionTransport(estimated_input_tokens=12_001)
+        transport = KimiVisionTransport(estimated_input_tokens=5_001)
         model = OpenAICompatibleDrawingVisionModel(
             config=DrawingVisionConfig(
                 api_key="test-key",
                 base_url="https://api.moonshot.cn/v1",
                 model_id="kimi-k2.6",
                 api_profile=DrawingVisionApiProfile.KIMI_K2,
+                max_input_tokens=5_000,
             ),
             transport=transport,
         )
@@ -329,10 +332,31 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             height=100,
         )
 
-        with self.assertRaisesRegex(DrawingVisionBudgetExceeded, "12000-token"):
+        with self.assertRaisesRegex(DrawingVisionBudgetExceeded, "5000-token"):
             model.analyze(page)
 
         self.assertEqual(len(transport.requests), 1)
+
+    def test_kimi_pixel_budget_resizes_a_provider_copy(self) -> None:
+        output = BytesIO()
+        Image.new("RGB", (4_000, 3_000), "white").save(output, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=output.getvalue(),
+            width=4_000,
+            height=3_000,
+        )
+
+        bounded = _bounded_kimi_image(page)
+
+        self.assertGreater(page.width * page.height, DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS)
+        self.assertLessEqual(
+            bounded.width * bounded.height,
+            DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
+        )
+        self.assertEqual((page.width, page.height), (4_000, 3_000))
 
     def test_visual_provider_calls_stop_at_the_per_task_page_budget(self) -> None:
         ids = count(1)
@@ -399,7 +423,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(budget_issue.severity.value, "blocker")
         self.assertEqual(budget_issue.attachment_id, "attachment-supplement")
 
-    def test_visual_recheck_and_total_provider_call_budgets_are_independent(
+    def test_visual_recheck_and_completion_attempt_budgets_are_independent(
         self,
     ) -> None:
         page = RenderedDrawingPage(
@@ -417,7 +441,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             delegate=recheck_delegate,
             max_pages=5,
             max_rechecks=1,
-            max_provider_calls=5,
+            max_completion_attempts=5,
         )
         recheck_budget.analyze(page)
         recheck_budget.analyze(crop)
@@ -430,7 +454,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             delegate=total_delegate,
             max_pages=5,
             max_rechecks=5,
-            max_provider_calls=2,
+            max_completion_attempts=2,
         )
         total_budget.analyze(page)
         total_budget.analyze(crop)
@@ -978,6 +1002,22 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(duplicate.report_id, first_report.report_id)
         self.assertEqual(duplicate.status, DrawingTaskStatus.SUCCEEDED)
         self.assertIsNone(worker.run_once())
+
+        changed_policy_module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v2",
+        )
+        changed_policy = changed_policy_module.submit(package)
+
+        self.assertFalse(changed_policy.reused)
+        self.assertNotEqual(changed_policy.task_id, first.task_id)
+        self.assertEqual(changed_policy.status, DrawingTaskStatus.QUEUED)
 
     def test_duplicate_submission_reuses_the_queued_task(self) -> None:
         ids = count(1)

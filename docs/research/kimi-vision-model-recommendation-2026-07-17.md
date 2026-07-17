@@ -27,9 +27,9 @@
 
 官方 Chat Completion 契约说明响应中的 `model` 会按请求模型返回；当前适配器对响应模型 ID 做精确相等校验，因此直接使用官方模型 ID，不要填写展示名或自行构造别名。[Chat Completion API](https://platform.kimi.com/docs/api/chat)
 
-## 当前代码的阻塞兼容点
+## 当前代码的兼容要求
 
-当前 `DrawingVisionAgent` 请求固定发送 `temperature: 0`。这与两个候选都不兼容：K3 固定为 `temperature=1.0` 并建议不要显式传入；K2.6 思考模式固定为 1.0、非思考模式固定为 0.6，传其他值会报错。因此，在人工 Demo 前必须让 Kimi 请求不发送 `temperature`；并建议显式启用 `response_format={"type":"json_object"}`，继续保留现有业务层结构校验。[K3 参数限制](https://platform.kimi.com/docs/guide/kimi-k3-quickstart) [K2.6 参数限制](https://platform.kimi.com/docs/guide/kimi-k2-6-quickstart)
+K3 固定为 `temperature=1.0` 并建议不要显式传入；K2.6 思考模式固定为 1.0、非思考模式固定为 0.6，传其他值会报错。当前 `kimi_k2` API profile 已按此约束不发送 `temperature`，并显式设置 `thinking={"type":"disabled"}` 与 `response_format={"type":"json_object"}`。选择 Kimi 时必须同时选择对应 profile，不能只替换模型 ID。[K3 参数限制](https://platform.kimi.com/docs/guide/kimi-k3-quickstart) [K2.6 参数限制](https://platform.kimi.com/docs/guide/kimi-k2-6-quickstart)
 
 建议首轮配置：
 
@@ -41,3 +41,44 @@ FACTORY_DRAWING_VISION_API_KEY=<在本机填写，不要提交>
 ```
 
 先用 `kimi-k2.6` 跑固定的真实脱敏图纸集，记录字段准确率、漏检、证据框和单任务 token/人民币成本；若准确率达不到门槛，再在同一套封装和数据集下加入 `kimi-k3` 盲测，不能只换模型 ID 而遗漏对应 API profile。
+
+## K2.6 视觉请求的成本与长度控制
+
+### 官方边界
+
+- 图片按动态 token 计费，分辨率越高，通常消耗越多。官方提供 `POST /v1/tokenizers/estimate-token-count`，请求结构与 Chat Completion 基本一致；应把**实际提示词和实际 Base64 图片**一起送入估算，并读取 `data.total_tokens`。[计算 Token API](https://platform.kimi.com/docs/api/estimate)
+- 图片支持 PNG、JPEG、WebP、GIF。官方建议图片不超过 4K（4096×2160）；更高分辨率只增加处理时间，并不会继续改善理解效果。[K2.6 视觉最佳实践](https://platform.kimi.com/docs/guide/kimi-k2-6-quickstart)
+- Vision API 没有声明图片张数上限，但整个请求 Body 不得超过 100 MB；不支持公网图片 URL，只支持 Base64 或 `ms://<file-id>`。这只是接口上限，不应当作单次图纸请求的成本目标。[视觉输入与限制](https://platform.kimi.com/docs/guide/use-kimi-vision-model)
+- K2.6 上下文窗口是 262,144 tokens。`max_completion_tokens` 只限制输出；输入 token 加该值若超过上下文窗口，请求会返回 `invalid_request_error`。K2.6 默认输出上限是 32,768，但图纸抽取无需使用如此大的默认值。[K2.6 模型说明](https://platform.kimi.com/docs/guide/kimi-k2-6-quickstart) [Chat Completion API](https://platform.kimi.com/docs/api/chat)
+- `response_format={"type":"json_object"}` 保证返回合法 JSON Object，但提示词仍须明确字段和格式；它不保证字段语义正确。官方另指出 K2.6 对复杂 JSON Schema 偶有不稳定，因此业务层类型校验和 Verifier 不能省略。[JSON Mode](https://platform.kimi.com/docs/guide/use-json-mode-feature-of-kimi-api) [Structured Output](https://platform.kimi.com/docs/guide/response_format)
+- `finish_reason="stop"` 表示正常结束；`finish_reason="length"` 表示输出达到 `max_completion_tokens` 后被截断。图纸任务遇到 `length` 时不得把可能恰好可解析的残缺 JSON 当成完整事实。[常见问题](https://platform.kimi.com/docs/guide/faq)
+- 非流式响应的 `usage` 提供 `prompt_tokens`、`completion_tokens`、`total_tokens`、`cached_tokens`；实际成本与质量测试都应逐次记录这些值。K2.6 开启思考时，`reasoning_content` 也占 token 和上下文；纯事实抽取建议继续关闭思考。[Chat Completion API](https://platform.kimi.com/docs/api/chat) [思考模式](https://platform.kimi.com/docs/guide/use-kimi-k2-thinking-model)
+- 自动上下文缓存无需创建缓存 ID 或管理 TTL；稳定、重复的初始 system prompt、知识内容和工具定义更容易命中。图纸页图片每次通常不同，官方并未承诺动态图片部分一定命中，因此硬预算必须按缓存未命中计算，缓存收益只按响应中的 `cached_tokens` 事后确认。[Context Caching](https://platform.kimi.com/docs/guide/use-context-caching-feature-of-kimi-api)
+
+### 本项目建议预算
+
+以下是本项目已经采用的工程预算，不是 Moonshot 的接口限制：
+
+| 项目 | 首轮 Demo 建议 | 理由 |
+| --- | ---: | --- |
+| 每次图片 | 1 页或 1 个局部裁剪 | 保留页码/坐标归属，隔离单页失败；不要因为 API 不限图片数就批量塞页 |
+| 每页图像像素 | 不超过 4096×2160 的等效总像素 | A 系列图纸可保持纵向比例；细小公差用局部裁剪复查，不发送超过官方 4K 建议的像素量 |
+| 每调用输入硬上限 | 12,000 tokens | 用官方估算接口按实际请求预检；超出时停止正式识图，避免不可控输入成本 |
+| 输出目标 / `max_completion_tokens` | 2,500 / 6,000 | 提示词要求正常输出控制在约 2,500；6,000 是不可突破的硬上限，避免复杂图纸再次被 4,000 截断 |
+| 每任务整页/裁剪/总调用 | 12 / 4 / 16 | 与当前 Demo 的硬调用预算一致；任何重试也必须占用 16 次总池 |
+| `finish_reason=length` | 失败，不发布事实；最多一次有预算的重试 | 优先缩小候选范围或拆成局部复查；不做无上限续写 |
+
+按 K2.6 缓存未命中输入 ¥6.50/M、输出 ¥27/M 计算，建议用下面的最坏成本公式：
+
+```text
+单次成本 = prompt_tokens × 6.50 / 1,000,000
+         + completion_tokens × 27 / 1,000,000
+
+命中缓存后的实际成本 = (prompt_tokens - cached_tokens) × 6.50 / 1,000,000
+                     + cached_tokens × 1.10 / 1,000,000
+                     + completion_tokens × 27 / 1,000,000
+```
+
+在“输入 12,000 + 输出硬上限 6,000”下，单次最坏约 ¥0.24；16 次全部打满时，单任务最坏约 **¥3.84**。如果实际输出平均 1,500 tokens，16 次调用约 ¥1.90；常见的 3 个整页加 1 次局部复查约 ¥0.47。上述估算不把缓存收益提前算入预算。[K2.6 定价](https://platform.kimi.com/docs/pricing/chat-k26)
+
+首轮人工验证应对每次调用保存以下最小成本记录：模型 ID、图纸/页/裁剪标识、渲染像素尺寸、估算输入 token、`usage.prompt_tokens`、`usage.cached_tokens`、`usage.completion_tokens`、`finish_reason` 和按上式计算的人民币成本。累计至少 20 幅真实脱敏图纸后，再用 P50/P95 单页 token、单任务调用数和单任务人民币成本调整 12,000/6,000/16 三个预算；在此之前不要根据少量简单图纸放宽上限。

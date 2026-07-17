@@ -102,6 +102,43 @@ class StaticVisionTransport:
         )
 
 
+class KimiVisionTransport:
+    def __init__(self, *, estimated_input_tokens: int = 4_500) -> None:
+        self.estimated_input_tokens = estimated_input_tokens
+        self.requests: list[VisionHttpRequest] = []
+
+    def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
+        self.requests.append(request)
+        if request.url.endswith("/tokenizers/estimate-token-count"):
+            return VisionHttpResponse(
+                status_code=200,
+                body=json.dumps(
+                    {"data": {"total_tokens": self.estimated_input_tokens}}
+                ),
+            )
+        return VisionHttpResponse(
+            status_code=200,
+            body=json.dumps(
+                {
+                    "model": "kimi-k2.6",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "candidates": [],
+                                        "instruction_regions": [],
+                                    }
+                                )
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+
+
 class FailOnceVisionTransport:
     def __init__(self) -> None:
         self.requests: list[VisionHttpRequest] = []
@@ -206,6 +243,15 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                 max_output_tokens=6_001,
             )
 
+    def test_drawing_vision_config_caps_input_at_12000_tokens(self) -> None:
+        with self.assertRaisesRegex(ValueError, "between 1 and 12000"):
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                max_input_tokens=12_001,
+            )
+
     def test_truncated_vision_response_is_reported_as_incomplete(self) -> None:
         body = json.dumps(
             {
@@ -225,10 +271,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             )
 
     def test_kimi_k2_profile_uses_supported_low_cost_json_request(self) -> None:
-        transport = StaticVisionTransport(
-            {"candidates": []},
-            response_model="kimi-k2.6",
-        )
+        transport = KimiVisionTransport()
         model = OpenAICompatibleDrawingVisionModel(
             config=DrawingVisionConfig(
                 api_key="test-key",
@@ -250,12 +293,46 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         completion = model.analyze(page)
 
         self.assertEqual(completion.model_id, "kimi-k2.6")
-        outbound = json.loads(transport.requests[0].body)
+        self.assertEqual(len(transport.requests), 2)
+        estimate = json.loads(transport.requests[0].body)
+        self.assertEqual(estimate["model"], "kimi-k2.6")
+        self.assertIn("messages", estimate)
+        self.assertEqual(transport.requests[0].timeout_seconds, 15.0)
+        outbound = json.loads(transport.requests[1].body)
         self.assertNotIn("temperature", outbound)
         self.assertEqual(outbound["thinking"], {"type": "disabled"})
         self.assertEqual(outbound["response_format"], {"type": "json_object"})
         self.assertEqual(outbound["max_completion_tokens"], 6_000)
-        self.assertEqual(transport.requests[0].timeout_seconds, 90.0)
+        self.assertEqual(
+            outbound["prompt_cache_key"],
+            f"drawing:{'a' * 64}:page:1",
+        )
+        self.assertEqual(transport.requests[1].timeout_seconds, 90.0)
+
+    def test_kimi_input_over_budget_stops_before_chat_completion(self) -> None:
+        transport = KimiVisionTransport(estimated_input_tokens=12_001)
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                api_profile=DrawingVisionApiProfile.KIMI_K2,
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        with self.assertRaisesRegex(DrawingVisionBudgetExceeded, "12000-token"):
+            model.analyze(page)
+
+        self.assertEqual(len(transport.requests), 1)
 
     def test_visual_provider_calls_stop_at_the_per_task_page_budget(self) -> None:
         ids = count(1)

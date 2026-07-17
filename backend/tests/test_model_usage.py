@@ -158,6 +158,19 @@ class ModelUsageTests(unittest.TestCase):
         self.assertEqual(usage.reasoning_tokens, 200)
         self.assertEqual(usage.total_tokens, 3_700)
 
+    def test_openai_usage_parser_reads_kimi_top_level_cached_tokens(self) -> None:
+        usage = openai_token_usage(
+            {
+                "usage": {
+                    "prompt_tokens": 4_500,
+                    "completion_tokens": 1_200,
+                    "cached_tokens": 3_800,
+                }
+            }
+        )
+
+        self.assertEqual(usage.cached_input_tokens, 3_800)
+
     def test_empty_supplier_usage_is_unknown_instead_of_zero(self) -> None:
         self.assertFalse(openai_token_usage({"usage": {}}).reported)
         self.assertFalse(openai_token_usage({}).reported)

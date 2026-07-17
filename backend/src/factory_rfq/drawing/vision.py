@@ -62,6 +62,8 @@ _VISION_FACTS = tuple(
 DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK = 12
 DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK = 4
 DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK = 16
+DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS = 12_000
+DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS = 4_096 * 2_160
 
 
 class DrawingVisionError(RuntimeError):
@@ -126,6 +128,7 @@ class DrawingVisionConfig:
     model_id: str
     api_profile: DrawingVisionApiProfile = DrawingVisionApiProfile.GENERIC
     timeout_seconds: float = 90.0
+    max_input_tokens: int = DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS
     max_output_tokens: int = 6_000
 
     def __post_init__(self) -> None:
@@ -138,7 +141,11 @@ class DrawingVisionConfig:
             raise ValueError("Drawing vision base URL must be HTTP(S).")
         if not self.model_id.strip():
             raise ValueError("Drawing vision model id must not be empty.")
-        if self.timeout_seconds <= 0 or not 1 <= self.max_output_tokens <= 6_000:
+        if self.timeout_seconds <= 0:
+            raise ValueError("Drawing vision timeout must be positive.")
+        if not 1 <= self.max_input_tokens <= DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS:
+            raise ValueError("Drawing vision input limit must be between 1 and 12000 tokens.")
+        if not 1 <= self.max_output_tokens <= 6_000:
             raise ValueError("Drawing vision output limit must be between 1 and 6000 tokens.")
 
 
@@ -291,13 +298,16 @@ class OpenAICompatibleDrawingVisionModel:
         return self._config.model_id
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        payload = _request_payload(self._config, image)
+        if self._config.api_profile is DrawingVisionApiProfile.KIMI_K2:
+            self._enforce_kimi_input_budget(payload)
         request = VisionHttpRequest(
             url=f"{self._config.base_url.rstrip('/')}/chat/completions",
             headers=(
                 ("Authorization", f"Bearer {self._config.api_key}"),
                 ("Content-Type", "application/json"),
             ),
-            body=json.dumps(_request_payload(self._config, image), ensure_ascii=False),
+            body=json.dumps(payload, ensure_ascii=False),
             timeout_seconds=self._config.timeout_seconds,
         )
         try:
@@ -346,6 +356,38 @@ class OpenAICompatibleDrawingVisionModel:
         )
         return completion
 
+    def _enforce_kimi_input_budget(self, payload: dict[str, object]) -> None:
+        estimate_request = VisionHttpRequest(
+            url=f"{self._config.base_url.rstrip('/')}/tokenizers/estimate-token-count",
+            headers=(
+                ("Authorization", f"Bearer {self._config.api_key}"),
+                ("Content-Type", "application/json"),
+            ),
+            body=json.dumps(
+                {
+                    "model": payload["model"],
+                    "messages": payload["messages"],
+                },
+                ensure_ascii=False,
+            ),
+            timeout_seconds=min(self._config.timeout_seconds, 15.0),
+        )
+        try:
+            response = self._transport.post(estimate_request)
+        except (OSError, TimeoutError) as error:
+            raise DrawingVisionProviderError(
+                "Drawing vision input-token estimation failed."
+            ) from error
+        if not 200 <= response.status_code < 300:
+            raise DrawingVisionProviderError(
+                "Drawing vision input-token estimation returned a non-success status."
+            )
+        estimated_tokens = _input_token_estimate(response.body)
+        if estimated_tokens > self._config.max_input_tokens:
+            raise DrawingVisionBudgetExceeded(
+                "Drawing vision input exceeds the 12000-token per-call budget."
+            )
+
     def _record_usage(
         self,
         *,
@@ -387,7 +429,7 @@ class PdfiumDrawingPageRenderer:
         dpi: int = 180,
         max_pages: int = 20,
         max_bytes: int = 50 * 1024 * 1024,
-        max_pixels: int = 24_000_000,
+        max_pixels: int = DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
     ) -> None:
         if min(dpi, max_pages, max_bytes, max_pixels) < 1:
             raise ValueError("Drawing render limits must be positive.")
@@ -653,9 +695,32 @@ def _request_payload(
     if config.api_profile is DrawingVisionApiProfile.KIMI_K2:
         payload["thinking"] = {"type": "disabled"}
         payload["response_format"] = {"type": "json_object"}
+        payload["prompt_cache_key"] = (
+            f"drawing:{image.attachment_sha256}:page:{image.page}"
+        )
     else:
         payload["temperature"] = 0
     return payload
+
+
+def _input_token_estimate(body: str) -> int:
+    try:
+        decoded = json.loads(body)
+        if not isinstance(decoded, dict):
+            raise TypeError("Token estimate envelope must be an object.")
+        data = decoded["data"]
+        if not isinstance(data, dict):
+            raise TypeError("Token estimate data must be an object.")
+        total_tokens: object = data["total_tokens"]
+        if isinstance(total_tokens, bool) or not isinstance(total_tokens, int):
+            raise TypeError("Token estimate must be an integer.")
+        if total_tokens < 0:
+            raise ValueError("Token estimate cannot be negative.")
+        return total_tokens
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise DrawingVisionProviderError(
+            "Drawing vision input-token estimate is invalid."
+        ) from error
 
 
 def _completion(body: str, *, page: int, configured_model: str) -> DrawingVisionCompletion:

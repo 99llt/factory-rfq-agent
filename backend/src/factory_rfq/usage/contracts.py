@@ -176,6 +176,7 @@ def openai_token_usage(envelope: Mapping[str, object]) -> ProviderTokenUsage:
         cached_input_tokens=_count(
             input_details.get("cached_tokens"),
             usage.get("prompt_cache_hit_tokens"),
+            usage.get("cached_tokens"),
         ),
         reasoning_tokens=_count(output_details.get("reasoning_tokens")),
         reported=_has_count(*raw_input, *raw_output),

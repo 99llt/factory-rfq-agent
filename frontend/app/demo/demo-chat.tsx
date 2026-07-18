@@ -90,23 +90,33 @@ function DrawingAnalysisCard({ analysis }: { analysis: DemoDrawingAnalysis }) {
     </section>;
   }
   const summary = analysis.summary;
+  const conflictChoicesByKey = new Map<string, { fieldLabel: string; values: string[] }>();
+  const addChoice = (key: string, fieldLabel: string, values: string[]) => {
+    const existing = conflictChoicesByKey.get(key) ?? { fieldLabel, values: [] };
+    for (const value of values) {
+      if (!existing.values.includes(value)) existing.values.push(value);
+    }
+    conflictChoicesByKey.set(key, existing);
+  };
+  for (const issue of summary.issues) {
+    if (issue.candidateValues.length > 1) {
+      const fieldLabel = issue.affectedField ? (DRAWING_FACT_LABELS[issue.affectedField] ?? issue.affectedField) : "该字段";
+      addChoice(`issue:${issue.code}:${issue.affectedField ?? "unknown"}`, fieldLabel, issue.candidateValues);
+    }
+  }
+  for (const fact of summary.facts) {
+    if (fact.technicalStatus !== "conflict") continue;
+    addChoice(`fact:${fact.kind}`, DRAWING_FACT_LABELS[fact.kind] ?? fact.kind, [fact.value]);
+  }
+  const conflictChoices = [...conflictChoicesByKey.entries()]
+    .map(([key, choice]) => ({ key, ...choice }))
+    .filter((choice) => choice.values.length > 1);
   return <section className={`dc-drawing-analysis ${summary.technicalStatus}`} aria-label="图纸分析结果">
     <header><strong>DrawingVisionAgent</strong><span>{DRAWING_STATUS_LABELS[summary.technicalStatus]}</span></header>
-    <div className="dc-drawing-facts">{summary.facts.length ? summary.facts.map((fact, index) => <article key={`${fact.kind}:${fact.value}:${index}`}>
-      <small>{DRAWING_FACT_LABELS[fact.kind] ?? fact.kind} · {DRAWING_STATUS_LABELS[fact.technicalStatus]} · 置信度 {(fact.confidence * 100).toFixed(0)}%</small>
-      <b>{fact.value}</b>
-      <em>{fact.evidenceRefs.map((evidence) => {
-        const file = analysis.attachments.find((item) => item.attachmentId === evidence.attachmentId);
-        return `${file?.filename ?? (file ? DRAWING_ROLE_LABELS[file.role] : "图纸")} · 第 ${evidence.page} 页${formatDrawingBbox(evidence.normalizedBbox)}`;
-      }).join("；")}</em>
-    </article>) : <p>未提取到可核验事实。</p>}</div>
-    {summary.issues.length > 0 && <div className="dc-drawing-issues">
-      <p>以下信息需要工厂负责人复核{summary.issues.some((issue) => issue.candidateValues.length > 1) ? "，请协助确认" : ""}：</p>
-      <ul>{summary.issues.flatMap((issue, index) => {
-        if (issue.candidateValues.length < 2) return [];
-        const fieldLabel = issue.affectedField ? (DRAWING_FACT_LABELS[issue.affectedField] ?? issue.affectedField) : "该字段";
-        return <li key={`${issue.code}:${index}`}>{fieldLabel}：{issue.candidateValues.join(" / ")}（哪个正确？）</li>;
-      })}</ul>
+    <p className="dc-drawing-brief">已从图纸提取 {summary.facts.length} 项信息，工厂负责人复核后进入报价。</p>
+    {conflictChoices.length > 0 && <div className="dc-drawing-issues">
+      <p>以下信息需要你确认：</p>
+      <ul>{conflictChoices.map((choice) => <li key={choice.key}>{choice.fieldLabel}：{choice.values.join(" / ")}（哪个正确？）</li>)}</ul>
     </div>}
   </section>;
 }

@@ -10,7 +10,6 @@ from time import perf_counter_ns
 
 from factory_rfq.agent.contracts import (
     REQUIRED_INTAKE_FIELDS,
-    REQUIREMENT_FIELD_LABELS,
     AgentAction,
     AgentContextMismatchError,
     AgentExecutionPlanCompiler,
@@ -41,6 +40,7 @@ from factory_rfq.agent.contracts import (
     ConversationTurn,
     CustomerIntent,
     DrawingAnalysisContext,
+    DrawingHandoffResponseComposer,
     FactoryDataStatus,
     FactoryInquiryRequest,
     FactoryInquiryResult,
@@ -270,6 +270,7 @@ class ConversationAgent:
         execution_plan_compiler: AgentExecutionPlanCompiler | None = None,
         planning_loop: AgentPlanningLoop | None = None,
         clock: Callable[[], datetime] | None = None,
+        drawing_handoff_response: DrawingHandoffResponseComposer | None = None,
     ) -> None:
         if (
             planning_loop is not None
@@ -286,6 +287,9 @@ class ConversationAgent:
         self._execution_plan_compiler = execution_plan_compiler
         self._planning_loop = planning_loop
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._drawing_handoff_response = (
+            drawing_handoff_response or _plain_drawing_handoff_response
+        )
 
     def handle(
         self,
@@ -574,7 +578,7 @@ class ConversationAgent:
         if drawing_review_required:
             action = ConversationAction.HANDOFF
             disposition = SendPolicyDisposition.AUTO_SEND
-            draft_response = _drawing_handoff_response(
+            draft_response = self._drawing_handoff_response(
                 request, decision, turn.drawing_analyses
             )
             reason_codes = (
@@ -1403,34 +1407,13 @@ def _minimize_text(text: str) -> str:
     return _CONTACT.sub(r"\1[CONTACT]", minimized)
 
 
-def _drawing_handoff_response(
+def _plain_drawing_handoff_response(
     request: ConversationModelRequest,
     decision: ConversationSkillDecision,
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
 ) -> str:
-    """Drawing handoff notice that keeps the information-collection loop alive.
-
-    The fixed notice must not leak unverified drawing claims, but fields that are
-    still missing after this turn's extraction are explicitly asked about.
-    """
-    if drawing_analyses and all(
-        analysis.disposition == "failed" for analysis in drawing_analyses
-    ):
-        return "图纸分析未能完成，请重新上传图纸或稍后再试。"
-    notice = "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
-    known_fields = {
-        candidate.field
-        for candidate in (*request.candidates, *decision.candidate_requirements)
-        if candidate.value.strip().casefold() not in {"unknown", "不知道", "不清楚"}
-    }
-    known_fields -= {conflict.field for conflict in decision.conflicts}
-    missing_fields = tuple(
-        field for field in REQUIRED_INTAKE_FIELDS if field not in known_fields
-    )
-    if not missing_fields:
-        return notice
-    labels = "、".join(REQUIREMENT_FIELD_LABELS[field] for field in missing_fields[:3])
-    return f"{notice}另外，报价前还需要您确认：{labels}。"
+    del request, decision, drawing_analyses
+    return "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
 
 
 def _apply_send_policy(

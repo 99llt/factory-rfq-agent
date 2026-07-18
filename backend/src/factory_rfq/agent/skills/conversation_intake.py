@@ -9,7 +9,6 @@ from math import isfinite
 from typing import cast
 
 from factory_rfq.agent.contracts import (
-    REQUIREMENT_FIELD_LABELS,
     CandidateRequirement,
     ConversationAction,
     ConversationModelRequest,
@@ -1148,7 +1147,15 @@ def _find_conflicts(
     return tuple(conflicts)
 
 
-_FIELD_LABELS = REQUIREMENT_FIELD_LABELS
+_FIELD_LABELS = {
+    RequirementField.PART_NAME_OR_USE: "零件名称或用途",
+    RequirementField.MATERIAL: "材料",
+    RequirementField.QUANTITY: "数量",
+    RequirementField.PROCESS: "加工工艺",
+    RequirementField.TOLERANCE: "关键尺寸或公差",
+    RequirementField.SURFACE_TREATMENT: "表面处理",
+    RequirementField.REQUESTED_DELIVERY_DATE: "期望交期",
+}
 
 _CLARIFICATION_QUESTIONS = {
     RequirementField.PART_NAME_OR_USE: "可以说明零件的使用场景或配合对象吗？",

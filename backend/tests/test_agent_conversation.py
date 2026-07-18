@@ -29,6 +29,7 @@ from factory_rfq.agent.contracts import (
 )
 from factory_rfq.agent.main import ConversationAgent
 from factory_rfq.agent.skills.conversation_intake import ConversationIntakeSkill
+from factory_rfq.agent.skills.response_composition import drawing_handoff_response
 from factory_rfq.agent.tools.deepseek import (
     DeepSeekConfig,
     DeepSeekConversationModel,
@@ -80,6 +81,7 @@ def conversation_agent(model: ConversationModel) -> ConversationAgent:
     return ConversationAgent(
         model=model,
         skill=ConversationIntakeSkill(),
+        drawing_handoff_response=drawing_handoff_response,
     )
 
 

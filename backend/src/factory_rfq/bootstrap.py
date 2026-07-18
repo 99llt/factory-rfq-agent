@@ -35,7 +35,10 @@ from factory_rfq.agent.skills.process_assessment import ProcessAssessmentSkill
 from factory_rfq.agent.skills.quality_assessment import QualityAssessmentSkill
 from factory_rfq.agent.skills.quote_readiness import QuoteReadinessSkill
 from factory_rfq.agent.skills.requirement_intake import RequirementIntakeSkill
-from factory_rfq.agent.skills.response_composition import ResponseCompositionSkill
+from factory_rfq.agent.skills.response_composition import (
+    ResponseCompositionSkill,
+    drawing_handoff_response,
+)
 from factory_rfq.agent.tools.deepseek import (
     DeepSeekConfig,
     DeepSeekConversationModel,
@@ -721,6 +724,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         execution_plan_compiler=DefaultAgentExecutionPlanCompiler(),
         planning_loop=planning_loop,
         clock=clock,
+        drawing_handoff_response=drawing_handoff_response,
     )
     file_archive = _build_file_archive(resolved)
     drawing_understanding = (

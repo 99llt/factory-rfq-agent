@@ -3,15 +3,60 @@
 from __future__ import annotations
 
 from factory_rfq.agent.contracts import (
+    REQUIRED_INTAKE_FIELDS,
     AgentSkillContext,
     AgentStepResult,
     ConversationAction,
+    ConversationModelRequest,
+    ConversationSkillDecision,
+    DrawingAnalysisContext,
     FactoryDataStatus,
     FactoryQueryKind,
     PlannedSkillName,
+    RequirementField,
 )
 
 _SAFE_OWNER_HANDOFF = "该项询盘需要老板确认，我们整理后再回复您。"
+
+REQUIREMENT_FIELD_LABELS: dict[RequirementField, str] = {
+    RequirementField.PART_NAME_OR_USE: "零件名称或用途",
+    RequirementField.MATERIAL: "材料",
+    RequirementField.QUANTITY: "数量",
+    RequirementField.PROCESS: "加工工艺",
+    RequirementField.TOLERANCE: "关键尺寸或公差",
+    RequirementField.SURFACE_TREATMENT: "表面处理",
+    RequirementField.REQUESTED_DELIVERY_DATE: "期望交期",
+}
+
+
+def drawing_handoff_response(
+    request: ConversationModelRequest,
+    decision: ConversationSkillDecision,
+    drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
+) -> str:
+    """Drawing handoff notice that keeps the information-collection loop alive.
+
+    The fixed notice must not leak unverified drawing claims, but fields that are
+    still missing after this turn's extraction are explicitly asked about.
+    """
+    if drawing_analyses and all(
+        analysis.disposition == "failed" for analysis in drawing_analyses
+    ):
+        return "图纸分析未能完成，请重新上传图纸或稍后再试。"
+    notice = "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+    known_fields = {
+        candidate.field
+        for candidate in (*request.candidates, *decision.candidate_requirements)
+        if candidate.value.strip().casefold() not in {"unknown", "不知道", "不清楚"}
+    }
+    known_fields -= {conflict.field for conflict in decision.conflicts}
+    missing_fields = tuple(
+        field for field in REQUIRED_INTAKE_FIELDS if field not in known_fields
+    )
+    if not missing_fields:
+        return notice
+    labels = "、".join(REQUIREMENT_FIELD_LABELS[field] for field in missing_fields[:3])
+    return f"{notice}另外，报价前还需要您确认：{labels}。"
 
 
 class ResponseCompositionSkill:

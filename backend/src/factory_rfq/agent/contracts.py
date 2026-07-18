@@ -119,16 +119,6 @@ REQUIRED_INTAKE_FIELDS: tuple[RequirementField, ...] = (
     RequirementField.REQUESTED_DELIVERY_DATE,
 )
 
-REQUIREMENT_FIELD_LABELS: dict[RequirementField, str] = {
-    RequirementField.PART_NAME_OR_USE: "零件名称或用途",
-    RequirementField.MATERIAL: "材料",
-    RequirementField.QUANTITY: "数量",
-    RequirementField.PROCESS: "加工工艺",
-    RequirementField.TOLERANCE: "关键尺寸或公差",
-    RequirementField.SURFACE_TREATMENT: "表面处理",
-    RequirementField.REQUESTED_DELIVERY_DATE: "期望交期",
-}
-
 
 class ConversationRole(StrEnum):
     CUSTOMER = "customer"
@@ -1169,6 +1159,17 @@ class ConversationSkill(Protocol):
         self,
         decision: ConversationSkillDecision,
     ) -> tuple[CandidateRequirement, ...]: ...
+
+
+class DrawingHandoffResponseComposer(Protocol):
+    """Composition-root seam for drawing handoff customer wording."""
+
+    def __call__(
+        self,
+        request: ConversationModelRequest,
+        decision: ConversationSkillDecision,
+        drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
+    ) -> str: ...
 
 class PlannedAgentSkill(Protocol):
     @property

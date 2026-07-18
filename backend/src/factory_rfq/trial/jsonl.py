@@ -29,6 +29,8 @@ class JsonlTrialEventStore:
         self._path = path
         self._lock_path = path.with_name(f"{path.name}.lock")
         self._lock = RLock()
+        self._read_marker: tuple[int, int] | None = None
+        self._read_cache: tuple[StoredTrialEvent, ...] = ()
 
     @property
     def path(self) -> Path:
@@ -42,7 +44,20 @@ class JsonlTrialEventStore:
 
     def read_all(self) -> tuple[StoredTrialEvent, ...]:
         with self._lock, self._exclusive_file_lock():
-            return self._read_unlocked()
+            marker = self._stat_marker()
+            if marker is not None and marker == self._read_marker:
+                return self._read_cache
+            events = self._read_unlocked()
+            self._read_marker = marker
+            self._read_cache = events
+            return events
+
+    def _stat_marker(self) -> tuple[int, int] | None:
+        try:
+            stat = self._path.stat()
+        except FileNotFoundError:
+            return None
+        return (stat.st_size, stat.st_mtime_ns)
 
     def append_if_revision(
         self,

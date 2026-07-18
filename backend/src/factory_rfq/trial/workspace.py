@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from threading import RLock
 from typing import cast
 from uuid import uuid4
 
@@ -112,6 +113,45 @@ class _State:
         str, dict[str, DrawingAnalysisSnapshot]
     ] = field(default_factory=dict)
 
+    def snapshot(self) -> _State:
+        """Container-level copy; values are frozen contracts safe to share."""
+        return _State(
+            revision=self.revision,
+            conversations={
+                key: replace(
+                    value,
+                    message_ids=list(value.message_ids),
+                    response_ids=list(value.response_ids),
+                    guided_fields=set(value.guided_fields),
+                    owner_task_ids=list(value.owner_task_ids),
+                )
+                for key, value in self.conversations.items()
+            },
+            current_conversation_by_customer=dict(self.current_conversation_by_customer),
+            messages=dict(self.messages),
+            message_id_by_source=dict(self.message_id_by_source),
+            work_items=dict(self.work_items),
+            work_id_by_message=dict(self.work_id_by_message),
+            runs=dict(self.runs),
+            run_ids_in_order=list(self.run_ids_in_order),
+            nodes_by_run={key: list(value) for key, value in self.nodes_by_run.items()},
+            responses=dict(self.responses),
+            response_id_by_message=dict(self.response_id_by_message),
+            candidate_records={
+                key: {field: list(records) for field, records in value.items()}
+                for key, value in self.candidate_records.items()
+            },
+            confirmed_candidate_by_field=dict(self.confirmed_candidate_by_field),
+            evaluations=dict(self.evaluations),
+            evaluation_ids_in_order=list(self.evaluation_ids_in_order),
+            evaluation_id_by_command=dict(self.evaluation_id_by_command),
+            owner_tasks=dict(self.owner_tasks),
+            worker_heartbeats=dict(self.worker_heartbeats),
+            drawing_analyses_by_message={
+                key: dict(value) for key, value in self.drawing_analyses_by_message.items()
+            },
+        )
+
 
 class TrialWorkspace:
     """Runs the observable Demo queue without touching authoritative inquiry state.
@@ -137,6 +177,8 @@ class TrialWorkspace:
         self._new_id = id_factory or (lambda: str(uuid4()))
         self._spam_repeat_limit = spam_repeat_limit
         self._spam_window = spam_window
+        self._state_lock = RLock()
+        self._cached_state: _State | None = None
 
     def record_worker_heartbeat(
         self,
@@ -915,11 +957,22 @@ class TrialWorkspace:
         return tuple(reversed(tuple(state.owner_tasks.values())))
 
     def _load(self) -> _State:
-        events = self._event_store.read_all()
-        state = _State(revision=len(events))
-        for ordinal, event in enumerate(events, start=1):
-            self._apply(state, event, ordinal)
-        return state
+        """Replay only new events over a cached state and hand out a stable copy.
+
+        The JSONL log is append-only, so a cached state plus its event-count
+        revision is a valid checkpoint; full replays are reserved for startup.
+        """
+        with self._state_lock:
+            events = self._event_store.read_all()
+            state = self._cached_state
+            if state is None:
+                state = _State(revision=0)
+                self._cached_state = state
+            if state.revision != len(events):
+                for ordinal in range(state.revision, len(events)):
+                    self._apply(state, events[ordinal], ordinal + 1)
+                state.revision = len(events)
+            return state.snapshot()
 
     def _commit(self, state: _State, events: tuple[StoredTrialEvent, ...]) -> bool:
         return self._event_store.append_if_revision(

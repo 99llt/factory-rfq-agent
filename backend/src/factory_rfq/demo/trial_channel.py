@@ -166,11 +166,14 @@ class WorkspaceDemoChannel:
             except DrawingAnalysisTaskNotFound as error:
                 raise DemoChannelError("图纸视觉分析失败，请重新上传。") from error
             if task.receipt.status is DrawingTaskStatus.SUCCEEDED and task.report is not None:
-                report_ids = tuple(item.attachment_id for item in task.report.attachments)
-                archived_ids = tuple(item.id for item in archived)
-                if set(report_ids) != set(archived_ids):
-                    raise DemoChannelError("图纸分析结果与本次附件不匹配。")
-                drawing_analyses = drawing_analysis_snapshots(task.report, archived)
+                try:
+                    drawing_analyses = drawing_analysis_snapshots(
+                        task.report,
+                        archived,
+                        allow_rebind=task.receipt.reused,
+                    )
+                except (KeyError, ValueError) as error:
+                    raise DemoChannelError("图纸分析结果与本次附件不匹配。") from error
             elif task.receipt.status in {
                 DrawingTaskStatus.QUEUED,
                 DrawingTaskStatus.RUNNING,

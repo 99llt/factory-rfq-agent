@@ -1,4 +1,5 @@
 import type { DemoDrawingRole } from "./demo-contracts";
+import { sha256Hex } from "../sha256";
 
 const PENDING_STORAGE_KEY = "factory-rfq-demo-pending-v1";
 const DRAWING_ROLES = new Set<DemoDrawingRole>([
@@ -28,11 +29,7 @@ interface StoredPendingDemoSend {
 }
 
 export async function fileSha256(file: Blob): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-  return Array.from(
-    new Uint8Array(digest),
-    (byte) => byte.toString(16).padStart(2, "0"),
-  ).join("");
+  return sha256Hex(await file.arrayBuffer());
 }
 
 export async function drawingFileSignature(

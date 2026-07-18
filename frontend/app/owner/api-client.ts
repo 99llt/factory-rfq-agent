@@ -20,6 +20,7 @@ import type {
   TrialSnapshot,
   UploadedAttachment,
 } from "./trial-contracts";
+import { sha256Hex } from "../sha256";
 
 export const backendCapabilities = {
   health: "ready",
@@ -543,16 +544,11 @@ function jsonBody(value: unknown): string {
 }
 
 async function fileSha256(file: File): Promise<string> {
-  if (!globalThis.crypto?.subtle) {
-    throw new FactoryApiError("当前浏览器无法计算文件 SHA-256，请更换现代浏览器后重试。", 0);
-  }
-  let digest: ArrayBuffer;
   try {
-    digest = await globalThis.crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    return await sha256Hex(await file.arrayBuffer());
   } catch {
     throw new FactoryApiError(`无法读取“${file.name}”并计算 SHA-256。`, 0);
   }
-  return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, "0")).join("");
 }
 
 function mapAttachment(value: BackendArchiveResult): UploadedAttachment {

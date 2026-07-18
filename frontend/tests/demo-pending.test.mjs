@@ -6,17 +6,25 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
 
-async function loadPendingModule() {
-  const moduleUrl = new URL("../app/demo/demo-pending.ts", import.meta.url);
+async function loadTsModule(moduleUrl, shims = {}) {
   const source = await readFile(moduleUrl, "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
     fileName: fileURLToPath(moduleUrl),
   });
   const loaded = { exports: {} };
+  const baseRequire = createRequire(moduleUrl);
+  const testRequire = (specifier) => shims[specifier] ?? baseRequire(specifier);
   const execute = new Function("require", "module", "exports", "__filename", "__dirname", compiled.outputText);
-  execute(createRequire(moduleUrl), loaded, loaded.exports, fileURLToPath(moduleUrl), dirname(fileURLToPath(moduleUrl)));
+  execute(testRequire, loaded, loaded.exports, fileURLToPath(moduleUrl), dirname(fileURLToPath(moduleUrl)));
   return loaded.exports;
+}
+
+async function loadPendingModule() {
+  const sha256Module = await loadTsModule(new URL("../app/sha256.ts", import.meta.url));
+  return loadTsModule(new URL("../app/demo/demo-pending.ts", import.meta.url), {
+    "../sha256": sha256Module,
+  });
 }
 
 function memoryStorage() {

@@ -60,6 +60,25 @@ class SqlAlchemyDrawingAnalysisRepository:
         finally:
             session.close()
 
+    def find_succeeded_by_content(
+        self, content_fingerprint: str
+    ) -> DrawingAnalysisReport | None:
+        if not content_fingerprint:
+            return None
+        session = self._session_factory()
+        try:
+            record = session.scalar(
+                select(DrawingAnalysisReportRecord)
+                .where(
+                    DrawingAnalysisReportRecord.content_fingerprint == content_fingerprint
+                )
+                .order_by(DrawingAnalysisReportRecord.created_at.desc())
+                .limit(1)
+            )
+            return _report(record) if record is not None else None
+        finally:
+            session.close()
+
     def add_task(self, task: DrawingAnalysisTask) -> DrawingAnalysisTask:
         session = self._session_factory()
         try:
@@ -190,6 +209,7 @@ class SqlAlchemyDrawingAnalysisRepository:
                         technical_status=report.technical_status.value,
                         report_payload=_report_payload(report),
                         created_at=report.completed_at,
+                        content_fingerprint=report.content_fingerprint,
                     )
                 )
                 task.status = DrawingTaskStatus.SUCCEEDED.value
@@ -364,6 +384,7 @@ def _task(record: DrawingAnalysisTaskRecord) -> DrawingAnalysisTask:
         finished_at=record.finished_at,
         error_code=record.error_code,
         report_id=record.report_id,
+        content_fingerprint=record.content_fingerprint,
     )
 
 
@@ -482,6 +503,7 @@ def _report(record: DrawingAnalysisReportRecord) -> DrawingAnalysisReport:
         ),
         versions=_versions(value["versions"]),
         completed_at=record.created_at,
+        content_fingerprint=record.content_fingerprint,
     )
 
 

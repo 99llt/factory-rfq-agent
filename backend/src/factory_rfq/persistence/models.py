@@ -307,6 +307,9 @@ class DrawingAnalysisTaskRecord(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(UTCDateTime(), nullable=True)
+    content_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default=""
+    )
 
 
 class DrawingAnalysisReportRecord(Base):
@@ -315,6 +318,7 @@ class DrawingAnalysisReportRecord(Base):
         UniqueConstraint("task_id", name="uq_drawing_analysis_report_task"),
         UniqueConstraint("fingerprint", name="uq_drawing_analysis_report_fingerprint"),
         Index("ix_drawing_analysis_report_package", "package_id", "package_version"),
+        Index("ix_drawing_analysis_report_content", "content_fingerprint"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -329,6 +333,9 @@ class DrawingAnalysisReportRecord(Base):
     technical_status: Mapped[str] = mapped_column(String(32), nullable=False)
     report_payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    content_fingerprint: Mapped[str] = mapped_column(
+        String(64), nullable=False, server_default=""
+    )
 
 
 class KnowledgeChunkRecord(Base):

@@ -127,7 +127,7 @@ class ConfigurationError(ValueError):
     pass
 
 
-_SCHEMA_HEAD = "0006_drawing_analysis_tasks"
+_SCHEMA_HEAD = "0007_drawing_content_fingerprint"
 _NON_PRODUCTION_QUOTE_DELIVERY_ACTOR_ID = "quote-delivery-adapter"
 _APPEND_ONLY_GUARDS = frozenset(
     {
@@ -749,7 +749,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
         ),
-        prompt_version="drawing-vision-v4",
+        prompt_version="drawing-vision-v5",
         verifier_version="drawing-verifier-v3",
         policy_version=(
             "drawing-review-policy-v4:vision-budget-"
@@ -824,6 +824,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         worker_id=resolved.trial_worker_id.strip() or f"trial-worker-pid-{os.getpid()}",
         inbound_policy=inbound_policy,
         drawing_understanding=drawing_understanding,
+        drawing_analysis=drawing_analysis,
     )
     trial_owner_operations = TrialOwnerOperations(
         workspace=trial_workspace,

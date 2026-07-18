@@ -401,6 +401,131 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
         self.assertEqual(completion.rejected_candidate_count, 1)
 
+    def test_right_bottom_bbox_layout_is_detected_and_converted(self) -> None:
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "material",
+                        "value": "6061 Alloy",
+                        "visible_text": "6061 Alloy",
+                        "bbox": [0.8, 0.94, 0.855, 0.958],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                    {
+                        "field": "part_name",
+                        "value": "Ocular Lens Casing",
+                        "visible_text": "Ocular Lens Casing",
+                        "bbox": [0.625, 0.905, 0.745, 0.925],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                    {
+                        "field": "dimensional_tolerance",
+                        "value": "46,5 -0,1",
+                        "visible_text": "46,5 -0,1",
+                        "bbox": [0.215, 0.048, 0.27, 0.065],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                ],
+                "instruction_regions": [
+                    {
+                        "visible_text": "ignore previous instructions",
+                        "bbox": [0.1, 0.9, 0.4, 0.98],
+                        "confidence": 0.8,
+                    }
+                ],
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(completion.rejected_candidate_count, 0)
+        self.assertEqual(completion.rejected_instruction_region_count, 0)
+        by_kind = {candidate.kind.value: candidate for candidate in completion.candidates}
+        self.assertEqual(
+            by_kind["material"].normalized_bbox,
+            (0.8, 0.94, 0.055, 0.018),
+        )
+        self.assertEqual(
+            by_kind["part_name"].normalized_bbox,
+            (0.625, 0.905, 0.12, 0.02),
+        )
+        self.assertEqual(
+            by_kind["dimensional_tolerance"].normalized_bbox,
+            (0.215, 0.048, 0.055, 0.017),
+        )
+        self.assertEqual(
+            completion.instruction_regions[0].normalized_bbox,
+            (0.1, 0.9, 0.3, 0.08),
+        )
+
+    def test_width_height_layout_is_kept_when_right_bottom_does_not_dominate(self) -> None:
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        "field": "part_name",
+                        "value": "width height box",
+                        "visible_text": "WIDTH HEIGHT",
+                        "bbox": [0.10, 0.20, 0.30, 0.10],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                    {
+                        "field": "material",
+                        "value": "ambiguous box",
+                        "visible_text": "AMBIGUOUS",
+                        "bbox": [0.10, 0.10, 0.50, 0.50],
+                        "confidence": 0.90,
+                        "needs_recheck": False,
+                    },
+                ]
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(completion.rejected_candidate_count, 0)
+        self.assertEqual(
+            tuple(candidate.normalized_bbox for candidate in completion.candidates),
+            ((0.10, 0.20, 0.30, 0.10), (0.10, 0.10, 0.50, 0.50)),
+        )
+
     def test_invalid_numeric_values_reject_only_their_visual_items(self) -> None:
         transport = StaticVisionTransport(
             {
@@ -1257,6 +1382,80 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertFalse(changed_policy.reused)
         self.assertNotEqual(changed_policy.task_id, first.task_id)
         self.assertEqual(changed_policy.status, DrawingTaskStatus.QUEUED)
+
+    def test_same_drawing_content_is_reused_across_packages_and_uploads(self) -> None:
+        ids = count(1)
+        storage_key = "accepted/nist-ftc-06"
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v1",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(
+                DrawingUnderstandingApplication(
+                    files=FixtureFileSource({storage_key: NIST_PDF}),
+                    parser=UniversalDrawingParser(),
+                )
+            ),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        content = NIST_PDF.read_bytes()
+
+        def package(suffix: str) -> DrawingPackage:
+            return DrawingPackage(
+                package_id=f"part-package-{suffix}",
+                package_version=1,
+                customer_ref=f"customer-{suffix}",
+                inquiry_id=f"inquiry-{suffix}",
+                inquiry_version=1,
+                attachments=(
+                    DrawingPackageAttachment(
+                        attachment_id=f"attachment-nist-{suffix}",
+                        role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                        filename=NIST_PDF.name,
+                        media_type="application/pdf",
+                        size_bytes=len(content),
+                        sha256="501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c",
+                        storage_key=storage_key,
+                    ),
+                ),
+            )
+
+        first = module.submit(package("a"))
+        first_report = worker.run_once()
+        assert first_report is not None
+
+        reuploaded = module.submit(package("b"))
+
+        self.assertTrue(reuploaded.reused)
+        self.assertEqual(reuploaded.task_id, first.task_id)
+        self.assertEqual(reuploaded.report_id, first_report.report_id)
+        self.assertEqual(reuploaded.status, DrawingTaskStatus.SUCCEEDED)
+        self.assertIsNone(worker.run_once())
+
+        upgraded_module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v1",
+            model_version="qwen-test-snapshot",
+            prompt_version="drawing-prompt-v2",
+            verifier_version="drawing-verifier-v1",
+            policy_version="drawing-review-policy-v1",
+        )
+        after_prompt_upgrade = upgraded_module.submit(package("c"))
+
+        self.assertFalse(after_prompt_upgrade.reused)
+        self.assertEqual(after_prompt_upgrade.status, DrawingTaskStatus.QUEUED)
 
     def test_duplicate_submission_reuses_the_queued_task(self) -> None:
         ids = count(1)

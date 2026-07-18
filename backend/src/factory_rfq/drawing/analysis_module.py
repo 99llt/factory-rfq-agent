@@ -180,6 +180,7 @@ class DrawingAnalysisTask:
     finished_at: datetime | None = None
     error_code: str | None = None
     report_id: str | None = None
+    content_fingerprint: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +255,7 @@ class DrawingAnalysisReport:
     attachments: tuple[DrawingAttachmentAnalysis, ...]
     versions: DrawingAnalysisVersions
     completed_at: datetime
+    content_fingerprint: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -286,6 +288,10 @@ class DrawingAnalysisSummary:
 
 class DrawingAnalysisRepository(Protocol):
     def find_succeeded(self, fingerprint: str) -> DrawingAnalysisReport | None: ...
+
+    def find_succeeded_by_content(
+        self, content_fingerprint: str
+    ) -> DrawingAnalysisReport | None: ...
 
     def add_task(self, task: DrawingAnalysisTask) -> DrawingAnalysisTask: ...
 
@@ -348,6 +354,20 @@ class InMemoryDrawingAnalysisRepository:
     def find_succeeded(self, fingerprint: str) -> DrawingAnalysisReport | None:
         return next(
             (report for report in self._reports.values() if report.fingerprint == fingerprint),
+            None,
+        )
+
+    def find_succeeded_by_content(
+        self, content_fingerprint: str
+    ) -> DrawingAnalysisReport | None:
+        if not content_fingerprint:
+            return None
+        return next(
+            (
+                report
+                for report in self._reports.values()
+                if report.content_fingerprint == content_fingerprint
+            ),
             None,
         )
 
@@ -501,6 +521,10 @@ class DrawingAnalysisModule:
     def submit(self, package: DrawingPackage) -> DrawingAnalysisReceipt:
         fingerprint = _fingerprint(package, self._versions)
         reusable = self._repository.find_succeeded(fingerprint)
+        if reusable is None:
+            reusable = self._repository.find_succeeded_by_content(
+                _content_fingerprint(package, self._versions)
+            )
         if reusable is not None:
             return DrawingAnalysisReceipt(
                 task_id=reusable.task_id,
@@ -518,6 +542,7 @@ class DrawingAnalysisModule:
             versions=self._versions,
             status=DrawingTaskStatus.QUEUED,
             created_at=self._clock(),
+            content_fingerprint=_content_fingerprint(package, self._versions),
         )
         stored_task = self._repository.add_task(task)
         reused = stored_task.task_id != task.task_id
@@ -723,6 +748,7 @@ class LegacyDrawingPackageProcessor:
             attachments=tuple(attachments),
             versions=task.versions,
             completed_at=completed_at,
+            content_fingerprint=task.content_fingerprint,
         )
 
 
@@ -753,6 +779,34 @@ def _fingerprint(package: DrawingPackage, versions: DrawingAnalysisVersions) -> 
             }
             for item in package.attachments
         ],
+        "versions": {
+            "analyzer": versions.analyzer,
+            "model": versions.model,
+            "prompt": versions.prompt,
+            "verifier": versions.verifier,
+            "policy": versions.policy,
+        },
+    }
+    return sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _content_fingerprint(package: DrawingPackage, versions: DrawingAnalysisVersions) -> str:
+    """Reuse key over drawing content and analysis versions only.
+
+    Package, inquiry and attachment identities change on every upload, so they must
+    not take part in cross-upload analysis reuse.
+    """
+    payload = {
+        "cloud_processing_allowed": package.cloud_processing_allowed,
+        "attachments": sorted(
+            (
+                {"role": item.role.value, "sha256": item.sha256}
+                for item in package.attachments
+            ),
+            key=lambda item: (item["sha256"], item["role"]),
+        ),
         "versions": {
             "analyzer": versions.analyzer,
             "model": versions.model,

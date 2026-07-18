@@ -635,13 +635,23 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             worker_id="worker-async-drawing",
         )
 
-    def test_queued_analysis_keeps_work_pending_until_settled(self) -> None:
+    def test_queued_analysis_replies_to_text_then_runs_a_drawing_followup(self) -> None:
         analysis = StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.QUEUED))
-        agent = ScriptedConversationAgent([{"draft": "收到。"}])
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸分析完成。", "include_drawing_candidates": True},
+            ]
+        )
         worker = self.make_worker(analysis, agent)
 
-        self.assertIsNone(worker.run_once())
-        self.assertEqual(agent.turns, [])
+        initial = worker.run_once()
+        self.assertIsNotNone(initial)
+        assert initial is not None
+        self.assertEqual(initial.status, "completed")
+        self.assertEqual(len(agent.turns), 1)
+        self.assertTrue(agent.turns[0].drawing_processing)
+        self.assertEqual(agent.turns[0].drawing_analyses, ())
         self.assertEqual(
             self.workspace.drawing_analyses_for_message(self.receipt_message.message_id),
             (),
@@ -664,7 +674,9 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(snapshots[0].disposition, "analyzed")
         self.assertEqual(snapshots[0].facts[0].value, "6061-T6")
-        turn_analysis = agent.turns[0].drawing_analyses[0]
+        self.assertEqual(len(agent.turns), 2)
+        self.assertFalse(agent.turns[1].drawing_processing)
+        turn_analysis = agent.turns[1].drawing_analyses[0]
         self.assertEqual(turn_analysis.disposition, "analyzed")
         self.assertEqual(turn_analysis.facts[0].value, "6061-T6")
         self.assertEqual(
@@ -677,7 +689,12 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
             report=_drawing_report(self.attachment),
         )
-        agent = ScriptedConversationAgent([{"draft": "收到。"}])
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸分析完成。"},
+            ]
+        )
         worker = self.make_worker(analysis, agent)
 
         first = worker.run_once()
@@ -685,13 +702,21 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         assert first is not None
         self.assertEqual(first.status, "completed")
         self.assertEqual(analysis.report_requests, ["drawing-task-async"])
+        second = worker.run_once()
+        self.assertIsNotNone(second)
+        assert second is not None
+        self.assertEqual(second.status, "completed")
         self.assertIsNone(worker.run_once())
         self.assertEqual(analysis.report_requests, ["drawing-task-async"])
+        self.assertEqual(len(agent.turns), 2)
 
     def test_failed_analysis_releases_the_gate_with_failed_snapshots(self) -> None:
         analysis = StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.FAILED))
         agent = ScriptedConversationAgent(
-            [{"draft": "图纸分析未能完成，请重新上传图纸或稍后再试。"}]
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸分析未能完成，请重新上传图纸或稍后再试。"},
+            ]
         )
         worker = self.make_worker(analysis, agent)
 
@@ -700,6 +725,8 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertIsNotNone(processed)
         assert processed is not None
         self.assertEqual(processed.status, "completed")
+        followup = worker.run_once()
+        self.assertIsNotNone(followup)
         snapshots = self.workspace.drawing_analyses_for_message(
             self.receipt_message.message_id
         )
@@ -707,7 +734,7 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertEqual(snapshots[0].disposition, "failed")
         self.assertEqual(snapshots[0].blocker_codes, ("drawing_analysis_failed",))
         self.assertEqual(snapshots[0].attachment_sha256, self.attachment.sha256)
-        turn_analysis = agent.turns[0].drawing_analyses[0]
+        turn_analysis = agent.turns[1].drawing_analyses[0]
         self.assertEqual(turn_analysis.disposition, "failed")
         self.assertEqual(turn_analysis.blocker_codes, ("drawing_analysis_failed",))
         conversation = self.workspace.view_conversation(self.receipt_message.conversation_id)
@@ -721,13 +748,18 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             _drawing_receipt(DrawingTaskStatus.SUCCEEDED)
         )
         agent = ScriptedConversationAgent(
-            [{"draft": "图纸分析未能完成，请重新上传图纸或稍后再试。"}]
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸分析未能完成，请重新上传图纸或稍后再试。"},
+            ]
         )
         worker = self.make_worker(analysis, agent)
 
-        for _ in range(_SETTLE_MAX_FAILURES - 1):
+        initial = worker.run_once()
+        self.assertIsNotNone(initial)
+        self.assertEqual(len(agent.turns), 1)
+        for _ in range(_SETTLE_MAX_FAILURES - 2):
             self.assertIsNone(worker.run_once())
-            self.assertEqual(agent.turns, [])
             self.assertEqual(
                 self.workspace.drawing_analyses_for_message(
                     self.receipt_message.message_id

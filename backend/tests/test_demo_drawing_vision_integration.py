@@ -204,7 +204,7 @@ class DemoDrawingVisionIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(exhausted.status_code, 429, exhausted.text)
 
-    def test_demo_runs_package_analysis_before_queuing_the_inquiry(self) -> None:
+    def test_demo_processes_customer_text_while_package_analysis_runs(self) -> None:
         now = datetime(2026, 7, 17, 8, 0, tzinfo=UTC)
 
         def clock() -> datetime:
@@ -346,9 +346,11 @@ class DemoDrawingVisionIntegrationTests(unittest.TestCase):
             premature_drawing = premature_body["messages"][-1]["drawing_analysis"]
             self.assertEqual(premature_drawing["status"], "queued")
             premature_message_id = premature_body["linked_message_id"]
-            self.assertIsNone(
-                workspace.claim_next(worker_id="worker-it", claimed_at=now)
-            )
+            text_work = workspace.claim_next(worker_id="worker-it", claimed_at=now)
+            self.assertIsNotNone(text_work)
+            assert text_work is not None
+            self.assertEqual(text_work.message_id, premature_message_id)
+            self.assertEqual(text_work.trigger.value, "customer_message")
 
             drawing_worker.run_once()
             completed = client.get(

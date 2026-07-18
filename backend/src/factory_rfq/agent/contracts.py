@@ -519,6 +519,20 @@ class DrawingAnalysisContext:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingCustomerResponse:
+    """Safe customer wording plus the fields that wording asks them to supply."""
+
+    text: str
+    clarification_fields: tuple[RequirementField, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.text.strip():
+            raise ValueError("Drawing customer response text must not be empty.")
+        if len(set(self.clarification_fields)) != len(self.clarification_fields):
+            raise ValueError("Drawing clarification fields must not contain duplicates.")
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationTurn:
     """One untrusted customer turn presented at the Conversation Agent seam."""
 
@@ -534,6 +548,7 @@ class ConversationTurn:
     price_negotiation_attempts: int = 0
     negotiation_details: NegotiationDetails = NegotiationDetails()
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = ()
+    drawing_processing: bool = False
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -1162,14 +1177,15 @@ class ConversationSkill(Protocol):
 
 
 class DrawingHandoffResponseComposer(Protocol):
-    """Composition-root seam for drawing handoff customer wording."""
+    """Composition-root seam for drawing progress/review response planning."""
 
     def __call__(
         self,
         request: ConversationModelRequest,
         decision: ConversationSkillDecision,
         drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
-    ) -> str: ...
+    ) -> DrawingCustomerResponse: ...
+
 
 class PlannedAgentSkill(Protocol):
     @property

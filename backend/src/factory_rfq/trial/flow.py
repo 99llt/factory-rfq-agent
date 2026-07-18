@@ -86,6 +86,7 @@ from factory_rfq.trial.contracts import (
     ReplayInput,
     ReplayOutput,
     TrialAgentAction,
+    WorkTrigger,
 )
 from factory_rfq.trial.contracts import (
     CandidateRequirement as TrialCandidateRequirement,
@@ -328,12 +329,31 @@ class TrialWorker:
                 ),
                 evidence_refs=(f"inquiry:{inquiry.id}",),
             )
-            drawing_analyses = self._analyze_drawings(
-                conversation_id=work.conversation_id,
-                message_id=work.message_id,
-                inquiry=inquiry,
-                run_id=run.id,
+            drawing_processing = work.trigger is WorkTrigger.CUSTOMER_MESSAGE and any(
+                message.id == work.message_id
+                and message.pending_drawing_analysis_task_id is not None
+                for message in self._workspace.view_conversation(
+                    work.conversation_id
+                ).messages
             )
+            if drawing_processing:
+                drawing_analyses: tuple[DrawingAnalysisContext, ...] = ()
+                self._record_worker_node(
+                    run.id,
+                    "drawing_analysis_running_in_parallel",
+                    output_summary=(
+                        ("phase", "customer_text_response"),
+                        ("drawing_status", "processing"),
+                    ),
+                    evidence_refs=(f"message:{work.message_id}",),
+                )
+            else:
+                drawing_analyses = self._analyze_drawings(
+                    conversation_id=work.conversation_id,
+                    message_id=work.message_id,
+                    inquiry=inquiry,
+                    run_id=run.id,
+                )
             turn = self._turn_for(
                 work.conversation_id,
                 work.message_id,
@@ -341,6 +361,7 @@ class TrialWorker:
                 inquiry.id,
                 inquiry.version,
                 drawing_analyses=drawing_analyses,
+                drawing_processing=drawing_processing,
             )
             self._record_worker_node(
                 run.id,
@@ -403,7 +424,7 @@ class TrialWorker:
             )
 
     def _settle_pending_drawing_analyses(self) -> None:
-        """Freeze finished drawing analyses so gated work items become claimable."""
+        """Freeze finished drawing analyses and queue one idempotent follow-up run."""
 
         if self._drawing_analysis is None:
             return
@@ -449,8 +470,8 @@ class TrialWorker:
                 else:
                     self._settle_failures.pop(message.id, None)
             else:
-                # FAILED or vanished task: release the gate with a safe failed
-                # snapshot per attachment so the Agent answers with failure wording.
+                # FAILED or vanished task: continue with a safe failed snapshot per
+                # attachment so the follow-up Agent run can explain the failure.
                 snapshots = ()
             if not snapshots:
                 snapshots = tuple(
@@ -466,23 +487,17 @@ class TrialWorker:
                     )
                     for attachment in message.attachments
                 )
-            recorded = 0
-            for snapshot in snapshots:
-                try:
-                    self._workspace.record_drawing_analysis(
-                        message_id=message.id,
-                        analysis=snapshot,
-                        recorded_at=self._clock(),
-                    )
-                    recorded += 1
-                except (KeyError, ValueError, TrialIdempotencyConflict):
-                    continue  # one bad attachment must not block the others
-            if recorded < len(snapshots):
+            try:
+                self._workspace.settle_drawing_analyses(
+                    message_id=message.id,
+                    analyses=snapshots,
+                    recorded_at=self._clock(),
+                )
+            except (KeyError, ValueError, TrialIdempotencyConflict):
                 LOGGER.warning(
-                    "Only %d/%d drawing snapshots could be recorded for message %s.",
-                    recorded,
-                    len(snapshots),
+                    "Drawing snapshots could not be settled for message %s.",
                     message.id,
+                    exc_info=True,
                 )
                 self._note_settle_failure(message.id, "snapshot_record_incomplete")
 
@@ -570,6 +585,7 @@ class TrialWorker:
         inquiry_version: int,
         *,
         drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
+        drawing_processing: bool = False,
     ) -> ConversationTurn:
         context = self._workspace.context_for_agent(conversation_id)
         negotiation_attempts = sum(
@@ -588,6 +604,7 @@ class TrialWorker:
             price_negotiation_attempts=negotiation_attempts,
             inbound_policy=self._inbound_policy,
             drawing_analyses=drawing_analyses,
+            drawing_processing=drawing_processing,
         )
 
     def _analyze_drawings(
@@ -993,6 +1010,7 @@ class ConversationReplayRunner:
                 _drawing_context_from_snapshot(item)
                 for item in replay_input.drawing_analyses
             ),
+            drawing_processing=replay_input.drawing_processing,
         )
         outcome = self._agent.handle(turn)
         completion = _completion_from_outcome(
@@ -1025,21 +1043,33 @@ def _assemble_conversation_turn(
     price_negotiation_attempts: int,
     inbound_policy: InboundMessagePolicy,
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
+    drawing_processing: bool = False,
 ) -> ConversationTurn:
     """Build identical Agent context for live processing and dry-run replay."""
 
     current = next(turn for turn in turns if turn.customer_message_id == message_id)
     history: list[ConversationMessage] = []
+    history_customer_ids: set[str] = set()
     for turn in turns:
         if turn.customer_message_id == message_id:
+            if turn.agent_response_id is not None and turn.agent_response_text is not None:
+                history.append(
+                    ConversationMessage(
+                        message_id=turn.agent_response_id,
+                        role=ConversationRole.ASSISTANT,
+                        text=turn.agent_response_text,
+                    )
+                )
             continue
-        history.append(
-            ConversationMessage(
-                message_id=turn.customer_message_id,
-                role=ConversationRole.CUSTOMER,
-                text=turn.customer_text,
+        if turn.customer_message_id not in history_customer_ids:
+            history.append(
+                ConversationMessage(
+                    message_id=turn.customer_message_id,
+                    role=ConversationRole.CUSTOMER,
+                    text=turn.customer_text,
+                )
             )
-        )
+            history_customer_ids.add(turn.customer_message_id)
         if turn.agent_response_id is not None and turn.agent_response_text is not None:
             history.append(
                 ConversationMessage(
@@ -1088,6 +1118,7 @@ def _assemble_conversation_turn(
         risk_signals=inbound_policy.agent_risk_signals(current.customer_text),
         price_negotiation_attempts=price_negotiation_attempts,
         drawing_analyses=drawing_analyses,
+        drawing_processing=drawing_processing,
     )
 
 
@@ -1275,7 +1306,12 @@ def _completion_from_outcome(
         if reason.startswith("guided_clarification:")
     ]
     priority = list(dict.fromkeys((*conflict_fields, *guided, *missing)))
-    requested = tuple(priority[: min(3, len(outcome.questions))])
+    drawing_processing = "drawing_analysis_in_progress" in outcome.reason_codes
+    requested = (
+        tuple(guided[:2])
+        if drawing_processing
+        else tuple(priority[: min(3, len(outcome.questions))])
+    )
     guided_fields = tuple(field for field in guided if field in requested)
     if action is ConversationAction.ASK_INFORMATION:
         trial_action = TrialAgentAction.REQUEST_INFORMATION

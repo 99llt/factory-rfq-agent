@@ -30,6 +30,7 @@ from .contracts import (
 )
 
 _EVIDENCE_REF_SHA = re.compile(r"drawing:([0-9a-f]{64})\b")
+_AUTO_ACCEPT_MIN_CONFIDENCE = 0.9
 
 
 def drawing_analysis_snapshots(
@@ -68,7 +69,12 @@ def drawing_analysis_snapshots(
                     value=fact.value,
                     confidence=fact.confidence,
                     evidence_ref=evidence.ref,
-                    requires_owner_confirmation=True,
+                    # VERIFIED evidence may flow automatically only when it also
+                    # clears the business confidence gate. Blockers and non-
+                    # verified attachment statuses below remain hard review gates.
+                    requires_owner_confirmation=(
+                        fact.confidence < _AUTO_ACCEPT_MIN_CONFIDENCE
+                    ),
                     evidence=DrawingEvidenceSnapshot(
                         attachment_id=evidence.attachment_id,
                         attachment_sha256=evidence.attachment_sha256,

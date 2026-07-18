@@ -10,6 +10,7 @@ from factory_rfq.agent.contracts import (
     ConversationModelRequest,
     ConversationSkillDecision,
     DrawingAnalysisContext,
+    DrawingCustomerResponse,
     FactoryDataStatus,
     FactoryQueryKind,
     PlannedSkillName,
@@ -33,30 +34,54 @@ def drawing_handoff_response(
     request: ConversationModelRequest,
     decision: ConversationSkillDecision,
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
-) -> str:
-    """Drawing handoff notice that keeps the information-collection loop alive.
-
-    The fixed notice must not leak unverified drawing claims, but fields that are
-    still missing after this turn's extraction are explicitly asked about.
-    """
+) -> DrawingCustomerResponse:
+    """Compose safe progress/review wording without repeating known customer facts."""
     if drawing_analyses and all(
         analysis.disposition == "failed" for analysis in drawing_analyses
     ):
-        return "图纸分析未能完成，请重新上传图纸或稍后再试。"
-    notice = "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+        return DrawingCustomerResponse(text="图纸分析未能完成，请重新上传图纸或稍后再试。")
+    processing = not drawing_analyses
+    notice = (
+        "图纸正在分析中，请稍等。"
+        if processing
+        else "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
+    )
     known_fields = {
         candidate.field
         for candidate in (*request.candidates, *decision.candidate_requirements)
         if candidate.value.strip().casefold() not in {"unknown", "不知道", "不清楚"}
     }
     known_fields -= {conflict.field for conflict in decision.conflicts}
-    missing_fields = tuple(
-        field for field in REQUIRED_INTAKE_FIELDS if field not in known_fields
+    attempted_fields = {
+        attempt.field for attempt in request.clarification_attempts if attempt.attempts > 0
+    }
+    field_order = (
+        (RequirementField.QUANTITY, RequirementField.REQUESTED_DELIVERY_DATE)
+        if processing
+        else REQUIRED_INTAKE_FIELDS
     )
+    missing_fields = tuple(
+        field
+        for field in field_order
+        if field not in known_fields and field not in attempted_fields
+    )[:2]
     if not missing_fields:
-        return notice
-    labels = "、".join(REQUIREMENT_FIELD_LABELS[field] for field in missing_fields[:3])
-    return f"{notice}另外，报价前还需要您确认：{labels}。"
+        return DrawingCustomerResponse(text=notice)
+    if processing and missing_fields == (RequirementField.QUANTITY,):
+        return DrawingCustomerResponse(
+            text=f"{notice}另外，请问本次预计需要多少件？",
+            clarification_fields=missing_fields,
+        )
+    if processing and missing_fields == (RequirementField.REQUESTED_DELIVERY_DATE,):
+        return DrawingCustomerResponse(
+            text=f"{notice}另外，请问期望什么时候交付？",
+            clarification_fields=missing_fields,
+        )
+    labels = "、".join(REQUIREMENT_FIELD_LABELS[field] for field in missing_fields)
+    return DrawingCustomerResponse(
+        text=f"{notice}另外，报价前还需要您补充：{labels}。",
+        clarification_fields=missing_fields,
+    )
 
 
 class ResponseCompositionSkill:

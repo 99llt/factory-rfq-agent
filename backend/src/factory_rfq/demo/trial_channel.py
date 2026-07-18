@@ -33,6 +33,7 @@ from factory_rfq.trial.contracts import (
     MessageSafety,
     ReceiveCustomerMessage,
     ResponseEvaluationInput,
+    WorkStatus,
 )
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
@@ -226,16 +227,27 @@ class WorkspaceDemoChannel:
             None,
         )
         run = next((item for item in runs if item.run.message_id == message.id), None)
-        if response is not None or not message.accepted_for_processing:
-            processing_status: Literal["pending", "running", "completed", "failed"] = (
-                "completed"
-            )
-        elif run is None:
-            processing_status = "pending"
-        elif run.run.status is AgentRunStatus.FAILED:
-            processing_status = "failed"
-        else:
+        work_items = self._workspace.work_items_for_message(message.id)
+        drawing_pending = (
+            message.pending_drawing_analysis_task_id is not None
+            and len(self._workspace.drawing_analyses_for_message(message.id))
+            < len(message.attachments)
+        )
+        processing_status: Literal["pending", "running", "completed", "failed"]
+        if any(item.status is WorkStatus.CLAIMED for item in work_items):
             processing_status = "running"
+        elif any(item.status is WorkStatus.PENDING for item in work_items):
+            processing_status = "pending"
+        elif drawing_pending:
+            processing_status = "running"
+        elif any(item.status is WorkStatus.FAILED for item in work_items) or (
+            run is not None and run.run.status is AgentRunStatus.FAILED
+        ):
+            processing_status = "failed"
+        elif response is not None or not message.accepted_for_processing:
+            processing_status = "completed"
+        else:
+            processing_status = "pending"
         return DemoChannelView(
             conversation=conversation,
             runs=runs,
@@ -326,4 +338,3 @@ class WorkspaceDemoChannel:
             summary=self._drawing_analysis.get_summary(receipt.task_id),
             report=self._drawing_analysis.get_report(receipt.task_id),
         )
-

@@ -21,6 +21,7 @@ from factory_rfq.trial.contracts import (
     ReplayOutput,
     ResponseEvaluationInput,
     TrialAgentAction,
+    WorkTrigger,
 )
 from factory_rfq.trial.jsonl import JsonlTrialEventStore, TrialEventLogCorrupted
 from factory_rfq.trial.memory import InMemoryTrialEventStore
@@ -729,13 +730,143 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             )
         )
 
-    def test_pending_drawing_message_waits_for_analysis_before_claim(self) -> None:
+    def complete_work(
+        self,
+        workspace: TrialWorkspace,
+        work,  # type: ignore[no-untyped-def]
+        *,
+        text: str,
+        requested_fields: tuple[str, ...] = (),
+        guided_fields: tuple[str, ...] = (),
+    ):
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+        return workspace.complete_agent_run(
+            CompleteAgentRun(
+                run_id=run.id,
+                action=(
+                    TrialAgentAction.REQUEST_INFORMATION
+                    if requested_fields
+                    else TrialAgentAction.REPLY
+                ),
+                redacted_response_text=text,
+                candidates=(),
+                requested_fields=requested_fields,
+                guided_fields=guided_fields,
+                completed_at=NOW,
+            )
+        )
+
+    def test_initial_and_drawing_followup_responses_replay_independently(self) -> None:
+        workspace = self.make_workspace()
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(
+            workspace,
+            attachment,
+            source_message_id="source-two-responses",
+        )
+        text_work = workspace.claim_next(worker_id="worker-text", claimed_at=NOW)
+        self.assertIsNotNone(text_work)
+        assert text_work is not None
+        initial = self.complete_work(
+            workspace,
+            text_work,
+            text="图纸正在分析中，请稍等。另外，请问本次预计需要多少件？",
+            requested_fields=("quantity",),
+            guided_fields=("quantity",),
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="analyzed",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v1",
+        )
+        workspace.settle_drawing_analyses(
+            message_id=receipt.message_id,
+            analyses=(snapshot,),
+            recorded_at=NOW,
+        )
+        drawing_work = workspace.claim_next(worker_id="worker-drawing", claimed_at=NOW)
+        self.assertIsNotNone(drawing_work)
+        assert drawing_work is not None
+        followup = self.complete_work(
+            workspace,
+            drawing_work,
+            text="图纸分析完成。",
+        )
+
+        context = workspace.context_for_agent(receipt.conversation_id)
+        self.assertEqual(
+            tuple(turn.agent_response_id for turn in context.recent_turns),
+            (initial.id, followup.id),
+        )
+        for index, response in enumerate((initial, followup), start=1):
+            workspace.evaluate_response(
+                ResponseEvaluationInput(
+                    command_id=f"evaluate-two-response-{index}",
+                    response_id=response.id,
+                    verdict=EvaluationVerdict.CORRECT,
+                    expected_action=None,
+                    expected_fields=(),
+                    issue_tags=(),
+                    note="",
+                    evaluated_at=NOW,
+                )
+            )
+        runner = CapturingReplayRunner(
+            ReplayOutput(
+                action=TrialAgentAction.REPLY,
+                extracted_fields=(),
+                requested_fields=(),
+                redacted_response_text="dry run",
+            )
+        )
+
+        workspace.replay(
+            receipt.conversation_id,
+            runner=runner,
+            target_response_id=initial.id,
+        )
+        initial_input = runner.inputs[-1]
+        self.assertTrue(initial_input.drawing_processing)
+        self.assertEqual(initial_input.drawing_analyses, ())
+        self.assertEqual(len(initial_input.turns), 1)
+        self.assertIsNone(initial_input.turns[-1].agent_response_id)
+
+        workspace.replay(
+            receipt.conversation_id,
+            runner=runner,
+            target_response_id=followup.id,
+        )
+        followup_input = runner.inputs[-1]
+        self.assertFalse(followup_input.drawing_processing)
+        self.assertEqual(followup_input.drawing_analyses, (snapshot,))
+        self.assertEqual(len(followup_input.turns), 2)
+        self.assertEqual(followup_input.turns[0].agent_response_id, initial.id)
+        self.assertIsNone(followup_input.turns[-1].agent_response_id)
+        self.assertEqual(followup_input.guided_fields, ("quantity",))
+
+    def test_pending_drawing_message_runs_text_first_then_queues_drawing_followup(self) -> None:
         store = InMemoryTrialEventStore()
         workspace = self.make_workspace(store)
         attachment = _pending_attachment()
         receipt = self.receive_pending(workspace, attachment, source_message_id="source-pending")
 
-        self.assertIsNone(workspace.claim_next(worker_id="worker-one", claimed_at=NOW))
+        text_work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        self.assertIsNotNone(text_work)
+        assert text_work is not None
+        self.assertEqual(text_work.trigger, WorkTrigger.CUSTOMER_MESSAGE)
         pending = workspace.pending_drawing_messages()
         self.assertEqual(
             tuple((message.id, task_id) for message, task_id in pending),
@@ -757,19 +888,28 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             blocker_codes=(),
             parser_version="fixture-v1",
         )
-        workspace.record_drawing_analysis(
+        followup = workspace.settle_drawing_analyses(
             message_id=receipt.message_id,
-            analysis=snapshot,
+            analyses=(snapshot,),
             recorded_at=NOW,
         )
 
         self.assertEqual(workspace.pending_drawing_messages(), ())
-        work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        self.assertEqual(followup.message_id, receipt.message_id)
+        self.assertEqual(followup.trigger, WorkTrigger.DRAWING_ANALYSIS_COMPLETED)
+        work = workspace.claim_next(worker_id="worker-two", claimed_at=NOW)
         self.assertIsNotNone(work)
         assert work is not None
-        self.assertEqual(work.message_id, receipt.message_id)
+        self.assertEqual(work.id, followup.id)
 
-    def test_pending_drawing_message_does_not_block_later_ready_work(self) -> None:
+        duplicate = workspace.settle_drawing_analyses(
+            message_id=receipt.message_id,
+            analyses=(snapshot,),
+            recorded_at=NOW,
+        )
+        self.assertEqual(duplicate.id, followup.id)
+
+    def test_pending_drawing_text_work_preserves_fifo_with_later_messages(self) -> None:
         workspace = self.make_workspace()
         pending_receipt = self.receive_pending(
             workspace, _pending_attachment(), source_message_id="source-pending"
@@ -787,24 +927,28 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
 
         self.assertIsNotNone(work)
         assert work is not None
-        self.assertEqual(work.message_id, ready_receipt.message_id)
-        self.assertNotEqual(work.message_id, pending_receipt.message_id)
-        self.assertIsNone(workspace.claim_next(worker_id="worker-one", claimed_at=NOW))
+        self.assertEqual(work.message_id, pending_receipt.message_id)
+        next_work = workspace.claim_next(worker_id="worker-two", claimed_at=NOW)
+        self.assertIsNotNone(next_work)
+        assert next_work is not None
+        self.assertEqual(next_work.message_id, ready_receipt.message_id)
 
     def test_failed_analysis_snapshot_releases_the_pending_gate(self) -> None:
         workspace = self.make_workspace()
         attachment = _pending_attachment()
         receipt = self.receive_pending(workspace, attachment, source_message_id="source-failed")
 
-        workspace.record_drawing_analysis(
+        workspace.settle_drawing_analyses(
             message_id=receipt.message_id,
-            analysis=DrawingAnalysisSnapshot(
-                attachment_id=attachment.id,
-                attachment_sha256=attachment.sha256,
-                disposition="failed",
-                facts=(),
-                blocker_codes=("drawing_analysis_failed",),
-                parser_version="none",
+            analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id=attachment.id,
+                    attachment_sha256=attachment.sha256,
+                    disposition="failed",
+                    facts=(),
+                    blocker_codes=("drawing_analysis_failed",),
+                    parser_version="none",
+                ),
             ),
             recorded_at=NOW,
         )

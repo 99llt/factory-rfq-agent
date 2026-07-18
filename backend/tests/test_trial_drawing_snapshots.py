@@ -47,7 +47,7 @@ def attachment(attachment_id: str, sha256: str = SHA) -> ArchivedAttachmentRef:
     )
 
 
-def report(attachment_id: str) -> DrawingAnalysisReport:
+def report(attachment_id: str, *, confidence: float = 0.98) -> DrawingAnalysisReport:
     evidence = DrawingEvidence(
         attachment_id=attachment_id,
         attachment_sha256=SHA,
@@ -68,7 +68,7 @@ def report(attachment_id: str) -> DrawingAnalysisReport:
             PackageDrawingFact(
                 kind=DrawingFactKind.MATERIAL,
                 value="6061 Alloy",
-                confidence=0.98,
+                confidence=confidence,
                 technical_status=DrawingTechnicalStatus.VERIFIED,
                 evidence=(evidence,),
             ),
@@ -106,6 +106,16 @@ class DrawingSnapshotRebindingTests(unittest.TestCase):
 
         self.assertEqual(snapshots[0].attachment_id, "attachment-current")
         self.assertEqual(snapshots[0].facts[0].evidence.attachment_id, "attachment-current")
+        self.assertFalse(snapshots[0].facts[0].requires_owner_confirmation)
+        self.assertTrue(snapshots[0].requires_owner_review)
+
+    def test_verified_but_low_confidence_fact_still_requires_owner(self) -> None:
+        snapshots = drawing_analysis_snapshots(
+            report("attachment-current", confidence=0.89),
+            (attachment("attachment-current"),),
+        )
+
+        self.assertTrue(snapshots[0].facts[0].requires_owner_confirmation)
 
     def test_reused_report_rebinds_to_current_upload_by_sha(self) -> None:
         snapshots = drawing_analysis_snapshots(

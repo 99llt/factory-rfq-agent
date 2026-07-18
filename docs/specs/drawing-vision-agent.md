@@ -6,7 +6,9 @@
 
 ```mermaid
 flowchart TD
-    U["客户上传图纸"] --> I["询盘 Agent 构造一个零件包"]
+    U["客户上传图纸和文字要求"] --> T["文字询盘 AgentRun"]
+    U --> I["询盘 Agent 构造一个零件包"]
+    T --> A["立即回复：只追问缺少的客户字段"]
     I --> Q["DrawingAnalysisTask 持久队列"]
     Q --> W["Drawing Worker"]
     W --> P["PDF 文字 / 坐标 + 本地 OCR"]
@@ -18,8 +20,13 @@ flowchart TD
     C --> X
     X --> F["不可变 DrawingAnalysisReport"]
     F --> S["DrawingAnalysisSummary"]
-    S --> I
+    S --> R2["图纸完成后的幂等 AgentRun"]
+    R2 --> H{"是否有报价风险？"}
+    H -->|"无"| AUTO["已核验事实自动进入询单上下文"]
+    H -->|"有"| OWNER["生成带证据的老板待办"]
 ```
+
+文字回复和图纸解析不是前后阻塞关系。首轮 AgentRun 只处理客户文字，回复中不复述已知数量或交期；图纸任务完成后再创建独立的后续 AgentRun。每个阶段均保留 WorkItem、AgentRun 和节点日志，因此可以分别重试和回放，不会把整个过程藏在一次长模型调用中。
 
 ## 外部接口
 

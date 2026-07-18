@@ -40,6 +40,7 @@ from factory_rfq.agent.contracts import (
     ConversationTurn,
     CustomerIntent,
     DrawingAnalysisContext,
+    DrawingCustomerResponse,
     DrawingHandoffResponseComposer,
     FactoryDataStatus,
     FactoryInquiryRequest,
@@ -324,6 +325,7 @@ class ConversationAgent:
                     "fact_count",
                     str(sum(len(analysis.facts) for analysis in turn.drawing_analyses)),
                 ),
+                ("processing", str(turn.drawing_processing).lower()),
                 (
                     "review_required",
                     str(
@@ -575,12 +577,34 @@ class ConversationAgent:
             )
 
         action, disposition, draft_response, reason_codes = _apply_send_policy(decision)
+        if turn.drawing_processing:
+            drawing_response = self._drawing_handoff_response(request, decision, ())
+            processing_fields = drawing_response.clarification_fields
+            action = (
+                ConversationAction.ASK_INFORMATION
+                if processing_fields
+                else ConversationAction.NO_REPLY
+            )
+            disposition = SendPolicyDisposition.AUTO_SEND
+            draft_response = drawing_response.text
+            reason_codes = tuple(
+                dict.fromkeys(
+                    (
+                        *reason_codes,
+                        "drawing_analysis_in_progress",
+                        *(
+                            f"guided_clarification:{field.value}"
+                            for field in processing_fields
+                        ),
+                    )
+                )
+            )
         if drawing_review_required:
             action = ConversationAction.HANDOFF
             disposition = SendPolicyDisposition.AUTO_SEND
             draft_response = self._drawing_handoff_response(
                 request, decision, turn.drawing_analyses
-            )
+            ).text
             reason_codes = (
                 *reason_codes,
                 "drawing_requires_owner_review",
@@ -599,7 +623,7 @@ class ConversationAgent:
                 ConversationRiskSignal.URGENT_DELIVERY,
             }
         )
-        if high_requirement_signals:
+        if high_requirement_signals and not turn.drawing_processing:
             action = ConversationAction.HANDOFF
             disposition = SendPolicyDisposition.AUTO_SEND
             draft_response = "该询盘要求较高，已转交负责人评估，请稍候。"
@@ -1411,9 +1435,13 @@ def _plain_drawing_handoff_response(
     request: ConversationModelRequest,
     decision: ConversationSkillDecision,
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
-) -> str:
-    del request, decision, drawing_analyses
-    return "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+) -> DrawingCustomerResponse:
+    del request, decision
+    if not drawing_analyses:
+        return DrawingCustomerResponse(text="图纸正在分析中，请稍等。")
+    return DrawingCustomerResponse(
+        text="图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
+    )
 
 
 def _apply_send_policy(

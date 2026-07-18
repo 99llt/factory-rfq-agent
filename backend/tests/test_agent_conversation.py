@@ -86,7 +86,120 @@ def conversation_agent(model: ConversationModel) -> ConversationAgent:
 
 
 class ConversationAgentTests(unittest.TestCase):
-    def test_verified_drawing_candidates_are_minimized_and_forced_to_owner_review(self) -> None:
+    def test_pending_drawing_asks_only_for_missing_customer_owned_fields(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "part_name_or_use", "value": "定位块"},
+                        {"field": "requested_delivery_date", "value": "15天"}
+                    ],
+                    "questions": ["请补充数量。"],
+                    "draft_response": "已记录定位块和15天交期，请补充数量。",
+                    "reason_codes": ["missing_quantity"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing-processing",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing-processing",
+                message_text="定位块，15天交付，请按图报价",
+                drawing_processing=True,
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(
+            outcome.draft_response,
+            "图纸正在分析中，请稍等。另外，请问本次预计需要多少件？",
+        )
+        self.assertNotIn("定位块", outcome.draft_response or "")
+        self.assertNotIn("15天", outcome.draft_response or "")
+        self.assertIn("drawing_analysis_in_progress", outcome.reason_codes)
+        self.assertIn("guided_clarification:quantity", outcome.reason_codes)
+        self.assertNotIn("drawing_requires_owner_review", outcome.reason_codes)
+
+    def test_pending_drawing_only_reports_progress_when_quantity_and_delivery_are_known(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "quantity", "value": "100件"},
+                        {"field": "requested_delivery_date", "value": "15天"}
+                    ],
+                    "questions": ["请补充材料。"],
+                    "draft_response": "已记录100件和15天交期，请补充材料。",
+                    "reason_codes": ["missing_material"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing-processing-complete",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing-processing-complete",
+                message_text="100件，15天交付，请按图报价",
+                drawing_processing=True,
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.NO_REPLY)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(outcome.draft_response, "图纸正在分析中，请稍等。")
+        self.assertNotIn("100件", outcome.draft_response or "")
+        self.assertNotIn("15天", outcome.draft_response or "")
+
+    def test_pending_drawing_defers_high_requirement_handoff_until_analysis_finishes(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "quantity", "value": "100件"},
+                        {"field": "requested_delivery_date", "value": "15天"},
+                        {"field": "tolerance", "value": "±0.005 mm"}
+                    ],
+                    "questions": ["请补充材料要求。"],
+                    "draft_response": "该精度需要人工评估。",
+                    "reason_codes": ["high_precision"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing-processing-high-risk",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing-processing-high-risk",
+                message_text="100件，15天交付，关键公差±0.005 mm，请按图报价",
+                risk_signals=(ConversationRiskSignal.HIGH_PRECISION,),
+                drawing_processing=True,
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.NO_REPLY)
+        self.assertEqual(outcome.draft_response, "图纸正在分析中，请稍等。")
+        self.assertIn("drawing_analysis_in_progress", outcome.reason_codes)
+        self.assertNotIn("high_requirement_requires_owner", outcome.reason_codes)
+
+    def test_drawing_candidates_requiring_confirmation_are_forced_to_owner_review(self) -> None:
         model = StubConversationModel(
             completion(
                 """{
@@ -141,13 +254,67 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertEqual(
             outcome.draft_response,
-            "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
-            "另外，报价前还需要您确认：零件名称或用途、数量、关键尺寸或公差。",
+            "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
+            "另外，报价前还需要您补充：零件名称或用途、数量。",
         )
         self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
         self.assertIn(
             AgentNodeName.DRAWING_CONTEXT_VALIDATED,
             {event.node for event in observer.events},
+        )
+
+    def test_high_confidence_verified_drawing_candidate_does_not_force_owner_review(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充数量。"],
+                    "draft_response": "图纸分析完成，请问本次预计需要多少件？",
+                    "reason_codes": ["missing_quantity"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-verified-drawing",
+                inquiry_id="inquiry-001",
+                message_id="message-verified-drawing",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-verified",
+                        attachment_sha256="b" * 64,
+                        disposition="analyzed",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="material",
+                                value="6061-T6",
+                                requirement_field=RequirementField.MATERIAL,
+                                confidence=0.99,
+                                evidence_ref=f"drawing:{'b' * 64}:page:1:line:2",
+                                requires_owner_confirmation=False,
+                            ),
+                        ),
+                        blocker_codes=(),
+                        parser_version="verified-pdf-v1",
+                    ),
+                ),
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(outcome.draft_response, "图纸分析完成，请问本次预计需要多少件？")
+        self.assertNotIn("drawing_requires_owner_review", outcome.reason_codes)
+        self.assertIn(
+            (RequirementField.MATERIAL, "6061-T6"),
+            {(item.field, item.value) for item in outcome.candidate_requirements},
         )
 
     def test_drawing_handoff_notice_stays_plain_when_nothing_is_missing(self) -> None:
@@ -193,7 +360,7 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.action, ConversationAction.HANDOFF)
         self.assertEqual(
             outcome.draft_response,
-            "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。",
+            "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。",
         )
 
     def test_failed_drawing_analysis_gets_retry_wording_without_follow_up_questions(
@@ -283,7 +450,7 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.action, ConversationAction.HANDOFF)
         self.assertTrue(
             (outcome.draft_response or "").startswith(
-                "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+                "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
             )
         )
 

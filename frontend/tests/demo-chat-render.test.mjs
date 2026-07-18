@@ -56,7 +56,7 @@ const gateway = new Proxy({}, {
   },
 });
 
-test("公开演示页只呈现一问一答的客户聊天与图纸识别卡", async () => {
+test("公开演示页只呈现一问一答的客户聊天", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -128,7 +128,7 @@ test("公开演示页只呈现一问一答的客户聊天与图纸识别卡", as
   assert.doesNotMatch(html, /已识别要求|待客户补充|工厂资料缺口|当前处理|符合预期|部分符合|不符合|本轮诊断|安全回退|模型调用|输出被截断/);
 });
 
-test("独立演示显示 Worker 状态但不再提供内部测试台入口", async () => {
+test("独立演示用客户能理解的对话说明处理状态", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -148,12 +148,11 @@ test("独立演示显示 Worker 状态但不再提供内部测试台入口", asy
     },
   }));
 
-  assert.match(html, /已进入独立演示处理队列/);
-  assert.match(html, /询单 inquiry-1/);
-  assert.doesNotMatch(html, /打开老板后台|同步老板后台|href="\/"/);
+  assert.match(html, /正在后台处理本条询盘/);
+  assert.doesNotMatch(html, /Worker|询单 inquiry-1|打开老板后台|同步老板后台|href="\/"/);
 });
 
-test("客户图纸卡只显示状态、提取数量和冲突选择", async () => {
+test("客户图纸结果不从图纸卡生成额外固定回复", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -220,14 +219,10 @@ test("客户图纸卡只显示状态、提取数量和冲突选择", async () =>
     },
   }));
 
-  assert.match(html, /DrawingVisionAgent/);
-  assert.match(html, /存在冲突/);
-  assert.match(html, /已从图纸提取 1 项信息，工厂负责人复核后进入报价/);
-  assert.match(html, /材料：6061-T6 [/] 7075-T6（哪个正确？）/);
-  assert.doesNotMatch(html, /task_id|report_id|fingerprint|drawing_fact_conflict|阻断项|置信度|区域 x|定位块.pdf · 第 2 页|已核验/);
+  assert.doesNotMatch(html, /图纸读取完成|工厂负责人复核|DrawingVisionAgent|存在冲突|6061-T6 [/] 7075-T6|哪个正确|定位块.pdf|原文件已完成安全归档|task_id|report_id|fingerprint|drawing_fact_conflict|阻断项|置信度|区域 x|已核验/);
 });
 
-test("即发即走后客户消息展示图纸分析中状态", async () => {
+test("即发即走时只显示非对话式处理状态并等待真实 Agent 回复", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -272,7 +267,7 @@ test("即发即走后客户消息展示图纸分析中状态", async () => {
   }));
 
   assert.match(html, /请按图评估。/);
-  assert.match(html, /DrawingVisionAgent/);
-  assert.match(html, /正在执行 PDF \/ OCR \/ 视觉 \/ STEP 核验/);
-  assert.match(html, /已进入独立演示处理队列/);
+  assert.match(html, /正在后台处理本条询盘/);
+  assert.doesNotMatch(html, /图纸已经收到|我正在整理你的询盘和图纸信息/);
+  assert.doesNotMatch(html, /DrawingVisionAgent|PDF \/ OCR \/ 视觉 \/ STEP|定位块.pdf|原文件已完成安全归档|Worker/);
 });

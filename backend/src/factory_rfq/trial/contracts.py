@@ -46,6 +46,11 @@ class WorkStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class WorkTrigger(StrEnum):
+    CUSTOMER_MESSAGE = "customer_message"
+    DRAWING_ANALYSIS_COMPLETED = "drawing_analysis_completed"
+
+
 class AgentRunStatus(StrEnum):
     RUNNING = "running"
     COMPLETED = "completed"
@@ -167,6 +172,7 @@ class WorkItem:
     message_id: str
     status: WorkStatus
     created_at: datetime
+    trigger: WorkTrigger = WorkTrigger.CUSTOMER_MESSAGE
     worker_id: str | None = None
     claimed_at: datetime | None = None
 
@@ -601,6 +607,7 @@ class ReplayInput:
     requirements: tuple[CandidateRequirement, ...]
     reference_evaluation: ResponseEvaluation
     drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
+    drawing_processing: bool = False
     guided_fields: tuple[str, ...] = ()
     price_negotiation_attempts: int = 0
     dry_run: bool = True

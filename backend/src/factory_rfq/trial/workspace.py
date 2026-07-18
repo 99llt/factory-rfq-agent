@@ -53,6 +53,7 @@ from factory_rfq.trial.contracts import (
     WorkerHeartbeat,
     WorkItem,
     WorkStatus,
+    WorkTrigger,
 )
 
 
@@ -95,11 +96,12 @@ class _State:
     message_id_by_source: dict[str, str] = field(default_factory=dict)
     work_items: dict[str, WorkItem] = field(default_factory=dict)
     work_id_by_message: dict[str, str] = field(default_factory=dict)
+    drawing_followup_work_id_by_message: dict[str, str] = field(default_factory=dict)
     runs: dict[str, AgentRun] = field(default_factory=dict)
     run_ids_in_order: list[str] = field(default_factory=list)
     nodes_by_run: dict[str, list[AgentNode]] = field(default_factory=dict)
     responses: dict[str, AgentResponse] = field(default_factory=dict)
-    response_id_by_message: dict[str, str] = field(default_factory=dict)
+    response_ids_by_message: dict[str, list[str]] = field(default_factory=dict)
     candidate_records: dict[str, dict[str, list[_CandidateRecord]]] = field(default_factory=dict)
     confirmed_candidate_by_field: dict[tuple[str, str], tuple[str, int]] = field(
         default_factory=dict
@@ -132,11 +134,16 @@ class _State:
             message_id_by_source=dict(self.message_id_by_source),
             work_items=dict(self.work_items),
             work_id_by_message=dict(self.work_id_by_message),
+            drawing_followup_work_id_by_message=dict(
+                self.drawing_followup_work_id_by_message
+            ),
             runs=dict(self.runs),
             run_ids_in_order=list(self.run_ids_in_order),
             nodes_by_run={key: list(value) for key, value in self.nodes_by_run.items()},
             responses=dict(self.responses),
-            response_id_by_message=dict(self.response_id_by_message),
+            response_ids_by_message={
+                key: list(value) for key, value in self.response_ids_by_message.items()
+            },
             candidate_records={
                 key: {field: list(records) for field, records in value.items()}
                 for key, value in self.candidate_records.items()
@@ -314,6 +321,7 @@ class TrialWorkspace:
                             "id": work_item_id,
                             "conversation_id": conversation.id,
                             "message_id": message_id,
+                            "trigger": WorkTrigger.CUSTOMER_MESSAGE.value,
                         },
                     )
                 )
@@ -407,6 +415,79 @@ class TrialWorkspace:
                 return analysis
         raise TrialConcurrencyError("Could not record drawing analysis after 20 retries.")
 
+    def settle_drawing_analyses(
+        self,
+        *,
+        message_id: str,
+        analyses: tuple[DrawingAnalysisSnapshot, ...],
+        recorded_at: datetime,
+    ) -> WorkItem:
+        """Atomically freeze a completed drawing task and queue its follow-up run."""
+
+        _require_aware("recorded_at", recorded_at)
+        if not analyses:
+            raise ValueError("settled drawing analyses must not be empty")
+        for _ in range(20):
+            state = self._load()
+            message = state.messages.get(message_id)
+            if message is None:
+                raise KeyError(message_id)
+            if message.pending_drawing_analysis_task_id is None:
+                raise ValueError("only a pending drawing message can be settled")
+            attachments = {item.id: item for item in message.attachments}
+            by_attachment = {item.attachment_id: item for item in analyses}
+            if len(by_attachment) != len(analyses) or set(by_attachment) != set(attachments):
+                raise ValueError("settled analyses must cover every message attachment once")
+            if any(
+                attachments[attachment_id].sha256 != analysis.attachment_sha256
+                for attachment_id, analysis in by_attachment.items()
+            ):
+                raise ValueError("settled drawing analyses must match attachment hashes")
+
+            recorded = state.drawing_analyses_by_message.get(message_id, {})
+            for attachment_id, existing in recorded.items():
+                incoming = by_attachment.get(attachment_id)
+                if incoming is None or incoming != existing:
+                    raise TrialIdempotencyConflict(
+                        "a frozen drawing analysis cannot be replaced with different content"
+                    )
+            existing_work_id = state.drawing_followup_work_id_by_message.get(message_id)
+            if existing_work_id is not None:
+                return state.work_items[existing_work_id]
+
+            work_item_id = self._new_id()
+            events = [
+                _drawing_analysis_event(
+                    message_id=message_id,
+                    analysis=analysis,
+                    recorded_at=recorded_at,
+                )
+                for attachment_id, analysis in by_attachment.items()
+                if attachment_id not in recorded
+            ]
+            events.append(
+                _event(
+                    "work_queued",
+                    recorded_at,
+                    {
+                        "id": work_item_id,
+                        "conversation_id": message.conversation_id,
+                        "message_id": message.id,
+                        "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
+                    },
+                )
+            )
+            if self._commit(state, tuple(events)):
+                return WorkItem(
+                    id=work_item_id,
+                    conversation_id=message.conversation_id,
+                    message_id=message.id,
+                    status=WorkStatus.PENDING,
+                    created_at=recorded_at,
+                    trigger=WorkTrigger.DRAWING_ANALYSIS_COMPLETED,
+                )
+        raise TrialConcurrencyError("Could not settle drawing analyses after 20 retries.")
+
     def drawing_analyses_for_message(
         self, message_id: str
     ) -> tuple[DrawingAnalysisSnapshot, ...]:
@@ -433,18 +514,7 @@ class TrialWorkspace:
             )
             if not pending:
                 return None
-            work = next(
-                (
-                    candidate
-                    for candidate in pending
-                    if not _drawing_analysis_pending(state, candidate)
-                ),
-                None,
-            )
-            if work is None:
-                # Drawing analyses are still settling; skipped items stay PENDING
-                # without any event so the audit log is not flooded per poll.
-                return None
+            work = pending[0]
             event = _event(
                 "work_claimed",
                 claimed_at,
@@ -459,8 +529,19 @@ class TrialWorkspace:
                 )
         raise TrialConcurrencyError("Could not claim a trial work item after 20 retries.")
 
+    def work_items_for_message(self, message_id: str) -> tuple[WorkItem, ...]:
+        state = self._load()
+        if message_id not in state.messages:
+            raise KeyError(message_id)
+        return tuple(
+            sorted(
+                (item for item in state.work_items.values() if item.message_id == message_id),
+                key=lambda item: (item.created_at, item.id),
+            )
+        )
+
     def pending_drawing_messages(self) -> tuple[tuple[CustomerMessage, str], ...]:
-        """Messages whose work waits for a drawing analysis task to settle."""
+        """Messages still awaiting a frozen analysis and follow-up Agent run."""
 
         state = self._load()
         pending: list[tuple[CustomerMessage, str]] = []
@@ -867,6 +948,9 @@ class TrialWorkspace:
         for evaluation in evaluations:
             response = state.responses[evaluation.response_id]
             turns = self._turns_for_replay(state, conversation, response.id)
+            drawing_processing = _response_was_sent_while_drawing_processing(
+                state, response
+            )
             preceding_response_ids = tuple(
                 turn.agent_response_id for turn in turns[:-1] if turn.agent_response_id is not None
             )
@@ -880,9 +964,16 @@ class TrialWorkspace:
                     allowed_response_ids=frozenset(preceding_response_ids),
                 ),
                 reference_evaluation=evaluation,
-                drawing_analyses=tuple(
-                    state.drawing_analyses_by_message.get(response.message_id, {}).values()
+                drawing_analyses=(
+                    ()
+                    if drawing_processing
+                    else tuple(
+                        state.drawing_analyses_by_message.get(
+                            response.message_id, {}
+                        ).values()
+                    )
                 ),
+                drawing_processing=drawing_processing,
                 guided_fields=tuple(
                     sorted(
                         {
@@ -1037,9 +1128,15 @@ class TrialWorkspace:
                 message_id=_text(payload, "message_id"),
                 status=WorkStatus.PENDING,
                 created_at=event.occurred_at,
+                trigger=WorkTrigger(
+                    str(payload.get("trigger", WorkTrigger.CUSTOMER_MESSAGE.value))
+                ),
             )
             state.work_items[work.id] = work
-            state.work_id_by_message[work.message_id] = work.id
+            if work.trigger is WorkTrigger.DRAWING_ANALYSIS_COMPLETED:
+                state.drawing_followup_work_id_by_message[work.message_id] = work.id
+            else:
+                state.work_id_by_message[work.message_id] = work.id
         elif event.kind == "work_claimed":
             work_id = _text(payload, "work_item_id")
             state.work_items[work_id] = replace(
@@ -1116,7 +1213,9 @@ class TrialWorkspace:
                 customer_intent=_optional_enum(payload, "customer_intent", CustomerIntent),
             )
             state.responses[response.id] = response
-            state.response_id_by_message[response.message_id] = response.id
+            state.response_ids_by_message.setdefault(response.message_id, []).append(
+                response.id
+            )
             conversation = state.conversations[response.conversation_id]
             conversation.response_ids.append(response.id)
             conversation.guided_fields.update(response.guided_fields)
@@ -1308,17 +1407,29 @@ class TrialWorkspace:
             message = state.messages[message_id]
             if not message.accepted_for_processing:
                 continue
-            response_id = state.response_id_by_message.get(message.id)
-            response = state.responses.get(response_id) if response_id else None
-            turns.append(
+            response_ids = state.response_ids_by_message.get(message.id, ())
+            if not response_ids:
+                turns.append(
+                    ConversationTurn(
+                        customer_message_id=message.id,
+                        customer_text=message.redacted_text,
+                        customer_received_at=message.received_at,
+                        agent_response_id=None,
+                        agent_response_text=None,
+                        agent_action=None,
+                    )
+                )
+                continue
+            turns.extend(
                 ConversationTurn(
                     customer_message_id=message.id,
                     customer_text=message.redacted_text,
                     customer_received_at=message.received_at,
-                    agent_response_id=response.id if response else None,
-                    agent_response_text=response.redacted_text if response else None,
-                    agent_action=response.action if response else None,
+                    agent_response_id=response.id,
+                    agent_response_text=response.redacted_text,
+                    agent_action=response.action,
                 )
+                for response in (state.responses[item] for item in response_ids)
             )
         return tuple(turns)
 
@@ -1448,6 +1559,19 @@ def _owner_task_kind(
     return None
 
 
+def _response_was_sent_while_drawing_processing(
+    state: _State,
+    response: AgentResponse,
+) -> bool:
+    run = state.runs[response.run_id]
+    work = state.work_items[run.work_item_id]
+    message = state.messages[response.message_id]
+    return (
+        work.trigger is WorkTrigger.CUSTOMER_MESSAGE
+        and message.pending_drawing_analysis_task_id is not None
+    )
+
+
 def _same_evaluation(
     existing: ResponseEvaluation,
     command: ResponseEvaluationInput,
@@ -1461,16 +1585,6 @@ def _same_evaluation(
         and existing.issue_tags == command.issue_tags
         and existing.note == command.note
     )
-
-
-def _drawing_analysis_pending(state: _State, work: WorkItem) -> bool:
-    """A claimed turn must wait until every attachment has a frozen analysis."""
-
-    message = state.messages.get(work.message_id)
-    if message is None or message.pending_drawing_analysis_task_id is None:
-        return False
-    recorded = state.drawing_analyses_by_message.get(message.id, {})
-    return any(attachment.id not in recorded for attachment in message.attachments)
 
 
 def _drawing_analysis_event(

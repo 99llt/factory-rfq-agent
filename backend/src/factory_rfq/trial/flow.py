@@ -64,6 +64,11 @@ from factory_rfq.drawing import (
     DrawingEvidence,
     DrawingFactKind,
 )
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAnalysisTaskNotFound,
+    DrawingTaskStatus,
+)
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
@@ -93,7 +98,8 @@ from factory_rfq.trial.contracts import (
 from factory_rfq.trial.contracts import (
     CustomerIntent as TrialCustomerIntent,
 )
-from factory_rfq.trial.workspace import TrialWorkspace
+from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
+from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
 
 
 class InquiryApplication(Protocol):
@@ -256,6 +262,7 @@ class TrialWorker:
         worker_id: str,
         inbound_policy: InboundMessagePolicy | None = None,
         drawing_understanding: DrawingUnderstanding | None = None,
+        drawing_analysis: DrawingAnalysisModule | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -267,6 +274,7 @@ class TrialWorker:
         self._worker_id = worker_id
         self._inbound_policy = inbound_policy or InboundMessagePolicy()
         self._drawing_understanding = drawing_understanding
+        self._drawing_analysis = drawing_analysis
         self._last_heartbeat_at: datetime | None = None
 
     def run_once(self) -> ProcessedTrialWork | None:
@@ -280,6 +288,7 @@ class TrialWorker:
                 observed_at=heartbeat_at,
             )
             self._last_heartbeat_at = heartbeat_at
+        self._settle_pending_drawing_analyses()
         work = self._workspace.claim_next(worker_id=self._worker_id, claimed_at=self._clock())
         if work is None:
             return None
@@ -387,6 +396,53 @@ class TrialWorker:
                 status="failed",
                 response_id=None,
             )
+
+    def _settle_pending_drawing_analyses(self) -> None:
+        """Freeze finished drawing analyses so gated work items become claimable."""
+
+        if self._drawing_analysis is None:
+            return
+        for message, task_id in self._workspace.pending_drawing_messages():
+            try:
+                receipt = self._drawing_analysis.get_receipt(task_id)
+            except DrawingAnalysisTaskNotFound:
+                receipt = None
+            if receipt is not None and receipt.status in {
+                DrawingTaskStatus.QUEUED,
+                DrawingTaskStatus.RUNNING,
+            }:
+                continue
+            if receipt is not None and receipt.status is DrawingTaskStatus.SUCCEEDED:
+                try:
+                    report = self._drawing_analysis.get_report(task_id)
+                    snapshots = drawing_analysis_snapshots(report, message.attachments)
+                except Exception:  # settle boundary: retry this message on the next pass
+                    continue
+            else:
+                # FAILED or vanished task: release the gate with a safe failed
+                # snapshot per attachment so the Agent answers with failure wording.
+                snapshots = tuple(
+                    DrawingAnalysisSnapshot(
+                        attachment_id=attachment.id,
+                        attachment_sha256=attachment.sha256,
+                        disposition="failed",
+                        facts=(),
+                        blocker_codes=("drawing_analysis_failed",),
+                        parser_version="none",
+                        warnings=(),
+                        pages_processed=0,
+                    )
+                    for attachment in message.attachments
+                )
+            for snapshot in snapshots:
+                try:
+                    self._workspace.record_drawing_analysis(
+                        message_id=message.id,
+                        analysis=snapshot,
+                        recorded_at=self._clock(),
+                    )
+                except (KeyError, ValueError, TrialIdempotencyConflict):
+                    continue  # one bad attachment must not block the others
 
     def _record_worker_node(
         self,

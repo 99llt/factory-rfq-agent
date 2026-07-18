@@ -102,12 +102,22 @@ class ReceiveCustomerMessage:
     attachments: tuple[ArchivedAttachmentRef, ...] = ()
     drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
     channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
+    pending_drawing_analysis_task_id: str | None = None
 
     def __post_init__(self) -> None:
         _required("source_message_id", self.source_message_id)
         _required("customer_ref", self.customer_ref)
         _required("redacted_text", self.redacted_text)
         _aware("received_at", self.received_at)
+        if self.pending_drawing_analysis_task_id is not None:
+            _required(
+                "pending_drawing_analysis_task_id",
+                self.pending_drawing_analysis_task_id,
+            )
+        if self.pending_drawing_analysis_task_id is not None and self.drawing_analyses:
+            raise ValueError(
+                "a customer message cannot carry both frozen and pending drawing analyses"
+            )
         attachment_ids = tuple(item.id for item in self.attachments)
         if len(self.attachments) > MAX_ATTACHMENTS_PER_MESSAGE:
             raise ValueError(
@@ -147,6 +157,7 @@ class CustomerMessage:
     received_at: datetime
     accepted_for_processing: bool
     attachments: tuple[ArchivedAttachmentRef, ...] = ()
+    pending_drawing_analysis_task_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

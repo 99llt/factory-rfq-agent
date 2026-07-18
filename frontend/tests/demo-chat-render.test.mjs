@@ -56,7 +56,7 @@ const gateway = new Proxy({}, {
   },
 });
 
-test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入口", async () => {
+test("公开演示页只呈现一问一答的客户聊天与图纸识别卡", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -121,22 +121,11 @@ test("公开演示页只呈现客户聊天、识别摘要、图纸与评价入�
     "上传图纸",
     "仅上传脱敏或已获授权的测试图纸",
     "归档图纸和验证记录会保留",
-    "已识别要求",
-    "待客户补充",
-    "工厂资料缺口",
-    "当前处理",
-    "符合预期",
-    "部分符合",
-    "不符合",
-    "本轮诊断",
-    "安全回退",
-    "模型调用",
-    "2 次",
-    "输出被截断",
-    "模型完成",
-    "模型调用失败",
+    "询单 Agent",
+    "已识别材料，请补充数量。",
   ]) assert.match(html, new RegExp(text));
   assert.doesNotMatch(html, /demo-secret-must-not-render|老板待办|运行记录|Token|raw-prompt-must-not-render|customer-text-must-not-render|reasoning-must-not-render|exception-must-not-render/);
+  assert.doesNotMatch(html, /已识别要求|待客户补充|工厂资料缺口|当前处理|符合预期|部分符合|不符合|本轮诊断|安全回退|模型调用|输出被截断/);
 });
 
 test("独立演示显示 Worker 状态但不再提供内部测试台入口", async () => {
@@ -237,8 +226,56 @@ test("独立演示展示 DrawingVisionAgent 的技术状态和页码证据", asy
   assert.match(html, /已核验/);
   assert.match(html, /定位块.pdf · 第 2 页/);
   assert.match(html, /区域 x 10% · y 20% · 宽 30% · 高 4%/);
-  assert.match(html, /阻断项/);
-  assert.match(html, /候选值：6061-T6 [/] 7075-T6/);
-  assert.match(html, /证据：第 2 页/);
-  assert.doesNotMatch(html, /task_id|report_id|fingerprint/);
+  assert.match(html, /材料：6061-T6 [/] 7075-T6（哪个正确？）/);
+  assert.doesNotMatch(html, /task_id|report_id|fingerprint|drawing_fact_conflict|阻断项/);
+});
+
+test("即发即走后客户消息展示图纸分析中状态", async () => {
+  const DemoChat = await loadDemoChat();
+  const html = renderToStaticMarkup(React.createElement(DemoChat, {
+    gateway,
+    initialSession: {
+      token: "demo-token",
+      snapshot: {
+        sessionId: "demo-session",
+        expiresAt: "2026-07-17T08:00:00+08:00",
+        messageLimit: 30,
+        closed: false,
+        linkedConversationId: "conversation-1",
+        linkedMessageId: "message-1",
+        linkedInquiryId: null,
+        processingStatus: "pending",
+        messages: [{
+          id: "message-1",
+          sender: "customer",
+          body: "请按图评估。",
+          sentAt: "2026-07-17T08:00:00+08:00",
+          runId: null,
+          summary: null,
+          feedback: null,
+          diagnostics: null,
+          attachments: [{
+            id: "demo-pdf",
+            filename: "定位块.pdf",
+            mediaType: "application/pdf",
+            sizeBytes: 1024,
+            analysis: null,
+          }],
+          drawingAnalysis: {
+            id: "public-analysis",
+            status: "running",
+            errorCode: null,
+            reused: false,
+            attachments: [{ attachmentId: "demo-pdf", filename: "定位块.pdf", role: "primary_drawing" }],
+            summary: null,
+          },
+        }],
+      },
+    },
+  }));
+
+  assert.match(html, /请按图评估。/);
+  assert.match(html, /DrawingVisionAgent/);
+  assert.match(html, /正在执行 PDF \/ OCR \/ 视觉 \/ STEP 核验/);
+  assert.match(html, /已进入独立演示处理队列/);
 });

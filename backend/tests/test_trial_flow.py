@@ -20,8 +20,24 @@ from factory_rfq.agent.contracts import (
     SendPolicyDisposition,
 )
 from factory_rfq.application.inquiry_module import InquiryModule
-from factory_rfq.domain.model import InquiryStatus
+from factory_rfq.domain.model import ArchivedAttachmentRef, InquiryStatus
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
+from factory_rfq.drawing import (
+    DrawingDisposition,
+    DrawingEvidence,
+    DrawingEvidenceKind,
+    DrawingFactKind,
+)
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisReceipt,
+    DrawingAnalysisReport,
+    DrawingAnalysisVersions,
+    DrawingAttachmentAnalysis,
+    DrawingAttachmentRole,
+    DrawingTaskStatus,
+    DrawingTechnicalStatus,
+    PackageDrawingFact,
+)
 from factory_rfq.trial.contracts import ConversationTurn as TrialConversationTurn
 from factory_rfq.trial.contracts import (
     EvaluationVerdict,
@@ -540,6 +556,222 @@ class TrialFlowTests(unittest.TestCase):
             if message.role is ConversationRole.CUSTOMER
         )
         self.assertEqual(customer_history, ("customer-2", "customer-3", "customer-4"))
+
+
+class StaticDrawingAnalysisModule:
+    def __init__(
+        self,
+        receipt: DrawingAnalysisReceipt,
+        report: DrawingAnalysisReport | None = None,
+    ) -> None:
+        self.receipt = receipt
+        self.report = report
+        self.report_requests: list[str] = []
+
+    def get_receipt(self, task_id: str) -> DrawingAnalysisReceipt:
+        return self.receipt
+
+    def get_report(self, task_id: str) -> DrawingAnalysisReport:
+        self.report_requests.append(task_id)
+        assert self.report is not None
+        return self.report
+
+
+class TrialWorkerPendingDrawingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = MutableClock()
+        self.ids = SequenceIds()
+        self.workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=self.ids,
+        )
+        self.inquiries = InquiryModule(
+            repository=InMemoryInquiryRepository(),
+            clock=self.clock,
+            id_factory=self.ids,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+            risk_policy=ManualOnlyRiskPolicy(),
+        )
+        self.versions = TrialWorkerVersions(
+            model="deepseek-v4-pro",
+            prompt="prompt-v1",
+            skills=("intake-v1",),
+            rules="rules-v1",
+            code="test-code",
+        )
+        self.attachment = ArchivedAttachmentRef(
+            id="attachment-async",
+            filename="async.pdf",
+            media_type="application/pdf",
+            size_bytes=2_048,
+            sha256="d" * 64,
+            storage_key="accepted/attachment-async",
+        )
+        self.receipt_message = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-async-drawing",
+                customer_ref="trial-customer",
+                redacted_text="请按图评估。",
+                received_at=self.clock(),
+                attachments=(self.attachment,),
+                pending_drawing_analysis_task_id="drawing-task-async",
+            )
+        )
+
+    def make_worker(
+        self,
+        analysis: StaticDrawingAnalysisModule,
+        agent: ScriptedConversationAgent,
+    ) -> TrialWorker:
+        return TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            drawing_analysis=analysis,  # type: ignore[arg-type]
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-async-drawing",
+        )
+
+    def test_queued_analysis_keeps_work_pending_until_settled(self) -> None:
+        analysis = StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.QUEUED))
+        agent = ScriptedConversationAgent([{"draft": "收到。"}])
+        worker = self.make_worker(analysis, agent)
+
+        self.assertIsNone(worker.run_once())
+        self.assertEqual(agent.turns, [])
+        self.assertEqual(
+            self.workspace.drawing_analyses_for_message(self.receipt_message.message_id),
+            (),
+        )
+
+        succeeded = StaticDrawingAnalysisModule(
+            _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
+            report=_drawing_report(self.attachment),
+        )
+        settled_worker = self.make_worker(succeeded, agent)
+        processed = settled_worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        self.assertEqual(succeeded.report_requests, ["drawing-task-async"])
+        snapshots = self.workspace.drawing_analyses_for_message(
+            self.receipt_message.message_id
+        )
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0].disposition, "analyzed")
+        self.assertEqual(snapshots[0].facts[0].value, "6061-T6")
+        turn_analysis = agent.turns[0].drawing_analyses[0]
+        self.assertEqual(turn_analysis.disposition, "analyzed")
+        self.assertEqual(turn_analysis.facts[0].value, "6061-T6")
+        self.assertEqual(
+            turn_analysis.facts[0].evidence_ref,
+            f"drawing:{self.attachment.sha256}:page:1:line:3",
+        )
+
+    def test_succeeded_analysis_is_settled_once_across_worker_passes(self) -> None:
+        analysis = StaticDrawingAnalysisModule(
+            _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
+            report=_drawing_report(self.attachment),
+        )
+        agent = ScriptedConversationAgent([{"draft": "收到。"}])
+        worker = self.make_worker(analysis, agent)
+
+        first = worker.run_once()
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(first.status, "completed")
+        self.assertEqual(analysis.report_requests, ["drawing-task-async"])
+        self.assertIsNone(worker.run_once())
+        self.assertEqual(analysis.report_requests, ["drawing-task-async"])
+
+    def test_failed_analysis_releases_the_gate_with_failed_snapshots(self) -> None:
+        analysis = StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.FAILED))
+        agent = ScriptedConversationAgent(
+            [{"draft": "图纸分析未能完成，请重新上传图纸或稍后再试。"}]
+        )
+        worker = self.make_worker(analysis, agent)
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        snapshots = self.workspace.drawing_analyses_for_message(
+            self.receipt_message.message_id
+        )
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0].disposition, "failed")
+        self.assertEqual(snapshots[0].blocker_codes, ("drawing_analysis_failed",))
+        self.assertEqual(snapshots[0].attachment_sha256, self.attachment.sha256)
+        turn_analysis = agent.turns[0].drawing_analyses[0]
+        self.assertEqual(turn_analysis.disposition, "failed")
+        self.assertEqual(turn_analysis.blocker_codes, ("drawing_analysis_failed",))
+        conversation = self.workspace.view_conversation(self.receipt_message.conversation_id)
+        self.assertEqual(
+            conversation.responses[-1].redacted_text,
+            "图纸分析未能完成，请重新上传图纸或稍后再试。",
+        )
+
+
+def _drawing_receipt(status: DrawingTaskStatus) -> DrawingAnalysisReceipt:
+    return DrawingAnalysisReceipt(
+        task_id="drawing-task-async",
+        package_id="package-async",
+        package_version=1,
+        status=status,
+        report_id="report-async" if status is DrawingTaskStatus.SUCCEEDED else None,
+    )
+
+
+def _drawing_report(attachment: ArchivedAttachmentRef) -> DrawingAnalysisReport:
+    evidence = DrawingEvidence(
+        attachment_id=attachment.id,
+        attachment_sha256=attachment.sha256,
+        page=1,
+        text="材料：6061-T6",
+        kind=DrawingEvidenceKind.PDF_TEXT,
+        line=3,
+        normalized_bbox=(0.1, 0.2, 0.3, 0.04),
+    )
+    return DrawingAnalysisReport(
+        report_id="report-async",
+        task_id="drawing-task-async",
+        package_id="package-async",
+        package_version=1,
+        fingerprint="fingerprint-async",
+        technical_status=DrawingTechnicalStatus.VERIFIED,
+        facts=(
+            PackageDrawingFact(
+                kind=DrawingFactKind.MATERIAL,
+                value="6061-T6",
+                confidence=0.99,
+                technical_status=DrawingTechnicalStatus.VERIFIED,
+                evidence=(evidence,),
+            ),
+        ),
+        issues=(),
+        attachments=(
+            DrawingAttachmentAnalysis(
+                attachment_id=attachment.id,
+                role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                disposition=DrawingDisposition.ANALYZED,
+                technical_status=DrawingTechnicalStatus.VERIFIED,
+                parser_version="fixture-pdf-v1",
+                pages_processed=1,
+            ),
+        ),
+        versions=DrawingAnalysisVersions(
+            analyzer="analyzer-test",
+            model="model-test",
+            prompt="prompt-test",
+            verifier="verifier-test",
+            policy="policy-test",
+        ),
+        completed_at=NOW,
+    )
 
 
 if __name__ == "__main__":

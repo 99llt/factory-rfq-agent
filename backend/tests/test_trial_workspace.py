@@ -5,12 +5,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
     CompleteAgentRun,
     ConfirmCandidate,
     CustomerIntent,
+    DrawingAnalysisSnapshot,
     EvaluationVerdict,
     MessageSafety,
     NodeObservation,
@@ -699,6 +701,130 @@ class TrialWorkspaceTests(unittest.TestCase):
                 customer_intent=customer_intent,
             )
         )
+
+
+class TrialWorkspacePendingDrawingTests(unittest.TestCase):
+    def make_workspace(self, store: InMemoryTrialEventStore | None = None) -> TrialWorkspace:
+        return TrialWorkspace(
+            event_store=store or InMemoryTrialEventStore(),
+            id_factory=SequenceIds(),
+        )
+
+    def receive_pending(
+        self,
+        workspace: TrialWorkspace,
+        attachment: ArchivedAttachmentRef,
+        *,
+        source_message_id: str,
+        task_id: str = "drawing-task-pending",
+    ):
+        return workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id=source_message_id,
+                customer_ref="customer-A",
+                redacted_text="请按图评估。",
+                received_at=NOW,
+                attachments=(attachment,),
+                pending_drawing_analysis_task_id=task_id,
+            )
+        )
+
+    def test_pending_drawing_message_waits_for_analysis_before_claim(self) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(workspace, attachment, source_message_id="source-pending")
+
+        self.assertIsNone(workspace.claim_next(worker_id="worker-one", claimed_at=NOW))
+        pending = workspace.pending_drawing_messages()
+        self.assertEqual(
+            tuple((message.id, task_id) for message, task_id in pending),
+            ((receipt.message_id, "drawing-task-pending"),),
+        )
+        reloaded = self.make_workspace(store)
+        self.assertEqual(
+            reloaded.view_conversation(receipt.conversation_id)
+            .messages[0]
+            .pending_drawing_analysis_task_id,
+            "drawing-task-pending",
+        )
+
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="analyzed",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v1",
+        )
+        workspace.record_drawing_analysis(
+            message_id=receipt.message_id,
+            analysis=snapshot,
+            recorded_at=NOW,
+        )
+
+        self.assertEqual(workspace.pending_drawing_messages(), ())
+        work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        self.assertIsNotNone(work)
+        assert work is not None
+        self.assertEqual(work.message_id, receipt.message_id)
+
+    def test_pending_drawing_message_does_not_block_later_ready_work(self) -> None:
+        workspace = self.make_workspace()
+        pending_receipt = self.receive_pending(
+            workspace, _pending_attachment(), source_message_id="source-pending"
+        )
+        ready_receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-text-only",
+                customer_ref="customer-A",
+                redacted_text="纯文字询盘。",
+                received_at=NOW + timedelta(minutes=1),
+            )
+        )
+
+        work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+
+        self.assertIsNotNone(work)
+        assert work is not None
+        self.assertEqual(work.message_id, ready_receipt.message_id)
+        self.assertNotEqual(work.message_id, pending_receipt.message_id)
+        self.assertIsNone(workspace.claim_next(worker_id="worker-one", claimed_at=NOW))
+
+    def test_failed_analysis_snapshot_releases_the_pending_gate(self) -> None:
+        workspace = self.make_workspace()
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(workspace, attachment, source_message_id="source-failed")
+
+        workspace.record_drawing_analysis(
+            message_id=receipt.message_id,
+            analysis=DrawingAnalysisSnapshot(
+                attachment_id=attachment.id,
+                attachment_sha256=attachment.sha256,
+                disposition="failed",
+                facts=(),
+                blocker_codes=("drawing_analysis_failed",),
+                parser_version="none",
+            ),
+            recorded_at=NOW,
+        )
+
+        self.assertEqual(workspace.pending_drawing_messages(), ())
+        self.assertIsNotNone(workspace.claim_next(worker_id="worker-one", claimed_at=NOW))
+
+
+def _pending_attachment(
+    attachment_id: str = "attachment-pending",
+    sha256_value: str = "c" * 64,
+) -> ArchivedAttachmentRef:
+    return ArchivedAttachmentRef(
+        id=attachment_id,
+        filename="pending.pdf",
+        media_type="application/pdf",
+        size_bytes=2_048,
+        sha256=sha256_value,
+        storage_key=f"accepted/{attachment_id}",
+    )
 
 
 if __name__ == "__main__":

@@ -15,12 +15,11 @@ from factory_rfq.drawing.analysis_module import (
     DrawingAnalysisReceipt,
     DrawingAnalysisReport,
     DrawingAnalysisSummary,
+    DrawingAnalysisTaskNotFound,
     DrawingAttachmentRole,
-    DrawingIssueSeverity,
     DrawingPackage,
     DrawingPackageAttachment,
     DrawingTaskStatus,
-    DrawingTechnicalStatus,
 )
 from factory_rfq.files import ArchiveStatus, AttachmentRegistry, FileArchive
 from factory_rfq.trial.contracts import (
@@ -28,8 +27,6 @@ from factory_rfq.trial.contracts import (
     AgentRunView,
     ConversationView,
     DrawingAnalysisSnapshot,
-    DrawingEvidenceSnapshot,
-    DrawingFactSnapshot,
     EvaluationVerdict,
     InboundChannel,
     MessageReceipt,
@@ -37,6 +34,7 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     ResponseEvaluationInput,
 )
+from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
 
 
@@ -159,17 +157,29 @@ class WorkspaceDemoChannel:
             open_attachment=open_attachment,
         )
         drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
+        pending_task_id: str | None = None
         if archived:
             if drawing_analysis_task_id is None:
                 raise DemoChannelError("请先完成图纸视觉分析。")
-            task = self.view_drawing_analysis(drawing_analysis_task_id)
-            if task.receipt.status is not DrawingTaskStatus.SUCCEEDED or task.report is None:
-                raise DemoChannelError("图纸视觉分析尚未完成。")
-            report_ids = tuple(item.attachment_id for item in task.report.attachments)
-            archived_ids = tuple(item.id for item in archived)
-            if set(report_ids) != set(archived_ids):
-                raise DemoChannelError("图纸分析结果与本次附件不匹配。")
-            drawing_analyses = _drawing_snapshots(task.report, archived)
+            try:
+                task = self.view_drawing_analysis(drawing_analysis_task_id)
+            except DrawingAnalysisTaskNotFound as error:
+                raise DemoChannelError("图纸视觉分析失败，请重新上传。") from error
+            if task.receipt.status is DrawingTaskStatus.SUCCEEDED and task.report is not None:
+                report_ids = tuple(item.attachment_id for item in task.report.attachments)
+                archived_ids = tuple(item.id for item in archived)
+                if set(report_ids) != set(archived_ids):
+                    raise DemoChannelError("图纸分析结果与本次附件不匹配。")
+                drawing_analyses = drawing_analysis_snapshots(task.report, archived)
+            elif task.receipt.status in {
+                DrawingTaskStatus.QUEUED,
+                DrawingTaskStatus.RUNNING,
+            }:
+                # Fire-and-forget: the trial Worker settles the analysis later.
+                # Attachment-to-task matching was already validated upstream.
+                pending_task_id = drawing_analysis_task_id
+            else:
+                raise DemoChannelError("图纸视觉分析失败，请重新上传。")
         elif drawing_analysis_task_id is not None:
             raise DemoChannelError("无附件消息不能绑定图纸分析结果。")
         try:
@@ -185,6 +195,7 @@ class WorkspaceDemoChannel:
                     attachments=archived,
                     drawing_analyses=drawing_analyses,
                     channel=InboundChannel.CUSTOMER_DEMO,
+                    pending_drawing_analysis_task_id=pending_task_id,
                 )
             )
         except TrialIdempotencyConflict as error:
@@ -313,93 +324,3 @@ class WorkspaceDemoChannel:
             report=self._drawing_analysis.get_report(receipt.task_id),
         )
 
-
-def _drawing_snapshots(
-    report: DrawingAnalysisReport,
-    attachments: tuple[ArchivedAttachmentRef, ...],
-) -> tuple[DrawingAnalysisSnapshot, ...]:
-    attachments_by_id = {item.id: item for item in attachments}
-    primary_id = next(
-        item.attachment_id
-        for item in report.attachments
-        if item.role is DrawingAttachmentRole.PRIMARY_DRAWING
-    )
-    snapshots: list[DrawingAnalysisSnapshot] = []
-    for attachment_result in report.attachments:
-        attachment = attachments_by_id[attachment_result.attachment_id]
-        facts: list[DrawingFactSnapshot] = []
-        for fact in report.facts:
-            if fact.technical_status is not DrawingTechnicalStatus.VERIFIED:
-                continue
-            evidence = next(
-                (
-                    item
-                    for item in fact.evidence
-                    if item.attachment_id == attachment_result.attachment_id
-                ),
-                None,
-            )
-            if evidence is None:
-                continue
-            facts.append(
-                DrawingFactSnapshot(
-                    kind=fact.kind.value,
-                    value=fact.value,
-                    confidence=fact.confidence,
-                    evidence_ref=evidence.ref,
-                    requires_owner_confirmation=True,
-                    evidence=DrawingEvidenceSnapshot(
-                        attachment_id=evidence.attachment_id,
-                        attachment_sha256=evidence.attachment_sha256,
-                        ref=evidence.ref,
-                        page=evidence.page,
-                        line=evidence.line,
-                        kind=evidence.kind.value,
-                        excerpt=evidence.text[:500],
-                        normalized_bbox=evidence.normalized_bbox,
-                    ),
-                )
-            )
-        relevant_issues = tuple(
-            issue
-            for issue in report.issues
-            if issue.attachment_id == attachment_result.attachment_id
-            or (issue.attachment_id is None and attachment.id == primary_id)
-        )
-        blocker_codes = tuple(
-            dict.fromkeys(
-                issue.code
-                for issue in relevant_issues
-                if issue.severity is DrawingIssueSeverity.BLOCKER
-            )
-        )
-        if attachment_result.technical_status is not DrawingTechnicalStatus.VERIFIED:
-            blocker_codes = tuple(
-                dict.fromkeys(
-                    (
-                        *blocker_codes,
-                        "drawing_technical_status_"
-                        f"{attachment_result.technical_status.value}",
-                    )
-                )
-            )
-        warning_codes = tuple(
-            dict.fromkeys(
-                issue.code
-                for issue in relevant_issues
-                if issue.severity is not DrawingIssueSeverity.BLOCKER
-            )
-        )
-        snapshots.append(
-            DrawingAnalysisSnapshot(
-                attachment_id=attachment.id,
-                attachment_sha256=attachment.sha256,
-                disposition=attachment_result.disposition.value,
-                facts=tuple(facts),
-                blocker_codes=blocker_codes,
-                parser_version=attachment_result.parser_version,
-                warnings=warning_codes,
-                pages_processed=attachment_result.pages_processed,
-            )
-        )
-    return tuple(snapshots)

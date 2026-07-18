@@ -247,6 +247,9 @@ class TrialWorkspace:
                             }
                             for attachment in command.attachments
                         ],
+                        "pending_drawing_analysis_task_id": (
+                            command.pending_drawing_analysis_task_id
+                        ),
                     },
                 )
             )
@@ -388,7 +391,18 @@ class TrialWorkspace:
             )
             if not pending:
                 return None
-            work = pending[0]
+            work = next(
+                (
+                    candidate
+                    for candidate in pending
+                    if not _drawing_analysis_pending(state, candidate)
+                ),
+                None,
+            )
+            if work is None:
+                # Drawing analyses are still settling; skipped items stay PENDING
+                # without any event so the audit log is not flooded per poll.
+                return None
             event = _event(
                 "work_claimed",
                 claimed_at,
@@ -402,6 +416,21 @@ class TrialWorkspace:
                     claimed_at=claimed_at,
                 )
         raise TrialConcurrencyError("Could not claim a trial work item after 20 retries.")
+
+    def pending_drawing_messages(self) -> tuple[tuple[CustomerMessage, str], ...]:
+        """Messages whose work waits for a drawing analysis task to settle."""
+
+        state = self._load()
+        pending: list[tuple[CustomerMessage, str]] = []
+        for message in state.messages.values():
+            task_id = message.pending_drawing_analysis_task_id
+            if task_id is None:
+                continue
+            recorded = state.drawing_analyses_by_message.get(message.id, {})
+            if all(attachment.id in recorded for attachment in message.attachments):
+                continue
+            pending.append((message, task_id))
+        return tuple(pending)
 
     def begin_agent_run(self, spec: AgentRunSpec) -> AgentRun:
         for _ in range(20):
@@ -931,6 +960,9 @@ class TrialWorkspace:
                 received_at=event.occurred_at,
                 accepted_for_processing=_boolean(payload, "accepted"),
                 attachments=_attachments(payload),
+                pending_drawing_analysis_task_id=_optional_text(
+                    payload, "pending_drawing_analysis_task_id"
+                ),
             )
             state.messages[message.id] = message
             state.message_id_by_source[message.source_message_id] = message.id
@@ -1376,6 +1408,16 @@ def _same_evaluation(
         and existing.issue_tags == command.issue_tags
         and existing.note == command.note
     )
+
+
+def _drawing_analysis_pending(state: _State, work: WorkItem) -> bool:
+    """A claimed turn must wait until every attachment has a frozen analysis."""
+
+    message = state.messages.get(work.message_id)
+    if message is None or message.pending_drawing_analysis_task_id is None:
+        return False
+    recorded = state.drawing_analyses_by_message.get(message.id, {})
+    return any(attachment.id not in recorded for attachment in message.attachments)
 
 
 def _drawing_analysis_event(

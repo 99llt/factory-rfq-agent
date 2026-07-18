@@ -249,8 +249,8 @@ class DemoDrawingVisionIntegrationTests(unittest.TestCase):
                     scanner=_CleanScanner(),
                     clock=clock,
                     limits=DemoLimits(
-                        max_agent_runs_per_minute=2,
-                        max_agent_runs_per_source_per_minute=2,
+                        max_agent_runs_per_minute=3,
+                        max_agent_runs_per_source_per_minute=3,
                     ),
                 )
             )
@@ -340,7 +340,15 @@ class DemoDrawingVisionIntegrationTests(unittest.TestCase):
                     "drawing_analysis_id": public_analysis_id,
                 },
             )
-            self.assertEqual(premature_message.status_code, 409, premature_message.text)
+            self.assertEqual(premature_message.status_code, 202, premature_message.text)
+            premature_body = premature_message.json()
+            self.assertEqual(premature_body["processing_status"], "pending")
+            premature_drawing = premature_body["messages"][-1]["drawing_analysis"]
+            self.assertEqual(premature_drawing["status"], "queued")
+            premature_message_id = premature_body["linked_message_id"]
+            self.assertIsNone(
+                workspace.claim_next(worker_id="worker-it", claimed_at=now)
+            )
 
             drawing_worker.run_once()
             completed = client.get(
@@ -431,6 +439,105 @@ class DemoDrawingVisionIntegrationTests(unittest.TestCase):
             step_analysis.warnings,
             ("native_cad_adapter_unavailable",),
         )
+        gated = workspace.pending_drawing_messages()
+        self.assertEqual(
+            tuple(message.id for message, _ in gated),
+            (premature_message_id,),
+        )
+        work = workspace.claim_next(worker_id="worker-it", claimed_at=now)
+        self.assertIsNotNone(work)
+        assert work is not None
+        self.assertEqual(work.message_id, message_id)
+
+    def test_message_bound_to_a_failed_analysis_is_rejected(self) -> None:
+        now = datetime(2026, 7, 17, 8, 0, tzinfo=UTC)
+
+        def clock() -> datetime:
+            return now
+        repository = InMemoryDrawingAnalysisRepository()
+        analysis_module = DrawingAnalysisModule(
+            repository=repository,
+            clock=clock,
+            id_factory=iter(("drawing-task-failed",)).__next__,
+            analyzer_version="package-analysis-test",
+            model_version="vision-model-test",
+            prompt_version="vision-prompt-test",
+            verifier_version="vision-verifier-test",
+            policy_version="vision-policy-test",
+        )
+        drawing_worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(_AlwaysFailDrawingAnalyzer()),
+            clock=clock,
+            id_factory=iter(("unused-report",)).__next__,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            channel = WorkspaceDemoChannel(
+                workspace=TrialWorkspace(event_store=InMemoryTrialEventStore()),
+                clock=clock,
+                file_archive=FileArchive(
+                    object_store=LocalObjectStore(root / "archive"),
+                    scanner=_CleanScanner(),
+                    id_factory=iter(("formal-pdf",)).__next__,
+                ),
+                attachment_registry=InMemoryAttachmentRegistry(clock=clock),
+                drawing_analysis=analysis_module,
+            )
+            client = TestClient(
+                create_demo_app(
+                    trial_channel=channel,
+                    data_dir=root / "demo",
+                    scanner=_CleanScanner(),
+                    clock=clock,
+                )
+            )
+            token = client.post("/api/v1/demo/sessions").json()["session_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            content = b"%PDF-1.4\nfailed fixture"
+            uploaded = client.post(
+                "/api/v1/demo/attachments",
+                headers={**headers, "X-Content-SHA256": sha256(content).hexdigest()},
+                files={"file": ("failed.pdf", content, "application/pdf")},
+            ).json()
+            analysis = client.post(
+                "/api/v1/demo/drawing-analyses",
+                headers=headers,
+                json={
+                    "client_analysis_id": "failed-analysis-command",
+                    "attachments": [
+                        {"attachment_id": uploaded["id"], "role": "primary_drawing"}
+                    ],
+                },
+            )
+            self.assertEqual(analysis.status_code, 202, analysis.text)
+            with self.assertRaisesRegex(RuntimeError, "permanent model failure"):
+                drawing_worker.run_once()
+            failed = client.get(
+                f"/api/v1/demo/drawing-analyses/{analysis.json()['id']}",
+                headers=headers,
+            )
+            self.assertEqual(failed.json()["status"], "failed")
+
+            rejected = client.post(
+                "/api/v1/demo/messages",
+                headers=headers,
+                json={
+                    "client_message_id": "failed-analysis-message",
+                    "body": "请按图评估。",
+                    "attachment_ids": [uploaded["id"]],
+                    "drawing_analysis_id": analysis.json()["id"],
+                },
+            )
+
+            self.assertEqual(rejected.status_code, 409, rejected.text)
+            self.assertIn("图纸视觉分析失败，请重新上传。", rejected.text)
+
+
+class _AlwaysFailDrawingAnalyzer:
+    def analyze(self, request):  # type: ignore[no-untyped-def]
+        raise RuntimeError("permanent model failure")
 
 
 if __name__ == "__main__":

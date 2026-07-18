@@ -626,6 +626,23 @@ class DemoConversationService:
         )
         return _present_drawing_task(link)
 
+    def _refresh_linked_drawing_tasks(self, session: DemoSession) -> None:
+        """Keep queued/running analysis cards live while the session is polled."""
+
+        assert self._trial_channel is not None
+        refreshed: set[str] = set()
+        for link in session.linked_drawing_task_by_message.values():
+            if link.id in refreshed or link.status in {
+                DrawingTaskStatus.SUCCEEDED,
+                DrawingTaskStatus.FAILED,
+            }:
+                continue
+            refreshed.add(link.id)
+            try:
+                self._refresh_drawing_task(link)
+            except DemoChannelError:
+                continue  # analyzer unavailable: present the last known status
+
     @staticmethod
     def _update_drawing_task(
         link: DemoDrawingTaskLink,
@@ -824,8 +841,8 @@ class DemoConversationService:
                 if drawing_task is None:
                     raise DemoUploadError("图纸分析不存在或不属于当前会话。")
                 self._refresh_drawing_task(drawing_task)
-                if drawing_task.status is not DrawingTaskStatus.SUCCEEDED:
-                    raise DemoSessionError("图纸视觉分析尚未完成，请稍后重试。")
+                if drawing_task.status is DrawingTaskStatus.FAILED:
+                    raise DemoSessionError("图纸视觉分析失败，请重新上传。")
                 analyzed_ids = tuple(item.id for item, _ in drawing_task.attachments)
                 if analyzed_ids != attachment_ids:
                     raise DemoSessionError("图纸分析结果与本次附件不匹配。")
@@ -940,6 +957,7 @@ class DemoConversationService:
                 "processing_status": "idle",
             }
         assert self._trial_channel is not None
+        self._refresh_linked_drawing_tasks(session)
         linked = self._trial_channel.view(
             conversation_id=session.linked_conversation_id,
             latest_message_id=session.linked_message_id,

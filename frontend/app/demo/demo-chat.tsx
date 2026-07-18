@@ -4,13 +4,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   DemoAttachment,
   DemoClientSession,
-  DemoDiagnostics,
   DemoDrawingAnalysis,
   DemoDrawingRole,
   DemoGateway,
   DemoMessage,
-  DemoSummary,
-  DemoVerdict,
 } from "./demo-contracts";
 import {
   clearPendingDemoSend,
@@ -20,39 +17,14 @@ import {
   savePendingDemoSend,
   type PendingDemoSend,
 } from "./demo-pending";
-import { pollDemoDrawingAnalysis, pollPendingDemoSession } from "./demo-polling";
+import { pollPendingDemoSession } from "./demo-polling";
 
 const SAMPLE = "想询价：6061-T6 铝合金定位块，100 件，CNC 铣削，关键尺寸公差 ±0.05 mm，阳极氧化，希望 15 天内交付。";
-const FIELD_LABELS: Record<string, string> = {
-  part_name_or_use: "零件 / 用途",
-  material: "材料",
-  process: "加工工艺",
-  quantity: "数量",
-  tolerance: "公差 / 质量",
-  surface_treatment: "表面处理",
-  requested_delivery_date: "期望交期",
-};
-const RESULT_LABELS: Record<string, string> = {
-  ask_information: "继续向客户补充信息",
-  handoff: "转交工厂负责人确认",
-  no_reply: "资料已整理，等待人工报价",
-  close_session: "本次会话已结束",
-};
-const VERDICTS: Array<[DemoVerdict, string]> = [
-  ["correct", "符合预期"],
-  ["partial", "部分符合"],
-  ["incorrect", "不符合"],
-];
 const DRAWING_STATUS_LABELS: Record<string, string> = {
   verified: "已核验",
   uncertain: "需要技术复核",
   conflict: "存在冲突",
   unsupported: "格式或内容暂不支持",
-};
-const DRAWING_SEVERITY_LABELS: Record<string, string> = {
-  info: "提示",
-  warning: "警告",
-  blocker: "阻断项",
 };
 const DRAWING_FACT_LABELS: Record<string, string> = {
   drawing_number: "图号",
@@ -92,127 +64,6 @@ function assignDrawingRoles(files: File[]): PendingDrawing[] {
   }));
 }
 
-const DIAGNOSTIC_STATUS_LABELS: Record<DemoDiagnostics["status"], string> = {
-  completed: "正常完成",
-  degraded: "降级完成",
-  fallback: "安全回退",
-};
-const FAILURE_STAGE_LABELS: Record<string, string> = {
-  input_policy: "输入安全策略",
-  drawing_validation: "图纸上下文校验",
-  model_call: "模型调用",
-  response_validation: "响应校验",
-  factory_tool: "工厂资料查询",
-  factory_tool_validation: "工厂资料结果校验",
-  planning: "任务规划",
-  budget: "预算门禁",
-  policy: "执行策略",
-  agent_step: "Agent 步骤",
-  verification: "步骤校验",
-  agent_loop: "Agent 循环",
-  send_policy: "发送策略",
-};
-const FALLBACK_CODE_LABELS: Record<string, string> = {
-  model_unavailable: "模型暂不可用",
-  model_output_truncated: "模型输出被截断",
-  model_format_invalid: "模型格式无效",
-  token_budget_exhausted: "Token 预算已用尽",
-  model_call_budget_exhausted: "模型调用预算已用尽",
-  model_token_estimator_failed: "Token 估算失败",
-  duration_budget_exhausted: "运行时长预算已用尽",
-  skill_step_budget_exhausted: "Skill 步骤预算已用尽",
-  tool_call_budget_exhausted: "Tool 调用预算已用尽",
-};
-const STEP_NODE_LABELS: Record<string, string> = {
-  customer_message_received: "收到客户消息",
-  input_risk_evaluated: "输入风险校验",
-  drawing_context_validated: "图纸上下文校验",
-  model_input_minimized: "输入最小化",
-  loop_budget_evaluated: "循环预算校验",
-  model_requested: "模型请求",
-  model_completed: "模型完成",
-  model_response_validated: "响应校验",
-  factory_tool_route_evaluated: "工厂资料路由",
-  factory_tool_requested: "工厂资料请求",
-  factory_tool_completed: "工厂资料返回",
-  factory_tool_result_validated: "工厂资料校验",
-  planner_decision_validated: "任务规划校验",
-  step_policy_evaluated: "步骤策略校验",
-  tool_policy_evaluated: "Tool 策略校验",
-  skill_step_executed: "Skill 步骤执行",
-  step_verified: "步骤结果校验",
-  loop_completed: "Agent 循环完成",
-  send_policy_evaluated: "发送策略",
-  conversation_outcome_produced: "会话结果",
-};
-const STEP_STATUS_LABELS: Record<string, string> = {
-  succeeded: "成功",
-  failed: "失败",
-  superseded: "已替代",
-  unknown: "状态未知",
-};
-const STEP_ERROR_CODE_LABELS: Record<string, string> = {
-  input_policy_failed: "输入策略失败",
-  drawing_validation_failed: "图纸校验失败",
-  model_call_failed: "模型调用失败",
-  response_validation_failed: "响应校验失败",
-  factory_tool_failed: "工厂 Tool 失败",
-  factory_tool_validation_failed: "Tool 结果校验失败",
-  planning_failed: "计划校验失败",
-  budget_failed: "预算门禁失败",
-  policy_failed: "策略门禁失败",
-  agent_step_failed: "Agent 步骤失败",
-  verification_failed: "步骤验证失败",
-  agent_loop_failed: "Agent 循环失败",
-  send_policy_failed: "发送策略失败",
-  agent_failed: "Agent 内部失败",
-};
-
-function DiagnosticPanel({ diagnostics }: { diagnostics: DemoDiagnostics }) {
-  const fallbackLabel = diagnostics.fallbackCode
-    ? FALLBACK_CODE_LABELS[diagnostics.fallbackCode] ?? "未知安全回退"
-    : null;
-  return <details className={`dc-diagnostics ${diagnostics.status}`}>
-    <summary><span>本轮诊断</span><strong>{DIAGNOSTIC_STATUS_LABELS[diagnostics.status]}</strong></summary>
-    <div className="dc-diagnostic-grid">
-      <span>模型调用<strong>{diagnostics.modelCallCount} 次</strong></span>
-      <span>运行模式<strong>{diagnostics.modelMode === "thinking" ? "深度思考" : diagnostics.modelMode === "standard" ? "标准" : "未调用"}</strong></span>
-      <span>模型用量<strong>{diagnostics.inputTokens} 入 / {diagnostics.outputTokens} 出</strong></span>
-      <span>格式修复<strong>{diagnostics.formatRetryUsed ? "已触发" : "未触发"}</strong></span>
-      <span>深度复核<strong>{diagnostics.thinkingReviewUsed ? "已触发" : "未触发"}</strong></span>
-      <span>降级模式<strong>{diagnostics.degradedMode ? "是" : "否"}</strong></span>
-    </div>
-    {(diagnostics.failureStage || fallbackLabel) && <div className="dc-diagnostic-alert">
-      {diagnostics.failureStage && <span>失败节点：{FAILURE_STAGE_LABELS[diagnostics.failureStage] ?? "未知节点"}</span>}
-      {fallbackLabel && <strong>{fallbackLabel}</strong>}
-    </div>}
-    {diagnostics.steps.length > 0 && <ol className="dc-diagnostic-steps">{diagnostics.steps.map((step, index) => <li key={`${step.node}:${step.attempt ?? index}:${index}`}>
-      <span>{STEP_NODE_LABELS[step.node] ?? "其他节点"}</span>
-      <small>{STEP_STATUS_LABELS[step.status] ?? "状态未知"}{step.errorCode ? ` · ${STEP_ERROR_CODE_LABELS[step.errorCode] ?? "安全错误"}` : ""}{step.attempt !== null ? ` · 第 ${step.attempt} 次` : ""}{step.durationMs !== null ? ` · ${step.durationMs} ms` : ""}</small>
-    </li>)}</ol>}
-  </details>;
-}
-
-function SummaryCard({ summary }: { summary: DemoSummary }) {
-  return <section className="dc-summary" aria-label="Agent 识别结果">
-    <div>
-      <span>已识别要求</span>
-      <div className="dc-tags">{summary.recognized.length ? summary.recognized.map((item) => <b className={item.status === "conflict" ? "conflict" : ""} key={`${item.field}:${item.value}`}>
-        {FIELD_LABELS[item.field] ?? item.field}<em>{item.value}</em>
-      </b>) : <small>暂未识别出明确要求</small>}</div>
-    </div>
-    <div>
-      <span>待客户补充</span>
-      <div className="dc-tags missing">{summary.missingCustomerFields.length ? summary.missingCustomerFields.map((field) => <b key={field}>{FIELD_LABELS[field] ?? field}</b>) : <small>客户信息已基本齐全</small>}</div>
-    </div>
-    <div>
-      <span>工厂资料缺口</span>
-      <div className="dc-tags gaps">{summary.factoryDataGaps.length ? summary.factoryDataGaps.map((gap) => <b key={gap}>{gap}</b>) : <small>本轮未发现新的资料缺口</small>}</div>
-    </div>
-    <footer><span>当前处理</span><strong>{RESULT_LABELS[summary.result] ?? "安全回复客户"}</strong></footer>
-  </section>;
-}
-
 function AttachmentList({ attachments }: { attachments: DemoAttachment[] }) {
   if (!attachments.length) return null;
   return <div className="dc-attachments">{attachments.map((attachment) => <article key={attachment.id}>
@@ -225,11 +76,6 @@ function formatDrawingBbox(bbox: [number, number, number, number] | null): strin
   if (!bbox) return "";
   const values = bbox.map((value) => Number((value * 100).toFixed(1)));
   return ` · 区域 x ${values[0]}% · y ${values[1]}% · 宽 ${values[2]}% · 高 ${values[3]}%`;
-}
-
-function publicEvidenceLabel(reference: string): string {
-  const match = /^page:(\d+)$/.exec(reference);
-  return match ? `第 ${match[1]} 页` : "已记录证据";
 }
 
 function DrawingAnalysisCard({ analysis }: { analysis: DemoDrawingAnalysis }) {
@@ -254,37 +100,23 @@ function DrawingAnalysisCard({ analysis }: { analysis: DemoDrawingAnalysis }) {
         return `${file?.filename ?? (file ? DRAWING_ROLE_LABELS[file.role] : "图纸")} · 第 ${evidence.page} 页${formatDrawingBbox(evidence.normalizedBbox)}`;
       }).join("；")}</em>
     </article>) : <p>未提取到可核验事实。</p>}</div>
-    {summary.issues.length > 0 && <details><summary>发现 {summary.issues.length} 项缺失、冲突或不确定信息</summary><ul>{summary.issues.map((issue, index) => {
-      const file = analysis.attachments.find((item) => item.attachmentId === issue.attachmentId);
-      return <li key={`${issue.code}:${index}`}>
-        <div><strong>{DRAWING_SEVERITY_LABELS[issue.severity]} · {DRAWING_STATUS_LABELS[issue.technicalStatus]}</strong><code>{issue.code}</code></div>
-        {(issue.affectedField || file) && <span>{issue.affectedField ? `字段：${DRAWING_FACT_LABELS[issue.affectedField] ?? issue.affectedField}` : ""}{issue.affectedField && file ? " · " : ""}{file ? `文件：${file.filename}` : ""}</span>}
-        {issue.candidateValues.length > 0 && <span>候选值：{issue.candidateValues.join(" / ")}</span>}
-        {issue.evidenceRefs.length > 0 && <span>证据：{issue.evidenceRefs.map(publicEvidenceLabel).join(" · ")}</span>}
-      </li>;
-    })}</ul></details>}
+    {summary.issues.length > 0 && <div className="dc-drawing-issues">
+      <p>以下信息需要工厂负责人复核{summary.issues.some((issue) => issue.candidateValues.length > 1) ? "，请协助确认" : ""}：</p>
+      <ul>{summary.issues.flatMap((issue, index) => {
+        if (issue.candidateValues.length < 2) return [];
+        const fieldLabel = issue.affectedField ? (DRAWING_FACT_LABELS[issue.affectedField] ?? issue.affectedField) : "该字段";
+        return <li key={`${issue.code}:${index}`}>{fieldLabel}：{issue.candidateValues.join(" / ")}（哪个正确？）</li>;
+      })}</ul>
+    </div>}
   </section>;
 }
 
-function Feedback({ message, busy, submit }: { message: DemoMessage; busy: boolean; submit: (verdict: DemoVerdict, note: string) => void }) {
-  const [note, setNote] = useState(message.feedback?.note ?? "");
-  if (!message.runId) return null;
-  return <div className="dc-feedback">
-    <span>这次回答符合你的业务预期吗？</span>
-    <div>{VERDICTS.map(([value, label]) => <button className={message.feedback?.verdict === value ? "active" : ""} disabled={busy} key={value} onClick={() => submit(value, note)}>{label}</button>)}</div>
-    <input aria-label="补充正确做法" value={note} onChange={(event) => setNote(event.target.value)} placeholder="可选：告诉我们正确做法" />
-  </div>;
-}
-
-function Message({ message, busy, evaluate }: { message: DemoMessage; busy: boolean; evaluate: (runId: string, verdict: DemoVerdict, note: string) => void }) {
+function Message({ message }: { message: DemoMessage }) {
   return <article className={`dc-message ${message.sender === "customer" ? "customer" : "agent"}`}>
     <header><span>{message.sender === "customer" ? "你 · 模拟客户" : "询单 Agent"}</span><time>{new Date(message.sentAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}</time></header>
     <p>{message.body}</p>
     <AttachmentList attachments={message.attachments} />
     {message.drawingAnalysis && <DrawingAnalysisCard analysis={message.drawingAnalysis} />}
-    {message.summary && <SummaryCard summary={message.summary} />}
-    {message.sender === "agent" && message.diagnostics && <DiagnosticPanel diagnostics={message.diagnostics} />}
-    {message.sender === "agent" && <Feedback message={message} busy={busy} submit={(verdict, note) => evaluate(message.runId!, verdict, note)} />}
   </article>;
 }
 
@@ -471,7 +303,7 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
         rememberPending(pending);
       }
       if (pending.attachments.length) {
-        setBusyStage("DrawingVisionAgent 正在解析 PDF / OCR / 视觉 / STEP 证据…");
+        setBusyStage("正在提交 DrawingVisionAgent 图纸分析任务…");
         let queued = pending.drawingAnalysisId
           ? await gateway.loadDrawingAnalysis(session.token, pending.drawingAnalysisId)
           : await gateway.startDrawingAnalysis(session.token, {
@@ -486,21 +318,10 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
         }
         pending = { ...pending, drawingAnalysisId: queued.id };
         rememberPending(pending);
-        const completed = await pollDemoDrawingAnalysis({
-          gateway,
-          token: session.token,
-          analysis: queued,
-          onUpdate(next) {
-            setBusyStage(next.status === "running"
-              ? "DrawingVisionAgent 正在交叉核验图纸证据…"
-              : "图纸分析排队中…");
-          },
-        });
-        if (completed.status !== "succeeded") throw new Error("图纸分析失败，请重新提交。");
-        pending = { ...pending, drawingAnalysisId: completed.id };
-        rememberPending(pending);
       }
-      setBusyStage("询单 Agent 正在读取图纸精简报告…");
+      setBusyStage(pending.attachments.length
+        ? "询盘已进入处理队列，图纸分析在后台继续…"
+        : "询单 Agent 正在理解询盘…");
       const snapshot = await gateway.sendMessage(session.token, {
         body: pending.body,
         attachmentIds: pending.attachments.map((item) => item.attachmentId),
@@ -514,13 +335,6 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
       setError(cause instanceof Error ? cause.message : "发送失败，请稍后重试");
     }
     finally { setBusy(false); setBusyStage(""); }
-  };
-  const evaluate = async (runId: string, verdict: DemoVerdict, note: string) => {
-    if (!session || busy) return;
-    setBusy(true); setError("");
-    try { remember({ token: session.token, snapshot: await gateway.evaluate(session.token, { runId, verdict, note }) }); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : "评价保存失败"); }
-    finally { setBusy(false); }
   };
 
   return <main className="demo-chat">
@@ -538,7 +352,7 @@ export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; in
           <header><span>询单 Agent</span><time>现在</time></header>
           <p>你好，请告诉我需要加工什么零件。最好包含材料、数量、公差、表面处理和期望交期；也可以上传测试图纸。</p>
         </article>
-        {session?.snapshot.messages.map((message) => <Message key={message.id} message={message} busy={busy} evaluate={evaluate} />)}
+        {session?.snapshot.messages.map((message) => <Message key={message.id} message={message} />)}
         {!customerMessages && <div className="dc-samples"><span>不知道怎么开始？试试这个典型询盘</span><button onClick={() => setDraft(SAMPLE)}>6061-T6 铝合金定位块 · 100 件 · ±0.05 mm · 15 天交付</button></div>}
         {busy && <div className="dc-thinking"><i /><span>{busyStage || (files.length ? "正在准备图纸分析…" : "Agent 正在理解询盘并核对工厂资料…")}</span></div>}
         <div ref={endRef} />

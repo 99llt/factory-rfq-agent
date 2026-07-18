@@ -153,7 +153,7 @@ test("独立演示显示 Worker 状态但不再提供内部测试台入口", asy
   assert.doesNotMatch(html, /打开老板后台|同步老板后台|href="\/"/);
 });
 
-test("独立演示展示 DrawingVisionAgent 的技术状态和页码证据", async () => {
+test("客户图纸卡只显示状态、提取数量和冲突选择", async () => {
   const DemoChat = await loadDemoChat();
   const html = renderToStaticMarkup(React.createElement(DemoChat, {
     gateway,
@@ -222,12 +222,9 @@ test("独立演示展示 DrawingVisionAgent 的技术状态和页码证据", asy
 
   assert.match(html, /DrawingVisionAgent/);
   assert.match(html, /存在冲突/);
-  assert.match(html, /6061-T6/);
-  assert.match(html, /已核验/);
-  assert.match(html, /定位块.pdf · 第 2 页/);
-  assert.match(html, /区域 x 10% · y 20% · 宽 30% · 高 4%/);
+  assert.match(html, /已从图纸提取 1 项信息，工厂负责人复核后进入报价/);
   assert.match(html, /材料：6061-T6 [/] 7075-T6（哪个正确？）/);
-  assert.doesNotMatch(html, /task_id|report_id|fingerprint|drawing_fact_conflict|阻断项/);
+  assert.doesNotMatch(html, /task_id|report_id|fingerprint|drawing_fact_conflict|阻断项|置信度|区域 x|定位块.pdf · 第 2 页|已核验/);
 });
 
 test("即发即走后客户消息展示图纸分析中状态", async () => {

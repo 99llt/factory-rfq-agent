@@ -5,6 +5,7 @@ import type {
   DrawingDisposition,
   EvidenceReference,
   InquirySourceChannel,
+  InquirySummary,
   NodeObservation,
   OwnerSession,
   OwnerTask,
@@ -170,8 +171,26 @@ interface BackendAgentRun {
   nodes: BackendNodeObservation[];
 }
 
+interface BackendInquirySummary {
+  conversation_id: string;
+  inquiry_id: string | null;
+  customer_label: string;
+  source_channel: TrialInquiry["sourceChannel"];
+  operating_mode: string;
+  status: string;
+  opened_at: string | null;
+  last_activity_at: string | null;
+  last_message_preview: string | null;
+  open_task_count: number;
+  unconfirmed_candidate_count: number;
+  has_drawing_review: boolean;
+  run_count: number;
+}
+
 interface BackendTrialSnapshot {
   inquiry: BackendTrialInquiry | null;
+  inquiries: BackendInquirySummary[];
+  selected_conversation_id: string | null;
   owner_tasks: BackendOwnerTask[];
   runs: BackendAgentRun[];
   metrics: {
@@ -460,9 +479,29 @@ function mapRun(value: BackendAgentRun): AgentRun {
   };
 }
 
+function mapInquirySummary(value: BackendInquirySummary): InquirySummary {
+  return {
+    conversationId: value.conversation_id,
+    inquiryId: value.inquiry_id,
+    customerLabel: value.customer_label,
+    sourceChannel: value.source_channel,
+    operatingMode: value.operating_mode,
+    status: value.status,
+    openedAt: value.opened_at,
+    lastActivityAt: value.last_activity_at,
+    lastMessagePreview: value.last_message_preview,
+    openTaskCount: value.open_task_count,
+    unconfirmedCandidateCount: value.unconfirmed_candidate_count,
+    hasDrawingReview: value.has_drawing_review,
+    runCount: value.run_count,
+  };
+}
+
 export function mapTrialSnapshot(value: BackendTrialSnapshot): TrialSnapshot {
   return {
     inquiry: value.inquiry ? mapInquiry(value.inquiry) : null,
+    inquiries: (value.inquiries ?? []).map(mapInquirySummary),
+    selectedConversationId: value.selected_conversation_id ?? null,
     ownerTasks: value.owner_tasks.map(mapOwnerTask),
     runs: value.runs.map(mapRun),
     metrics: {
@@ -553,12 +592,13 @@ function mapDrawingAnalysis(value: BackendDrawingAnalysis): DrawingAnalysis {
 export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialConsoleGateway {
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? configuredApiBase);
   const fetcher: Fetch = options.fetch ?? ((input, init) => globalThis.fetch(input, init));
-  const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? 3_000);
+  const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? 1_200);
   const pollTimeoutMs = Math.max(pollIntervalMs, options.pollTimeoutMs ?? 60_000);
   const trialUrl = (path: string) => `${baseUrl}/api/v1/trial${path}`;
   let latestSnapshot: TrialSnapshot | null = null;
-  const loadWorkspace = async (token: string): Promise<TrialSnapshot> => {
-    const snapshot = await requestJson<BackendTrialSnapshot>(fetcher, trialUrl("/workspace"), {
+  const loadWorkspace = async (token: string, conversationId?: string | null): Promise<TrialSnapshot> => {
+    const query = conversationId ? `?conversation_id=${encodeURIComponent(conversationId)}` : "";
+    const snapshot = await requestJson<BackendTrialSnapshot>(fetcher, trialUrl(`/workspace${query}`), {
       headers: authHeaders(token),
     });
     latestSnapshot = mapTrialSnapshot(snapshot);
@@ -595,7 +635,7 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
       const timer = globalThis.setInterval(() => {
         if (polling) return;
         polling = true;
-        void loadWorkspace(token)
+        void loadWorkspace(token, initial.selectedConversationId)
           .then((snapshot) => {
             if (isTerminal(snapshot) || Date.now() - startedAt >= pollTimeoutMs) {
               globalThis.clearInterval(timer);
@@ -627,8 +667,8 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
       return { accessToken: session.access_token, ownerName: session.owner_name ?? "老板" };
     },
 
-    async loadWorkspace(token): Promise<TrialSnapshot> {
-      return loadWorkspace(token);
+    async loadWorkspace(token, conversationId): Promise<TrialSnapshot> {
+      return loadWorkspace(token, conversationId);
     },
 
     async uploadAttachment(token, input) {

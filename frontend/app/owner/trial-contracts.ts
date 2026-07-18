@@ -132,8 +132,26 @@ export interface ReplayComparison {
   }>;
 }
 
+export interface InquirySummary {
+  conversationId: string;
+  inquiryId: string | null;
+  customerLabel: string;
+  sourceChannel: InquirySourceChannel;
+  operatingMode: string;
+  status: string;
+  openedAt: string | null;
+  lastActivityAt: string | null;
+  lastMessagePreview: string | null;
+  openTaskCount: number;
+  unconfirmedCandidateCount: number;
+  hasDrawingReview: boolean;
+  runCount: number;
+}
+
 export interface TrialSnapshot {
   inquiry: TrialInquiry | null;
+  inquiries: InquirySummary[];
+  selectedConversationId: string | null;
   ownerTasks: OwnerTask[];
   runs: AgentRun[];
   metrics: EvaluationMetrics;
@@ -228,7 +246,7 @@ export interface StoredDrawingAnalysis {
 
 export interface TrialConsoleGateway {
   authenticate(input: { password: string }): Promise<OwnerSession>;
-  loadWorkspace(token: string): Promise<TrialSnapshot>;
+  loadWorkspace(token: string, conversationId?: string | null): Promise<TrialSnapshot>;
   uploadAttachment(token: string, input: { file: File; customerRef: string }): Promise<UploadedAttachment>;
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;

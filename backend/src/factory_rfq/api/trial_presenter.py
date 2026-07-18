@@ -105,14 +105,26 @@ class TrialPresenter:
         conversation = self._select_conversation(conversations, conversation_id)
         inquiry = self._inquiry_for(conversation)
         run_views = self._workspace.list_run_views()
+        selected_runs = tuple(
+            view
+            for view in run_views
+            if conversation is not None and view.run.conversation_id == conversation.id
+        )
         return {
             "inquiry": (
                 self._present_conversation(conversation, inquiry)
                 if conversation is not None
                 else None
             ),
+            "inquiries": [
+                self._present_inquiry_summary(item, self._inquiry_for(item), run_views)
+                for item in conversations
+            ],
+            "selected_conversation_id": conversation.id if conversation is not None else None,
             "owner_tasks": self._present_owner_tasks(conversation, inquiry),
-            "runs": [self._present_run(view.run, view.nodes, conversations) for view in run_views],
+            "runs": [
+                self._present_run(view.run, view.nodes, conversations) for view in selected_runs
+            ],
             "metrics": self._present_metrics(conversations, run_views),
             "worker_state": self._worker_state(conversations, run_views),
         }
@@ -296,6 +308,52 @@ class TrialPresenter:
             "messages": [entry for _, entry in timeline],
             "candidates": candidates,
             "drawing_analyses": drawing_analyses,
+        }
+
+    def _present_inquiry_summary(
+        self,
+        conversation: ConversationView,
+        inquiry: InquiryView | None,
+        run_views: tuple[AgentRunView, ...],
+    ) -> dict[str, object]:
+        tasks = self._present_owner_tasks(conversation, inquiry)
+        activity_at = [
+            *(message.received_at for message in conversation.messages),
+            *(response.created_at for response in conversation.responses),
+        ]
+        last_message = conversation.messages[-1] if conversation.messages else None
+        return {
+            "conversation_id": conversation.id,
+            "inquiry_id": inquiry.id if inquiry is not None else None,
+            "customer_label": _customer_label(conversation),
+            "source_channel": conversation.channel.value,
+            "operating_mode": (
+                inquiry.operating_mode.value if inquiry is not None else "simulation"
+            ),
+            "status": inquiry.status.value if inquiry is not None else "simulation",
+            "opened_at": (
+                conversation.messages[0].received_at.isoformat()
+                if conversation.messages
+                else None
+            ),
+            "last_activity_at": max(activity_at).isoformat() if activity_at else None,
+            "last_message_preview": (
+                _preview_text(last_message.redacted_text) if last_message is not None else None
+            ),
+            "open_task_count": sum(1 for task in tasks if task["state"] == "open"),
+            "unconfirmed_candidate_count": sum(
+                1
+                for requirement in conversation.requirements
+                if requirement.has_conflict or not requirement.current_value_confirmed
+            ),
+            "has_drawing_review": any(
+                analysis.requires_owner_review
+                for message in conversation.messages
+                for analysis in self._workspace.drawing_analyses_for_message(message.id)
+            ),
+            "run_count": sum(
+                1 for view in run_views if view.run.conversation_id == conversation.id
+            ),
         }
 
     def _present_owner_tasks(
@@ -546,6 +604,13 @@ def _acceptance_task_follows_quote(
         None,
     )
     return message is not None and message.received_at > presented_at
+
+
+def _preview_text(text: str, *, limit: int = 40) -> str:
+    collapsed = " ".join(text.split())
+    if len(collapsed) <= limit:
+        return collapsed
+    return f"{collapsed[:limit]}…"
 
 
 def _customer_label(conversation: ConversationView) -> str:

@@ -334,6 +334,8 @@ class ApiTrialTests(unittest.TestCase):
             owner.json(),
             {
                 "inquiry": None,
+                "inquiries": [],
+                "selected_conversation_id": None,
                 "owner_tasks": [],
                 "runs": [],
                 "metrics": {
@@ -370,6 +372,97 @@ class ApiTrialTests(unittest.TestCase):
         self.assertEqual(snapshot["conversation_id"], receipt.conversation_id)
         self.assertEqual(snapshot["source_channel"], "customer_demo")
         self.assertEqual(snapshot["messages"][0]["body"], "客户测试渠道消息")
+
+    def test_workspace_lists_all_conversations_and_selects_by_id(self) -> None:
+        older_id, _, _, _, run_id = self._seed_candidate_conversation()
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="web-demo:session-002:message-001",
+                customer_ref="web-demo:session-002",
+                redacted_text="我要买 1000 个这样的零件",
+                received_at=NOW + timedelta(minutes=5),
+                channel=InboundChannel.CUSTOMER_DEMO,
+            )
+        )
+
+        default = self.client.get(
+            "/api/v1/trial/workspace",
+            headers={"Authorization": "Bearer owner"},
+        )
+
+        self.assertEqual(default.status_code, 200, default.text)
+        snapshot = default.json()
+        self.assertEqual(snapshot["selected_conversation_id"], receipt.conversation_id)
+        self.assertEqual(
+            [item["conversation_id"] for item in snapshot["inquiries"]],
+            [receipt.conversation_id, older_id],
+        )
+        newest, oldest = snapshot["inquiries"]
+        self.assertEqual(newest["last_message_preview"], "我要买 1000 个这样的零件")
+        self.assertEqual(newest["source_channel"], "customer_demo")
+        self.assertEqual(newest["run_count"], 0)
+        self.assertEqual(newest["open_task_count"], 0)
+        self.assertFalse(newest["has_drawing_review"])
+        self.assertIsNotNone(newest["opened_at"])
+        self.assertIsNotNone(newest["last_activity_at"])
+        self.assertEqual(oldest["run_count"], 1)
+        self.assertEqual(oldest["unconfirmed_candidate_count"], 1)
+        self.assertEqual(oldest["open_task_count"], 0)
+        self.assertEqual(snapshot["runs"], [])
+
+        selected = self.client.get(
+            f"/api/v1/trial/workspace?conversation_id={older_id}",
+            headers={"Authorization": "Bearer owner"},
+        )
+
+        self.assertEqual(selected.status_code, 200, selected.text)
+        selected_snapshot = selected.json()
+        self.assertEqual(selected_snapshot["selected_conversation_id"], older_id)
+        self.assertEqual(selected_snapshot["inquiry"]["conversation_id"], older_id)
+        self.assertEqual(
+            [run["id"] for run in selected_snapshot["runs"]],
+            [run_id],
+        )
+        self.assertEqual(len(selected_snapshot["inquiries"]), 2)
+
+        unknown = self.client.get(
+            "/api/v1/trial/workspace?conversation_id=no-such-conversation",
+            headers={"Authorization": "Bearer owner"},
+        )
+        self.assertEqual(unknown.status_code, 404, unknown.text)
+
+    def test_workspace_summary_counts_open_owner_tasks_per_conversation(self) -> None:
+        older_id, _, _, _, _ = self._seed_candidate_conversation()
+        self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-handoff",
+                customer_ref="trial-customer",
+                redacted_text="图纸这种可以做吗",
+                received_at=NOW + timedelta(minutes=1),
+            )
+        )
+        self._complete_next_work(
+            action=TrialAgentAction.HANDOFF_TO_OWNER,
+            response_text="需要老板确认图纸。",
+        )
+
+        response = self.client.get(
+            f"/api/v1/trial/workspace?conversation_id={older_id}",
+            headers={"Authorization": "Bearer owner"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        snapshot = response.json()
+        summary = next(
+            item for item in snapshot["inquiries"] if item["conversation_id"] == older_id
+        )
+        self.assertEqual(summary["open_task_count"], 1)
+        self.assertEqual(
+            [task["state"] for task in snapshot["owner_tasks"]],
+            ["open"],
+        )
+        self.assertEqual(summary["run_count"], 2)
+        self.assertEqual(len(snapshot["runs"]), 2)
 
     def test_owner_confirms_presented_candidate_by_history_id(self) -> None:
         conversation_id, inquiry_id, candidate_id, version, _ = (

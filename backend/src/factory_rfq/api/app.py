@@ -772,12 +772,18 @@ def create_app(
 
     @api.get("/api/v1/trial/workspace", tags=["trial"])
     def get_trial_workspace(
+        conversation_id: Annotated[str | None, Query()] = None,
         actor: Actor = Depends(authenticated_owner),
     ) -> object:
         del actor
         if trial_presenter is None:
             raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
-        return jsonable_encoder(trial_presenter.snapshot())
+        try:
+            return jsonable_encoder(trial_presenter.snapshot(conversation_id=conversation_id))
+        except KeyError as error:
+            raise HTTPException(
+                status_code=404, detail="Trial conversation not found."
+            ) from error
 
     @api.post("/api/v1/trial/candidates/{candidate_id}/confirm", tags=["trial"])
     def confirm_trial_candidate(

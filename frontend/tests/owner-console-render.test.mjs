@@ -61,6 +61,8 @@ const usageGateway = new Proxy({}, {
 
 const emptySnapshot = {
   inquiry: null,
+  inquiries: [],
+  selectedConversationId: null,
   ownerTasks: [],
   runs: [],
   metrics: {

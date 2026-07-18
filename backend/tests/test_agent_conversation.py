@@ -137,10 +137,152 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.conflicts, ())
         self.assertEqual(outcome.action, ConversationAction.HANDOFF)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(
+            outcome.draft_response,
+            "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+            "另外，报价前还需要您确认：零件名称或用途、数量、关键尺寸或公差。",
+        )
         self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
         self.assertIn(
             AgentNodeName.DRAWING_CONTEXT_VALIDATED,
             {event.node for event in observer.events},
+        )
+
+    def test_drawing_handoff_notice_stays_plain_when_nothing_is_missing(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "part_name_or_use", "value": "定位块"},
+                        {"field": "material", "value": "6061-T6"},
+                        {"field": "quantity", "value": "100"},
+                        {"field": "tolerance", "value": "±0.05"},
+                        {"field": "surface_treatment", "value": "阳极氧化"},
+                        {"field": "requested_delivery_date", "value": "15天"}
+                    ],
+                    "questions": [],
+                    "draft_response": "收到。",
+                    "reason_codes": []
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing-complete",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing-complete",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-001",
+                        attachment_sha256="a" * 64,
+                        disposition="review_required",
+                        facts=(),
+                        blocker_codes=("drawing_unit_not_declared",),
+                        parser_version="pdf-v1",
+                    ),
+                ),
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(
+            outcome.draft_response,
+            "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。",
+        )
+
+    def test_failed_drawing_analysis_gets_retry_wording_without_follow_up_questions(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充材料。"],
+                    "draft_response": "请补充材料。",
+                    "reason_codes": ["missing_material"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing-failed",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing-failed",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-001",
+                        attachment_sha256="a" * 64,
+                        disposition="failed",
+                        facts=(),
+                        blocker_codes=("drawing_analysis_failed",),
+                        parser_version="none",
+                    ),
+                ),
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(
+            outcome.draft_response,
+            "图纸分析未能完成，请重新上传图纸或稍后再试。",
+        )
+        self.assertIn("drawing:drawing_analysis_failed", outcome.reason_codes)
+
+    def test_partially_failed_drawing_analysis_keeps_the_standard_notice(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充材料。"],
+                    "draft_response": "请补充材料。",
+                    "reason_codes": ["missing_material"]
+                }"""
+            )
+        )
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-drawing-mixed",
+                inquiry_id="inquiry-001",
+                message_id="message-drawing-mixed",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-001",
+                        attachment_sha256="a" * 64,
+                        disposition="failed",
+                        facts=(),
+                        blocker_codes=("drawing_analysis_failed",),
+                        parser_version="none",
+                    ),
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-002",
+                        attachment_sha256="b" * 64,
+                        disposition="analyzed",
+                        facts=(),
+                        blocker_codes=("drawing_unit_not_declared",),
+                        parser_version="pdf-v1",
+                    ),
+                ),
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertTrue(
+            (outcome.draft_response or "").startswith(
+                "图纸已收到并完成初步识别，识别结果将由老板确认后再进入报价。"
+            )
         )
 
     def test_agent_minimizes_customer_data_and_limits_the_model_context(self) -> None:

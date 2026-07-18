@@ -7,6 +7,7 @@ of inquiry state, while ``TrialWorkspace`` owns append-only trial observations.
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -100,6 +101,9 @@ from factory_rfq.trial.contracts import (
 )
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
+
+LOGGER = logging.getLogger(__name__)
+_SETTLE_MAX_FAILURES = 3
 
 
 class InquiryApplication(Protocol):
@@ -274,6 +278,7 @@ class TrialWorker:
         self._worker_id = worker_id
         self._inbound_policy = inbound_policy or InboundMessagePolicy()
         self._drawing_understanding = drawing_understanding
+        self._settle_failures: dict[str, int] = {}
         self._drawing_analysis = drawing_analysis
         self._last_heartbeat_at: datetime | None = None
 
@@ -407,20 +412,47 @@ class TrialWorker:
                 receipt = self._drawing_analysis.get_receipt(task_id)
             except DrawingAnalysisTaskNotFound:
                 receipt = None
+            except Exception:
+                LOGGER.warning(
+                    "Drawing analysis receipt lookup failed for task %s.",
+                    task_id,
+                    exc_info=True,
+                )
+                self._note_settle_failure(message.id, "receipt_lookup_failed")
+                continue
             if receipt is not None and receipt.status in {
                 DrawingTaskStatus.QUEUED,
                 DrawingTaskStatus.RUNNING,
             }:
+                self._settle_failures.pop(message.id, None)
                 continue
             if receipt is not None and receipt.status is DrawingTaskStatus.SUCCEEDED:
                 try:
                     report = self._drawing_analysis.get_report(task_id)
-                    snapshots = drawing_analysis_snapshots(report, message.attachments)
-                except Exception:  # settle boundary: retry this message on the next pass
-                    continue
+                    snapshots = drawing_analysis_snapshots(
+                        report,
+                        message.attachments,
+                        allow_rebind=receipt.reused,
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "Drawing analysis snapshot build failed for task %s message %s.",
+                        task_id,
+                        message.id,
+                        exc_info=True,
+                    )
+                    if self._note_settle_failure(message.id, "snapshot_build_failed") < (
+                        _SETTLE_MAX_FAILURES
+                    ):
+                        continue
+                    snapshots = ()
+                else:
+                    self._settle_failures.pop(message.id, None)
             else:
                 # FAILED or vanished task: release the gate with a safe failed
                 # snapshot per attachment so the Agent answers with failure wording.
+                snapshots = ()
+            if not snapshots:
                 snapshots = tuple(
                     DrawingAnalysisSnapshot(
                         attachment_id=attachment.id,
@@ -434,6 +466,7 @@ class TrialWorker:
                     )
                     for attachment in message.attachments
                 )
+            recorded = 0
             for snapshot in snapshots:
                 try:
                     self._workspace.record_drawing_analysis(
@@ -441,8 +474,31 @@ class TrialWorker:
                         analysis=snapshot,
                         recorded_at=self._clock(),
                     )
+                    recorded += 1
                 except (KeyError, ValueError, TrialIdempotencyConflict):
                     continue  # one bad attachment must not block the others
+            if recorded < len(snapshots):
+                LOGGER.warning(
+                    "Only %d/%d drawing snapshots could be recorded for message %s.",
+                    recorded,
+                    len(snapshots),
+                    message.id,
+                )
+                self._note_settle_failure(message.id, "snapshot_record_incomplete")
+
+    def _note_settle_failure(self, message_id: str, reason: str) -> int:
+        failures = self._settle_failures.get(message_id, 0) + 1
+        self._settle_failures[message_id] = failures
+        if failures >= _SETTLE_MAX_FAILURES:
+            LOGGER.error(
+                "Drawing analysis settle failed %d times for message %s (%s); "
+                "releasing the gate with a failed disposition.",
+                failures,
+                message_id,
+                reason,
+            )
+            self._settle_failures.pop(message_id, None)
+        return failures
 
     def _record_worker_node(
         self,

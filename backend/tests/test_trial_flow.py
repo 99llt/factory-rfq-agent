@@ -47,6 +47,7 @@ from factory_rfq.trial.contracts import (
     TrialAgentAction,
 )
 from factory_rfq.trial.flow import (
+    _SETTLE_MAX_FAILURES,
     ConversationReplayRunner,
     InboundMessagePolicy,
     TrialCommandRejected,
@@ -714,6 +715,37 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             conversation.responses[-1].redacted_text,
             "图纸分析未能完成，请重新上传图纸或稍后再试。",
         )
+
+    def test_repeated_settle_failures_release_the_gate_with_failed_snapshots(self) -> None:
+        analysis = StaticDrawingAnalysisModule(
+            _drawing_receipt(DrawingTaskStatus.SUCCEEDED)
+        )
+        agent = ScriptedConversationAgent(
+            [{"draft": "图纸分析未能完成，请重新上传图纸或稍后再试。"}]
+        )
+        worker = self.make_worker(analysis, agent)
+
+        for _ in range(_SETTLE_MAX_FAILURES - 1):
+            self.assertIsNone(worker.run_once())
+            self.assertEqual(agent.turns, [])
+            self.assertEqual(
+                self.workspace.drawing_analyses_for_message(
+                    self.receipt_message.message_id
+                ),
+                (),
+            )
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        snapshots = self.workspace.drawing_analyses_for_message(
+            self.receipt_message.message_id
+        )
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0].disposition, "failed")
+        self.assertEqual(snapshots[0].blocker_codes, ("drawing_analysis_failed",))
 
 
 def _drawing_receipt(status: DrawingTaskStatus) -> DrawingAnalysisReceipt:

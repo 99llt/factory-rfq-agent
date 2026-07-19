@@ -32,7 +32,17 @@ from factory_rfq.trial.contracts import (
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
+    DrawingQuoteBasis,
+    DrawingQuoteBasisValidation,
+    DrawingQuoteSnapshot,
+    DrawingReviewCandidateSnapshot,
+    DrawingReviewDecision,
+    DrawingReviewDecisionAction,
+    DrawingReviewDecisionInput,
+    DrawingReviewItemSnapshot,
+    DrawingReviewType,
     EvaluationVerdict,
+    FrozenDrawingInput,
     InboundChannel,
     MessageReceipt,
     MessageSafety,
@@ -55,6 +65,12 @@ from factory_rfq.trial.contracts import (
     WorkStatus,
     WorkTrigger,
 )
+from factory_rfq.trial.drawing_review_policy import (
+    DrawingQuoteGate,
+    drawing_quote_basis_matches,
+    drawing_review_items,
+    evaluate_drawing_quote_snapshot,
+)
 
 
 class TrialConcurrencyError(RuntimeError):
@@ -63,6 +79,14 @@ class TrialConcurrencyError(RuntimeError):
 
 class TrialIdempotencyConflict(RuntimeError):
     """Raised when one persistent command id is reused with different content."""
+
+
+class TrialQuoteBasisMissing(RuntimeError):
+    """Raised when a quote reached review without a frozen drawing basis."""
+
+
+class TrialQuoteBasisStale(RuntimeError):
+    """Raised when current drawing facts no longer match a quote's frozen basis."""
 
 
 @dataclass(slots=True)
@@ -101,6 +125,7 @@ class _State:
     run_ids_in_order: list[str] = field(default_factory=list)
     nodes_by_run: dict[str, list[AgentNode]] = field(default_factory=dict)
     responses: dict[str, AgentResponse] = field(default_factory=dict)
+    response_ordinal_by_id: dict[str, int] = field(default_factory=dict)
     response_ids_by_message: dict[str, list[str]] = field(default_factory=dict)
     candidate_records: dict[str, dict[str, list[_CandidateRecord]]] = field(default_factory=dict)
     confirmed_candidate_by_field: dict[tuple[str, str], tuple[str, int]] = field(
@@ -114,6 +139,34 @@ class _State:
     drawing_analyses_by_message: dict[
         str, dict[str, DrawingAnalysisSnapshot]
     ] = field(default_factory=dict)
+    drawing_review_decisions: dict[str, DrawingReviewDecision] = field(
+        default_factory=dict
+    )
+    drawing_review_decision_ids_by_item: dict[tuple[str, str], list[str]] = field(
+        default_factory=dict
+    )
+    drawing_review_decision_id_by_command: dict[str, str] = field(
+        default_factory=dict
+    )
+    drawing_review_decision_ordinal_by_id: dict[str, int] = field(
+        default_factory=dict
+    )
+    frozen_drawing_input_by_run: dict[str, FrozenDrawingInput] = field(
+        default_factory=dict
+    )
+    drawing_quote_bases: dict[tuple[str, int], DrawingQuoteBasis] = field(
+        default_factory=dict
+    )
+    drawing_quote_basis_id_by_command: dict[str, str] = field(default_factory=dict)
+    drawing_quote_basis_validations: dict[str, DrawingQuoteBasisValidation] = field(
+        default_factory=dict
+    )
+    drawing_quote_basis_validation_ids_by_quote: dict[
+        tuple[str, int], list[str]
+    ] = field(default_factory=dict)
+    drawing_quote_basis_validation_id_by_command: dict[str, str] = field(
+        default_factory=dict
+    )
 
     def snapshot(self) -> _State:
         """Container-level copy; values are frozen contracts safe to share."""
@@ -141,6 +194,7 @@ class _State:
             run_ids_in_order=list(self.run_ids_in_order),
             nodes_by_run={key: list(value) for key, value in self.nodes_by_run.items()},
             responses=dict(self.responses),
+            response_ordinal_by_id=dict(self.response_ordinal_by_id),
             response_ids_by_message={
                 key: list(value) for key, value in self.response_ids_by_message.items()
             },
@@ -157,6 +211,30 @@ class _State:
             drawing_analyses_by_message={
                 key: dict(value) for key, value in self.drawing_analyses_by_message.items()
             },
+            drawing_review_decisions=dict(self.drawing_review_decisions),
+            drawing_review_decision_ids_by_item={
+                key: list(value)
+                for key, value in self.drawing_review_decision_ids_by_item.items()
+            },
+            drawing_review_decision_id_by_command=dict(
+                self.drawing_review_decision_id_by_command
+            ),
+            drawing_review_decision_ordinal_by_id=dict(
+                self.drawing_review_decision_ordinal_by_id
+            ),
+            frozen_drawing_input_by_run=dict(self.frozen_drawing_input_by_run),
+            drawing_quote_bases=dict(self.drawing_quote_bases),
+            drawing_quote_basis_id_by_command=dict(
+                self.drawing_quote_basis_id_by_command
+            ),
+            drawing_quote_basis_validations=dict(self.drawing_quote_basis_validations),
+            drawing_quote_basis_validation_ids_by_quote={
+                key: list(value)
+                for key, value in self.drawing_quote_basis_validation_ids_by_quote.items()
+            },
+            drawing_quote_basis_validation_id_by_command=dict(
+                self.drawing_quote_basis_validation_id_by_command
+            ),
         )
 
 
@@ -502,6 +580,136 @@ class TrialWorkspace:
             if attachment.id in by_attachment
         )
 
+    def decide_drawing_review(
+        self,
+        command: DrawingReviewDecisionInput,
+    ) -> DrawingReviewDecision:
+        """Append an owner decision without mutating the frozen drawing report."""
+
+        for _ in range(20):
+            state = self._load()
+            if command.message_id not in state.messages:
+                raise KeyError(command.message_id)
+            review_item = _find_drawing_review_item(
+                state,
+                message_id=command.message_id,
+                review_item_id=command.review_item_id,
+            )
+            existing_id = state.drawing_review_decision_id_by_command.get(
+                command.command_id
+            )
+            if existing_id is not None:
+                existing = state.drawing_review_decisions[existing_id]
+                if _same_drawing_review_decision(existing, command, review_item):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "drawing review command id was reused with different content"
+                )
+
+            candidates = {item.id: item for item in review_item.candidates}
+            candidate = (
+                candidates.get(command.candidate_id)
+                if command.candidate_id is not None
+                else None
+            )
+            if command.candidate_id is not None and candidate is None:
+                raise ValueError("drawing review candidate does not belong to the item")
+            resolved_value = (
+                command.manual_value
+                if command.action is DrawingReviewDecisionAction.MANUAL_VALUE
+                else (candidate.value if candidate is not None else None)
+            )
+            history_key = (command.message_id, command.review_item_id)
+            history = state.drawing_review_decision_ids_by_item.get(
+                history_key,
+                [],
+            )
+            decision = DrawingReviewDecision(
+                id=self._new_id(),
+                command_id=command.command_id,
+                message_id=command.message_id,
+                review_item_id=command.review_item_id,
+                action=command.action,
+                decided_by=command.decided_by,
+                decided_at=command.decided_at,
+                candidate_id=command.candidate_id,
+                resolved_value=resolved_value,
+                subject_ref=command.subject_ref,
+                note=command.note,
+                supersedes_decision_id=(history[-1] if history else None),
+            )
+            event = _event(
+                "drawing_review_decided",
+                command.decided_at,
+                {
+                    "id": decision.id,
+                    "command_id": decision.command_id,
+                    "message_id": decision.message_id,
+                    "review_item_id": decision.review_item_id,
+                    "action": decision.action.value,
+                    "decided_by": decision.decided_by,
+                    "candidate_id": decision.candidate_id,
+                    "resolved_value": decision.resolved_value,
+                    "subject_ref": decision.subject_ref,
+                    "note": decision.note,
+                    "supersedes_decision_id": decision.supersedes_decision_id,
+                },
+            )
+            if self._commit(state, (event,)):
+                return decision
+        raise TrialConcurrencyError(
+            "Could not record the drawing review decision after 20 retries."
+        )
+
+    def drawing_review_decisions(
+        self,
+        review_item_id: str,
+        *,
+        message_id: str | None = None,
+    ) -> tuple[DrawingReviewDecision, ...]:
+        if not review_item_id.strip():
+            raise ValueError("drawing review item id must not be empty")
+        state = self._load()
+        keys = (
+            ((message_id, review_item_id),)
+            if message_id is not None
+            else tuple(
+                sorted(
+                    key
+                    for key in state.drawing_review_decision_ids_by_item
+                    if key[1] == review_item_id
+                )
+            )
+        )
+        return tuple(
+            state.drawing_review_decisions[decision_id]
+            for key in keys
+            for decision_id in state.drawing_review_decision_ids_by_item.get(key, ())
+        )
+
+    def drawing_review_decisions_for_message(
+        self,
+        message_id: str,
+    ) -> tuple[DrawingReviewDecision, ...]:
+        """Return one message's decision history with a single event-log replay."""
+
+        state = self._load()
+        if message_id not in state.messages:
+            raise KeyError(message_id)
+        review_item_ids = {
+            item.id
+            for analysis in state.drawing_analyses_by_message.get(message_id, {}).values()
+            for item in drawing_review_items(analysis)
+        }
+        return tuple(
+            state.drawing_review_decisions[decision_id]
+            for review_item_id in sorted(review_item_ids)
+            for decision_id in state.drawing_review_decision_ids_by_item.get(
+                (message_id, review_item_id),
+                (),
+            )
+        )
+
     def claim_next(self, *, worker_id: str, claimed_at: datetime) -> WorkItem | None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -597,6 +805,268 @@ class TrialWorkspace:
                     started_at=spec.started_at,
                 )
         raise TrialConcurrencyError("Could not begin the Agent run after 20 retries.")
+
+    def freeze_drawing_input(
+        self,
+        *,
+        run_id: str,
+        source_message_id: str | None,
+        decision_ids: tuple[str, ...],
+        frozen_at: datetime,
+    ) -> FrozenDrawingInput:
+        """Append the exact drawing input once before the run enters the model."""
+
+        requested = FrozenDrawingInput(
+            run_id=run_id,
+            source_message_id=source_message_id,
+            decision_ids=decision_ids,
+            frozen_at=frozen_at,
+        )
+        for _ in range(20):
+            state = self._load()
+            run = self._run(state, run_id)
+            existing = state.frozen_drawing_input_by_run.get(run_id)
+            if existing is not None:
+                if (
+                    existing.source_message_id == requested.source_message_id
+                    and existing.decision_ids == requested.decision_ids
+                ):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "an Agent run cannot replace its frozen drawing input"
+                )
+            if run.status is not AgentRunStatus.RUNNING:
+                raise ValueError("drawing input can only be frozen for a running Agent run")
+            _validate_frozen_drawing_input(state, requested)
+            event = _event(
+                "drawing_input_frozen",
+                frozen_at,
+                {
+                    "run_id": run_id,
+                    "source_message_id": source_message_id,
+                    "decision_ids": list(decision_ids),
+                },
+            )
+            if self._commit(state, (event,)):
+                return requested
+        raise TrialConcurrencyError(
+            "Could not freeze the Agent drawing input after 20 retries."
+        )
+
+    def frozen_drawing_input_for_run(
+        self,
+        run_id: str,
+    ) -> FrozenDrawingInput | None:
+        state = self._load()
+        self._run(state, run_id)
+        return state.frozen_drawing_input_by_run.get(run_id)
+
+    def drawing_quote_gate(self, conversation_id: str) -> DrawingQuoteGate:
+        """Read the active package, reviews, and quote facts from one state revision."""
+
+        state = self._load()
+        return evaluate_drawing_quote_snapshot(
+            _drawing_quote_snapshot(state, conversation_id)
+        )
+
+    def record_drawing_quote_basis(
+        self,
+        *,
+        inquiry_id: str,
+        quote_version: int,
+        gate: DrawingQuoteGate,
+        command_id: str,
+        recorded_at: datetime,
+    ) -> DrawingQuoteBasis:
+        """Bind one quote version to immutable drawing identity using an append-only event."""
+
+        _require_aware("drawing quote basis time", recorded_at)
+        if quote_version < 1:
+            raise ValueError("drawing quote version must be positive")
+        if not inquiry_id.strip() or not command_id.strip():
+            raise ValueError("drawing quote basis identity must not be empty")
+        key = (inquiry_id, quote_version)
+        for _ in range(20):
+            state = self._load()
+            conversation = self._conversation(state, gate.snapshot.conversation_id)
+            if conversation.inquiry_id != inquiry_id:
+                raise ValueError("drawing quote basis does not match its inquiry")
+            existing_by_command = _drawing_quote_basis_by_id(
+                state,
+                state.drawing_quote_basis_id_by_command.get(command_id),
+            )
+            if existing_by_command is not None:
+                if existing_by_command.inquiry_id == inquiry_id and (
+                    existing_by_command.quote_version == quote_version
+                ):
+                    return existing_by_command
+                raise TrialIdempotencyConflict(
+                    "drawing quote basis command id was reused with different content"
+                )
+            existing = state.drawing_quote_bases.get(key)
+            if existing is not None:
+                if _drawing_quote_gate_matches_basis(gate, existing):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "a quote version cannot replace its frozen drawing basis"
+                )
+            current_gate = evaluate_drawing_quote_snapshot(
+                _drawing_quote_snapshot(state, gate.snapshot.conversation_id)
+            )
+            if current_gate.manual_blocker_ids or not _same_drawing_quote_gate(
+                gate,
+                current_gate,
+            ):
+                raise TrialQuoteBasisStale(
+                    "drawing changed while the quote basis was being recorded"
+                )
+            basis = DrawingQuoteBasis(
+                id=self._new_id(),
+                command_id=command_id,
+                conversation_id=gate.snapshot.conversation_id,
+                inquiry_id=inquiry_id,
+                quote_version=quote_version,
+                active_drawing_message_id=gate.snapshot.active_message_id,
+                attachment_fingerprint=gate.attachment_fingerprint,
+                fact_digest=gate.fact_digest,
+                decision_ids=gate.decision_ids,
+                workspace_revision=state.revision,
+                recorded_at=recorded_at,
+            )
+            event = _event(
+                "drawing_quote_basis_recorded",
+                recorded_at,
+                _drawing_quote_basis_payload(basis),
+            )
+            if self._commit(state, (event,)):
+                return basis
+        raise TrialConcurrencyError(
+            "Could not record the drawing quote basis after 20 retries."
+        )
+
+    def drawing_quote_basis_for(
+        self,
+        inquiry_id: str,
+        quote_version: int,
+    ) -> DrawingQuoteBasis | None:
+        state = self._load()
+        return state.drawing_quote_bases.get((inquiry_id, quote_version))
+
+    def validate_drawing_quote_basis(
+        self,
+        *,
+        conversation_id: str,
+        inquiry_id: str,
+        quote_version: int,
+        command_id: str,
+        validated_by: str,
+        validated_at: datetime,
+        operation: Callable[[], None] | None = None,
+    ) -> DrawingQuoteBasisValidation:
+        """CAS-linearize a drawing-basis check and optional local side effect.
+
+        When supplied, ``operation`` runs while the event-store revision lock is
+        held after the validation permit is appended.  It must not call back into
+        this workspace.  This is the single-machine presentation boundary, not a
+        replacement for a database Unit of Work.
+        """
+
+        _require_aware("drawing quote basis validation time", validated_at)
+        if quote_version < 1:
+            raise ValueError("drawing quote basis validation version must be positive")
+        if any(
+            not value.strip()
+            for value in (conversation_id, inquiry_id, command_id, validated_by)
+        ):
+            raise ValueError("drawing quote basis validation identity must not be empty")
+        key = (inquiry_id, quote_version)
+        for _ in range(20):
+            state = self._load()
+            conversation = self._conversation(state, conversation_id)
+            if conversation.inquiry_id != inquiry_id:
+                raise ValueError(
+                    "drawing quote basis validation does not match its inquiry"
+                )
+            basis = state.drawing_quote_bases.get(key)
+            if basis is None:
+                raise TrialQuoteBasisMissing(
+                    "manual quote has no frozen drawing basis and requires requote"
+                )
+            current_gate = evaluate_drawing_quote_snapshot(
+                _drawing_quote_snapshot(state, conversation_id)
+            )
+            if current_gate.manual_blocker_ids:
+                raise TrialQuoteBasisStale(
+                    "drawing review is required before approval; requote required"
+                )
+            if not drawing_quote_basis_matches(current_gate, basis):
+                raise TrialQuoteBasisStale(
+                    "drawing quote basis is stale; requote required before approval"
+                )
+            existing_by_command = _drawing_quote_basis_validation_by_id(
+                state,
+                state.drawing_quote_basis_validation_id_by_command.get(command_id),
+            )
+            if existing_by_command is not None:
+                if existing_by_command.inquiry_id == inquiry_id and (
+                    existing_by_command.quote_version == quote_version
+                ):
+                    if operation is None:
+                        return existing_by_command
+                    if self._event_store.append_and_execute_if_revision(
+                        (),
+                        expected_revision=state.revision,
+                        operation=operation,
+                    ):
+                        return existing_by_command
+                    continue
+                raise TrialIdempotencyConflict(
+                    "drawing quote basis validation command id was reused"
+                )
+            validation = DrawingQuoteBasisValidation(
+                id=self._new_id(),
+                command_id=command_id,
+                basis_id=basis.id,
+                conversation_id=conversation_id,
+                inquiry_id=inquiry_id,
+                quote_version=quote_version,
+                validated_by=validated_by,
+                workspace_revision=state.revision,
+                validated_at=validated_at,
+            )
+            event = _event(
+                "drawing_quote_basis_validated",
+                validated_at,
+                _drawing_quote_basis_validation_payload(validation),
+            )
+            committed = (
+                self._commit(state, (event,))
+                if operation is None
+                else self._event_store.append_and_execute_if_revision(
+                    (event,),
+                    expected_revision=state.revision,
+                    operation=operation,
+                )
+            )
+            if committed:
+                return validation
+        raise TrialConcurrencyError(
+            "Could not validate the drawing quote basis after 20 retries."
+        )
+
+    def drawing_quote_basis_validation_for(
+        self,
+        inquiry_id: str,
+        quote_version: int,
+    ) -> DrawingQuoteBasisValidation | None:
+        state = self._load()
+        validation_ids = state.drawing_quote_basis_validation_ids_by_quote.get(
+            (inquiry_id, quote_version),
+            (),
+        )
+        if not validation_ids:
+            return None
+        return state.drawing_quote_basis_validations[validation_ids[-1]]
 
     def record_node(self, observation: NodeObservation) -> AgentNode:
         for _ in range(20):
@@ -945,12 +1415,58 @@ class TrialWorkspace:
         field_matches = 0
         candidates_evaluated = 0
         candidate_matches = 0
+        conversation_message_ids = frozenset(conversation.message_ids)
         for evaluation in evaluations:
             response = state.responses[evaluation.response_id]
+            response_ordinal = state.response_ordinal_by_id[response.id]
             turns = self._turns_for_replay(state, conversation, response.id)
             drawing_processing = _response_was_sent_while_drawing_processing(
                 state, response
             )
+            frozen_drawing_input = _frozen_drawing_input(
+                state,
+                response.run_id,
+                expected_conversation_id=conversation.id,
+            )
+            if frozen_drawing_input is not None:
+                drawing_message_id, frozen_decision_ids = frozen_drawing_input
+                drawing_analyses = (
+                    ()
+                    if drawing_processing or drawing_message_id is None
+                    else tuple(
+                        state.drawing_analyses_by_message.get(
+                            drawing_message_id,
+                            {},
+                        ).values()
+                    )
+                )
+                drawing_review_decisions = tuple(
+                    state.drawing_review_decisions[decision_id]
+                    for decision_id in frozen_decision_ids
+                )
+            else:
+                drawing_message_id = response.message_id
+                drawing_analyses = (
+                    ()
+                    if drawing_processing
+                    else tuple(
+                        state.drawing_analyses_by_message.get(
+                            response.message_id, {}
+                        ).values()
+                    )
+                )
+                drawing_review_decisions = tuple(
+                    decision
+                    for decision in sorted(
+                        state.drawing_review_decisions.values(),
+                        key=lambda item: state.drawing_review_decision_ordinal_by_id[
+                            item.id
+                        ],
+                    )
+                    if decision.message_id in conversation_message_ids
+                    and state.drawing_review_decision_ordinal_by_id[decision.id]
+                    < response_ordinal
+                )
             preceding_response_ids = tuple(
                 turn.agent_response_id for turn in turns[:-1] if turn.agent_response_id is not None
             )
@@ -964,15 +1480,9 @@ class TrialWorkspace:
                     allowed_response_ids=frozenset(preceding_response_ids),
                 ),
                 reference_evaluation=evaluation,
-                drawing_analyses=(
-                    ()
-                    if drawing_processing
-                    else tuple(
-                        state.drawing_analyses_by_message.get(
-                            response.message_id, {}
-                        ).values()
-                    )
-                ),
+                drawing_analyses=drawing_analyses,
+                drawing_review_decisions=drawing_review_decisions,
+                drawing_message_id=drawing_message_id,
                 drawing_processing=drawing_processing,
                 guided_fields=tuple(
                     sorted(
@@ -1117,6 +1627,127 @@ class TrialWorkspace:
             state.drawing_analyses_by_message.setdefault(message_id, {})[
                 analysis.attachment_id
             ] = analysis
+        elif event.kind == "drawing_review_decided":
+            decision = DrawingReviewDecision(
+                id=_text(payload, "id"),
+                command_id=_text(payload, "command_id"),
+                message_id=_text(payload, "message_id"),
+                review_item_id=_text(payload, "review_item_id"),
+                action=DrawingReviewDecisionAction(_text(payload, "action")),
+                decided_by=_text(payload, "decided_by"),
+                decided_at=event.occurred_at,
+                candidate_id=_optional_text(payload, "candidate_id"),
+                resolved_value=_optional_text(payload, "resolved_value"),
+                subject_ref=_optional_text(payload, "subject_ref"),
+                note=_text_allow_empty(payload, "note"),
+                supersedes_decision_id=_optional_text(
+                    payload,
+                    "supersedes_decision_id",
+                ),
+            )
+            if decision.id in state.drawing_review_decisions:
+                raise ValueError("duplicate drawing review decision id")
+            if decision.command_id in state.drawing_review_decision_id_by_command:
+                raise ValueError("duplicate drawing review decision command id")
+            review_item = _find_drawing_review_item(
+                state,
+                message_id=decision.message_id,
+                review_item_id=decision.review_item_id,
+            )
+            if decision.candidate_id is not None:
+                candidate = next(
+                    (
+                        item
+                        for item in review_item.candidates
+                        if item.id == decision.candidate_id
+                    ),
+                    None,
+                )
+                if candidate is None:
+                    raise ValueError(
+                        "drawing review candidate does not belong to the item"
+                    )
+                if decision.resolved_value != candidate.value:
+                    raise ValueError(
+                        "drawing review resolved value does not match its candidate"
+                    )
+            history = state.drawing_review_decision_ids_by_item.setdefault(
+                (decision.message_id, decision.review_item_id),
+                [],
+            )
+            expected_supersedes = history[-1] if history else None
+            if decision.supersedes_decision_id != expected_supersedes:
+                raise ValueError("drawing review decision history is not append-only")
+            state.drawing_review_decisions[decision.id] = decision
+            state.drawing_review_decision_ordinal_by_id[decision.id] = ordinal
+            history.append(decision.id)
+            state.drawing_review_decision_id_by_command[decision.command_id] = decision.id
+        elif event.kind == "drawing_quote_basis_recorded":
+            basis = DrawingQuoteBasis(
+                id=_text(payload, "id"),
+                command_id=_text(payload, "command_id"),
+                conversation_id=_text(payload, "conversation_id"),
+                inquiry_id=_text(payload, "inquiry_id"),
+                quote_version=_integer(payload, "quote_version"),
+                active_drawing_message_id=_optional_text(
+                    payload,
+                    "active_drawing_message_id",
+                ),
+                attachment_fingerprint=_text(payload, "attachment_fingerprint"),
+                fact_digest=_text(payload, "fact_digest"),
+                decision_ids=_strings(payload, "decision_ids"),
+                workspace_revision=_integer(payload, "workspace_revision"),
+                recorded_at=event.occurred_at,
+            )
+            conversation = self._conversation(state, basis.conversation_id)
+            if conversation.inquiry_id != basis.inquiry_id:
+                raise ValueError("drawing quote basis does not match its inquiry")
+            key = (basis.inquiry_id, basis.quote_version)
+            if key in state.drawing_quote_bases:
+                raise ValueError("duplicate drawing quote basis")
+            if basis.command_id in state.drawing_quote_basis_id_by_command:
+                raise ValueError("duplicate drawing quote basis command id")
+            state.drawing_quote_bases[key] = basis
+            state.drawing_quote_basis_id_by_command[basis.command_id] = basis.id
+        elif event.kind == "drawing_quote_basis_validated":
+            validation = DrawingQuoteBasisValidation(
+                id=_text(payload, "id"),
+                command_id=_text(payload, "command_id"),
+                basis_id=_text(payload, "basis_id"),
+                conversation_id=_text(payload, "conversation_id"),
+                inquiry_id=_text(payload, "inquiry_id"),
+                quote_version=_integer(payload, "quote_version"),
+                validated_by=_text(payload, "validated_by"),
+                workspace_revision=_integer(payload, "workspace_revision"),
+                validated_at=event.occurred_at,
+            )
+            quote_key = (validation.inquiry_id, validation.quote_version)
+            frozen_basis = state.drawing_quote_bases.get(quote_key)
+            if frozen_basis is None or frozen_basis.id != validation.basis_id:
+                raise ValueError(
+                    "drawing quote basis validation requires its frozen basis"
+                )
+            if validation.conversation_id != frozen_basis.conversation_id:
+                raise ValueError(
+                    "drawing quote basis validation conversation does not match"
+                )
+            if validation.id in state.drawing_quote_basis_validations:
+                raise ValueError("duplicate drawing quote basis validation")
+            if (
+                validation.command_id
+                in state.drawing_quote_basis_validation_id_by_command
+            ):
+                raise ValueError(
+                    "duplicate drawing quote basis validation command id"
+                )
+            state.drawing_quote_basis_validations[validation.id] = validation
+            state.drawing_quote_basis_validation_ids_by_quote.setdefault(
+                quote_key,
+                [],
+            ).append(validation.id)
+            state.drawing_quote_basis_validation_id_by_command[
+                validation.command_id
+            ] = validation.id
         elif event.kind == "conversation_closed":
             conversation = state.conversations[_text(payload, "conversation_id")]
             conversation.status = ConversationStatus.CLOSED
@@ -1176,6 +1807,24 @@ class TrialWorkspace:
             state.runs[run.id] = run
             state.run_ids_in_order.append(run.id)
             state.nodes_by_run[run.id] = []
+        elif event.kind == "drawing_input_frozen":
+            frozen = FrozenDrawingInput(
+                run_id=_text(payload, "run_id"),
+                source_message_id=_optional_text(payload, "source_message_id"),
+                decision_ids=_strings(payload, "decision_ids"),
+                frozen_at=event.occurred_at,
+            )
+            frozen_run = state.runs.get(frozen.run_id)
+            if frozen_run is None:
+                raise ValueError("frozen drawing input references an unknown Agent run")
+            if frozen_run.status is not AgentRunStatus.RUNNING:
+                raise ValueError(
+                    "drawing input can only be frozen for a running Agent run"
+                )
+            if frozen.run_id in state.frozen_drawing_input_by_run:
+                raise ValueError("duplicate frozen drawing input for Agent run")
+            _validate_frozen_drawing_input(state, frozen)
+            state.frozen_drawing_input_by_run[frozen.run_id] = frozen
         elif event.kind == "node_recorded":
             node = AgentNode(
                 sequence=_integer(payload, "sequence"),
@@ -1213,6 +1862,7 @@ class TrialWorkspace:
                 customer_intent=_optional_enum(payload, "customer_intent", CustomerIntent),
             )
             state.responses[response.id] = response
+            state.response_ordinal_by_id[response.id] = ordinal
             state.response_ids_by_message.setdefault(response.message_id, []).append(
                 response.id
             )
@@ -1247,8 +1897,11 @@ class TrialWorkspace:
                 error_code=_text(payload, "error_code"),
             )
         elif event.kind == "candidate_confirmed":
-            key = (_text(payload, "conversation_id"), _text(payload, "field"))
-            state.confirmed_candidate_by_field[key] = (
+            candidate_key = (
+                _text(payload, "conversation_id"),
+                _text(payload, "field"),
+            )
+            state.confirmed_candidate_by_field[candidate_key] = (
                 _text(payload, "candidate_entry_id"),
                 ordinal,
             )
@@ -1559,6 +2212,106 @@ def _owner_task_kind(
     return None
 
 
+def _frozen_drawing_input(
+    state: _State,
+    run_id: str,
+    *,
+    expected_conversation_id: str,
+) -> tuple[str | None, tuple[str, ...]] | None:
+    frozen = state.frozen_drawing_input_by_run.get(run_id)
+    if frozen is not None:
+        _validate_frozen_drawing_input(
+            state,
+            frozen,
+            expected_conversation_id=expected_conversation_id,
+        )
+        return frozen.source_message_id, frozen.decision_ids
+
+    return _legacy_frozen_drawing_input(
+        state,
+        run_id,
+        expected_conversation_id=expected_conversation_id,
+    )
+
+
+def _legacy_frozen_drawing_input(
+    state: _State,
+    run_id: str,
+    *,
+    expected_conversation_id: str,
+) -> tuple[str | None, tuple[str, ...]] | None:
+    """Read the transitional trace-node format written before the typed event."""
+
+    node = next(
+        (
+            item
+            for item in reversed(state.nodes_by_run.get(run_id, ()))
+            if item.name == "drawing_context_frozen"
+        ),
+        None,
+    )
+    if node is None:
+        return None
+    summary = dict(node.output_summary)
+    raw_source_message_id = summary.get("source_message_id")
+    raw_decision_ids = summary.get("decision_ids")
+    if raw_source_message_id is None or raw_decision_ids is None:
+        raise ValueError("frozen drawing context node is incomplete")
+    source_message_id = (
+        None if raw_source_message_id == "none" else raw_source_message_id
+    )
+    if source_message_id is not None and source_message_id not in state.messages:
+        raise ValueError("frozen drawing context references an unknown message")
+    decision_ids = (
+        ()
+        if raw_decision_ids == "none"
+        else tuple(item for item in raw_decision_ids.split(",") if item)
+    )
+    legacy = FrozenDrawingInput(
+        run_id=run_id,
+        source_message_id=source_message_id,
+        decision_ids=decision_ids,
+        frozen_at=node.observed_at,
+    )
+    _validate_frozen_drawing_input(
+        state,
+        legacy,
+        expected_conversation_id=expected_conversation_id,
+    )
+    return source_message_id, decision_ids
+
+
+def _validate_frozen_drawing_input(
+    state: _State,
+    frozen: FrozenDrawingInput,
+    *,
+    expected_conversation_id: str | None = None,
+) -> None:
+    run = state.runs.get(frozen.run_id)
+    if run is None:
+        raise ValueError("frozen drawing input references an unknown Agent run")
+    conversation_id = expected_conversation_id or run.conversation_id
+    if run.conversation_id != conversation_id:
+        raise ValueError("frozen drawing input does not match the replay conversation")
+    if frozen.source_message_id is None:
+        return
+    source_message = state.messages.get(frozen.source_message_id)
+    if source_message is None:
+        raise ValueError("frozen drawing input references an unknown message")
+    if source_message.conversation_id != conversation_id:
+        raise ValueError("frozen drawing message does not belong to the Agent conversation")
+    decisions: list[DrawingReviewDecision] = []
+    for decision_id in frozen.decision_ids:
+        decision = state.drawing_review_decisions.get(decision_id)
+        if decision is None:
+            raise ValueError("frozen drawing input references an unknown decision")
+        decisions.append(decision)
+    if any(
+        decision.message_id != frozen.source_message_id for decision in decisions
+    ):
+        raise ValueError("frozen drawing decision does not match its source message")
+
+
 def _response_was_sent_while_drawing_processing(
     state: _State,
     response: AgentResponse,
@@ -1584,6 +2337,180 @@ def _same_evaluation(
         and existing.expected_candidates == command.expected_candidates
         and existing.issue_tags == command.issue_tags
         and existing.note == command.note
+    )
+
+
+def _drawing_quote_snapshot(
+    state: _State,
+    conversation_id: str,
+) -> DrawingQuoteSnapshot:
+    conversation = state.conversations.get(conversation_id)
+    if conversation is None:
+        raise KeyError(conversation_id)
+    for message_id in reversed(conversation.message_ids):
+        message = state.messages[message_id]
+        if not message.attachments:
+            continue
+        by_attachment = state.drawing_analyses_by_message.get(message_id, {})
+        analyses = tuple(
+            by_attachment[attachment.id]
+            for attachment in message.attachments
+            if attachment.id in by_attachment
+        )
+        decisions = tuple(
+            decision
+            for decision in sorted(
+                state.drawing_review_decisions.values(),
+                key=lambda item: state.drawing_review_decision_ordinal_by_id[item.id],
+            )
+            if decision.message_id == message_id
+        )
+        return DrawingQuoteSnapshot(
+            conversation_id=conversation_id,
+            workspace_revision=state.revision,
+            active_message_id=message_id,
+            attachment_sha256s=tuple(
+                sorted(attachment.sha256 for attachment in message.attachments)
+            ),
+            analyses=analyses,
+            decisions=decisions,
+            pending=len(analyses) != len(message.attachments),
+        )
+    return DrawingQuoteSnapshot(
+        conversation_id=conversation_id,
+        workspace_revision=state.revision,
+        active_message_id=None,
+        attachment_sha256s=(),
+        analyses=(),
+        decisions=(),
+    )
+
+
+def _same_drawing_quote_gate(
+    left: DrawingQuoteGate,
+    right: DrawingQuoteGate,
+) -> bool:
+    return (
+        left.snapshot.conversation_id == right.snapshot.conversation_id
+        and left.snapshot.active_message_id == right.snapshot.active_message_id
+        and left.attachment_fingerprint == right.attachment_fingerprint
+        and left.fact_digest == right.fact_digest
+        and left.decision_ids == right.decision_ids
+    )
+
+
+def _drawing_quote_gate_matches_basis(
+    gate: DrawingQuoteGate,
+    basis: DrawingQuoteBasis,
+) -> bool:
+    return drawing_quote_basis_matches(gate, basis)
+
+
+def _drawing_quote_basis_by_id(
+    state: _State,
+    basis_id: str | None,
+) -> DrawingQuoteBasis | None:
+    if basis_id is None:
+        return None
+    return next(
+        (item for item in state.drawing_quote_bases.values() if item.id == basis_id),
+        None,
+    )
+
+
+def _drawing_quote_basis_validation_by_id(
+    state: _State,
+    validation_id: str | None,
+) -> DrawingQuoteBasisValidation | None:
+    if validation_id is None:
+        return None
+    return next(
+        (
+            item
+            for item in state.drawing_quote_basis_validations.values()
+            if item.id == validation_id
+        ),
+        None,
+    )
+
+
+def _drawing_quote_basis_payload(basis: DrawingQuoteBasis) -> dict[str, object]:
+    return {
+        "id": basis.id,
+        "command_id": basis.command_id,
+        "conversation_id": basis.conversation_id,
+        "inquiry_id": basis.inquiry_id,
+        "quote_version": basis.quote_version,
+        "active_drawing_message_id": basis.active_drawing_message_id,
+        "attachment_fingerprint": basis.attachment_fingerprint,
+        "fact_digest": basis.fact_digest,
+        "decision_ids": list(basis.decision_ids),
+        "workspace_revision": basis.workspace_revision,
+    }
+
+
+def _drawing_quote_basis_validation_payload(
+    validation: DrawingQuoteBasisValidation,
+) -> dict[str, object]:
+    return {
+        "id": validation.id,
+        "command_id": validation.command_id,
+        "basis_id": validation.basis_id,
+        "conversation_id": validation.conversation_id,
+        "inquiry_id": validation.inquiry_id,
+        "quote_version": validation.quote_version,
+        "validated_by": validation.validated_by,
+        "workspace_revision": validation.workspace_revision,
+    }
+
+
+def _find_drawing_review_item(
+    state: _State,
+    *,
+    message_id: str,
+    review_item_id: str,
+) -> DrawingReviewItemSnapshot:
+    matches = tuple(
+        item
+        for analysis in state.drawing_analyses_by_message.get(message_id, {}).values()
+        for item in drawing_review_items(analysis)
+        if item.id == review_item_id
+    )
+    if not matches:
+        raise KeyError(review_item_id)
+    if len(matches) > 1:
+        raise ValueError("drawing review item identity is not unique on the message")
+    return matches[0]
+
+
+def _same_drawing_review_decision(
+    decision: DrawingReviewDecision,
+    command: DrawingReviewDecisionInput,
+    review_item: DrawingReviewItemSnapshot,
+) -> bool:
+    candidate = next(
+        (
+            item
+            for item in review_item.candidates
+            if item.id == command.candidate_id
+        ),
+        None,
+    )
+    resolved_value = (
+        command.manual_value
+        if command.action is DrawingReviewDecisionAction.MANUAL_VALUE
+        else (candidate.value if candidate is not None else None)
+    )
+    return (
+        decision.command_id == command.command_id
+        and decision.message_id == command.message_id
+        and decision.review_item_id == command.review_item_id
+        and decision.action is command.action
+        and decision.decided_by == command.decided_by
+        and decision.candidate_id == command.candidate_id
+        and decision.resolved_value == resolved_value
+        and decision.subject_ref == command.subject_ref
+        and decision.note == command.note
     )
 
 
@@ -1629,12 +2556,60 @@ def _drawing_analysis_event(
                 }
                 for fact in analysis.facts
             ],
+            "review_items": [
+                {
+                    "id": item.id,
+                    "review_type": item.review_type.value,
+                    "code": item.code,
+                    "severity": item.severity,
+                    "affected_field": item.affected_field,
+                    "candidates": [
+                        {
+                            "id": candidate.id,
+                            "value": candidate.value,
+                            "confidence": (
+                                str(candidate.confidence)
+                                if candidate.confidence is not None
+                                else None
+                            ),
+                            "evidence": [
+                                _drawing_evidence_payload(evidence)
+                                for evidence in candidate.evidence
+                            ],
+                        }
+                        for candidate in item.candidates
+                    ],
+                    "evidence_refs": list(item.evidence_refs),
+                    "page": item.page,
+                    "occurrence_count": item.occurrence_count,
+                    "reason_codes": list(item.reason_codes),
+                }
+                for item in analysis.review_items
+            ],
             "blocker_codes": list(analysis.blocker_codes),
             "warnings": list(analysis.warnings),
             "parser_version": analysis.parser_version,
             "pages_processed": analysis.pages_processed,
+            "schema_version": analysis.schema_version,
         },
     )
+
+
+def _drawing_evidence_payload(evidence: DrawingEvidenceSnapshot) -> dict[str, object]:
+    return {
+        "attachment_id": evidence.attachment_id,
+        "attachment_sha256": evidence.attachment_sha256,
+        "ref": evidence.ref,
+        "page": evidence.page,
+        "line": evidence.line,
+        "kind": evidence.kind,
+        "excerpt": evidence.excerpt,
+        "normalized_bbox": (
+            list(evidence.normalized_bbox)
+            if evidence.normalized_bbox is not None
+            else None
+        ),
+    }
 
 
 def _event(kind: str, occurred_at: datetime, payload: dict[str, object]) -> StoredTrialEvent:
@@ -1762,6 +2737,18 @@ def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
         )
         for item in _object_list(payload, "facts")
     )
+    review_items = tuple(
+        _drawing_review_item(
+            item,
+            attachment_id=attachment_id,
+            attachment_sha256=attachment_sha256,
+        )
+        for item in (
+            _object_list(payload, "review_items")
+            if "review_items" in payload
+            else ()
+        )
+    )
     return DrawingAnalysisSnapshot(
         attachment_id=attachment_id,
         attachment_sha256=attachment_sha256,
@@ -1777,6 +2764,64 @@ def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
             if "pages_processed" in payload
             else 0
         ),
+        review_items=review_items,
+        schema_version=(
+            _integer(payload, "schema_version")
+            if "schema_version" in payload
+            else 1
+        ),
+    )
+
+
+def _drawing_review_item(
+    payload: dict[str, object],
+    *,
+    attachment_id: str,
+    attachment_sha256: str,
+) -> DrawingReviewItemSnapshot:
+    candidates = tuple(
+        DrawingReviewCandidateSnapshot(
+            id=_text(item, "id"),
+            value=_text(item, "value"),
+            confidence=(
+                float(_text(item, "confidence"))
+                if item.get("confidence") is not None
+                else None
+            ),
+            evidence=tuple(
+                _drawing_evidence_object(
+                    evidence,
+                    attachment_id=attachment_id,
+                    attachment_sha256=attachment_sha256,
+                )
+                for evidence in _object_list(item, "evidence")
+            ),
+        )
+        for item in _object_list(payload, "candidates")
+    )
+    page = payload.get("page")
+    occurrence_count = payload.get("occurrence_count")
+    if page is not None and (not isinstance(page, int) or isinstance(page, bool)):
+        raise ValueError("trial drawing review page must be an integer or null")
+    if occurrence_count is not None and (
+        not isinstance(occurrence_count, int) or isinstance(occurrence_count, bool)
+    ):
+        raise ValueError("trial drawing review occurrence count must be an integer or null")
+    return DrawingReviewItemSnapshot(
+        id=_text(payload, "id"),
+        review_type=DrawingReviewType(_text(payload, "review_type")),
+        code=_text(payload, "code"),
+        severity=_text(payload, "severity"),
+        affected_field=_optional_text(payload, "affected_field"),
+        candidates=candidates,
+        evidence_refs=_strings(payload, "evidence_refs"),
+        page=page,
+        occurrence_count=occurrence_count,
+        reason_codes=(
+            _strings(payload, "reason_codes")
+            if "reason_codes" in payload
+            else ()
+        ),
     )
 
 
@@ -1791,7 +2836,19 @@ def _drawing_evidence(
         return None
     if not isinstance(raw, dict):
         raise ValueError("trial drawing evidence must be an object or null")
-    evidence = cast(dict[str, object], raw)
+    return _drawing_evidence_object(
+        cast(dict[str, object], raw),
+        attachment_id=attachment_id,
+        attachment_sha256=attachment_sha256,
+    )
+
+
+def _drawing_evidence_object(
+    evidence: dict[str, object],
+    *,
+    attachment_id: str,
+    attachment_sha256: str,
+) -> DrawingEvidenceSnapshot:
     raw_line = evidence.get("line")
     if raw_line is not None and (
         not isinstance(raw_line, int) or isinstance(raw_line, bool)

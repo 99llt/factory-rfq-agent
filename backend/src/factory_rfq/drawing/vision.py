@@ -43,6 +43,14 @@ from .analysis_module import (
     drawing_report_status,
 )
 from .application import DrawingFileSource, contains_untrusted_drawing_instruction
+from .fact_coordination import (
+    FactAnchor,
+    FactDisposition,
+    FactObservation,
+    FactRelation,
+    coordinate_facts,
+    stable_observation_id,
+)
 from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
 
 LOGGER = logging.getLogger(__name__)
@@ -1069,17 +1077,22 @@ def _merge_completion(
                 item.attachment_id == page.attachment_id for item in fact.evidence
             )
         ]
-        matching = next(
-            (fact for fact in same_kind if _same_value(fact.value, candidate.value)),
-            None,
+        candidate_coordination = _coordinate_visual_candidate(
+            same_kind,
+            kind=candidate.kind,
+            value=candidate.value,
+            confidence=candidate.confidence,
+            evidence=evidence,
         )
+        matching = candidate_coordination.matching
+        candidate_relation = candidate_coordination.relation
         if matching is not None:
             index = facts.index(matching)
             facts[index] = replace(
                 matching,
                 confidence=min(matching.confidence, candidate.confidence),
                 technical_status=DrawingTechnicalStatus.VERIFIED,
-                evidence=(*matching.evidence, evidence),
+                evidence=_unique_evidence((*matching.evidence, evidence)),
             )
             agreed_fields.add((page.attachment_id, candidate.kind))
             continue
@@ -1088,7 +1101,10 @@ def _merge_completion(
                 candidate,
                 page,
                 vision,
-                force=bool(same_kind),
+                force=(
+                    candidate_relation
+                    in {FactRelation.TRUE_CONFLICT, FactRelation.SCOPE_UNCERTAIN}
+                ),
                 deterministic_values=tuple(fact.value for fact in same_kind),
                 issues=issues,
                 heartbeat=heartbeat,
@@ -1107,7 +1123,11 @@ def _merge_completion(
                 (
                     fact
                     for fact in same_kind
-                    if _same_value(fact.value, recheck.matched_value or "")
+                    if _values_same(
+                        candidate.kind,
+                        fact.value,
+                        recheck.matched_value or "",
+                    )
                 ),
                 None,
             )
@@ -1116,16 +1136,22 @@ def _merge_completion(
                     resolved,
                     confidence=min(resolved.confidence, candidate.confidence),
                     technical_status=DrawingTechnicalStatus.VERIFIED,
-                    evidence=(*resolved.evidence, *recheck.evidence),
+                    evidence=_unique_evidence(
+                        (*resolved.evidence, *recheck.evidence)
+                    ),
                 )
                 agreed_fields.add((page.attachment_id, candidate.kind))
                 continue
         recheck_evidence = recheck.evidence if recheck is not None else ()
-        evidence_items = (evidence, *recheck_evidence)
-        if same_kind:
+        evidence_items = _unique_evidence((evidence, *recheck_evidence))
+        if (
+            same_kind
+            and candidate.kind in _CRITICAL_FACTS
+            and candidate_relation
+            in {FactRelation.TRUE_CONFLICT, FactRelation.SCOPE_UNCERTAIN}
+        ):
             if (
-                candidate.kind in _CRITICAL_FACTS
-                and recheck is not None
+                recheck is not None
                 and recheck.outcome is DrawingVisionRecheckOutcome.INCONCLUSIVE
             ):
                 for fact in same_kind:
@@ -1133,6 +1159,15 @@ def _merge_completion(
                         fact,
                         technical_status=DrawingTechnicalStatus.UNCERTAIN,
                     )
+                facts.append(
+                    PackageDrawingFact(
+                        kind=candidate.kind,
+                        value=candidate.value,
+                        confidence=candidate.confidence,
+                        technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                        evidence=evidence_items,
+                    )
+                )
                 issues.append(
                     DrawingAnalysisIssue(
                         code="critical_visual_recheck_inconclusive",
@@ -1149,6 +1184,14 @@ def _merge_completion(
                                 *(item.ref for item in evidence_items),
                             ]
                         ),
+                        reason_codes=tuple(
+                            dict.fromkeys(
+                                (
+                                    *candidate_coordination.reason_codes,
+                                    "visual_recheck_inconclusive",
+                                )
+                            )
+                        ),
                     )
                 )
                 continue
@@ -1157,6 +1200,15 @@ def _merge_completion(
                     fact,
                     technical_status=DrawingTechnicalStatus.CONFLICT,
                 )
+            facts.append(
+                PackageDrawingFact(
+                    kind=candidate.kind,
+                    value=candidate.value,
+                    confidence=candidate.confidence,
+                    technical_status=DrawingTechnicalStatus.CONFLICT,
+                    evidence=evidence_items,
+                )
+            )
             issues.append(
                 DrawingAnalysisIssue(
                     code="drawing_fact_conflict",
@@ -1171,6 +1223,78 @@ def _merge_completion(
                             *(item.ref for item in evidence_items),
                         ]
                     ),
+                    reason_codes=candidate_coordination.reason_codes,
+                )
+            )
+            continue
+        if same_kind:
+            if candidate_relation is FactRelation.TRUE_CONFLICT:
+                issue_code = "drawing_fact_conflict"
+                candidate_status = DrawingTechnicalStatus.CONFLICT
+                issue_severity = DrawingIssueSeverity.BLOCKER
+            else:
+                issue_code = (
+                    "drawing_fact_scope_uncertain"
+                    if candidate_relation is FactRelation.SCOPE_UNCERTAIN
+                    else "unverified_visual_candidate"
+                )
+                candidate_status = DrawingTechnicalStatus.UNCERTAIN
+                issue_severity = DrawingIssueSeverity.WARNING
+            requires_relationship_review = candidate_relation in {
+                FactRelation.TRUE_CONFLICT,
+                FactRelation.SCOPE_UNCERTAIN,
+            }
+            if requires_relationship_review:
+                for fact in same_kind:
+                    facts[facts.index(fact)] = replace(
+                        fact,
+                        technical_status=candidate_status,
+                    )
+            facts.append(
+                PackageDrawingFact(
+                    kind=candidate.kind,
+                    value=candidate.value,
+                    confidence=candidate.confidence,
+                    technical_status=candidate_status,
+                    evidence=evidence_items,
+                )
+            )
+            issues.append(
+                DrawingAnalysisIssue(
+                    code=issue_code,
+                    technical_status=candidate_status,
+                    severity=issue_severity,
+                    affected_field=candidate.kind,
+                    attachment_id=page.attachment_id,
+                    candidate_values=(
+                        tuple(
+                            dict.fromkeys(
+                                (
+                                    *(fact.value for fact in same_kind),
+                                    candidate.value,
+                                )
+                            )
+                        )
+                        if requires_relationship_review
+                        else (candidate.value,)
+                    ),
+                    evidence_refs=(
+                        tuple(
+                            dict.fromkeys(
+                                (
+                                    *(
+                                        item.ref
+                                        for fact in same_kind
+                                        for item in fact.evidence
+                                    ),
+                                    *(item.ref for item in evidence_items),
+                                )
+                            )
+                        )
+                        if requires_relationship_review
+                        else tuple(item.ref for item in evidence_items)
+                    ),
+                    reason_codes=candidate_coordination.reason_codes,
                 )
             )
             continue
@@ -1318,12 +1442,19 @@ def _recheck_candidate(
         (
             item
             for item in eligible
-            if any(_same_value(item.value, value) for value in deterministic_values)
+            if any(
+                _values_same(candidate.kind, item.value, value)
+                for value in deterministic_values
+            )
         ),
         None,
     )
     repeated_candidate = next(
-        (item for item in eligible if _same_value(item.value, candidate.value)),
+        (
+            item
+            for item in eligible
+            if _values_same(candidate.kind, item.value, candidate.value)
+        ),
         None,
     )
     if deterministic is not None and repeated_candidate is not None:
@@ -1389,6 +1520,144 @@ def _candidate_evidence(
         kind=DrawingEvidenceKind.VISION_REGION,
         normalized_bbox=candidate.normalized_bbox,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class _VisualCandidateCoordination:
+    matching: PackageDrawingFact | None
+    relation: FactRelation | None
+    reason_codes: tuple[str, ...]
+
+
+def _coordinate_visual_candidate(
+    existing: list[PackageDrawingFact],
+    *,
+    kind: DrawingFactKind,
+    value: str,
+    confidence: float,
+    evidence: DrawingEvidence,
+) -> _VisualCandidateCoordination:
+    existing_by_id: dict[str, PackageDrawingFact] = {}
+    observation_by_id: dict[str, FactObservation] = {}
+    for fact in existing:
+        observation = _fact_observation(fact)
+        existing_by_id.setdefault(observation.id, fact)
+        observation_by_id.setdefault(observation.id, observation)
+    incoming_anchor = _fact_anchor(evidence)
+    incoming_id = stable_observation_id(
+        kind=kind,
+        value=value,
+        anchors=(incoming_anchor,),
+        source_ref="vision-candidate",
+    )
+    incoming = FactObservation(
+        id=incoming_id,
+        kind=kind,
+        value=value,
+        confidence=confidence,
+        anchors=(incoming_anchor,),
+    )
+    coordination = coordinate_facts((*observation_by_id.values(), incoming))
+    outcome = coordination.outcome_for(incoming_id)
+    relevant = tuple(
+        relationship
+        for relationship in coordination.relationships
+        if incoming_id in relationship.observation_ids
+    )
+    relation: FactRelation | None
+    if outcome.disposition is FactDisposition.CONFLICT:
+        relation = FactRelation.TRUE_CONFLICT
+    elif outcome.disposition is FactDisposition.SCOPE_UNCERTAIN:
+        relation = FactRelation.SCOPE_UNCERTAIN
+    elif outcome.same_observation_ids:
+        matching_id = next(
+            (
+                item
+                for item in outcome.same_observation_ids
+                if item in existing_by_id
+            ),
+            None,
+        )
+        return _VisualCandidateCoordination(
+            matching=(existing_by_id[matching_id] if matching_id is not None else None),
+            relation=FactRelation.SAME,
+            reason_codes=outcome.reason_codes,
+        )
+    else:
+        relation = next(
+            (
+                item.relation
+                for item in relevant
+                if item.relation
+                in {FactRelation.DIFFERENT_SUBJECT, FactRelation.COMPLEMENTARY}
+            ),
+            None,
+        )
+    return _VisualCandidateCoordination(
+        matching=None,
+        relation=relation,
+        reason_codes=outcome.reason_codes,
+    )
+
+
+def _fact_observation(
+    fact: PackageDrawingFact,
+) -> FactObservation:
+    evidence = _unique_evidence(fact.evidence)
+    anchors = tuple(_fact_anchor(item) for item in evidence)
+    observation_id = stable_observation_id(
+        kind=fact.kind,
+        value=fact.value,
+        anchors=anchors,
+        source_ref="package-fact",
+    )
+    return FactObservation(
+        id=observation_id,
+        kind=fact.kind,
+        value=fact.value,
+        confidence=fact.confidence,
+        anchors=anchors,
+    )
+
+
+def _unique_evidence(
+    evidence: Iterable[DrawingEvidence],
+) -> tuple[DrawingEvidence, ...]:
+    return tuple({item.ref: item for item in evidence}.values())
+
+
+def _fact_anchor(evidence: DrawingEvidence) -> FactAnchor:
+    return FactAnchor(
+        attachment_id=evidence.attachment_id,
+        page=evidence.page,
+        reference=evidence.ref,
+        line=evidence.line,
+        normalized_bbox=evidence.normalized_bbox,
+    )
+
+
+def _values_same(kind: DrawingFactKind, left: str, right: str) -> bool:
+    if not left.strip() or not right.strip():
+        return False
+    anchors = (
+        FactAnchor(
+            attachment_id="value-comparison",
+            page=1,
+            reference="value-comparison:left",
+        ),
+        FactAnchor(
+            attachment_id="value-comparison",
+            page=1,
+            reference="value-comparison:right",
+        ),
+    )
+    result = coordinate_facts(
+        (
+            FactObservation("left", kind, left, 1.0, (anchors[0],)),
+            FactObservation("right", kind, right, 1.0, (anchors[1],)),
+        )
+    )
+    return result.relationships[0].relation is FactRelation.SAME
 
 
 def _bounded_kimi_image(page: RenderedDrawingPage) -> RenderedDrawingPage:
@@ -1521,10 +1790,6 @@ def _vision_failure_code(error: Exception) -> str:
     if isinstance(error, DrawingVisionError):
         return "visual_analysis_failed"
     return "visual_analysis_internal_error"
-
-
-def _same_value(left: str, right: str) -> bool:
-    return " ".join(left.casefold().split()) == " ".join(right.casefold().split())
 
 
 def _bounded_size(width: int, height: int, max_pixels: int) -> tuple[int, int]:

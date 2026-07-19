@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -70,6 +70,28 @@ class JsonlTrialEventStore:
             if len(existing) != expected_revision:
                 return False
             self._append_unlocked(events)
+            return True
+
+    def append_and_execute_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+        operation: Callable[[], None],
+    ) -> bool:
+        """Serialize one local side effect with the event revision it consumes.
+
+        The permit event is durable before the operation runs.  If the operation
+        fails, the unused permit remains auditable and a retry must revalidate the
+        then-current revision.
+        """
+
+        with self._lock, self._exclusive_file_lock():
+            existing = self._read_unlocked()
+            if len(existing) != expected_revision:
+                return False
+            self._append_unlocked(events)
+            operation()
             return True
 
     def _append_unlocked(self, events: tuple[StoredTrialEvent, ...]) -> None:

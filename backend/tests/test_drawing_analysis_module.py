@@ -29,10 +29,14 @@ from factory_rfq.drawing.analysis_module import (
     InMemoryDrawingAnalysisRepository,
     LegacyDrawingPackageProcessor,
     PackageDrawingFact,
+    _coordinate_legacy_facts,
 )
 from factory_rfq.drawing.model import (
+    DrawingAnalysisResult,
+    DrawingDisposition,
     DrawingEvidence,
     DrawingEvidenceKind,
+    DrawingFact,
     DrawingFactKind,
 )
 from factory_rfq.drawing.vision import (
@@ -52,6 +56,7 @@ from factory_rfq.drawing.vision import (
     _bounded_kimi_image,
     _BudgetedDrawingVisionModel,
     _completion,
+    _fact_observation,
     _merge_completion,
 )
 from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
@@ -172,6 +177,23 @@ class UnexpectedVisionModel:
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         del image
         raise AssertionError("Non-critical conflicts must not trigger a crop recall.")
+
+
+class FixedLegacyAnalyzer:
+    def __init__(self, result: DrawingAnalysisResult) -> None:
+        self._result = result
+
+    def analyze(self, request):  # type: ignore[no-untyped-def]
+        del request
+        return self._result
+
+
+class MappingLegacyAnalyzer:
+    def __init__(self, results: dict[str, DrawingAnalysisResult]) -> None:
+        self._results = results
+
+    def analyze(self, request):  # type: ignore[no-untyped-def]
+        return self._results[request.attachment_id]
 
 
 class FixedVisionModel:
@@ -599,6 +621,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                     attachment_id="attachment-001",
                     page=2,
                     occurrence_count=3,
+                    reason_codes=("invalid_candidate_contract",),
                 ),
             ),
             attachments=(),
@@ -626,6 +649,15 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
 
         self.assertEqual(restored.issues[0].page, 2)
         self.assertEqual(restored.issues[0].occurrence_count, 3)
+        self.assertEqual(
+            restored.issues[0].reason_codes,
+            ("invalid_candidate_contract",),
+        )
+
+        legacy_payload = _report_payload(report)
+        del legacy_payload["issues"][0]["reason_codes"]
+        record.report_payload = legacy_payload
+        self.assertEqual(_report(record).issues[0].reason_codes, ())
 
     def test_drawing_vision_config_rejects_untyped_api_profile(self) -> None:
         with self.assertRaisesRegex(ValueError, "API profile"):
@@ -999,6 +1031,146 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
         self.assertIn("visual_cohort_not_promoted", {issue.code for issue in issues})
 
+    def test_equivalent_thread_spelling_verifies_without_a_false_conflict(self) -> None:
+        facts = [
+            _package_fact(
+                kind=DrawingFactKind.THREAD,
+                value="M42×4(P1)-6g",
+                status=DrawingTechnicalStatus.UNCERTAIN,
+            )
+        ]
+        issues = []
+
+        _merge_completion(
+            completion=_vision_completion(
+                kind=DrawingFactKind.THREAD,
+                value="M42x4(P1)-6G",
+            ),
+            page=_rendered_test_page(),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.VERIFIED)
+        self.assertEqual(len(facts[0].evidence), 2)
+        self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
+
+    def test_noncritical_thread_scope_uncertainty_keeps_both_sides_for_review(
+        self,
+    ) -> None:
+        facts = [
+            _package_fact(
+                kind=DrawingFactKind.THREAD,
+                value="M6x1-6H",
+                status=DrawingTechnicalStatus.VERIFIED,
+            )
+        ]
+        issues = []
+
+        _merge_completion(
+            completion=_vision_completion(
+                kind=DrawingFactKind.THREAD,
+                value="M8x1.25-6H",
+            ),
+            page=_rendered_test_page(),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
+        scope = next(
+            issue for issue in issues if issue.code == "drawing_fact_scope_uncertain"
+        )
+        retained = next(fact for fact in facts if fact.value == "M8x1.25-6H")
+        self.assertEqual(retained.kind, DrawingFactKind.THREAD)
+        self.assertEqual(retained.technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertEqual(retained.evidence[0].kind, DrawingEvidenceKind.VISION_REGION)
+        self.assertEqual(set(scope.candidate_values), {"M6x1-6H", "M8x1.25-6H"})
+        self.assertEqual(
+            set(scope.evidence_refs),
+            {item.ref for fact in facts for item in fact.evidence},
+        )
+        self.assertEqual(scope.reason_codes, ("same_field_scope_not_proven",))
+
+    def test_noncritical_same_feature_conflict_keeps_both_sides_for_review(
+        self,
+    ) -> None:
+        facts = [
+            _package_fact(
+                kind=DrawingFactKind.THREAD,
+                value="M6x1-6H",
+                status=DrawingTechnicalStatus.VERIFIED,
+            )
+        ]
+        issues: list[DrawingAnalysisIssue] = []
+
+        _merge_completion(
+            completion=_vision_completion(
+                kind=DrawingFactKind.THREAD,
+                value="M8x1.25-6H",
+                bbox=(0.1, 0.1, 0.25, 0.05),
+            ),
+            page=_rendered_test_page(),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        conflict = next(issue for issue in issues if issue.code == "drawing_fact_conflict")
+        self.assertTrue(
+            all(
+                fact.technical_status is DrawingTechnicalStatus.CONFLICT
+                for fact in facts
+            )
+        )
+        self.assertEqual(set(conflict.candidate_values), {"M6x1-6H", "M8x1.25-6H"})
+        self.assertEqual(
+            set(conflict.evidence_refs),
+            {item.ref for fact in facts for item in fact.evidence},
+        )
+        self.assertEqual(
+            conflict.reason_codes,
+            ("same_subject_values_are_incompatible",),
+        )
+
+    def test_sandblast_and_hard_anodize_are_complementary_not_conflicting(self) -> None:
+        facts = [
+            _package_fact(
+                kind=DrawingFactKind.SURFACE_TREATMENT,
+                value="Sandblast, Sand type #120",
+                status=DrawingTechnicalStatus.VERIFIED,
+            )
+        ]
+        issues = []
+
+        _merge_completion(
+            completion=_vision_completion(
+                kind=DrawingFactKind.SURFACE_TREATMENT,
+                value="Hard anodized, black",
+            ),
+            page=_rendered_test_page(),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.VERIFIED)
+        self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
+        self.assertNotIn("drawing_fact_scope_uncertain", {issue.code for issue in issues})
+        self.assertEqual([issue.code for issue in issues], ["unverified_visual_candidate"])
+        self.assertEqual(
+            issues[0].reason_codes,
+            ("approved_process_compatibility",),
+        )
+
     def test_crop_recheck_can_resolve_a_false_visual_conflict(self) -> None:
         output = BytesIO()
         Image.new("RGB", (20, 20), "white").save(output, format="PNG")
@@ -1151,6 +1323,43 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             len(inconclusive.evidence_refs),
             len(set(inconclusive.evidence_refs)),
         )
+        visual_candidate = next(fact for fact in facts if fact.value == "Z")
+        self.assertEqual(
+            visual_candidate.technical_status,
+            DrawingTechnicalStatus.UNCERTAIN,
+        )
+        self.assertEqual(visual_candidate.confidence, 0.99)
+        self.assertTrue(
+            {item.ref for item in visual_candidate.evidence}.issubset(
+                set(inconclusive.evidence_refs)
+            )
+        )
+
+    def test_repeated_equivalent_visual_evidence_is_deduplicated(self) -> None:
+        facts = [
+            _package_fact(
+                kind=DrawingFactKind.MATERIAL,
+                value="6061-T6",
+                status=DrawingTechnicalStatus.UNCERTAIN,
+            )
+        ]
+        completion = _vision_completion(
+            kind=DrawingFactKind.MATERIAL,
+            value="6061 T6",
+        )
+
+        for _ in range(3):
+            _merge_completion(
+                completion=completion,
+                page=_rendered_test_page(),
+                vision=UnexpectedVisionModel(),
+                facts=facts,
+                issues=[],
+                agreed_fields=set(),
+            )
+
+        refs = tuple(item.ref for item in facts[0].evidence)
+        self.assertEqual(len(refs), len(set(refs)))
 
     def test_visual_evidence_only_validates_facts_from_the_same_attachment(self) -> None:
         primary = PackageDrawingFact(
@@ -1216,9 +1425,12 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             agreed_fields=set(),
         )
 
-        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.CONFLICT)
+        self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
         self.assertEqual(facts[1].technical_status, DrawingTechnicalStatus.UNCERTAIN)
         self.assertEqual(issues[0].attachment_id, "primary-001")
+        self.assertEqual(issues[0].code, "drawing_fact_scope_uncertain")
+        retained = next(fact for fact in facts if fact is not primary and fact is not supplementary)
+        self.assertEqual(retained.evidence[0].attachment_id, "primary-001")
 
     def test_distinct_visual_regions_have_distinct_stable_evidence_refs(self) -> None:
         first = DrawingEvidence(
@@ -1240,6 +1452,283 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
 
         self.assertNotEqual(first.ref, second.ref)
         self.assertIn("region:", first.ref)
+
+    def test_visual_fact_identity_uses_all_evidence_independent_of_tuple_order(
+        self,
+    ) -> None:
+        first = DrawingEvidence(
+            attachment_id="drawing-001",
+            attachment_sha256="a" * 64,
+            page=1,
+            text="M6x1-6H",
+            kind=DrawingEvidenceKind.PDF_TEXT,
+        )
+        second = DrawingEvidence(
+            attachment_id="drawing-001",
+            attachment_sha256="a" * 64,
+            page=2,
+            text="M6x1-6H",
+            kind=DrawingEvidenceKind.VISION_REGION,
+            normalized_bbox=(0.6, 0.7, 0.2, 0.1),
+        )
+        fact = PackageDrawingFact(
+            kind=DrawingFactKind.THREAD,
+            value="M6x1-6H",
+            confidence=0.97,
+            technical_status=DrawingTechnicalStatus.VERIFIED,
+            evidence=(first, second),
+        )
+
+        forward_id = _fact_observation(fact).id
+        reverse_id = _fact_observation(
+            replace(fact, evidence=(second, first))
+        ).id
+        partial_id = _fact_observation(replace(fact, evidence=(first,))).id
+
+        self.assertEqual(forward_id, reverse_id)
+        self.assertNotEqual(forward_id, partial_id)
+
+    def test_legacy_conflict_is_lifted_with_candidates_and_evidence(self) -> None:
+        sha = "c" * 64
+        material_facts = tuple(
+            DrawingFact(
+                kind=DrawingFactKind.MATERIAL,
+                value=value,
+                confidence=0.98,
+                evidence=DrawingEvidence(
+                    attachment_id="attachment-conflict",
+                    attachment_sha256=sha,
+                    page=page,
+                    line=1,
+                    text=f"Material: {value}",
+                    kind=DrawingEvidenceKind.PDF_TEXT,
+                ),
+            )
+            for page, value in ((1, "6061-T6"), (2, "7075-T6"))
+        )
+        analyzer = FixedLegacyAnalyzer(
+            DrawingAnalysisResult(
+                attachment_id="attachment-conflict",
+                attachment_sha256=sha,
+                disposition=DrawingDisposition.REVIEW_REQUIRED,
+                facts=material_facts,
+                blocker_codes=("drawing_fact_conflict:material",),
+                warnings=(),
+                parser_version="fixture-v1",
+                pages_processed=2,
+            )
+        )
+        repository = InMemoryDrawingAnalysisRepository()
+        ids = count(1)
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="none",
+            prompt_version="none",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(analyzer),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        module.submit(
+            DrawingPackage(
+                package_id="package-conflict",
+                package_version=1,
+                customer_ref="customer-001",
+                inquiry_id="inquiry-001",
+                inquiry_version=1,
+                attachments=(
+                    DrawingPackageAttachment(
+                        attachment_id="attachment-conflict",
+                        role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                        filename="conflict.pdf",
+                        media_type="application/pdf",
+                        size_bytes=100,
+                        sha256=sha,
+                        storage_key="accepted/conflict.pdf",
+                    ),
+                ),
+            )
+        )
+
+        report = worker.run_once()
+
+        assert report is not None
+        conflicts = [
+            issue for issue in report.issues if issue.code == "drawing_fact_conflict"
+        ]
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0].affected_field, DrawingFactKind.MATERIAL)
+        self.assertEqual(set(conflicts[0].candidate_values), {"6061-T6", "7075-T6"})
+        self.assertEqual(
+            set(conflicts[0].evidence_refs),
+            {fact.evidence.ref for fact in material_facts},
+        )
+        self.assertTrue(
+            all(
+                fact.technical_status is DrawingTechnicalStatus.CONFLICT
+                for fact in report.facts
+            )
+        )
+        self.assertEqual(
+            report.attachments[0].technical_status,
+            DrawingTechnicalStatus.CONFLICT,
+        )
+
+    def test_legacy_scope_uncertainty_keeps_candidates_evidence_and_reason(self) -> None:
+        facts = tuple(
+            PackageDrawingFact(
+                kind=DrawingFactKind.THREAD,
+                value=value,
+                confidence=0.94,
+                technical_status=DrawingTechnicalStatus.VERIFIED,
+                evidence=(
+                    DrawingEvidence(
+                        attachment_id="attachment-scope",
+                        attachment_sha256="d" * 64,
+                        page=page,
+                        line=1,
+                        text=value,
+                        kind=DrawingEvidenceKind.PDF_TEXT,
+                    ),
+                ),
+            )
+            for page, value in ((1, "M6x1-6H"), (2, "M8x1.25-6H"))
+        )
+
+        coordinated, issues, replaced_codes = _coordinate_legacy_facts(facts)
+
+        self.assertEqual(
+            replaced_codes,
+            frozenset({"drawing_fact_scope_uncertain:thread"}),
+        )
+        self.assertTrue(
+            all(
+                fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
+                for fact in coordinated
+            )
+        )
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0].code, "drawing_fact_scope_uncertain")
+        self.assertEqual(set(issues[0].candidate_values), {"M6x1-6H", "M8x1.25-6H"})
+        self.assertEqual(
+            set(issues[0].evidence_refs),
+            {fact.evidence[0].ref for fact in facts},
+        )
+        self.assertEqual(issues[0].reason_codes, ("same_field_scope_not_proven",))
+
+    def test_package_coordination_catches_cross_attachment_material_difference(
+        self,
+    ) -> None:
+        attachments = (
+            DrawingPackageAttachment(
+                attachment_id="attachment-main",
+                role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                filename="main.pdf",
+                media_type="application/pdf",
+                size_bytes=100,
+                sha256="e" * 64,
+                storage_key="accepted/main.pdf",
+            ),
+            DrawingPackageAttachment(
+                attachment_id="attachment-supplement",
+                role=DrawingAttachmentRole.SUPPLEMENTARY_DRAWING,
+                filename="supplement.pdf",
+                media_type="application/pdf",
+                size_bytes=100,
+                sha256="f" * 64,
+                storage_key="accepted/supplement.pdf",
+            ),
+        )
+        results = {
+            attachment.attachment_id: DrawingAnalysisResult(
+                attachment_id=attachment.attachment_id,
+                attachment_sha256=attachment.sha256,
+                disposition=DrawingDisposition.ANALYZED,
+                facts=(
+                    DrawingFact(
+                        kind=DrawingFactKind.MATERIAL,
+                        value=value,
+                        confidence=0.98,
+                        evidence=DrawingEvidence(
+                            attachment_id=attachment.attachment_id,
+                            attachment_sha256=attachment.sha256,
+                            page=1,
+                            line=1,
+                            text=value,
+                            kind=DrawingEvidenceKind.PDF_TEXT,
+                        ),
+                        requires_owner_confirmation=False,
+                    ),
+                ),
+                blocker_codes=(),
+                warnings=(),
+                parser_version="fixture-v1",
+                pages_processed=1,
+            )
+            for attachment, value in zip(
+                attachments,
+                ("6061-T6", "7075-T6"),
+                strict=True,
+            )
+        }
+        repository = InMemoryDrawingAnalysisRepository()
+        ids = count(1)
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=lambda: f"drawing-{next(ids):03d}",
+            analyzer_version="package-analysis-v2",
+            model_version="none",
+            prompt_version="none",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=LegacyDrawingPackageProcessor(MappingLegacyAnalyzer(results)),
+            clock=lambda: NOW,
+            id_factory=lambda: f"report-{next(ids):03d}",
+        )
+        module.submit(
+            DrawingPackage(
+                package_id="package-cross-attachment",
+                package_version=1,
+                customer_ref="customer-001",
+                inquiry_id="inquiry-001",
+                inquiry_version=1,
+                attachments=attachments,
+            )
+        )
+
+        report = worker.run_once()
+
+        assert report is not None
+        scope = next(
+            issue
+            for issue in report.issues
+            if issue.code == "drawing_fact_scope_uncertain"
+        )
+        self.assertEqual(set(scope.candidate_values), {"6061-T6", "7075-T6"})
+        self.assertEqual(scope.attachment_id, None)
+        self.assertTrue(
+            all(
+                fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
+                for fact in report.facts
+            )
+        )
+        self.assertTrue(
+            all(
+                item.technical_status is DrawingTechnicalStatus.UNCERTAIN
+                for item in report.attachments
+            )
+        )
 
     def test_one_part_package_produces_an_evidence_backed_report_and_safe_summary(
         self,
@@ -2072,10 +2561,80 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(report.technical_status.value, "conflict")
         conflict = next(issue for issue in report.issues if issue.code == "drawing_fact_conflict")
         self.assertEqual(set(conflict.candidate_values), {"D", "Z"})
+        revision_facts = tuple(
+            fact for fact in report.facts if fact.kind is DrawingFactKind.REVISION
+        )
+        self.assertEqual(
+            set(conflict.evidence_refs),
+            {item.ref for fact in revision_facts for item in fact.evidence},
+        )
+        self.assertEqual(
+            conflict.reason_codes,
+            ("document_single_value_differs",),
+        )
         self.assertEqual(len(transport.requests), 4)
         full_page_body = len(transport.requests[0].body)
         crop_body = len(transport.requests[1].body)
         self.assertLess(crop_body, full_page_body)
+
+
+def _package_fact(
+    *,
+    kind: DrawingFactKind,
+    value: str,
+    status: DrawingTechnicalStatus,
+) -> PackageDrawingFact:
+    return PackageDrawingFact(
+        kind=kind,
+        value=value,
+        confidence=0.98,
+        technical_status=status,
+        evidence=(
+            DrawingEvidence(
+                attachment_id="primary-001",
+                attachment_sha256="a" * 64,
+                page=1,
+                line=1,
+                text=value,
+                kind=DrawingEvidenceKind.PDF_TEXT,
+                normalized_bbox=(0.1, 0.1, 0.25, 0.05),
+            ),
+        ),
+    )
+
+
+def _vision_completion(
+    *,
+    kind: DrawingFactKind,
+    value: str,
+    bbox: tuple[float, float, float, float] = (0.6, 0.6, 0.25, 0.05),
+) -> DrawingVisionCompletion:
+    return DrawingVisionCompletion(
+        model_id="test-model",
+        candidates=(
+            DrawingVisionCandidate(
+                kind=kind,
+                value=value,
+                visible_text=value,
+                page=1,
+                normalized_bbox=bbox,
+                confidence=0.97,
+            ),
+        ),
+    )
+
+
+def _rendered_test_page() -> RenderedDrawingPage:
+    output = BytesIO()
+    Image.new("RGB", (20, 20), "white").save(output, format="PNG")
+    return RenderedDrawingPage(
+        attachment_id="primary-001",
+        attachment_sha256="a" * 64,
+        page=1,
+        png_bytes=output.getvalue(),
+        width=20,
+        height=20,
+    )
 
 
 if __name__ == "__main__":

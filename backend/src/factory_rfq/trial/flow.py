@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -78,6 +78,9 @@ from factory_rfq.trial.contracts import (
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
+    DrawingReviewDecision,
+    DrawingReviewDecisionAction,
+    DrawingReviewItemSnapshot,
     MessageSafety,
     NodeObservation,
     NodeStatus,
@@ -100,8 +103,20 @@ from factory_rfq.trial.contracts import (
 from factory_rfq.trial.contracts import (
     CustomerIntent as TrialCustomerIntent,
 )
+from factory_rfq.trial.drawing_review_policy import (
+    DrawingReviewState,
+    EffectiveDrawingReview,
+    drawing_review_items,
+    resolve_drawing_reviews,
+)
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
-from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
+from factory_rfq.trial.workspace import (
+    TrialConcurrencyError,
+    TrialIdempotencyConflict,
+    TrialQuoteBasisMissing,
+    TrialQuoteBasisStale,
+    TrialWorkspace,
+)
 
 LOGGER = logging.getLogger(__name__)
 _SETTLE_MAX_FAILURES = 3
@@ -132,6 +147,14 @@ class TrialCommandRejected(TrialFlowError):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveDrawingPackage:
+    message_id: str | None
+    analyses: tuple[DrawingAnalysisSnapshot, ...]
+    decisions: tuple[DrawingReviewDecision, ...]
+    pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,6 +377,59 @@ class TrialWorker:
                     inquiry=inquiry,
                     run_id=run.id,
                 )
+            frozen_source_ids = tuple(
+                dict.fromkeys(
+                    context.source_message_id
+                    for context in drawing_analyses
+                    if context.source_message_id is not None
+                )
+            )
+            frozen_decision_ids = tuple(
+                dict.fromkeys(
+                    decision_id
+                    for context in drawing_analyses
+                    for decision_id in context.applied_decision_ids
+                )
+            )
+            if len(frozen_source_ids) > 1:
+                raise ValueError(
+                    "one Agent run cannot consume multiple drawing source messages"
+                )
+            frozen_input = self._workspace.freeze_drawing_input(
+                run_id=run.id,
+                source_message_id=(frozen_source_ids[0] if frozen_source_ids else None),
+                decision_ids=frozen_decision_ids,
+                frozen_at=self._clock(),
+            )
+            self._record_worker_node(
+                run.id,
+                "drawing_context_frozen",
+                output_summary=(
+                    (
+                        "source_message_id",
+                        frozen_input.source_message_id or "none",
+                    ),
+                    (
+                        "decision_count",
+                        str(len(frozen_input.decision_ids)),
+                    ),
+                ),
+                evidence_refs=tuple(
+                    dict.fromkeys(
+                        (
+                            *(
+                                (f"message:{frozen_input.source_message_id}",)
+                                if frozen_input.source_message_id is not None
+                                else ()
+                            ),
+                            *(
+                                f"drawing-review-decision:{item}"
+                                for item in frozen_input.decision_ids
+                            ),
+                        )
+                    )
+                ),
+            )
             turn = self._turn_for(
                 work.conversation_id,
                 work.message_id,
@@ -617,16 +693,29 @@ class TrialWorker:
     ) -> tuple[DrawingAnalysisContext, ...]:
         conversation = self._workspace.view_conversation(conversation_id)
         message = next(item for item in conversation.messages if item.id == message_id)
+        if not message.attachments:
+            return self._reuse_latest_drawing_context(
+                conversation=conversation,
+                current_message_id=message_id,
+                run_id=run_id,
+            )
         frozen = {
             item.attachment_id: item
             for item in self._workspace.drawing_analyses_for_message(message_id)
         }
+        review_decisions = self._workspace.drawing_review_decisions_for_message(
+            message_id
+        )
         contexts: list[DrawingAnalysisContext] = []
         for attachment in message.attachments:
             result: DrawingAnalysisResult | None = None
             snapshot = frozen.get(attachment.id)
             if snapshot is not None:
-                context = _drawing_context_from_snapshot(snapshot)
+                context = _drawing_context_from_snapshot(
+                    snapshot,
+                    message_id=message_id,
+                    decisions=review_decisions,
+                )
             elif self._drawing_understanding is None:
                 context = DrawingAnalysisContext(
                     attachment_id=attachment.id,
@@ -655,7 +744,22 @@ class TrialWorker:
                     analysis=_drawing_snapshot(context, result),
                     recorded_at=self._clock(),
                 )
+            if context.source_message_id is None:
+                context = replace(context, source_message_id=message_id)
             contexts.append(context)
+            snapshot_review_items = drawing_review_items(snapshot)
+            drawing_evidence_refs = tuple(
+                dict.fromkeys(
+                    (
+                        *(fact.evidence_ref for fact in context.facts),
+                        *(
+                            ref
+                            for item in snapshot_review_items
+                            for ref in item.evidence_refs
+                        ),
+                    )
+                )
+            )
             self._record_worker_node(
                 run_id,
                 "drawing_analysis_completed",
@@ -666,6 +770,14 @@ class TrialWorker:
                     (
                         "fact_kinds",
                         ",".join(fact.kind for fact in context.facts) or "none",
+                    ),
+                    ("review_item_count", str(len(snapshot_review_items))),
+                    (
+                        "review_item_codes",
+                        ",".join(
+                            dict.fromkeys(item.code for item in snapshot_review_items)
+                        )
+                        or "none",
                     ),
                     ("blocker_count", str(len(context.blocker_codes))),
                     (
@@ -687,11 +799,55 @@ class TrialWorker:
                     ),
                 ),
                 evidence_refs=(
-                    tuple(fact.evidence_ref for fact in context.facts)
+                    drawing_evidence_refs
                     or (f"attachment:{attachment.id}:sha256:{attachment.sha256}",)
                 ),
             )
         return tuple(contexts)
+
+    def _reuse_latest_drawing_context(
+        self,
+        *,
+        conversation: TrialConversationView,
+        current_message_id: str,
+        run_id: str,
+    ) -> tuple[DrawingAnalysisContext, ...]:
+        package = active_drawing_package(self._workspace, conversation)
+        if package.message_id is None or package.message_id == current_message_id:
+            return ()
+        if package.pending:
+            self._record_worker_node(
+                run_id,
+                "drawing_context_pending",
+                output_summary=(("source_message_id", package.message_id),),
+                evidence_refs=(f"message:{package.message_id}",),
+            )
+            return ()
+        contexts = tuple(
+            _drawing_context_from_snapshot(
+                snapshot,
+                message_id=package.message_id,
+                decisions=package.decisions,
+            )
+            for snapshot in package.analyses
+        )
+        self._record_worker_node(
+            run_id,
+            "drawing_context_reused",
+            output_summary=(
+                ("source_message_id", package.message_id),
+                ("analysis_count", str(len(contexts))),
+                ("decision_count", str(len(package.decisions))),
+            ),
+            evidence_refs=tuple(
+                dict.fromkeys(
+                    fact.evidence_ref
+                    for context in contexts
+                    for fact in context.facts
+                )
+            ),
+        )
+        return contexts
 
 
 class TrialOwnerOperations:
@@ -736,6 +892,24 @@ class TrialOwnerOperations:
         if value.strip().casefold() in {"unknown", "不知道", "不清楚"}:
             raise TrialFlowError("an unknown value cannot be confirmed as a formal requirement")
         inquiry = self._linked_inquiry(conversation_id)
+        current_version = expected_version
+        if inquiry.status is InquiryStatus.QUOTE_REVIEW_PENDING:
+            if inquiry.quote_draft is None:
+                raise TrialFlowError("pending quote review requires a quote draft")
+            inquiry = _applied(
+                self._inquiries.execute(
+                    DecideQuoteReview(
+                        inquiry_id=inquiry.id,
+                        quote_version=inquiry.quote_draft.version,
+                        decision=ReviewDecision.REJECTED,
+                        note="superseded before approval by an owner requirement revision",
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:supersede-pending-quote",
+                    expected_version=current_version,
+                )
+            )
+            current_version = inquiry.version
         requirements, missing_fields = _confirmed_requirement_set(
             conversation,
             selected=(field, value),
@@ -749,7 +923,7 @@ class TrialOwnerOperations:
                 ),
                 actor=self._owner,
                 command_id=f"{command_id}:requirements",
-                expected_version=expected_version,
+                expected_version=current_version,
             )
         )
         self._workspace.confirm_candidate(
@@ -777,13 +951,93 @@ class TrialOwnerOperations:
         del note  # The existing QuoteDraft contract intentionally has no free-text field.
         if not 1 <= valid_days <= 365:
             raise ValueError("valid_days must be between 1 and 365")
+        conversation = self._workspace.view_conversation(conversation_id)
+        quote_gate = self._workspace.drawing_quote_gate(conversation_id)
+        effective_reviews = quote_gate.effective_reviews
+        blocking_review_ids = quote_gate.manual_blocker_ids
+        if blocking_review_ids:
+            raise TrialFlowError(
+                "drawing review is required before quoting: "
+                + ", ".join(blocking_review_ids)
+            )
         inquiry = self._linked_inquiry(conversation_id)
+        if (
+            inquiry.status is InquiryStatus.QUOTE_REVIEW_PENDING
+            and inquiry.quote_draft is not None
+        ):
+            existing_basis = self._workspace.drawing_quote_basis_for(
+                inquiry.id,
+                inquiry.quote_draft.version,
+            )
+            if (
+                existing_basis is not None
+                and existing_basis.command_id == f"{command_id}:drawing-basis"
+            ):
+                expected_rule = f"manual-trial-v1:valid-{valid_days}-days"
+                if (
+                    inquiry.quote_draft.total_minor != total_minor
+                    or inquiry.quote_draft.currency != currency
+                    or inquiry.quote_draft.pricing_rule_version != expected_rule
+                ):
+                    raise TrialIdempotencyConflict(
+                        "manual quote command id was reused with different content"
+                    )
+                return inquiry
+        selected_values = _resolved_drawing_requirement_values(
+            effective_reviews,
+        )
+        conflicting_fields = _conflicting_confirmed_drawing_requirements(
+            conversation,
+            selected_values,
+        )
+        if conflicting_fields:
+            raise TrialFlowError(
+                "resolved drawing reviews conflict with confirmed customer "
+                "requirements: " + ", ".join(conflicting_fields)
+            )
+        current_version = expected_version
+        revising_pending_quote = inquiry.status is InquiryStatus.QUOTE_REVIEW_PENDING
+        if revising_pending_quote:
+            if inquiry.quote_draft is None:
+                raise TrialFlowError("pending quote review requires a quote draft")
+            inquiry = _applied(
+                self._inquiries.execute(
+                    DecideQuoteReview(
+                        inquiry_id=inquiry.id,
+                        quote_version=inquiry.quote_draft.version,
+                        decision=ReviewDecision.REJECTED,
+                        note="superseded before approval by an owner replacement quote",
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:supersede-pending-quote",
+                    expected_version=current_version,
+                )
+            )
+            current_version = inquiry.version
+        if selected_values or revising_pending_quote:
+            requirements, missing_fields = _confirmed_requirement_set(
+                conversation,
+                selected_values=selected_values,
+            )
+            inquiry = _applied(
+                self._inquiries.execute(
+                    ConfirmRequirements(
+                        inquiry_id=inquiry.id,
+                        requirements=requirements,
+                        missing_fields=missing_fields,
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:drawing-requirements",
+                    expected_version=current_version,
+                )
+            )
+            current_version = inquiry.version
         assessed = _applied(
             self._inquiries.execute(
                 AssessRisk(inquiry_id=inquiry.id),
                 actor=self._owner,
                 command_id=f"{command_id}:risk",
-                expected_version=expected_version,
+                expected_version=current_version,
             )
         )
         drafted = _applied(
@@ -801,6 +1055,18 @@ class TrialOwnerOperations:
             )
         )
         assert drafted.quote_draft is not None
+        try:
+            self._workspace.record_drawing_quote_basis(
+                inquiry_id=inquiry.id,
+                quote_version=drafted.quote_draft.version,
+                gate=quote_gate,
+                command_id=f"{command_id}:drawing-basis",
+                recorded_at=self._clock(),
+            )
+        except TrialQuoteBasisStale as error:
+            raise TrialFlowError(
+                "drawing changed while preparing the quote; requote required"
+            ) from error
         return _applied(
             self._inquiries.execute(
                 SubmitQuoteDraft(
@@ -823,25 +1089,64 @@ class TrialOwnerOperations:
         note: str,
     ) -> InquiryView:
         inquiry = self._linked_inquiry(conversation_id)
-        if (
-            inquiry.status is not InquiryStatus.QUOTE_REVIEW_PENDING
-            or owner_task_id != authoritative_owner_task_id(inquiry, "quote_review")
-        ):
-            raise KeyError(owner_task_id)
         if inquiry.quote_draft is None:
             raise TrialFlowError("quote draft is required")
         quote_version = inquiry.quote_draft.version
-        reviewed = _applied(
-            self._inquiries.execute(
-                DecideQuoteReview(
+        recovering_approved_unsent = (
+            inquiry.status is InquiryStatus.QUOTE_APPROVED
+            and inquiry.formal_quote_version == quote_version
+            and inquiry.sent_quote_version is None
+            and inquiry.simulated_quote_version is None
+        )
+        current_owner_task_id = authoritative_owner_task_id(
+            inquiry,
+            "quote_review",
+        )
+        valid_owner_task_versions = {current_owner_task_id: inquiry.version}
+        if recovering_approved_unsent and inquiry.version > 0:
+            valid_owner_task_versions[
+                f"authoritative:{inquiry.id}:quote_review:v{inquiry.version - 1}"
+            ] = inquiry.version - 1
+        if (
+            inquiry.status is not InquiryStatus.QUOTE_REVIEW_PENDING
+            and not recovering_approved_unsent
+        ) or owner_task_id not in valid_owner_task_versions:
+            raise KeyError(owner_task_id)
+        if recovering_approved_unsent and (
+            valid_owner_task_versions[owner_task_id] != expected_version
+        ):
+            raise TrialCommandRejected("stale_version")
+        if not recovering_approved_unsent:
+            try:
+                self._workspace.validate_drawing_quote_basis(
+                    conversation_id=conversation_id,
                     inquiry_id=inquiry.id,
                     quote_version=quote_version,
-                    decision=ReviewDecision.APPROVED,
-                    note=note,
-                ),
-                actor=self._owner,
-                command_id=f"{command_id}:review",
-                expected_version=expected_version,
+                    command_id=f"{command_id}:drawing-basis-validation",
+                    validated_by=self._owner.id,
+                    validated_at=self._clock(),
+                )
+            except (
+                TrialConcurrencyError,
+                TrialQuoteBasisMissing,
+                TrialQuoteBasisStale,
+            ) as error:
+                raise TrialFlowError(str(error)) from error
+        reviewed = (
+            inquiry
+            if recovering_approved_unsent
+            else _applied(
+                self._inquiries.execute(
+                    DecideQuoteReview(
+                        inquiry_id=inquiry.id,
+                        quote_version=quote_version,
+                        decision=ReviewDecision.APPROVED,
+                        note=note,
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:review",
+                    expected_version=expected_version,
+                )
             )
         )
         presentation: InquiryCommand = (
@@ -857,14 +1162,73 @@ class TrialOwnerOperations:
                 delivery_ref=f"trial-channel:{conversation_id}:quote:{quote_version}",
             )
         )
-        return _applied(
-            self._inquiries.execute(
-                presentation,
-                actor=self._delivery,
-                command_id=f"{command_id}:presentation",
-                expected_version=reviewed.version,
+        presented: InquiryView | None = None
+
+        def present_quote() -> None:
+            nonlocal presented
+            presented = _applied(
+                self._inquiries.execute(
+                    presentation,
+                    actor=self._delivery,
+                    command_id=f"{command_id}:presentation",
+                    expected_version=reviewed.version,
+                )
             )
-        )
+
+        try:
+            self._workspace.validate_drawing_quote_basis(
+                conversation_id=conversation_id,
+                inquiry_id=inquiry.id,
+                quote_version=quote_version,
+                command_id=(
+                    f"{command_id}:pre-presentation-drawing-basis-validation"
+                ),
+                validated_by=self._owner.id,
+                validated_at=self._clock(),
+                operation=present_quote,
+            )
+        except (
+            TrialConcurrencyError,
+            TrialQuoteBasisMissing,
+            TrialQuoteBasisStale,
+        ) as error:
+            revoked = _applied(
+                self._inquiries.execute(
+                    DecideQuoteReview(
+                        inquiry_id=inquiry.id,
+                        quote_version=quote_version,
+                        decision=ReviewDecision.REJECTED,
+                        note=(
+                            "approved quote revoked before presentation because "
+                            "the drawing basis changed"
+                        ),
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:revoke-stale-approved-quote",
+                    expected_version=reviewed.version,
+                )
+            )
+            latest_conversation = self._workspace.view_conversation(conversation_id)
+            requirements, missing_fields = _confirmed_requirement_set(
+                latest_conversation
+            )
+            _applied(
+                self._inquiries.execute(
+                    ConfirmRequirements(
+                        inquiry_id=inquiry.id,
+                        requirements=requirements,
+                        missing_fields=missing_fields,
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:reset-after-stale-drawing-basis",
+                    expected_version=revoked.version,
+                )
+            )
+            raise TrialFlowError(
+                "drawing changed before presentation; requote required"
+            ) from error
+        assert presented is not None
+        return presented
 
     def confirm_customer_acceptance(
         self,
@@ -1007,7 +1371,14 @@ class ConversationReplayRunner:
             price_negotiation_attempts=replay_input.price_negotiation_attempts,
             inbound_policy=self._inbound_policy,
             drawing_analyses=tuple(
-                _drawing_context_from_snapshot(item)
+                _drawing_context_from_snapshot(
+                    item,
+                    message_id=(
+                        replay_input.drawing_message_id
+                        or current.customer_message_id
+                    ),
+                    decisions=replay_input.drawing_review_decisions,
+                )
                 for item in replay_input.drawing_analyses
             ),
             drawing_processing=replay_input.drawing_processing,
@@ -1230,9 +1601,83 @@ def _drawing_fact_snapshot(
 
 def _drawing_context_from_snapshot(
     snapshot: DrawingAnalysisSnapshot,
+    *,
+    message_id: str | None = None,
+    decisions: tuple[DrawingReviewDecision, ...] = (),
 ) -> DrawingAnalysisContext:
+    effective_by_id = (
+        {
+            item.review_item_id: item
+            for item in resolve_drawing_reviews(
+                ((message_id, snapshot),),
+                decisions,
+            )
+        }
+        if message_id is not None
+        else {}
+    )
+    resolved_review_items: list[DrawingReviewItemSnapshot] = []
+    owner_facts: list[DrawingFactCandidate] = []
+    snapshot_review_items = drawing_review_items(snapshot)
+    for review_item in snapshot_review_items:
+        effective = effective_by_id.get(review_item.id)
+        if (
+            effective is None
+            or effective.state is not DrawingReviewState.RESOLVED
+            or effective.current_decision is None
+        ):
+            continue
+        decision = effective.current_decision
+        resolved_review_items.append(review_item)
+        if decision.action not in {
+            DrawingReviewDecisionAction.CHOOSE,
+            DrawingReviewDecisionAction.MANUAL_VALUE,
+            DrawingReviewDecisionAction.ASSIGN_SCOPE,
+        }:
+            continue
+        if review_item.affected_field is None or decision.resolved_value is None:
+            continue
+        selected_candidate = next(
+            (
+                candidate
+                for candidate in review_item.candidates
+                if candidate.id == decision.candidate_id
+            ),
+            None,
+        )
+        try:
+            kind = DrawingFactKind(review_item.affected_field)
+        except ValueError:
+            requirement_field = None
+        else:
+            requirement_field = _DRAWING_REQUIREMENT_FIELDS.get(kind)
+        owner_facts.append(
+            DrawingFactCandidate(
+                kind=review_item.affected_field,
+                value=decision.resolved_value,
+                requirement_field=requirement_field,
+                confidence=(
+                    selected_candidate.confidence
+                    if selected_candidate is not None
+                    and selected_candidate.confidence is not None
+                    else 1.0
+                ),
+                evidence_ref=(
+                    selected_candidate.evidence[0].ref
+                    if selected_candidate is not None
+                    and selected_candidate.evidence
+                    else f"drawing-review-decision:{decision.id}"
+                ),
+                requires_owner_confirmation=False,
+                subject_ref=decision.subject_ref,
+            )
+        )
     facts: list[DrawingFactCandidate] = []
     for fact in snapshot.facts:
+        if fact.requires_owner_confirmation and any(
+            _review_item_covers_fact(item, fact) for item in resolved_review_items
+        ):
+            continue
         try:
             kind = DrawingFactKind(fact.kind)
         except ValueError:
@@ -1249,13 +1694,78 @@ def _drawing_context_from_snapshot(
                 requires_owner_confirmation=fact.requires_owner_confirmation,
             )
         )
+    facts.extend(owner_facts)
+    blocker_codes = snapshot.blocker_codes
+    disposition = snapshot.disposition
+    if effective_by_id:
+        resolved_review_codes = {
+            item.review_item.code
+            for item in effective_by_id.values()
+            if item.state is DrawingReviewState.RESOLVED
+        }
+        blocker_codes = tuple(
+            code
+            for code in snapshot.blocker_codes
+            if not any(
+                code == review_code or code.startswith(f"{review_code}:")
+                for review_code in resolved_review_codes
+            )
+        )
+        blocking = tuple(
+            item for item in effective_by_id.values() if item.blocks_quote
+        )
+        if not blocking:
+            blocker_codes = tuple(
+                code
+                for code in blocker_codes
+                if not code.startswith("drawing_technical_status_")
+            )
+        blocker_codes = tuple(
+            dict.fromkeys(
+                (
+                    *blocker_codes,
+                    *(
+                        f"drawing_review_unresolved:{item.review_item_id}"
+                        for item in blocking
+                        if not any(
+                            code == item.review_item.code
+                            or code.startswith(f"{item.review_item.code}:")
+                            for code in blocker_codes
+                        )
+                    ),
+                )
+            )
+        )
+        if not blocker_codes and snapshot.disposition == "review_required":
+            disposition = "analyzed"
     return DrawingAnalysisContext(
         attachment_id=snapshot.attachment_id,
         attachment_sha256=snapshot.attachment_sha256,
-        disposition=snapshot.disposition,
+        disposition=disposition,
         facts=tuple(facts),
-        blocker_codes=snapshot.blocker_codes,
+        blocker_codes=blocker_codes,
         parser_version=snapshot.parser_version,
+        source_message_id=message_id,
+        applied_decision_ids=tuple(
+            item.current_decision.id
+            for item in effective_by_id.values()
+            if item.current_decision is not None
+        ),
+    )
+
+
+def _review_item_covers_fact(
+    item: DrawingReviewItemSnapshot,
+    fact: DrawingFactSnapshot,
+) -> bool:
+    if item.affected_field != fact.kind:
+        return False
+    if not item.candidates or fact.evidence_ref in item.evidence_refs:
+        return True
+    value_key = " ".join(fact.value.casefold().split())
+    return any(
+        " ".join(candidate.value.casefold().split()) == value_key
+        for candidate in item.candidates
     )
 
 
@@ -1360,6 +1870,7 @@ def _confirmed_requirement_set(
     conversation: TrialConversationView,
     *,
     selected: tuple[str, str] | None = None,
+    selected_values: dict[str, str] | None = None,
 ) -> tuple[RequirementSet, tuple[str, ...]]:
     values = {
         item.field: item.current_value
@@ -1369,6 +1880,8 @@ def _confirmed_requirement_set(
     if selected is not None:
         field, value = selected
         values[field] = value
+    if selected_values:
+        values.update(selected_values)
     values = {
         field: value
         for field, value in values.items()
@@ -1394,6 +1907,129 @@ def _confirmed_requirement_set(
         ),
         missing,
     )
+
+
+def active_drawing_package(
+    workspace: TrialWorkspace,
+    conversation: TrialConversationView,
+) -> ActiveDrawingPackage:
+    """Select the latest attachment message as the only active drawing revision."""
+
+    for message in reversed(conversation.messages):
+        if not message.attachments:
+            continue
+        analyses = workspace.drawing_analyses_for_message(message.id)
+        pending = len(analyses) != len(message.attachments)
+        decisions = (
+            workspace.drawing_review_decisions_for_message(message.id)
+            if analyses
+            else ()
+        )
+        return ActiveDrawingPackage(
+            message_id=message.id,
+            analyses=analyses,
+            decisions=decisions,
+            pending=pending,
+        )
+    return ActiveDrawingPackage(message_id=None, analyses=(), decisions=())
+
+
+def effective_drawing_reviews_for_conversation(
+    workspace: TrialWorkspace,
+    conversation: TrialConversationView,
+) -> tuple[EffectiveDrawingReview, ...]:
+    package = active_drawing_package(workspace, conversation)
+    if package.message_id is None or package.pending:
+        return ()
+    return resolve_drawing_reviews(
+        tuple((package.message_id, analysis) for analysis in package.analyses),
+        package.decisions,
+    )
+
+
+def drawing_quote_blockers(
+    workspace: TrialWorkspace,
+    conversation: TrialConversationView,
+) -> tuple[str, ...]:
+    return workspace.drawing_quote_gate(conversation.id).strict_blocker_ids
+
+
+def drawing_manual_quote_blockers(
+    workspace: TrialWorkspace,
+    conversation: TrialConversationView,
+) -> tuple[str, ...]:
+    """Keep automatic quoting strict while allowing an explicit owner fallback."""
+
+    return workspace.drawing_quote_gate(conversation.id).manual_blocker_ids
+
+
+def _resolved_drawing_requirement_values(
+    effective_reviews: tuple[EffectiveDrawingReview, ...],
+) -> dict[str, str]:
+    values_by_field: dict[str, dict[str, str]] = {}
+    for effective in effective_reviews:
+        decision = effective.current_decision
+        if (
+            effective.state is not DrawingReviewState.RESOLVED
+            or decision is None
+            or decision.resolved_value is None
+            or decision.subject_ref is not None
+        ):
+            continue
+        review_item = effective.review_item
+        try:
+            kind = DrawingFactKind(review_item.affected_field or "")
+        except ValueError:
+            continue
+        requirement_field = _DRAWING_REQUIREMENT_FIELDS.get(kind)
+        if requirement_field is None:
+            continue
+        value = decision.resolved_value.strip()
+        if value.casefold() in {"unknown", "不知道", "不清楚"}:
+            raise TrialFlowError(
+                "an unknown drawing review value cannot become a formal requirement"
+            )
+        values_by_field.setdefault(requirement_field.value, {})[
+            value.casefold()
+        ] = value
+    conflicts = {
+        field: tuple(values.values())
+        for field, values in values_by_field.items()
+        if len(values) > 1
+    }
+    if conflicts:
+        fields = ", ".join(sorted(conflicts))
+        raise TrialFlowError(
+            f"resolved drawing reviews still conflict for formal fields: {fields}"
+        )
+    return {
+        field: next(iter(values.values()))
+        for field, values in values_by_field.items()
+    }
+
+
+def _conflicting_confirmed_drawing_requirements(
+    conversation: TrialConversationView,
+    selected_values: dict[str, str],
+) -> tuple[str, ...]:
+    confirmed = {
+        item.field: item.current_value
+        for item in conversation.requirements
+        if item.current_value_confirmed and item.current_value is not None
+    }
+    return tuple(
+        sorted(
+            field
+            for field, drawing_value in selected_values.items()
+            if field in confirmed
+            and _canonical_requirement_value(confirmed[field] or "")
+            != _canonical_requirement_value(drawing_value)
+        )
+    )
+
+
+def _canonical_requirement_value(value: str) -> str:
+    return " ".join(value.casefold().split())
 
 
 def _quantity(value: str | None) -> int | None:

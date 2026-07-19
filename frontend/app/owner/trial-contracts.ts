@@ -231,17 +231,81 @@ export interface StoredDrawingEvidence {
   normalizedBoundingBox: [number, number, number, number] | null;
 }
 
+export interface StoredDrawingReviewEvidence extends StoredDrawingEvidence {
+  reference: string;
+}
+
+export interface StoredDrawingReviewCandidate {
+  id: string;
+  value: string;
+  confidence: number | null;
+  evidence: StoredDrawingReviewEvidence[];
+}
+
+export type DrawingReviewDecisionAction =
+  | "choose"
+  | "ignore"
+  | "manual_value"
+  | "assign_scope"
+  | "unable_to_determine";
+
+export type DrawingReviewState = "open" | "resolved" | "unable_to_determine";
+
+export interface DrawingReviewDecision {
+  id: string;
+  commandId: string;
+  action: DrawingReviewDecisionAction;
+  candidateId: string | null;
+  resolvedValue: string | null;
+  subjectRef: string | null;
+  note: string;
+  decidedBy: string;
+  decidedAt: string;
+  supersedesDecisionId: string | null;
+}
+
+export interface DrawingReviewDecisionInput {
+  commandId: string;
+  messageId: string;
+  reviewItemId: string;
+  action: DrawingReviewDecisionAction;
+  candidateId?: string | null;
+  manualValue?: string | null;
+  subjectRef?: string | null;
+  note?: string;
+}
+
+export interface StoredDrawingReviewItem {
+  id: string;
+  reviewType: "uncertain" | "conflict" | "unsupported";
+  code: string;
+  severity: string;
+  affectedField: string | null;
+  candidates: StoredDrawingReviewCandidate[];
+  evidenceRefs: string[];
+  page: number | null;
+  occurrenceCount: number | null;
+  reasonCodes: string[];
+  state: DrawingReviewState;
+  affectsQuote: boolean;
+  blocksQuote: boolean;
+  currentDecision: DrawingReviewDecision | null;
+  decisionHistory: DrawingReviewDecision[];
+}
+
 export interface StoredDrawingAnalysis {
   messageId: string;
   attachmentId: string;
   attachmentSha256: string;
   disposition: DrawingDisposition;
   facts: StoredDrawingFact[];
+  reviewItems: StoredDrawingReviewItem[];
   blockerCodes: string[];
   warnings: string[];
   parserVersion: string;
   pagesProcessed: number;
   requiresOwnerReview: boolean;
+  schemaVersion: number;
 }
 
 export interface TrialConsoleGateway {
@@ -250,6 +314,7 @@ export interface TrialConsoleGateway {
   uploadAttachment(token: string, input: { file: File; customerRef: string }): Promise<UploadedAttachment>;
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
+  decideDrawingReview(token: string, input: DrawingReviewDecisionInput): Promise<TrialSnapshot>;
   confirmCandidate(token: string, input: { commandId: string; inquiryId: string; candidateId: string; expectedVersion: number }): Promise<TrialSnapshot>;
   submitManualQuote(token: string, input: { commandId: string; inquiryId: string; expectedVersion: number; amount: string; currency: "CNY"; validDays: number; note: string }): Promise<TrialSnapshot>;
   approveQuote(token: string, input: { commandId: string; inquiryId: string; taskId: string; expectedVersion: number; note: string }): Promise<TrialSnapshot>;

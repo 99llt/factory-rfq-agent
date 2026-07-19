@@ -25,6 +25,7 @@ from .analysis_module import (
 )
 from .application import DrawingUnderstandingApplication
 from .evaluation import DrawingEvaluationCase, load_evaluation_cases
+from .fact_coordination import FACT_COORDINATION_POLICY_VERSION
 from .model import DrawingFactKind
 from .parser import UniversalDrawingParser
 from .promotion import DrawingEvaluationObservation
@@ -217,7 +218,8 @@ def _analyze_case(
                 "drawing-review-policy-v3:vision-budget-"
                 f"{DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK}-"
                 f"{DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK}-"
-                f"{DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK}"
+                f"{DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK}:"
+                f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
             ),
         ),
         status=DrawingTaskStatus.RUNNING,

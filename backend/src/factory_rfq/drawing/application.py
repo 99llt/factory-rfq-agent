@@ -9,6 +9,12 @@ from hashlib import sha256
 from io import BytesIO
 from typing import BinaryIO, Protocol
 
+from .fact_coordination import (
+    FactAnchor,
+    FactObservation,
+    coordinate_facts,
+    stable_observation_id,
+)
 from .layout import (
     TitleLayoutIndex,
     nearest_horizontal_value,
@@ -716,13 +722,37 @@ def _drawing_dependency_codes(facts: Sequence[DrawingFact]) -> tuple[str, ...]:
 
 
 def _conflict_codes(facts: Sequence[DrawingFact]) -> tuple[str, ...]:
-    values: dict[DrawingFactKind, set[str]] = {}
+    observations_by_id: dict[str, FactObservation] = {}
     for fact in facts:
-        values.setdefault(fact.kind, set()).add(fact.value.casefold())
+        anchor = FactAnchor(
+            attachment_id=fact.evidence.attachment_id,
+            page=fact.evidence.page,
+            reference=fact.evidence.ref,
+            line=fact.evidence.line,
+            normalized_bbox=fact.evidence.normalized_bbox,
+        )
+        observation_id = stable_observation_id(
+            kind=fact.kind,
+            value=fact.value,
+            anchors=(anchor,),
+            source_ref="deterministic",
+        )
+        observations_by_id.setdefault(
+            observation_id,
+            FactObservation(
+                id=observation_id,
+                kind=fact.kind,
+                value=fact.value,
+                confidence=fact.confidence,
+                anchors=(anchor,),
+            ),
+        )
+    coordination = coordinate_facts(tuple(observations_by_id.values()))
     return tuple(
-        f"drawing_fact_conflict:{kind.value}"
-        for kind in _SINGLE_VALUE_FACTS
-        if len(values.get(kind, ())) > 1
+        dict.fromkeys(
+            f"{issue.code}:{issue.affected_field.value}"
+            for issue in coordination.issues
+        )
     )
 
 

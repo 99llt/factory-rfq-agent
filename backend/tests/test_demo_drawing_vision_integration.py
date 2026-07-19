@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from datetime import UTC, datetime
@@ -371,6 +372,7 @@ class DemoDrawingVisionIntegrationTests(unittest.TestCase):
             self.assertNotIn("fingerprint", completed.text)
             self.assertNotIn(sha256(pdf).hexdigest(), completed.text)
             self.assertNotIn(sha256(step).hexdigest(), completed.text)
+            self.assertNotIn("review_items", json.dumps(result))
 
             other_token = client.post("/api/v1/demo/sessions").json()["session_token"]
             cross_session = client.get(

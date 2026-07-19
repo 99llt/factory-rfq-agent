@@ -19,6 +19,14 @@ from re import fullmatch
 from typing import Protocol
 from uuid import uuid4
 
+from .fact_coordination import (
+    FactAnchor,
+    FactDisposition,
+    FactObservation,
+    FactRelation,
+    coordinate_facts,
+    stable_observation_id,
+)
 from .model import (
     DrawingAnalysisRequest,
     DrawingAnalysisResult,
@@ -220,6 +228,7 @@ class DrawingAnalysisIssue:
     evidence_refs: tuple[str, ...] = ()
     page: int | None = None
     occurrence_count: int | None = None
+    reason_codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.code.strip():
@@ -228,6 +237,10 @@ class DrawingAnalysisIssue:
             raise ValueError("Drawing analysis issue pages must be positive.")
         if self.occurrence_count is not None and self.occurrence_count < 1:
             raise ValueError("Drawing analysis issue occurrence counts must be positive.")
+        if any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Drawing analysis issue reason codes must not be empty.")
+        if len(set(self.reason_codes)) != len(self.reason_codes):
+            raise ValueError("Drawing analysis issue reason codes must be unique.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -646,9 +659,12 @@ class LegacyDrawingPackageProcessor:
         completed_at: datetime,
         heartbeat: Callable[[], None] | None = None,
     ) -> DrawingAnalysisReport:
-        facts: list[PackageDrawingFact] = []
+        raw_facts: list[PackageDrawingFact] = []
         issues: list[DrawingAnalysisIssue] = []
         attachments: list[DrawingAttachmentAnalysis] = []
+        analyzed: list[
+            tuple[DrawingPackageAttachment, DrawingAnalysisResult]
+        ] = []
         for attachment in task.package.attachments:
             if heartbeat is not None:
                 heartbeat()
@@ -687,7 +703,7 @@ class LegacyDrawingPackageProcessor:
                     cloud_processing_allowed=task.package.cloud_processing_allowed,
                 )
             )
-            facts.extend(
+            lifted_facts = tuple(
                 PackageDrawingFact(
                     kind=fact.kind,
                     value=fact.value,
@@ -701,7 +717,28 @@ class LegacyDrawingPackageProcessor:
                 )
                 for fact in result.facts
             )
+            raw_facts.extend(lifted_facts)
+            analyzed.append((attachment, result))
+            attachments.append(
+                DrawingAttachmentAnalysis(
+                    attachment_id=attachment.attachment_id,
+                    role=attachment.role,
+                    disposition=result.disposition,
+                    technical_status=_technical_status(result),
+                    parser_version=result.parser_version,
+                    pages_processed=result.pages_processed,
+                    issue_codes=(*result.blocker_codes, *result.warnings),
+                )
+            )
+        coordinated_facts, coordination_issues, replaced_codes = (
+            _coordinate_legacy_facts(tuple(raw_facts))
+        )
+        facts = list(coordinated_facts)
+        issues.extend(coordination_issues)
+        for attachment, result in analyzed:
             for code in result.blocker_codes:
+                if code in replaced_codes:
+                    continue
                 issues.append(
                     DrawingAnalysisIssue(
                         code=code,
@@ -719,18 +756,18 @@ class LegacyDrawingPackageProcessor:
                         attachment_id=attachment.attachment_id,
                     )
                 )
-            attachment_status = _technical_status(result)
-            attachments.append(
-                DrawingAttachmentAnalysis(
-                    attachment_id=attachment.attachment_id,
-                    role=attachment.role,
-                    disposition=result.disposition,
-                    technical_status=attachment_status,
-                    parser_version=result.parser_version,
-                    pages_processed=result.pages_processed,
-                    issue_codes=(*result.blocker_codes, *result.warnings),
-                )
+        attachments = [
+            replace(
+                attachment,
+                technical_status=_attachment_coordination_status(
+                    attachment.attachment_id,
+                    original=attachment.technical_status,
+                    facts=coordinated_facts,
+                    issues=coordination_issues,
+                ),
             )
+            for attachment in attachments
+        ]
         technical_status = drawing_report_status(
             tuple(facts),
             tuple(issues),
@@ -750,6 +787,139 @@ class LegacyDrawingPackageProcessor:
             completed_at=completed_at,
             content_fingerprint=task.content_fingerprint,
         )
+
+
+def _coordinate_legacy_facts(
+    facts: tuple[PackageDrawingFact, ...],
+) -> tuple[
+    tuple[PackageDrawingFact, ...],
+    tuple[DrawingAnalysisIssue, ...],
+    frozenset[str],
+]:
+    if not facts:
+        return facts, (), frozenset()
+    observation_by_id: dict[str, FactObservation] = {}
+    fact_observation_ids: list[str] = []
+    for fact in facts:
+        anchors = tuple(
+            FactAnchor(
+                attachment_id=evidence.attachment_id,
+                page=evidence.page,
+                reference=evidence.ref,
+                line=evidence.line,
+                normalized_bbox=evidence.normalized_bbox,
+            )
+            for evidence in _unique_evidence(fact.evidence)
+        )
+        observation_id = stable_observation_id(
+            kind=fact.kind,
+            value=fact.value,
+            anchors=anchors,
+            source_ref="legacy-package",
+        )
+        fact_observation_ids.append(observation_id)
+        observation_by_id.setdefault(
+            observation_id,
+            FactObservation(
+                id=observation_id,
+                kind=fact.kind,
+                value=fact.value,
+                confidence=fact.confidence,
+                anchors=anchors,
+            ),
+        )
+    observations = tuple(observation_by_id.values())
+    coordination = coordinate_facts(observations)
+    coordinated = tuple(
+        replace(fact, technical_status=DrawingTechnicalStatus.CONFLICT)
+        if coordination.outcome_for(observation_id).disposition
+        is FactDisposition.CONFLICT
+        else (
+            replace(fact, technical_status=DrawingTechnicalStatus.UNCERTAIN)
+            if coordination.outcome_for(observation_id).disposition
+            is FactDisposition.SCOPE_UNCERTAIN
+            else fact
+        )
+        for observation_id, fact in zip(fact_observation_ids, facts, strict=True)
+    )
+    structured_issues = tuple(
+        DrawingAnalysisIssue(
+            code=issue.code,
+            technical_status=(
+                DrawingTechnicalStatus.CONFLICT
+                if issue.relation is FactRelation.TRUE_CONFLICT
+                else DrawingTechnicalStatus.UNCERTAIN
+            ),
+            severity=(
+                DrawingIssueSeverity.BLOCKER
+                if issue.relation is FactRelation.TRUE_CONFLICT
+                else DrawingIssueSeverity.WARNING
+            ),
+            affected_field=issue.affected_field,
+            attachment_id=_single_attachment_id(issue.evidence_refs, facts),
+            candidate_values=issue.candidate_values,
+            evidence_refs=issue.evidence_refs,
+            occurrence_count=len(issue.observation_ids),
+            reason_codes=(issue.reason_code,),
+        )
+        for issue in coordination.issues
+    )
+    replaced_codes = frozenset(
+        f"{issue.code}:{issue.affected_field.value}"
+        for issue in coordination.issues
+    )
+    return coordinated, structured_issues, replaced_codes
+
+
+def _unique_evidence(
+    evidence: tuple[DrawingEvidence, ...],
+) -> tuple[DrawingEvidence, ...]:
+    return tuple({item.ref: item for item in evidence}.values())
+
+
+def _single_attachment_id(
+    evidence_refs: tuple[str, ...],
+    facts: tuple[PackageDrawingFact, ...],
+) -> str | None:
+    attachment_ids = {
+        evidence.attachment_id
+        for fact in facts
+        for evidence in fact.evidence
+        if evidence.ref in evidence_refs
+    }
+    return next(iter(attachment_ids)) if len(attachment_ids) == 1 else None
+
+
+def _attachment_coordination_status(
+    attachment_id: str,
+    *,
+    original: DrawingTechnicalStatus,
+    facts: tuple[PackageDrawingFact, ...],
+    issues: tuple[DrawingAnalysisIssue, ...],
+) -> DrawingTechnicalStatus:
+    attachment_facts = tuple(
+        fact
+        for fact in facts
+        if any(item.attachment_id == attachment_id for item in fact.evidence)
+    )
+    if any(
+        fact.technical_status is DrawingTechnicalStatus.CONFLICT
+        for fact in attachment_facts
+    ):
+        return DrawingTechnicalStatus.CONFLICT
+    attachment_refs = {
+        evidence.ref for fact in attachment_facts for evidence in fact.evidence
+    }
+    if any(
+        fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
+        for fact in attachment_facts
+    ) or any(
+        issue.attachment_id == attachment_id
+        or bool(attachment_refs.intersection(issue.evidence_refs))
+        for issue in issues
+    ):
+        return DrawingTechnicalStatus.UNCERTAIN
+    return original
 
 
 def _require_current_lease(task: DrawingAnalysisTask, lease_token: str) -> None:

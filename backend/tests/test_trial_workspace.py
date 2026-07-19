@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -13,19 +15,32 @@ from factory_rfq.trial.contracts import (
     ConfirmCandidate,
     CustomerIntent,
     DrawingAnalysisSnapshot,
+    DrawingEvidenceSnapshot,
+    DrawingQuoteBasis,
+    DrawingReviewCandidateSnapshot,
+    DrawingReviewDecisionAction,
+    DrawingReviewDecisionInput,
+    DrawingReviewItemSnapshot,
+    DrawingReviewType,
     EvaluationVerdict,
+    FrozenDrawingInput,
     MessageSafety,
     NodeObservation,
     NodeStatus,
     ReceiveCustomerMessage,
     ReplayOutput,
     ResponseEvaluationInput,
+    StoredTrialEvent,
     TrialAgentAction,
     WorkTrigger,
 )
 from factory_rfq.trial.jsonl import JsonlTrialEventStore, TrialEventLogCorrupted
 from factory_rfq.trial.memory import InMemoryTrialEventStore
-from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
+from factory_rfq.trial.workspace import (
+    TrialIdempotencyConflict,
+    TrialQuoteBasisStale,
+    TrialWorkspace,
+)
 
 NOW = datetime(2026, 7, 14, 9, 0, tzinfo=UTC)
 
@@ -47,6 +62,30 @@ class CapturingReplayRunner:
     def run(self, replay_input):  # type: ignore[no-untyped-def]
         self.inputs.append(replay_input)
         return self.output
+
+
+class DrawingBasisValidationRaceStore(InMemoryTrialEventStore):
+    """Inject one concurrent workspace write at the validation CAS boundary."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.before_validation_commit: Callable[[], None] | None = None
+        self._injected = False
+
+    def append_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+    ) -> bool:
+        if (
+            not self._injected
+            and self.before_validation_commit is not None
+            and any(item.kind == "drawing_quote_basis_validated" for item in events)
+        ):
+            self._injected = True
+            self.before_validation_commit()
+        return super().append_if_revision(events, expected_revision=expected_revision)
 
 
 class TrialWorkspaceTests(unittest.TestCase):
@@ -614,6 +653,38 @@ class TrialWorkspaceTests(unittest.TestCase):
             self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 3)
             self.assertNotIn("api_key", path.read_text(encoding="utf-8"))
 
+    def test_event_store_executes_operation_only_for_matching_revision(self) -> None:
+        event = StoredTrialEvent(
+            kind="presentation_permit",
+            occurred_at=NOW,
+            payload_json='{"quote_version":1}',
+        )
+        with TemporaryDirectory() as directory:
+            stores = (
+                InMemoryTrialEventStore(),
+                JsonlTrialEventStore(Path(directory) / "permit-events.jsonl"),
+            )
+            for store in stores:
+                with self.subTest(store=type(store).__name__):
+                    operations: list[str] = []
+                    appended = store.append_and_execute_if_revision(
+                        (event,),
+                        expected_revision=0,
+                        operation=lambda operations=operations: operations.append(
+                            "presented"
+                        ),
+                    )
+                    rejected = store.append_and_execute_if_revision(
+                        (),
+                        expected_revision=0,
+                        operation=lambda operations=operations: operations.append("stale"),
+                    )
+
+                    self.assertTrue(appended)
+                    self.assertFalse(rejected)
+                    self.assertEqual(operations, ["presented"])
+                    self.assertEqual(store.read_all(), (event,))
+
     def test_two_jsonl_store_instances_cannot_claim_the_same_work_twice(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "trial-events.jsonl"
@@ -730,6 +801,418 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             )
         )
 
+    def prepare_quote_basis(
+        self,
+        workspace: TrialWorkspace,
+        *,
+        inquiry_id: str = "inquiry-quote-basis",
+    ) -> tuple[str, DrawingQuoteBasis]:
+        receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-quote-basis",
+                customer_ref="customer-A",
+                redacted_text="quote this part",
+                received_at=NOW,
+            )
+        )
+        workspace.link_inquiry(receipt.conversation_id, inquiry_id)
+        gate = workspace.drawing_quote_gate(receipt.conversation_id)
+        basis = workspace.record_drawing_quote_basis(
+            inquiry_id=inquiry_id,
+            quote_version=1,
+            gate=gate,
+            command_id="record-quote-basis",
+            recorded_at=NOW,
+        )
+        return receipt.conversation_id, basis
+
+    def test_quote_basis_and_validation_are_append_only_and_idempotent(self) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        conversation_id, basis = self.prepare_quote_basis(workspace)
+        repeated_basis = workspace.record_drawing_quote_basis(
+            inquiry_id=basis.inquiry_id,
+            quote_version=basis.quote_version,
+            gate=workspace.drawing_quote_gate(conversation_id),
+            command_id=basis.command_id,
+            recorded_at=NOW + timedelta(seconds=1),
+        )
+
+        validation = workspace.validate_drawing_quote_basis(
+            conversation_id=conversation_id,
+            inquiry_id=basis.inquiry_id,
+            quote_version=basis.quote_version,
+            command_id="validate-quote-basis",
+            validated_by="owner-001",
+            validated_at=NOW + timedelta(seconds=2),
+        )
+        repeated_validation = workspace.validate_drawing_quote_basis(
+            conversation_id=conversation_id,
+            inquiry_id=basis.inquiry_id,
+            quote_version=basis.quote_version,
+            command_id="validate-quote-basis",
+            validated_by="owner-001",
+            validated_at=NOW + timedelta(seconds=3),
+        )
+
+        self.assertEqual(repeated_basis, basis)
+        self.assertEqual(repeated_validation, validation)
+        kinds = tuple(event.kind for event in store.read_all())
+        self.assertEqual(kinds.count("drawing_quote_basis_recorded"), 1)
+        self.assertEqual(kinds.count("drawing_quote_basis_validated"), 1)
+
+    def test_quote_basis_and_validation_survive_jsonl_replay(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "drawing-quote-basis-events.jsonl"
+            workspace = TrialWorkspace(
+                event_store=JsonlTrialEventStore(path),
+                id_factory=SequenceIds(),
+            )
+            conversation_id, basis = self.prepare_quote_basis(workspace)
+            validation = workspace.validate_drawing_quote_basis(
+                conversation_id=conversation_id,
+                inquiry_id=basis.inquiry_id,
+                quote_version=basis.quote_version,
+                command_id="validate-quote-basis",
+                validated_by="owner-001",
+                validated_at=NOW + timedelta(seconds=1),
+            )
+
+            reloaded = TrialWorkspace(
+                event_store=JsonlTrialEventStore(path),
+                id_factory=SequenceIds(),
+            )
+
+            self.assertEqual(
+                reloaded.drawing_quote_basis_for(
+                    basis.inquiry_id,
+                    basis.quote_version,
+                ),
+                basis,
+            )
+            self.assertEqual(
+                reloaded.drawing_quote_basis_validation_for(
+                    basis.inquiry_id,
+                    basis.quote_version,
+                ),
+                validation,
+            )
+
+    def test_unrelated_workspace_revision_does_not_require_requote(self) -> None:
+        workspace = self.make_workspace()
+        conversation_id, basis = self.prepare_quote_basis(workspace)
+
+        workspace.record_worker_heartbeat(
+            worker_id="worker-unrelated",
+            observed_at=NOW + timedelta(seconds=1),
+        )
+        validation = workspace.validate_drawing_quote_basis(
+            conversation_id=conversation_id,
+            inquiry_id=basis.inquiry_id,
+            quote_version=basis.quote_version,
+            command_id="validate-after-heartbeat",
+            validated_by="owner-001",
+            validated_at=NOW + timedelta(seconds=2),
+        )
+
+        self.assertGreater(validation.workspace_revision, basis.workspace_revision)
+        self.assertEqual(validation.basis_id, basis.id)
+
+    def test_new_pending_drawing_at_validation_cas_requires_requote(self) -> None:
+        store = DrawingBasisValidationRaceStore()
+        workspace = self.make_workspace(store)
+        conversation_id, basis = self.prepare_quote_basis(workspace)
+
+        def add_pending_drawing() -> None:
+            self.receive_pending(
+                workspace,
+                _pending_attachment(
+                    attachment_id="attachment-validation-race",
+                    sha256_value="f" * 64,
+                ),
+                source_message_id="source-validation-race",
+            )
+
+        store.before_validation_commit = add_pending_drawing
+
+        with self.assertRaises(TrialQuoteBasisStale):
+            workspace.validate_drawing_quote_basis(
+                conversation_id=conversation_id,
+                inquiry_id=basis.inquiry_id,
+                quote_version=basis.quote_version,
+                command_id="validate-racing-quote-basis",
+                validated_by="owner-001",
+                validated_at=NOW + timedelta(seconds=1),
+            )
+
+        self.assertIsNone(
+            workspace.drawing_quote_basis_validation_for(
+                basis.inquiry_id,
+                basis.quote_version,
+            )
+        )
+
+    def test_frozen_drawing_contract_keeps_large_structured_decision_sets(self) -> None:
+        decision_ids = tuple(f"decision-{index:03d}-{'x' * 36}" for index in range(150))
+
+        frozen = FrozenDrawingInput(
+            run_id="run-large-drawing-input",
+            source_message_id="message-large-drawing-input",
+            decision_ids=decision_ids,
+            frozen_at=NOW,
+        )
+
+        self.assertEqual(frozen.decision_ids, decision_ids)
+        self.assertGreater(len(",".join(frozen.decision_ids)), 4_000)
+
+    def test_freeze_drawing_input_validates_scope_and_is_idempotent(self) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        first_attachment = _pending_attachment()
+        first_review = DrawingReviewItemSnapshot(
+            id="review-freeze-first",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+        )
+        first_snapshot = DrawingAnalysisSnapshot(
+            attachment_id=first_attachment.id,
+            attachment_sha256=first_attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(first_review,),
+        )
+        first = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-freeze-first",
+                customer_ref="customer-A",
+                redacted_text="first drawing",
+                received_at=NOW,
+                attachments=(first_attachment,),
+                drawing_analyses=(first_snapshot,),
+            )
+        )
+        second_attachment = ArchivedAttachmentRef(
+            id="attachment-freeze-second",
+            filename="second.pdf",
+            media_type="application/pdf",
+            size_bytes=1024,
+            sha256="e" * 64,
+            storage_key="accepted/attachment-freeze-second",
+        )
+        second_review = DrawingReviewItemSnapshot(
+            id="review-freeze-second",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+        )
+        second_snapshot = DrawingAnalysisSnapshot(
+            attachment_id=second_attachment.id,
+            attachment_sha256=second_attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(second_review,),
+        )
+        second = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-freeze-second",
+                customer_ref="customer-A",
+                redacted_text="second drawing",
+                received_at=NOW,
+                attachments=(second_attachment,),
+                drawing_analyses=(second_snapshot,),
+            )
+        )
+        second_decision = workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="ignore-freeze-second",
+                message_id=second.message_id,
+                review_item_id=second_review.id,
+                action=DrawingReviewDecisionAction.IGNORE,
+                decided_by="owner-001",
+                decided_at=NOW,
+            )
+        )
+        other_conversation = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-freeze-other-conversation",
+                customer_ref="customer-B",
+                redacted_text="other customer",
+                received_at=NOW,
+            )
+        )
+        work = workspace.claim_next(worker_id="worker-freeze", claimed_at=NOW)
+        assert work is not None
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+
+        with self.assertRaisesRegex(ValueError, "does not match its source message"):
+            workspace.freeze_drawing_input(
+                run_id=run.id,
+                source_message_id=first.message_id,
+                decision_ids=(second_decision.id,),
+                frozen_at=NOW,
+            )
+        with self.assertRaisesRegex(ValueError, "unknown decision"):
+            workspace.freeze_drawing_input(
+                run_id=run.id,
+                source_message_id=first.message_id,
+                decision_ids=("missing-decision",),
+                frozen_at=NOW,
+            )
+        with self.assertRaisesRegex(ValueError, "does not belong"):
+            workspace.freeze_drawing_input(
+                run_id=run.id,
+                source_message_id=other_conversation.message_id,
+                decision_ids=(),
+                frozen_at=NOW,
+            )
+
+        frozen = workspace.freeze_drawing_input(
+            run_id=run.id,
+            source_message_id=first.message_id,
+            decision_ids=(),
+            frozen_at=NOW,
+        )
+        duplicate = workspace.freeze_drawing_input(
+            run_id=run.id,
+            source_message_id=first.message_id,
+            decision_ids=(),
+            frozen_at=NOW + timedelta(seconds=1),
+        )
+        self.assertEqual(duplicate, frozen)
+        self.assertEqual(
+            self.make_workspace(store).frozen_drawing_input_for_run(run.id),
+            frozen,
+        )
+        with self.assertRaises(TrialIdempotencyConflict):
+            workspace.freeze_drawing_input(
+                run_id=run.id,
+                source_message_id=None,
+                decision_ids=(),
+                frozen_at=NOW,
+            )
+
+    def test_drawing_review_items_survive_event_replay(self) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(
+            workspace,
+            attachment,
+            source_message_id="source-review-replay",
+        )
+        evidence_ref = f"drawing:{attachment.sha256}:page:1:line:4"
+        evidence = DrawingEvidenceSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            ref=evidence_ref,
+            page=1,
+            line=4,
+            kind="vision_region",
+            excerpt="7075-T6",
+            normalized_bbox=(0.8, 0.86, 0.05, 0.02),
+        )
+        candidate = DrawingReviewCandidateSnapshot(
+            id="drawing-review-candidate:material-7075",
+            value="7075-T6",
+            confidence=0.91,
+            evidence=(evidence,),
+        )
+        review = DrawingReviewItemSnapshot(
+            id="drawing-review-item:material-conflict",
+            review_type=DrawingReviewType.CONFLICT,
+            code="drawing_fact_conflict",
+            severity="blocker",
+            affected_field="material",
+            candidates=(candidate,),
+            evidence_refs=(evidence_ref,),
+            reason_codes=("document_single_value_differs",),
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_conflict",),
+            parser_version="fixture-v2",
+            review_items=(review,),
+        )
+
+        workspace.settle_drawing_analyses(
+            message_id=receipt.message_id,
+            analyses=(snapshot,),
+            recorded_at=NOW,
+        )
+
+        reloaded = self.make_workspace(store)
+        self.assertEqual(
+            reloaded.drawing_analyses_for_message(receipt.message_id),
+            (snapshot,),
+        )
+
+    def test_legacy_drawing_event_without_review_items_still_replays(self) -> None:
+        current_store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(current_store)
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(
+            workspace,
+            attachment,
+            source_message_id="source-legacy-review-replay",
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="analyzed",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v1",
+        )
+        workspace.settle_drawing_analyses(
+            message_id=receipt.message_id,
+            analyses=(snapshot,),
+            recorded_at=NOW,
+        )
+        legacy_store = InMemoryTrialEventStore()
+        legacy_events: list[StoredTrialEvent] = []
+        for event in current_store.read_all():
+            if event.kind != "drawing_analysis_recorded":
+                legacy_events.append(event)
+                continue
+            payload = json.loads(event.payload_json)
+            payload.pop("review_items")
+            payload.pop("schema_version")
+            legacy_events.append(
+                StoredTrialEvent(
+                    kind=event.kind,
+                    occurred_at=event.occurred_at,
+                    payload_json=json.dumps(payload),
+                )
+            )
+        legacy_store.append(tuple(legacy_events))
+
+        restored = self.make_workspace(legacy_store).drawing_analyses_for_message(
+            receipt.message_id
+        )[0]
+
+        self.assertEqual(restored.review_items, ())
+        self.assertEqual(restored.schema_version, 1)
+
     def complete_work(
         self,
         workspace: TrialWorkspace,
@@ -791,11 +1274,30 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             facts=(),
             blocker_codes=(),
             parser_version="fixture-v1",
+            review_items=(
+                DrawingReviewItemSnapshot(
+                    id="review-replay-001",
+                    review_type=DrawingReviewType.UNCERTAIN,
+                    code="drawing_fact_requires_review",
+                    severity="warning",
+                    affected_field="technical_note",
+                ),
+            ),
         )
         workspace.settle_drawing_analyses(
             message_id=receipt.message_id,
             analyses=(snapshot,),
             recorded_at=NOW,
+        )
+        decision = workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="drawing-review-between-responses",
+                message_id=receipt.message_id,
+                review_item_id="review-replay-001",
+                action=DrawingReviewDecisionAction.IGNORE,
+                decided_by="owner-001",
+                decided_at=NOW,
+            )
         )
         drawing_work = workspace.claim_next(worker_id="worker-drawing", claimed_at=NOW)
         self.assertIsNotNone(drawing_work)
@@ -841,6 +1343,7 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
         initial_input = runner.inputs[-1]
         self.assertTrue(initial_input.drawing_processing)
         self.assertEqual(initial_input.drawing_analyses, ())
+        self.assertEqual(initial_input.drawing_review_decisions, ())
         self.assertEqual(len(initial_input.turns), 1)
         self.assertIsNone(initial_input.turns[-1].agent_response_id)
 
@@ -852,10 +1355,250 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
         followup_input = runner.inputs[-1]
         self.assertFalse(followup_input.drawing_processing)
         self.assertEqual(followup_input.drawing_analyses, (snapshot,))
+        self.assertEqual(followup_input.drawing_review_decisions, (decision,))
         self.assertEqual(len(followup_input.turns), 2)
         self.assertEqual(followup_input.turns[0].agent_response_id, initial.id)
         self.assertIsNone(followup_input.turns[-1].agent_response_id)
         self.assertEqual(followup_input.guided_fields, ("quantity",))
+
+    def test_replay_uses_exact_decisions_frozen_before_model_execution(self) -> None:
+        workspace = self.make_workspace()
+        attachment = _pending_attachment()
+        review = DrawingReviewItemSnapshot(
+            id="review-concurrent-decision",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-concurrent-decision",
+                    value="6061-T6",
+                    confidence=0.82,
+                ),
+            ),
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-concurrent-decision",
+                customer_ref="customer-A",
+                redacted_text="请按图报价",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(snapshot,),
+            )
+        )
+        work = workspace.claim_next(worker_id="worker-001", claimed_at=NOW)
+        assert work is not None
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+        workspace.freeze_drawing_input(
+            run_id=run.id,
+            source_message_id=receipt.message_id,
+            decision_ids=(),
+            frozen_at=NOW,
+        )
+        workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="decision-during-model",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id="candidate-concurrent-decision",
+                decided_by="owner-001",
+                decided_at=NOW,
+            )
+        )
+        response = workspace.complete_agent_run(
+            CompleteAgentRun(
+                run_id=run.id,
+                action=TrialAgentAction.REPLY,
+                redacted_response_text="图纸仍需确认。",
+                candidates=(),
+                requested_fields=(),
+                guided_fields=(),
+                completed_at=NOW,
+            )
+        )
+        workspace.evaluate_response(
+            ResponseEvaluationInput(
+                command_id="evaluate-concurrent-decision",
+                response_id=response.id,
+                verdict=EvaluationVerdict.CORRECT,
+                expected_action=None,
+                expected_fields=(),
+                issue_tags=(),
+                note="",
+                evaluated_at=NOW,
+            )
+        )
+        runner = CapturingReplayRunner(
+            ReplayOutput(
+                action=TrialAgentAction.REPLY,
+                extracted_fields=(),
+                requested_fields=(),
+                redacted_response_text="dry run",
+            )
+        )
+
+        workspace.replay(
+            receipt.conversation_id,
+            runner=runner,
+            target_response_id=response.id,
+        )
+
+        replay_input = runner.inputs[-1]
+        self.assertEqual(replay_input.drawing_analyses, (snapshot,))
+        self.assertEqual(replay_input.drawing_review_decisions, ())
+
+    def test_replay_uses_frozen_prior_drawing_package_for_later_text_response(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        attachment = _pending_attachment()
+        review = DrawingReviewItemSnapshot(
+            id="review-prior-package",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-prior-package",
+                    value="6061-T6",
+                    confidence=0.82,
+                ),
+            ),
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        first = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-prior-drawing-package",
+                customer_ref="customer-A",
+                redacted_text="请先看图纸。",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(snapshot,),
+            )
+        )
+        first_work = workspace.claim_next(worker_id="worker-first", claimed_at=NOW)
+        assert first_work is not None
+        self.complete_work(workspace, first_work, text="图纸已收到。")
+        decision = workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="choose-prior-package",
+                message_id=first.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id="candidate-prior-package",
+                decided_by="owner-001",
+                decided_at=NOW,
+            )
+        )
+        second = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-after-prior-package",
+                customer_ref="customer-A",
+                redacted_text="交期可以再商量。",
+                received_at=NOW,
+            )
+        )
+        second_work = workspace.claim_next(worker_id="worker-second", claimed_at=NOW)
+        assert second_work is not None
+        run = workspace.begin_agent_run(
+            AgentRunSpec(
+                work_item_id=second_work.id,
+                model_name="deepseek-v4-pro",
+                prompt_version="prompt-v1",
+                skill_versions=("intake-v1",),
+                rule_version="rules-v1",
+                code_version="abc123",
+                started_at=NOW,
+            )
+        )
+        workspace.record_node(
+            NodeObservation(
+                run_id=run.id,
+                name="drawing_context_frozen",
+                status=NodeStatus.SUCCEEDED,
+                duration_ms=0,
+                input_summary=(),
+                output_summary=(
+                    ("source_message_id", first.message_id),
+                    ("decision_ids", decision.id),
+                ),
+                evidence_refs=(f"drawing-review-decision:{decision.id}",),
+                observed_at=NOW,
+            )
+        )
+        response = workspace.complete_agent_run(
+            CompleteAgentRun(
+                run_id=run.id,
+                action=TrialAgentAction.REPLY,
+                redacted_response_text="好的，我们会一并评估交期。",
+                candidates=(),
+                requested_fields=(),
+                guided_fields=(),
+                completed_at=NOW,
+            )
+        )
+        workspace.evaluate_response(
+            ResponseEvaluationInput(
+                command_id="evaluate-prior-package-replay",
+                response_id=response.id,
+                verdict=EvaluationVerdict.CORRECT,
+                expected_action=None,
+                expected_fields=(),
+                issue_tags=(),
+                note="",
+                evaluated_at=NOW,
+            )
+        )
+        runner = CapturingReplayRunner(
+            ReplayOutput(
+                action=TrialAgentAction.REPLY,
+                extracted_fields=(),
+                requested_fields=(),
+                redacted_response_text="dry run",
+            )
+        )
+
+        workspace.replay(
+            second.conversation_id,
+            runner=runner,
+            target_response_id=response.id,
+        )
+
+        replay_input = runner.inputs[-1]
+        self.assertEqual(replay_input.drawing_message_id, first.message_id)
+        self.assertEqual(replay_input.drawing_analyses, (snapshot,))
+        self.assertEqual(replay_input.drawing_review_decisions, (decision,))
 
     def test_pending_drawing_message_runs_text_first_then_queues_drawing_followup(self) -> None:
         store = InMemoryTrialEventStore()

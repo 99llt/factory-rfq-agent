@@ -480,12 +480,15 @@ class DrawingFactCandidate:
     confidence: float
     evidence_ref: str
     requires_owner_confirmation: bool = True
+    subject_ref: str | None = None
 
     def __post_init__(self) -> None:
         if not self.kind.strip() or not self.value.strip() or not self.evidence_ref.strip():
             raise ValueError("Drawing fact candidates require kind, value, and evidence.")
         if not 0 <= self.confidence <= 1:
             raise ValueError("Drawing fact confidence must be between zero and one.")
+        if self.subject_ref is not None and not self.subject_ref.strip():
+            raise ValueError("Drawing fact subject reference must not be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,6 +499,8 @@ class DrawingAnalysisContext:
     facts: tuple[DrawingFactCandidate, ...]
     blocker_codes: tuple[str, ...]
     parser_version: str
+    source_message_id: str | None = None
+    applied_decision_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.attachment_id.strip() or not self.disposition.strip():
@@ -508,6 +513,12 @@ class DrawingAnalysisContext:
             raise ValueError("Drawing analysis context parser version must not be empty.")
         if any(not code.strip() for code in self.blocker_codes):
             raise ValueError("Drawing analysis blocker codes must not be empty.")
+        if self.source_message_id is not None and not self.source_message_id.strip():
+            raise ValueError("Drawing analysis source message id must not be empty.")
+        if any(not item.strip() for item in self.applied_decision_ids):
+            raise ValueError("Drawing analysis decision ids must not be empty.")
+        if len(set(self.applied_decision_ids)) != len(self.applied_decision_ids):
+            raise ValueError("Drawing analysis decision ids must be unique.")
 
     @property
     def requires_owner_review(self) -> bool:
@@ -582,12 +593,20 @@ class ConversationModelRequest:
     thinking: bool = False
     format_repair: bool = False
     max_output_tokens: int | None = None
+    drawing_facts: tuple[DrawingFactCandidate, ...] = ()
+    drawing_fact_overflow_count: int = 0
 
     def __post_init__(self) -> None:
         if self.format_repair and self.thinking:
             raise ValueError("Format repair must not enable hidden-reasoning mode.")
         if self.max_output_tokens is not None and self.max_output_tokens < 1:
             raise ValueError("Model output-token allowance must be positive.")
+        if len(self.drawing_facts) > 24:
+            raise ValueError("Model drawing context exceeds the bounded fact budget.")
+        if any(fact.requires_owner_confirmation for fact in self.drawing_facts):
+            raise ValueError("Unconfirmed drawing facts must not enter the model request.")
+        if self.drawing_fact_overflow_count < 0:
+            raise ValueError("Model drawing fact overflow count must not be negative.")
 
 
 @dataclass(frozen=True, slots=True)

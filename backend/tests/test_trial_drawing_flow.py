@@ -268,6 +268,7 @@ class TrialDrawingFlowTests(unittest.TestCase):
         )
         output = dict(drawing_node.output_summary)
         self.assertEqual(output["fact_count"], "1")
+        self.assertEqual(output["review_item_count"], "0")
         self.assertEqual(output["blocker_count"], "0")
         self.assertNotIn("6061-T6", repr(drawing_node.output_summary))
         self.assertIn(analysis.facts[0].evidence.ref, drawing_node.evidence_refs)
@@ -555,6 +556,7 @@ def _analyzed_result(attachment: ArchivedAttachmentRef) -> DrawingAnalysisResult
                 value="6061-T6",
                 confidence=0.99,
                 evidence=evidence,
+                requires_owner_confirmation=False,
             ),
         ),
         blocker_codes=(),

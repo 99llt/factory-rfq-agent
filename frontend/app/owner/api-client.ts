@@ -3,6 +3,8 @@ import type {
   CandidateRequirement,
   DrawingAnalysis,
   DrawingDisposition,
+  DrawingReviewDecision,
+  DrawingReviewDecisionAction,
   EvidenceReference,
   InquirySourceChannel,
   InquirySummary,
@@ -108,17 +110,66 @@ interface BackendStoredDrawingFact {
   } | null;
 }
 
+interface BackendStoredDrawingReviewEvidence {
+  reference: string;
+  page: number;
+  line: number | null;
+  kind: string;
+  excerpt: string;
+  normalized_bbox: [number, number, number, number] | null;
+}
+
+interface BackendStoredDrawingReviewCandidate {
+  id: string;
+  value: string;
+  confidence: number | null;
+  evidence: BackendStoredDrawingReviewEvidence[];
+}
+
+interface BackendDrawingReviewDecision {
+  id: string;
+  command_id: string;
+  action: DrawingReviewDecisionAction;
+  candidate_id: string | null;
+  resolved_value: string | null;
+  subject_ref: string | null;
+  note: string;
+  decided_by: string;
+  decided_at: string;
+  supersedes_decision_id: string | null;
+}
+
+interface BackendStoredDrawingReviewItem {
+  id: string;
+  review_type: "uncertain" | "conflict" | "unsupported";
+  code: string;
+  severity: string;
+  affected_field: string | null;
+  candidates: BackendStoredDrawingReviewCandidate[];
+  evidence_refs: string[];
+  page: number | null;
+  occurrence_count: number | null;
+  reason_codes?: string[];
+  state?: "open" | "resolved" | "unable_to_determine";
+  affects_quote?: boolean;
+  blocks_quote?: boolean;
+  current_decision?: BackendDrawingReviewDecision | null;
+  decision_history?: BackendDrawingReviewDecision[];
+}
+
 interface BackendStoredDrawingAnalysis {
   message_id: string;
   attachment_id: string;
   attachment_sha256: string;
   disposition: DrawingDisposition;
   facts: BackendStoredDrawingFact[];
+  review_items?: BackendStoredDrawingReviewItem[];
   blocker_codes: string[];
   warnings?: string[];
   parser_version: string;
   pages_processed?: number;
   requires_owner_review?: boolean;
+  schema_version?: number;
 }
 
 interface BackendOwnerTask {
@@ -378,6 +429,21 @@ function mapMessage(value: BackendTrialMessage): TrialMessage {
   };
 }
 
+function mapDrawingReviewDecision(value: BackendDrawingReviewDecision): DrawingReviewDecision {
+  return {
+    id: value.id,
+    commandId: value.command_id,
+    action: value.action,
+    candidateId: value.candidate_id,
+    resolvedValue: value.resolved_value,
+    subjectRef: value.subject_ref,
+    note: value.note,
+    decidedBy: value.decided_by,
+    decidedAt: value.decided_at,
+    supersedesDecisionId: value.supersedes_decision_id,
+  };
+}
+
 function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDrawingAnalysis {
   return {
     messageId: value.message_id,
@@ -398,6 +464,37 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
         normalizedBoundingBox: fact.evidence.normalized_bbox,
       } : null,
     })),
+    reviewItems: (value.review_items ?? []).map((item) => ({
+      id: item.id,
+      reviewType: item.review_type,
+      code: item.code,
+      severity: item.severity,
+      affectedField: item.affected_field,
+      candidates: item.candidates.map((candidate) => ({
+        id: candidate.id,
+        value: candidate.value,
+        confidence: candidate.confidence,
+        evidence: candidate.evidence.map((evidence) => ({
+          reference: evidence.reference,
+          page: evidence.page,
+          line: evidence.line,
+          kind: evidence.kind,
+          excerpt: evidence.excerpt,
+          normalizedBoundingBox: evidence.normalized_bbox,
+        })),
+      })),
+      evidenceRefs: item.evidence_refs,
+      page: item.page,
+      occurrenceCount: item.occurrence_count,
+      reasonCodes: item.reason_codes ?? [],
+      state: item.state ?? "open",
+      affectsQuote: item.affects_quote ?? true,
+      blocksQuote: item.blocks_quote ?? (item.state !== "resolved"),
+      currentDecision: item.current_decision
+        ? mapDrawingReviewDecision(item.current_decision)
+        : null,
+      decisionHistory: (item.decision_history ?? []).map(mapDrawingReviewDecision),
+    })),
     blockerCodes: value.blocker_codes,
     warnings: value.warnings ?? [],
     parserVersion: value.parser_version,
@@ -405,8 +502,10 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
     requiresOwnerReview: value.requires_owner_review ?? (
       value.disposition !== "analyzed"
       || value.blocker_codes.length > 0
+      || (value.review_items?.length ?? 0) > 0
       || value.facts.some((fact) => fact.requires_owner_confirmation)
     ),
+    schemaVersion: value.schema_version ?? 1,
   };
 }
 
@@ -711,6 +810,22 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
         attachment_ids: input.attachmentIds,
       });
       return waitForWorker(token, beforeRunIds, snapshot).catch(() => snapshot);
+    },
+
+    decideDrawingReview(token, input) {
+      return mutation(
+        `/drawing-reviews/${encodeURIComponent(input.reviewItemId)}/decisions`,
+        token,
+        input.commandId,
+        {
+          message_id: input.messageId,
+          action: input.action,
+          candidate_id: input.candidateId ?? null,
+          manual_value: input.manualValue ?? null,
+          subject_ref: input.subjectRef ?? null,
+          note: input.note ?? "",
+        },
+      );
     },
 
     confirmCandidate(token, input) {

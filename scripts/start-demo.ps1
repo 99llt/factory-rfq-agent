@@ -236,10 +236,19 @@ $ConfiguredCorsOrigins = @(
         ForEach-Object { $_.Trim() } |
         Where-Object { $_ }
 )
+$LocalNetworkCorsOrigins = @(
+    [System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName()) |
+        Where-Object {
+            $_.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and
+            -not [System.Net.IPAddress]::IsLoopback($_)
+        } |
+        ForEach-Object { "http://$($_.IPAddressToString):$FrontendPort" }
+)
 $CorsOrigins = @(
     $ConfiguredCorsOrigins
     "http://127.0.0.1:$FrontendPort"
     "http://localhost:$FrontendPort"
+    $LocalNetworkCorsOrigins
 )
 $env:FACTORY_CORS_ORIGINS = (@($CorsOrigins | Select-Object -Unique) -join ",")
 if ($PublicApiUrl) {

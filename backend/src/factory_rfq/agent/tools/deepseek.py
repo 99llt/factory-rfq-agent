@@ -170,7 +170,14 @@ def _request_payload(
         "action 只能是 ask_information、"
         "handoff、no_reply；customer_intent 只能是 inquiry_information、quote_acceptance、"
         "price_negotiation、quote_rejection、unrelated、abuse。最多生成三个问题，不输出思维过程。"
+        "drawing_requirements 只包含已验证或老板确认的精简图纸事实；应将螺纹、形位公差、"
+        "粗糙度、热处理和检验要求用于工艺、质量及报价准备判断，不得把它们改写为未定义字段。"
     )
+    if request.drawing_fact_overflow_count > 0:
+        system_prompt += (
+            "drawing_requirements_overflow_count 大于 0，当前 drawing_requirements 只是按报价相关性"
+            "选出的有界上下文，不是图纸事实全集；不得把未出现的图纸事实当作不存在，也不得自行补全。"
+        )
     if request.format_repair:
         system_prompt += (
             "这是结构修复重试：上一次响应未通过 JSON 合同校验。"
@@ -210,6 +217,19 @@ def _request_payload(
             ),
         },
     }
+    if request.drawing_facts:
+        user_payload["drawing_requirements"] = [
+            {
+                "kind": fact.kind,
+                "value": fact.value,
+                "subject_ref": fact.subject_ref,
+            }
+            for fact in request.drawing_facts
+        ]
+    if request.drawing_fact_overflow_count > 0:
+        user_payload["drawing_requirements_overflow_count"] = (
+            request.drawing_fact_overflow_count
+        )
     return {
         "model": model_id,
         "messages": [

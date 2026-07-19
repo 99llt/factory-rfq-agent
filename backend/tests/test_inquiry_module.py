@@ -838,6 +838,41 @@ class InquiryModuleTests(unittest.TestCase):
         self.assertEqual(result.inquiry.formal_quote_version, result.inquiry.quote_draft.version)
         self.assertIsNone(result.inquiry.production_release)
 
+    def test_owner_can_revoke_an_approved_quote_before_delivery(self) -> None:
+        submitted = self._quote_waiting_for_review()
+        approved = self.module.execute(
+            DecideQuoteReview(
+                inquiry_id=submitted.inquiry.id,
+                quote_version=submitted.inquiry.quote_draft.version,
+                decision=ReviewDecision.APPROVED,
+                note="报价可以发送",
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="owner-review-before-drawing-race",
+            expected_version=submitted.inquiry.version,
+        )
+
+        revoked = self.module.execute(
+            DecideQuoteReview(
+                inquiry_id=approved.inquiry.id,
+                quote_version=approved.inquiry.quote_draft.version,
+                decision=ReviewDecision.REJECTED,
+                note="发送前收到新版图纸，撤销未发送报价",
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="owner-revoke-before-delivery",
+            expected_version=approved.inquiry.version,
+        )
+
+        self.assertIsInstance(revoked, Applied)
+        self.assertEqual(revoked.inquiry.status, InquiryStatus.QUOTE_DRAFT)
+        self.assertIsNone(revoked.inquiry.formal_quote)
+        self.assertIsNone(revoked.inquiry.formal_quote_version)
+        self.assertEqual(
+            tuple(review.decision for review in revoked.inquiry.reviews[-2:]),
+            (ReviewDecision.APPROVED, ReviewDecision.REJECTED),
+        )
+
     def test_revising_a_rejected_quote_preserves_immutable_quote_history(self) -> None:
         submitted = self._quote_waiting_for_review()
         rejected = self.module.execute(
@@ -868,6 +903,48 @@ class InquiryModuleTests(unittest.TestCase):
         self.assertIsInstance(revised, Applied)
         self.assertEqual(tuple(q.version for q in revised.inquiry.quote_history), (1, 2))
         self.assertIsNone(revised.inquiry.formal_quote)
+
+    def test_rejected_quote_can_revise_requirements_before_version_two(self) -> None:
+        submitted = self._quote_waiting_for_review()
+        rejected = self.module.execute(
+            DecideQuoteReview(
+                inquiry_id=submitted.inquiry.id,
+                quote_version=submitted.inquiry.quote_draft.version,
+                decision=ReviewDecision.REJECTED,
+                note="drawing material was revised",
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="reject-before-requirement-revision",
+            expected_version=submitted.inquiry.version,
+        )
+
+        revised_requirements = self.module.execute(
+            ConfirmRequirements(
+                inquiry_id=rejected.inquiry.id,
+                requirements=RequirementSet(
+                    material="7075-T6",
+                    quantity=100,
+                    process="3-axis-milling",
+                    tolerance="±0.05mm",
+                    requested_delivery_date="2026-08-01",
+                ),
+            ),
+            actor=Actor("owner-001", ActorRole.OWNER),
+            command_id="revise-rejected-quote-requirements",
+            expected_version=rejected.inquiry.version,
+        )
+
+        self.assertIsInstance(revised_requirements, Applied)
+        self.assertEqual(
+            revised_requirements.inquiry.status,
+            InquiryStatus.READY_FOR_ASSESSMENT,
+        )
+        self.assertEqual(revised_requirements.inquiry.requirements.material, "7075-T6")
+        self.assertIsNone(revised_requirements.inquiry.risk_assessment)
+        self.assertEqual(
+            tuple(item.version for item in revised_requirements.inquiry.quote_history),
+            (1,),
+        )
 
     def test_owner_cannot_release_production_before_customer_acceptance(self) -> None:
         submitted = self._quote_waiting_for_review()

@@ -394,6 +394,10 @@ class InquiryModule:
             InquiryStatus.READY_FOR_ASSESSMENT,
             InquiryStatus.AUTO_QUOTE_CANDIDATE,
             InquiryStatus.MANUAL_HANDLING,
+            # Rejected and not-yet-submitted drafts may be superseded. The old
+            # immutable draft stays in quote_history while revised requirements
+            # invalidate risk assessment before a new draft is created.
+            InquiryStatus.QUOTE_DRAFT,
         }:
             return self._reject(
                 inquiry,
@@ -503,8 +507,15 @@ class InquiryModule:
     ) -> Applied | Rejected:
         if actor.role != ActorRole.OWNER:
             return self._reject(inquiry, actor, "decide_quote_review", "actor_forbidden")
+        deciding_pending_review = inquiry.status is InquiryStatus.QUOTE_REVIEW_PENDING
+        revoking_approved_before_delivery = (
+            inquiry.status is InquiryStatus.QUOTE_APPROVED
+            and command.decision is ReviewDecision.REJECTED
+            and inquiry.sent_quote_version is None
+            and inquiry.simulated_quote_version is None
+        )
         if (
-            inquiry.status != InquiryStatus.QUOTE_REVIEW_PENDING
+            not (deciding_pending_review or revoking_approved_before_delivery)
             or inquiry.quote_draft is None
             or inquiry.quote_draft.version != command.quote_version
         ):
@@ -529,6 +540,8 @@ class InquiryModule:
             inquiry.formal_quote_version = command.quote_version
             inquiry.status = InquiryStatus.QUOTE_APPROVED
         else:
+            inquiry.formal_quote = None
+            inquiry.formal_quote_version = None
             inquiry.status = InquiryStatus.QUOTE_DRAFT
         self._apply(inquiry, actor, "decide_quote_review", now)
         return Applied(self._to_view(inquiry))

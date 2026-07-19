@@ -41,6 +41,7 @@ from factory_rfq.agent.contracts import (
     CustomerIntent,
     DrawingAnalysisContext,
     DrawingCustomerResponse,
+    DrawingFactCandidate,
     DrawingHandoffResponseComposer,
     FactoryDataStatus,
     FactoryInquiryRequest,
@@ -469,7 +470,10 @@ class ConversationAgent:
         evaluation = self._evaluate(request, trace=trace)
         decision = self._skill.merge_evidence_candidates(
             evaluation.decision,
-            _drawing_candidates(turn),
+            _drawing_requirement_candidates(
+                request.drawing_facts,
+                source_message_id=turn.message_id,
+            ),
         )
         evaluation_error_code = (
             evaluation.validation_error_code or evaluation.model_error_code
@@ -1324,6 +1328,25 @@ _UNAPPROVED_COMMITMENT = re.compile(
     r"(?:可以按|报价(?:为|是)|最低(?:价)?|降到|做到)\D{0,8}\d+(?:\.\d+)?\s*(?:元|人民币)"
     r"|(?:保证|承诺|确定).{0,12}(?:交付|交期|质量|精度)"
 )
+_MODEL_DRAWING_FACT_LIMIT = 24
+_QUOTE_CRITICAL_DRAWING_KINDS = frozenset(
+    {
+        "material",
+        "declared_unit",
+        "cad_unit",
+        "general_tolerance",
+        "dimensional_tolerance",
+        "geometric_tolerance",
+        "unresolved_annotation",
+        "surface_roughness",
+        "thread",
+        "surface_treatment",
+        "heat_treatment",
+        "inspection_requirement",
+        "part_name",
+        "cad_explicit_pmi",
+    }
+)
 
 
 def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest:
@@ -1344,16 +1367,10 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
         )
         for candidate in turn.candidates
     )
-    drawing_candidates = tuple(
-        CandidateRequirement(
-            field=fact.requirement_field,
-            value=_minimize_text(fact.value),
-            source_message_id=turn.message_id,
-            evidence_ref=fact.evidence_ref,
-        )
-        for analysis in turn.drawing_analyses
-        for fact in analysis.facts
-        if fact.requirement_field is not None
+    drawing_facts, drawing_fact_overflow_count = _minimized_drawing_facts(turn)
+    drawing_candidates = _drawing_requirement_candidates(
+        drawing_facts,
+        source_message_id=turn.message_id,
     )
     candidates = _unique_candidates((*message_candidates, *drawing_candidates))
     known_fields = {
@@ -1377,22 +1394,80 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
             else None
         ),
         thinking=False,
+        drawing_facts=drawing_facts,
+        drawing_fact_overflow_count=drawing_fact_overflow_count,
     )
 
 
-def _drawing_candidates(
-    turn: ConversationTurn,
+def _drawing_requirement_candidates(
+    facts: tuple[DrawingFactCandidate, ...],
+    *,
+    source_message_id: str,
 ) -> tuple[CandidateRequirement, ...]:
     return tuple(
         CandidateRequirement(
             field=fact.requirement_field,
             value=fact.value,
-            source_message_id=turn.message_id,
+            source_message_id=source_message_id,
             evidence_ref=fact.evidence_ref,
         )
-        for analysis in turn.drawing_analyses
-        for fact in analysis.facts
+        for fact in facts
         if fact.requirement_field is not None
+    )
+
+
+def _minimized_drawing_facts(
+    turn: ConversationTurn,
+) -> tuple[tuple[DrawingFactCandidate, ...], int]:
+    unique: dict[
+        tuple[str, str, str],
+        tuple[int, DrawingFactCandidate],
+    ] = {}
+    source_order = 0
+    for analysis in turn.drawing_analyses:
+        for fact in analysis.facts:
+            if fact.requires_owner_confirmation:
+                continue
+            value = _minimize_text(fact.value)[:240]
+            subject_ref = (
+                _minimize_text(fact.subject_ref)[:120]
+                if fact.subject_ref is not None
+                else None
+            )
+            key = (
+                fact.kind.casefold(),
+                " ".join(value.casefold().split()),
+                (subject_ref or "").casefold(),
+            )
+            candidate = DrawingFactCandidate(
+                kind=fact.kind,
+                value=value,
+                requirement_field=fact.requirement_field,
+                confidence=fact.confidence,
+                evidence_ref=fact.evidence_ref,
+                requires_owner_confirmation=False,
+                subject_ref=subject_ref,
+            )
+            existing = unique.get(key)
+            if existing is None:
+                unique[key] = (source_order, candidate)
+            elif candidate.confidence > existing[1].confidence:
+                unique[key] = (existing[0], candidate)
+            source_order += 1
+    ordered = sorted(
+        unique.values(),
+        key=lambda item: (
+            0
+            if item[1].kind.strip().casefold() in _QUOTE_CRITICAL_DRAWING_KINDS
+            else 1,
+            -item[1].confidence,
+            item[0],
+        ),
+    )
+    overflow_count = max(0, len(ordered) - _MODEL_DRAWING_FACT_LIMIT)
+    return (
+        tuple(fact for _, fact in ordered[:_MODEL_DRAWING_FACT_LIMIT]),
+        overflow_count,
     )
 
 

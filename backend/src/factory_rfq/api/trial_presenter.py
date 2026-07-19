@@ -20,13 +20,19 @@ from factory_rfq.trial.contracts import (
     AgentRunStatus,
     AgentRunView,
     ConversationView,
+    DrawingReviewDecision,
     EvaluationVerdict,
     InboundChannel,
     OwnerTask,
     OwnerTaskKind,
     OwnerTaskStatus,
 )
-from factory_rfq.trial.flow import authoritative_owner_task_id
+from factory_rfq.trial.drawing_review_policy import (
+    drawing_analysis_requires_owner_review,
+    drawing_review_items,
+    resolve_drawing_reviews,
+)
+from factory_rfq.trial.flow import active_drawing_package, authoritative_owner_task_id
 from factory_rfq.trial.workspace import TrialWorkspace
 
 
@@ -38,6 +44,9 @@ _NODE_LABELS = {
     "work_claimed": "Worker 领取任务",
     "authoritative_inquiry_linked": "关联正式询单",
     "drawing_analysis_completed": "图纸解析与证据提取",
+    "drawing_context_reused": "复用老板已确认的图纸要求",
+    "drawing_context_pending": "等待当前图纸包完成分析",
+    "drawing_context_frozen": "冻结本次图纸与老板裁决输入",
     "conversation_context_assembled": "组装会话上下文",
     "customer_message_received": "接收客户消息",
     "input_risk_evaluated": "输入风险检查",
@@ -61,6 +70,13 @@ _NODE_BUSINESS_SUMMARIES = {
     "authoritative_inquiry_linked": "测试会话已关联真实询单状态机，后续写入仍受业务门禁约束。",
     "drawing_analysis_completed": (
         "读取已归档图纸，记录候选字段、阻塞原因和可追溯证据，不直接写入报价。"
+    ),
+    "drawing_context_reused": (
+        "后续文字消息继续使用当前有效图纸包及老板裁决，无需重复解析图纸。"
+    ),
+    "drawing_context_pending": "当前最新图纸仍在解析，旧图纸不会冒充当前报价依据。",
+    "drawing_context_frozen": (
+        "记录本次 Agent 实际读取的图纸版本和裁决编号，历史重放不会读取未来决策。"
     ),
     "conversation_context_assembled": "汇总最近四轮消息、候选历史和澄清次数供本次判断。",
     "customer_message_received": "客户原话已进入受控试运行链路并完成幂等接收。",
@@ -237,6 +253,33 @@ class TrialPresenter:
                     "evidence": evidence,
                 }
             )
+        active_package = active_drawing_package(self._workspace, conversation)
+        analyses_by_message = {
+            message.id: (
+                active_package.analyses
+                if message.id == active_package.message_id
+                else ()
+            )
+            for message in conversation.messages
+        }
+        decisions = active_package.decisions
+        decision_histories_by_item: dict[tuple[str, str], list[DrawingReviewDecision]] = {}
+        for decision in decisions:
+            decision_histories_by_item.setdefault(
+                (decision.message_id, decision.review_item_id),
+                [],
+            ).append(decision)
+        effective_reviews = {
+            (review.message_id, review.review_item_id): review
+            for review in resolve_drawing_reviews(
+                tuple(
+                    (message.id, analysis)
+                    for message in conversation.messages
+                    for analysis in analyses_by_message[message.id]
+                ),
+                decisions,
+            )
+        }
         drawing_analyses = [
             {
                 "message_id": message.id,
@@ -264,14 +307,78 @@ class TrialPresenter:
                     }
                     for fact in analysis.facts
                 ],
+                "review_items": [
+                    {
+                        "id": item.id,
+                        "review_type": item.review_type.value,
+                        "code": item.code,
+                        "severity": item.severity,
+                        "affected_field": item.affected_field,
+                        "candidates": [
+                            {
+                                "id": candidate.id,
+                                "value": candidate.value,
+                                "confidence": candidate.confidence,
+                                "evidence": [
+                                    {
+                                        "reference": evidence.ref,
+                                        "page": evidence.page,
+                                        "line": evidence.line,
+                                        "kind": evidence.kind,
+                                        "excerpt": evidence.excerpt,
+                                        "normalized_bbox": evidence.normalized_bbox,
+                                    }
+                                    for evidence in candidate.evidence
+                                ],
+                            }
+                            for candidate in item.candidates
+                        ],
+                        "evidence_refs": list(item.evidence_refs),
+                        "page": item.page,
+                        "occurrence_count": item.occurrence_count,
+                        "reason_codes": list(item.reason_codes),
+                        "state": effective_reviews[
+                            (message.id, item.id)
+                        ].state.value,
+                        "affects_quote": effective_reviews[
+                            (message.id, item.id)
+                        ].affects_quote,
+                        "blocks_quote": effective_reviews[
+                            (message.id, item.id)
+                        ].blocks_quote,
+                        "current_decision": (
+                            _present_drawing_review_decision(
+                                decision_histories_by_item[(message.id, item.id)][-1]
+                            )
+                            if decision_histories_by_item.get((message.id, item.id))
+                            else None
+                        ),
+                        "decision_history": [
+                            _present_drawing_review_decision(decision)
+                            for decision in decision_histories_by_item.get(
+                                (message.id, item.id),
+                                [],
+                            )
+                        ],
+                    }
+                    for item in drawing_review_items(analysis)
+                ],
                 "blocker_codes": list(analysis.blocker_codes),
                 "warnings": list(analysis.warnings),
                 "parser_version": analysis.parser_version,
                 "pages_processed": analysis.pages_processed,
-                "requires_owner_review": analysis.requires_owner_review,
+                "requires_owner_review": drawing_analysis_requires_owner_review(
+                    analysis,
+                    tuple(
+                        review
+                        for (review_message_id, _), review in effective_reviews.items()
+                        if review_message_id == message.id
+                    ),
+                ),
+                "schema_version": analysis.schema_version,
             }
             for message in conversation.messages
-            for analysis in self._workspace.drawing_analyses_for_message(message.id)
+            for analysis in analyses_by_message[message.id]
         ]
         missing_fields = (
             list(inquiry.missing_fields)
@@ -322,6 +429,17 @@ class TrialPresenter:
             *(response.created_at for response in conversation.responses),
         ]
         last_message = conversation.messages[-1] if conversation.messages else None
+        active_package = active_drawing_package(self._workspace, conversation)
+        analyses_by_message = (
+            tuple(
+                (active_package.message_id, analysis)
+                for analysis in active_package.analyses
+            )
+            if active_package.message_id is not None
+            else ()
+        )
+        decisions = active_package.decisions
+        effective_reviews = resolve_drawing_reviews(analyses_by_message, decisions)
         return {
             "conversation_id": conversation.id,
             "inquiry_id": inquiry.id if inquiry is not None else None,
@@ -346,10 +464,16 @@ class TrialPresenter:
                 for requirement in conversation.requirements
                 if requirement.has_conflict or not requirement.current_value_confirmed
             ),
-            "has_drawing_review": any(
-                analysis.requires_owner_review
-                for message in conversation.messages
-                for analysis in self._workspace.drawing_analyses_for_message(message.id)
+            "has_drawing_review": active_package.pending or any(
+                drawing_analysis_requires_owner_review(
+                    analysis,
+                    tuple(
+                        review
+                        for review in effective_reviews
+                        if review.message_id == message_id
+                    ),
+                )
+                for message_id, analysis in analyses_by_message
             ),
             "run_count": sum(
                 1 for view in run_views if view.run.conversation_id == conversation.id
@@ -405,6 +529,11 @@ class TrialPresenter:
                 "quote_review",
                 "完成报价一审",
                 "报价草案未经老板一审，不能作为正式报价发送。",
+            ),
+            InquiryStatus.QUOTE_APPROVED: (
+                "quote_review",
+                "重试发送已批准报价",
+                "报价已经通过审批，但上次呈现没有完成；重试前会重新校验图纸依据。",
             ),
             InquiryStatus.PRODUCTION_REVIEW_PENDING: (
                 "production_review",
@@ -604,6 +733,23 @@ def _acceptance_task_follows_quote(
         None,
     )
     return message is not None and message.received_at > presented_at
+
+
+def _present_drawing_review_decision(
+    decision: DrawingReviewDecision,
+) -> dict[str, object]:
+    return {
+        "id": decision.id,
+        "command_id": decision.command_id,
+        "action": decision.action.value,
+        "candidate_id": decision.candidate_id,
+        "resolved_value": decision.resolved_value,
+        "subject_ref": decision.subject_ref,
+        "note": decision.note,
+        "decided_by": decision.decided_by,
+        "decided_at": decision.decided_at,
+        "supersedes_decision_id": decision.supersedes_decision_id,
+    }
 
 
 def _preview_text(text: str, *, limit: int = 40) -> str:

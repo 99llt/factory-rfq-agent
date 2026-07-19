@@ -572,6 +572,62 @@ class ApiTrialTests(unittest.TestCase):
 
         self.assertEqual(self.replay_runner.inputs, [])
 
+    def test_generic_quote_api_cannot_bypass_trial_drawing_and_owner_gates(self) -> None:
+        _, inquiry_id, _, version, _ = self._seed_candidate_conversation()
+
+        response = self.client.post(
+            f"/api/v1/inquiries/{inquiry_id}/quote-drafts",
+            headers={
+                **self._headers("generic-quote-bypass"),
+                "If-Match": str(version),
+            },
+            json={
+                "total_minor": 128_800,
+                "currency": "CNY",
+                "mode": "manual",
+                "pricing_rule_version": "bypass-attempt-v1",
+            },
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "trial_inquiry_requires_trial_workflow",
+        )
+
+    def test_generic_quote_api_uses_inquiry_provenance_when_trial_link_is_absent(self) -> None:
+        created = self.inquiries.execute(
+            ReceiveInquiry(
+                customer_ref="trial-customer",
+                source_ref="trial:archived-conversation",
+                message="已从测试渠道归档的询盘。",
+            ),
+            actor=Actor("trial-customer", ActorRole.CUSTOMER),
+            command_id="seed-archived-trial-inquiry",
+        )
+        self.assertIsInstance(created, Applied)
+        assert isinstance(created, Applied)
+
+        response = self.client.post(
+            f"/api/v1/inquiries/{created.inquiry.id}/quote-drafts",
+            headers={
+                **self._headers("generic-archived-trial-bypass"),
+                "If-Match": str(created.inquiry.version),
+            },
+            json={
+                "total_minor": 128_800,
+                "currency": "CNY",
+                "mode": "manual",
+                "pricing_rule_version": "bypass-attempt-v1",
+            },
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "trial_inquiry_requires_trial_workflow",
+        )
+
     def test_latest_evaluation_replaces_the_metric_for_one_response(self) -> None:
         _, _, _, _, run_id = self._seed_candidate_conversation()
         base = {

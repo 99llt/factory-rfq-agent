@@ -425,6 +425,7 @@ def _report_payload(report: DrawingAnalysisReport) -> dict[str, Any]:
                 "evidence_refs": list(issue.evidence_refs),
                 "page": issue.page,
                 "occurrence_count": issue.occurrence_count,
+                "reason_codes": list(issue.reason_codes),
             }
             for issue in report.issues
         ],
@@ -482,6 +483,10 @@ def _report(record: DrawingAnalysisReportRecord) -> DrawingAnalysisReport:
                     int(item["occurrence_count"])
                     if item.get("occurrence_count") is not None
                     else None
+                ),
+                reason_codes=tuple(
+                    str(reason_code)
+                    for reason_code in item.get("reason_codes", [])
                 ),
             )
             for item in value["issues"]

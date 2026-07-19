@@ -12,6 +12,8 @@ from factory_rfq.files import AttachmentRegistry
 from factory_rfq.trial.contracts import (
     ConversationView,
     CustomerMessage,
+    DrawingReviewDecisionAction,
+    DrawingReviewDecisionInput,
     EvaluationVerdict,
     ReceiveCustomerMessage,
     ReplayRunner,
@@ -22,6 +24,7 @@ from factory_rfq.trial.flow import (
     InboundMessagePolicy,
     TrialFlowError,
     TrialOwnerOperations,
+    drawing_manual_quote_blockers,
     quote_amount_to_minor,
 )
 from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
@@ -190,6 +193,45 @@ class TrialCommandService:
         )
         return conversation.id
 
+    def decide_drawing_review(
+        self,
+        *,
+        command_id: str,
+        actor: Actor,
+        message_id: str,
+        review_item_id: str,
+        action: DrawingReviewDecisionAction,
+        candidate_id: str | None,
+        manual_value: str | None,
+        subject_ref: str | None,
+        note: str,
+    ) -> str:
+        conversation = next(
+            (
+                item
+                for item in self._workspace.list_conversations()
+                if any(message.id == message_id for message in item.messages)
+            ),
+            None,
+        )
+        if conversation is None:
+            raise KeyError(message_id)
+        self._workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id=command_id,
+                message_id=message_id,
+                review_item_id=review_item_id,
+                action=action,
+                candidate_id=candidate_id,
+                manual_value=manual_value,
+                subject_ref=subject_ref,
+                note=note,
+                decided_by=actor.id,
+                decided_at=self._clock(),
+            )
+        )
+        return conversation.id
+
     def evaluate_response(
         self,
         *,
@@ -262,6 +304,15 @@ class TrialCommandService:
     ) -> str:
         operations = self._require_owner_operations()
         conversation = self._conversation_for_inquiry(inquiry_id)
+        blocking_review_ids = drawing_manual_quote_blockers(
+            self._workspace,
+            conversation,
+        )
+        if blocking_review_ids:
+            raise TrialFlowError(
+                "drawing review is required before quoting: "
+                + ", ".join(blocking_review_ids)
+            )
         operations.submit_manual_quote(
             conversation_id=conversation.id,
             total_minor=quote_amount_to_minor(amount),

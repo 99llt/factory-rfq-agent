@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Event, Thread
 
 from factory_rfq.adapters.memory import InMemoryInquiryRepository
 from factory_rfq.agent.contracts import (
@@ -19,8 +21,15 @@ from factory_rfq.agent.contracts import (
     RequirementField,
     SendPolicyDisposition,
 )
+from factory_rfq.api.trial_presenter import TrialPresenter
 from factory_rfq.application.inquiry_module import InquiryModule
-from factory_rfq.domain.model import ArchivedAttachmentRef, InquiryStatus
+from factory_rfq.domain.commands import DecideQuoteReview, PresentSimulatedQuote
+from factory_rfq.domain.model import (
+    ArchivedAttachmentRef,
+    InquiryStatus,
+    InquiryView,
+    ReviewDecision,
+)
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
 from factory_rfq.drawing import (
     DrawingDisposition,
@@ -29,17 +38,28 @@ from factory_rfq.drawing import (
     DrawingFactKind,
 )
 from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisIssue,
     DrawingAnalysisReceipt,
     DrawingAnalysisReport,
     DrawingAnalysisVersions,
     DrawingAttachmentAnalysis,
     DrawingAttachmentRole,
+    DrawingIssueSeverity,
     DrawingTaskStatus,
     DrawingTechnicalStatus,
     PackageDrawingFact,
 )
 from factory_rfq.trial.contracts import ConversationTurn as TrialConversationTurn
+from factory_rfq.trial.contracts import ConversationView as TrialConversationView
 from factory_rfq.trial.contracts import (
+    DrawingAnalysisSnapshot,
+    DrawingFactSnapshot,
+    DrawingReviewCandidateSnapshot,
+    DrawingReviewDecision,
+    DrawingReviewDecisionAction,
+    DrawingReviewDecisionInput,
+    DrawingReviewItemSnapshot,
+    DrawingReviewType,
     EvaluationVerdict,
     ReceiveCustomerMessage,
     ReplayInput,
@@ -55,6 +75,7 @@ from factory_rfq.trial.flow import (
     TrialOwnerOperations,
     TrialWorker,
     TrialWorkerVersions,
+    _drawing_context_from_snapshot,
     authoritative_owner_task_id,
 )
 from factory_rfq.trial.memory import InMemoryTrialEventStore
@@ -252,6 +273,7 @@ class TrialFlowTests(unittest.TestCase):
             [
                 "work_claimed",
                 "authoritative_inquiry_linked",
+                "drawing_context_frozen",
                 "conversation_context_assembled",
                 "model_completed",
                 "test_channel_response_committed",
@@ -406,6 +428,849 @@ class TrialFlowTests(unittest.TestCase):
         self.assertIsNone(inquiry.production_release)
         self.assertEqual([review.kind.value for review in inquiry.reviews], ["quote", "production"])
 
+    def test_resolved_drawing_material_is_applied_before_quote_assessment(self) -> None:
+        attachment = ArchivedAttachmentRef(
+            id="attachment-material-review",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256="b" * 64,
+            storage_key="accepted/attachment-material-review",
+        )
+        candidate = DrawingReviewCandidateSnapshot(
+            id="candidate-material-6061",
+            value="6061-T6",
+            confidence=0.81,
+        )
+        review = DrawingReviewItemSnapshot(
+            id="review-material-quote",
+            review_type=DrawingReviewType.CONFLICT,
+            code="drawing_fact_conflict",
+            severity="blocker",
+            affected_field="material",
+            candidates=(candidate,),
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_conflict:material",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-drawing-material",
+                customer_ref="trial-customer",
+                redacted_text="其余要求如下，请按图报价。",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+        text_fields = (
+            ("part_name_or_use", "定位块"),
+            ("quantity", "100"),
+            ("tolerance", "±0.02mm"),
+            ("surface_treatment", "本色阳极氧化"),
+            ("requested_delivery_date", "2026-08-01"),
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "candidates": text_fields,
+                    "questions": (),
+                    "draft": None,
+                    "send_policy": SendPolicyDisposition.SUPPRESSED,
+                }
+            ]
+        )
+        TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-001",
+        ).run_once()
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        assert conversation.inquiry_id is not None
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        for index, (field, value) in enumerate(text_fields):
+            inquiry = operations.confirm_candidate(
+                conversation_id=conversation.id,
+                field=field,
+                value=value,
+                expected_version=inquiry.version,
+                command_id=f"confirm-drawing-quote-{index}",
+            )
+
+        with self.assertRaisesRegex(TrialFlowError, "drawing review"):
+            operations.submit_manual_quote(
+                conversation_id=conversation.id,
+                total_minor=128_800,
+                currency="CNY",
+                valid_days=7,
+                note="",
+                expected_version=inquiry.version,
+                command_id="quote-before-drawing-review",
+            )
+
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="choose-drawing-material",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id=candidate.id,
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+        quoted = operations.submit_manual_quote(
+            conversation_id=conversation.id,
+            total_minor=128_800,
+            currency="CNY",
+            valid_days=7,
+            note="",
+            expected_version=inquiry.version,
+            command_id="quote-after-drawing-review",
+        )
+        repeated = operations.submit_manual_quote(
+            conversation_id=conversation.id,
+            total_minor=128_800,
+            currency="CNY",
+            valid_days=7,
+            note="",
+            expected_version=inquiry.version,
+            command_id="quote-after-drawing-review",
+        )
+
+        self.assertEqual(quoted.status, InquiryStatus.QUOTE_REVIEW_PENDING)
+        self.assertEqual(quoted.requirements.material, "6061-T6")
+        self.assertEqual(repeated, quoted)
+
+    def test_unable_drawing_review_can_fall_back_to_owner_manual_quote(self) -> None:
+        attachment = ArchivedAttachmentRef(
+            id="attachment-unable-thread",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256="c" * 64,
+            storage_key="accepted/attachment-unable-thread",
+        )
+        review = DrawingReviewItemSnapshot(
+            id="review-unable-thread",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="critical_visual_recheck_inconclusive",
+            severity="blocker",
+            affected_field="thread",
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("critical_visual_recheck_inconclusive",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-unable-thread",
+                customer_ref="trial-customer",
+                redacted_text="图纸螺纹看不清，其余要求完整。",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+        fields = (
+            ("part_name_or_use", "定位块"),
+            ("material", "6061-T6"),
+            ("quantity", "100"),
+            ("tolerance", "±0.02mm"),
+            ("surface_treatment", "本色阳极氧化"),
+            ("requested_delivery_date", "2026-08-01"),
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "candidates": fields,
+                    "questions": (),
+                    "draft": None,
+                    "send_policy": SendPolicyDisposition.SUPPRESSED,
+                }
+            ]
+        )
+        TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-unable-thread",
+        ).run_once()
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        assert conversation.inquiry_id is not None
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        for index, (field, value) in enumerate(fields):
+            inquiry = operations.confirm_candidate(
+                conversation_id=conversation.id,
+                field=field,
+                value=value,
+                expected_version=inquiry.version,
+                command_id=f"confirm-unable-quote-{index}",
+            )
+        decision = self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="unable-thread",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+        runs_before = self.workspace.list_runs()
+        responses_before = self.workspace.view_conversation(conversation.id).responses
+
+        quoted = operations.submit_manual_quote(
+            conversation_id=conversation.id,
+            total_minor=138_800,
+            currency="CNY",
+            valid_days=7,
+            note="老板依据线下工艺经验报价",
+            expected_version=inquiry.version,
+            command_id="manual-quote-unable-thread",
+        )
+
+        self.assertEqual(quoted.status, InquiryStatus.QUOTE_REVIEW_PENDING)
+        self.assertEqual(quoted.requirements.material, "6061-T6")
+        assert quoted.quote_draft is not None
+        basis = self.workspace.drawing_quote_basis_for(
+            quoted.id,
+            quoted.quote_draft.version,
+        )
+        assert basis is not None
+        self.assertEqual(basis.decision_ids, (decision.id,))
+        self.assertEqual(
+            self.workspace.drawing_review_decisions_for_message(receipt.message_id),
+            (decision,),
+        )
+        self.assertEqual(self.workspace.list_runs(), runs_before)
+        self.assertEqual(
+            self.workspace.view_conversation(conversation.id).responses,
+            responses_before,
+        )
+
+    def test_quote_approval_rejects_a_new_pending_drawing_revision(self) -> None:
+        conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
+        assert inquiry.quote_draft is not None
+        basis = self.workspace.drawing_quote_basis_for(
+            inquiry.id,
+            inquiry.quote_draft.version,
+        )
+        self.assertIsNotNone(basis)
+
+        replacement = ArchivedAttachmentRef(
+            id="attachment-revision-b",
+            filename="revision-b.pdf",
+            media_type="application/pdf",
+            size_bytes=120,
+            sha256="d" * 64,
+            storage_key="accepted/attachment-revision-b",
+        )
+        self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-revision-b",
+                customer_ref="trial-customer",
+                redacted_text="请改用 B 版图纸。",
+                received_at=self.clock(),
+                attachments=(replacement,),
+                pending_drawing_analysis_task_id="drawing-task-revision-b",
+            )
+        )
+
+        with self.assertRaisesRegex(TrialFlowError, "requote|required before approval"):
+            operations.approve_quote(
+                conversation_id=conversation.id,
+                owner_task_id=authoritative_owner_task_id(inquiry, "quote_review"),
+                expected_version=inquiry.version,
+                command_id="approve-stale-revision",
+                note="不应批准旧图报价",
+            )
+
+        self.assertEqual(
+            self.inquiries.get(inquiry.id).status,
+            InquiryStatus.QUOTE_REVIEW_PENDING,
+        )
+
+    def test_quote_approval_rejects_a_superseding_quote_fact_decision(self) -> None:
+        conversation, inquiry, operations, message_id, review_id = (
+            self._prepare_thread_quote()
+        )
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="replace-thread-after-quote",
+                message_id=message_id,
+                review_item_id=review_id,
+                action=DrawingReviewDecisionAction.MANUAL_VALUE,
+                manual_value="M8×1.25-6H",
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+
+        with self.assertRaisesRegex(TrialFlowError, "requote|required before approval"):
+            operations.approve_quote(
+                conversation_id=conversation.id,
+                owner_task_id=authoritative_owner_task_id(inquiry, "quote_review"),
+                expected_version=inquiry.version,
+                command_id="approve-superseded-thread",
+                note="不应批准旧螺纹报价",
+            )
+
+        self.assertEqual(
+            self.inquiries.get(inquiry.id).status,
+            InquiryStatus.QUOTE_REVIEW_PENDING,
+        )
+
+    def test_stale_material_basis_can_be_requoted_and_approved_as_version_two(
+        self,
+    ) -> None:
+        conversation, first_quote, operations, message_id, review_id = (
+            self._prepare_thread_quote(
+                review_field="material",
+                review_candidate_id="candidate-material-6061",
+                review_candidate_value="6061-T6",
+                review_item_id="review-material-quote",
+            )
+        )
+        assert first_quote.quote_draft is not None
+        first_basis = self.workspace.drawing_quote_basis_for(
+            first_quote.id,
+            first_quote.quote_draft.version,
+        )
+        assert first_basis is not None
+        revised_decision = self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="replace-material-after-quote",
+                message_id=message_id,
+                review_item_id=review_id,
+                action=DrawingReviewDecisionAction.MANUAL_VALUE,
+                manual_value="7075-T6",
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+        revision_message = self.receive(
+            "source-material-revision",
+            "The material is revised to 7075-T6.",
+        )
+        TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [
+                    {
+                        "action": ConversationAction.NO_REPLY,
+                        "candidates": (("material", "7075-T6"),),
+                        "questions": (),
+                        "draft": None,
+                        "send_policy": SendPolicyDisposition.SUPPRESSED,
+                    }
+                ]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-material-revision",
+        ).run_once()
+
+        revised_requirements = operations.confirm_candidate(
+            conversation_id=conversation.id,
+            field="material",
+            value="7075-T6",
+            source_message_id=revision_message.message_id,
+            expected_version=first_quote.version,
+            command_id="confirm-revised-material",
+        )
+
+        self.assertEqual(revised_requirements.status, InquiryStatus.READY_FOR_ASSESSMENT)
+        assert revised_requirements.requirements is not None
+        self.assertEqual(revised_requirements.requirements.material, "7075-T6")
+        self.assertEqual(
+            tuple(item.version for item in revised_requirements.quote_history),
+            (1,),
+        )
+        self.assertEqual(
+            revised_requirements.reviews[-1].decision,
+            ReviewDecision.REJECTED,
+        )
+
+        second_quote = operations.submit_manual_quote(
+            conversation_id=conversation.id,
+            total_minor=148_800,
+            currency="CNY",
+            valid_days=7,
+            note="requoted for revised material",
+            expected_version=revised_requirements.version,
+            command_id="quote-revised-material",
+        )
+        assert second_quote.quote_draft is not None
+        self.assertEqual(second_quote.quote_draft.version, 2)
+        self.assertEqual(
+            tuple(item.version for item in second_quote.quote_history),
+            (1, 2),
+        )
+        second_basis = self.workspace.drawing_quote_basis_for(
+            second_quote.id,
+            second_quote.quote_draft.version,
+        )
+        assert second_basis is not None
+        self.assertNotEqual(second_basis.id, first_basis.id)
+        self.assertEqual(second_basis.decision_ids, (revised_decision.id,))
+
+        approved = operations.approve_quote(
+            conversation_id=conversation.id,
+            owner_task_id=authoritative_owner_task_id(second_quote, "quote_review"),
+            expected_version=second_quote.version,
+            command_id="approve-revised-material",
+            note="approved revised material quote",
+        )
+
+        self.assertEqual(approved.status, InquiryStatus.SIMULATED_QUOTE_PRESENTED)
+        self.assertEqual(approved.formal_quote_version, 2)
+
+    def test_basis_validation_is_not_quote_approval_after_stale_domain_version(
+        self,
+    ) -> None:
+        conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
+        assert inquiry.quote_draft is not None
+        owner_task_id = authoritative_owner_task_id(inquiry, "quote_review")
+
+        with self.assertRaises(TrialCommandRejected):
+            operations.approve_quote(
+                conversation_id=conversation.id,
+                owner_task_id=owner_task_id,
+                expected_version=inquiry.version + 100,
+                command_id="approve-with-stale-domain-version",
+                note="must not approve",
+            )
+
+        first_validation = self.workspace.drawing_quote_basis_validation_for(
+            inquiry.id,
+            inquiry.quote_draft.version,
+        )
+        assert first_validation is not None
+        still_pending = self.inquiries.get(inquiry.id)
+        self.assertEqual(still_pending.status, InquiryStatus.QUOTE_REVIEW_PENDING)
+        self.assertIsNone(still_pending.formal_quote)
+
+        approved = operations.approve_quote(
+            conversation_id=conversation.id,
+            owner_task_id=owner_task_id,
+            expected_version=still_pending.version,
+            command_id="approve-after-fresh-domain-read",
+            note="approve after reread",
+        )
+
+        second_validation = self.workspace.drawing_quote_basis_validation_for(
+            inquiry.id,
+            inquiry.quote_draft.version,
+        )
+        assert second_validation is not None
+        self.assertNotEqual(second_validation.id, first_validation.id)
+        self.assertEqual(approved.status, InquiryStatus.SIMULATED_QUOTE_PRESENTED)
+
+    def test_new_drawing_between_review_and_presentation_revokes_unsent_quote(
+        self,
+    ) -> None:
+        conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
+        replacement = ArchivedAttachmentRef(
+            id="attachment-presentation-race",
+            filename="revision-during-approval.pdf",
+            media_type="application/pdf",
+            size_bytes=130,
+            sha256="e" * 64,
+            storage_key="accepted/attachment-presentation-race",
+        )
+        original_execute = self.inquiries.execute
+        injected = False
+
+        def execute_with_drawing_revision(command, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal injected
+            result = original_execute(command, **kwargs)
+            if (
+                not injected
+                and isinstance(command, DecideQuoteReview)
+                and command.decision is ReviewDecision.APPROVED
+            ):
+                injected = True
+                self.workspace.receive_customer_message(
+                    ReceiveCustomerMessage(
+                        source_message_id="source-presentation-race",
+                        customer_ref="trial-customer",
+                        redacted_text="审批期间补充了新版图纸。",
+                        received_at=self.clock(),
+                        attachments=(replacement,),
+                        pending_drawing_analysis_task_id="drawing-task-presentation-race",
+                    )
+                )
+            return result
+
+        self.inquiries.execute = execute_with_drawing_revision  # type: ignore[method-assign]
+        try:
+            with self.assertRaisesRegex(
+                TrialFlowError,
+                "drawing changed before presentation|requote required",
+            ):
+                operations.approve_quote(
+                    conversation_id=conversation.id,
+                    owner_task_id=authoritative_owner_task_id(
+                        inquiry,
+                        "quote_review",
+                    ),
+                    expected_version=inquiry.version,
+                    command_id="approve-presentation-race",
+                    note="不能发送旧依据报价",
+                )
+        finally:
+            self.inquiries.execute = original_execute  # type: ignore[method-assign]
+
+        current = self.inquiries.get(inquiry.id)
+        self.assertEqual(current.status, InquiryStatus.READY_FOR_ASSESSMENT)
+        self.assertIsNone(current.formal_quote)
+        self.assertIsNone(current.formal_quote_version)
+        self.assertIsNone(current.simulated_quote_version)
+        self.assertEqual(
+            tuple(review.decision for review in current.reviews[-2:]),
+            (ReviewDecision.APPROVED, ReviewDecision.REJECTED),
+        )
+
+    def test_presentation_serializes_final_basis_cas_against_new_drawing(
+        self,
+    ) -> None:
+        conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
+        replacement = ArchivedAttachmentRef(
+            id="attachment-after-presentation-permit",
+            filename="revision-after-presentation-permit.pdf",
+            media_type="application/pdf",
+            size_bytes=140,
+            sha256="f" * 64,
+            storage_key="accepted/attachment-after-presentation-permit",
+        )
+        original_execute = self.inquiries.execute
+        writer_attempted = Event()
+        writer_finished = Event()
+        writer_finished_during_presentation = False
+        writer: Thread | None = None
+
+        def append_revision() -> None:
+            writer_attempted.set()
+            self.workspace.receive_customer_message(
+                ReceiveCustomerMessage(
+                    source_message_id="source-after-presentation-permit",
+                    customer_ref="trial-customer",
+                    redacted_text="报价呈现临界区之后上传新版图纸。",
+                    received_at=self.clock(),
+                    attachments=(replacement,),
+                    pending_drawing_analysis_task_id=(
+                        "drawing-task-after-presentation-permit"
+                    ),
+                )
+            )
+            writer_finished.set()
+
+        def execute_with_concurrent_revision(command, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal writer, writer_finished_during_presentation
+            if isinstance(command, PresentSimulatedQuote):
+                writer = Thread(target=append_revision, daemon=True)
+                writer.start()
+                self.assertTrue(writer_attempted.wait(timeout=1))
+                writer_finished_during_presentation = writer_finished.wait(
+                    timeout=0.2
+                )
+            return original_execute(command, **kwargs)
+
+        self.inquiries.execute = execute_with_concurrent_revision  # type: ignore[method-assign]
+        try:
+            approved = operations.approve_quote(
+                conversation_id=conversation.id,
+                owner_task_id=authoritative_owner_task_id(
+                    inquiry,
+                    "quote_review",
+                ),
+                expected_version=inquiry.version,
+                command_id="approve-with-serialized-presentation",
+                note="最终依据与呈现必须串行",
+            )
+        finally:
+            self.inquiries.execute = original_execute  # type: ignore[method-assign]
+
+        assert writer is not None
+        writer.join(timeout=1)
+        self.assertFalse(writer.is_alive())
+        self.assertFalse(writer_finished_during_presentation)
+        self.assertTrue(writer_finished.is_set())
+        self.assertEqual(approved.status, InquiryStatus.SIMULATED_QUOTE_PRESENTED)
+
+    def test_approved_unsent_quote_can_retry_presentation(self) -> None:
+        conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
+        original_execute = self.inquiries.execute
+        presentation_failed = False
+
+        def fail_first_presentation(command, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal presentation_failed
+            if isinstance(command, PresentSimulatedQuote) and not presentation_failed:
+                presentation_failed = True
+                raise RuntimeError("simulated delivery interruption")
+            return original_execute(command, **kwargs)
+
+        self.inquiries.execute = fail_first_presentation  # type: ignore[method-assign]
+        try:
+            with self.assertRaisesRegex(RuntimeError, "delivery interruption"):
+                operations.approve_quote(
+                    conversation_id=conversation.id,
+                    owner_task_id=authoritative_owner_task_id(
+                        inquiry,
+                        "quote_review",
+                    ),
+                    expected_version=inquiry.version,
+                    command_id="approve-before-delivery-interruption",
+                    note="approved once",
+                )
+        finally:
+            self.inquiries.execute = original_execute  # type: ignore[method-assign]
+
+        approved_unsent = self.inquiries.get(inquiry.id)
+        self.assertEqual(approved_unsent.status, InquiryStatus.QUOTE_APPROVED)
+        self.assertIsNone(approved_unsent.simulated_quote_version)
+        owner_snapshot = TrialPresenter(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+        ).snapshot(conversation_id=conversation.id)
+        recovery_task = next(
+            task
+            for task in owner_snapshot["owner_tasks"]
+            if task["kind"] == "quote_review" and task["state"] == "open"
+        )
+        self.assertEqual(recovery_task["title"], "重试发送已批准报价")
+
+        recovered = operations.approve_quote(
+            conversation_id=conversation.id,
+            owner_task_id=recovery_task["id"],
+            expected_version=approved_unsent.version,
+            command_id="retry-approved-unsent-quote",
+            note="resume presentation only",
+        )
+
+        self.assertEqual(recovered.status, InquiryStatus.SIMULATED_QUOTE_PRESENTED)
+        self.assertEqual(recovered.simulated_quote_version, 1)
+        self.assertEqual(
+            tuple(review.decision for review in recovered.reviews),
+            (ReviewDecision.APPROVED,),
+        )
+
+    def test_stale_approved_unsent_quote_is_revoked_for_requote(self) -> None:
+        conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
+        original_execute = self.inquiries.execute
+        presentation_failed = False
+
+        def fail_first_presentation(command, **kwargs):  # type: ignore[no-untyped-def]
+            nonlocal presentation_failed
+            if isinstance(command, PresentSimulatedQuote) and not presentation_failed:
+                presentation_failed = True
+                raise RuntimeError("simulated delivery interruption")
+            return original_execute(command, **kwargs)
+
+        self.inquiries.execute = fail_first_presentation  # type: ignore[method-assign]
+        try:
+            with self.assertRaises(RuntimeError):
+                operations.approve_quote(
+                    conversation_id=conversation.id,
+                    owner_task_id=authoritative_owner_task_id(
+                        inquiry,
+                        "quote_review",
+                    ),
+                    expected_version=inquiry.version,
+                    command_id="approve-before-stale-recovery",
+                    note="approved before delivery failed",
+                )
+        finally:
+            self.inquiries.execute = original_execute  # type: ignore[method-assign]
+
+        replacement = ArchivedAttachmentRef(
+            id="attachment-before-recovery",
+            filename="revision-before-recovery.pdf",
+            media_type="application/pdf",
+            size_bytes=150,
+            sha256="1" * 64,
+            storage_key="accepted/attachment-before-recovery",
+        )
+        self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-before-recovery",
+                customer_ref="trial-customer",
+                redacted_text="发送失败后补充了新版图纸。",
+                received_at=self.clock(),
+                attachments=(replacement,),
+                pending_drawing_analysis_task_id="drawing-task-before-recovery",
+            )
+        )
+        approved_unsent = self.inquiries.get(inquiry.id)
+
+        with self.assertRaisesRegex(TrialFlowError, "requote required"):
+            operations.approve_quote(
+                conversation_id=conversation.id,
+                owner_task_id=authoritative_owner_task_id(
+                    approved_unsent,
+                    "quote_review",
+                ),
+                expected_version=approved_unsent.version,
+                command_id="recover-after-drawing-changed",
+                note="must revoke stale approval",
+            )
+
+        revoked = self.inquiries.get(inquiry.id)
+        self.assertEqual(revoked.status, InquiryStatus.READY_FOR_ASSESSMENT)
+        self.assertIsNone(revoked.formal_quote)
+        self.assertIsNone(revoked.formal_quote_version)
+        self.assertEqual(revoked.reviews[-1].decision, ReviewDecision.REJECTED)
+
+    def _prepare_thread_quote(
+        self,
+        *,
+        review_field: str = "thread",
+        review_candidate_id: str = "candidate-thread-m6",
+        review_candidate_value: str = "M6×1-6H",
+        review_item_id: str = "review-thread-quote",
+    ) -> tuple[TrialConversationView, InquiryView, TrialOwnerOperations, str, str]:
+        attachment = ArchivedAttachmentRef(
+            id="attachment-thread-quote",
+            filename="thread-drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256="a" * 64,
+            storage_key="accepted/attachment-thread-quote",
+        )
+        candidate = DrawingReviewCandidateSnapshot(
+            id=review_candidate_id,
+            value=review_candidate_value,
+            confidence=0.82,
+        )
+        review = DrawingReviewItemSnapshot(
+            id=review_item_id,
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="blocker",
+            affected_field=review_field,
+            candidates=(candidate,),
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_scope_uncertain",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-thread-quote",
+                customer_ref="trial-customer",
+                redacted_text="请按图报价。",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+        fields = (
+            ("part_name_or_use", "定位块"),
+            ("material", "6061-T6"),
+            ("quantity", "100"),
+            ("tolerance", "±0.02mm"),
+            ("surface_treatment", "本色阳极氧化"),
+            ("requested_delivery_date", "2026-08-01"),
+        )
+        TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [
+                    {
+                        "action": ConversationAction.NO_REPLY,
+                        "candidates": fields,
+                        "questions": (),
+                        "draft": None,
+                        "send_policy": SendPolicyDisposition.SUPPRESSED,
+                    }
+                ]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-thread-quote",
+        ).run_once()
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        assert conversation.inquiry_id is not None
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        for index, (field, value) in enumerate(fields):
+            inquiry = operations.confirm_candidate(
+                conversation_id=conversation.id,
+                field=field,
+                value=value,
+                expected_version=inquiry.version,
+                command_id=f"confirm-thread-quote-{index}",
+            )
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="choose-thread-before-quote",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id=candidate.id,
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+        quoted = operations.submit_manual_quote(
+            conversation_id=conversation.id,
+            total_minor=128_800,
+            currency="CNY",
+            valid_days=7,
+            note="",
+            expected_version=inquiry.version,
+            command_id="quote-thread-basis",
+        )
+        self.assertEqual(quoted.status, InquiryStatus.QUOTE_REVIEW_PENDING)
+        return conversation, quoted, operations, receipt.message_id, review.id
+
     def test_worker_failure_is_observable_without_persisting_exception_text(self) -> None:
         receipt = self.receive("source-failure", "请报价")
         worker = TrialWorker(
@@ -558,6 +1423,263 @@ class TrialFlowTests(unittest.TestCase):
         )
         self.assertEqual(customer_history, ("customer-2", "customer-3", "customer-4"))
 
+    def test_replay_input_keeps_the_legacy_optional_positional_order(self) -> None:
+        evaluation = ResponseEvaluation(
+            id="evaluation-positional",
+            response_id="response-positional",
+            verdict=EvaluationVerdict.CORRECT,
+            expected_action=None,
+            expected_fields=(),
+            expected_candidates=(),
+            issue_tags=(),
+            note="",
+            evaluated_at=NOW,
+        )
+
+        replay_input = ReplayInput(
+            "conversation-positional",
+            "response-positional",
+            (),
+            (),
+            evaluation,
+            (),
+            (),
+            True,
+            ("material",),
+            2,
+            False,
+        )
+
+        self.assertTrue(replay_input.drawing_processing)
+        self.assertEqual(replay_input.guided_fields, ("material",))
+        self.assertEqual(replay_input.price_negotiation_attempts, 2)
+        self.assertFalse(replay_input.dry_run)
+        self.assertIsNone(replay_input.drawing_message_id)
+
+    def test_owner_decision_turns_a_frozen_review_into_effective_agent_fact(self) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-material-001",
+            review_type=DrawingReviewType.CONFLICT,
+            code="drawing_fact_conflict",
+            severity="blocker",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-6061",
+                    value="6061-T6",
+                    confidence=0.82,
+                ),
+            ),
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id="attachment-001",
+            attachment_sha256="a" * 64,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_conflict:material",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        decision = DrawingReviewDecision(
+            id="decision-001",
+            command_id="decision-command-001",
+            message_id="message-001",
+            review_item_id=review.id,
+            action=DrawingReviewDecisionAction.CHOOSE,
+            decided_by="owner-001",
+            decided_at=NOW,
+            candidate_id="candidate-6061",
+            resolved_value="6061-T6",
+        )
+
+        context = _drawing_context_from_snapshot(
+            snapshot,
+            message_id="message-001",
+            decisions=(decision,),
+        )
+
+        self.assertFalse(context.requires_owner_review)
+        self.assertEqual(context.disposition, "analyzed")
+        self.assertEqual(context.blocker_codes, ())
+        self.assertEqual(context.facts[0].value, "6061-T6")
+        self.assertEqual(context.facts[0].requirement_field, RequirementField.MATERIAL)
+        self.assertFalse(context.facts[0].requires_owner_confirmation)
+
+    def test_scoped_thread_decision_keeps_other_threads_and_scope(self) -> None:
+        sha = "f" * 64
+        review = DrawingReviewItemSnapshot(
+            id="review-thread-m6",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="blocker",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-thread-m6",
+                    value="M6×1-6H",
+                    confidence=0.78,
+                ),
+            ),
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id="attachment-thread",
+            attachment_sha256=sha,
+            disposition="review_required",
+            facts=(
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M6×1-6H",
+                    confidence=0.78,
+                    evidence_ref=f"drawing:{sha}:page:1:line:10",
+                    requires_owner_confirmation=True,
+                ),
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M8×1.25-6H",
+                    confidence=0.99,
+                    evidence_ref=f"drawing:{sha}:page:1:line:11",
+                    requires_owner_confirmation=False,
+                ),
+            ),
+            blocker_codes=("drawing_fact_scope_uncertain",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        decision = DrawingReviewDecision(
+            id="decision-thread-m6",
+            command_id="command-thread-m6",
+            message_id="message-thread",
+            review_item_id=review.id,
+            action=DrawingReviewDecisionAction.ASSIGN_SCOPE,
+            decided_by="owner-001",
+            decided_at=NOW,
+            candidate_id="candidate-thread-m6",
+            resolved_value="M6×1-6H",
+            subject_ref="feature:right-top-hole",
+        )
+
+        context = _drawing_context_from_snapshot(
+            snapshot,
+            message_id="message-thread",
+            decisions=(decision,),
+        )
+
+        self.assertEqual(
+            {(fact.value, fact.subject_ref) for fact in context.facts},
+            {
+                ("M6×1-6H", "feature:right-top-hole"),
+                ("M8×1.25-6H", None),
+            },
+        )
+
+    def test_later_text_run_reuses_owner_resolved_drawing_context(self) -> None:
+        sha = "9" * 64
+        attachment = ArchivedAttachmentRef(
+            id="attachment-reused",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256=sha,
+            storage_key="accepted/attachment-reused",
+        )
+        review = DrawingReviewItemSnapshot(
+            id="review-reused-material",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-reused-material",
+                    value="6061-T6",
+                    confidence=0.82,
+                ),
+            ),
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        first = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-drawing-context",
+                customer_ref="trial-customer",
+                redacted_text="请先看图纸。",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {"action": ConversationAction.NO_REPLY, "questions": (), "draft": None},
+                {"action": ConversationAction.NO_REPLY, "questions": (), "draft": None},
+            ]
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-001",
+        )
+        worker.run_once()
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="choose-reused-material",
+                message_id=first.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id="candidate-reused-material",
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+
+        second = self.receive("source-after-drawing-decision", "交期可以再商量。")
+        worker.run_once()
+
+        self.assertEqual(agent.turns[-1].message_id, second.message_id)
+        reused = tuple(
+            fact
+            for drawing in agent.turns[-1].drawing_analyses
+            for fact in drawing.facts
+        )
+        self.assertEqual(
+            tuple((fact.kind, fact.value) for fact in reused),
+            (("material", "6061-T6"),),
+        )
+        self.assertFalse(reused[0].requires_owner_confirmation)
+        latest_run = self.workspace.list_run_views()[0]
+        frozen = next(
+            node for node in latest_run.nodes if node.name == "drawing_context_frozen"
+        )
+        self.assertEqual(
+            dict(frozen.output_summary),
+            {
+                "source_message_id": first.message_id,
+                "decision_count": "1",
+            },
+        )
+        frozen_input = self.workspace.frozen_drawing_input_for_run(latest_run.run.id)
+        self.assertIsNotNone(frozen_input)
+        assert frozen_input is not None
+        self.assertEqual(frozen_input.source_message_id, first.message_id)
+        self.assertEqual(
+            frozen_input.decision_ids,
+            (
+                self.workspace.drawing_review_decisions_for_message(
+                    first.message_id
+                )[0].id,
+            ),
+        )
+
 
 class StaticDrawingAnalysisModule:
     def __init__(
@@ -682,6 +1804,51 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertEqual(
             turn_analysis.facts[0].evidence_ref,
             f"drawing:{self.attachment.sha256}:page:1:line:3",
+        )
+
+    def test_drawing_followup_logs_review_items_without_sending_unverified_fact_to_agent(
+        self,
+    ) -> None:
+        queued = StaticDrawingAnalysisModule(
+            _drawing_receipt(DrawingTaskStatus.QUEUED)
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸分析完成，关键材料信息待负责人复核。"},
+            ]
+        )
+        initial = self.make_worker(queued, agent).run_once()
+        self.assertIsNotNone(initial)
+
+        settled = StaticDrawingAnalysisModule(
+            _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
+            report=_drawing_report_with_uncertain_material(self.attachment),
+        )
+        processed = self.make_worker(settled, agent).run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        snapshot = self.workspace.drawing_analyses_for_message(
+            self.receipt_message.message_id
+        )[0]
+        self.assertEqual(snapshot.facts, ())
+        self.assertEqual(len(snapshot.review_items), 1)
+        self.assertEqual(snapshot.review_items[0].code, "unverified_visual_candidate")
+        self.assertEqual(snapshot.review_items[0].candidates[0].value, "6061-T6")
+        self.assertEqual(agent.turns[1].drawing_analyses[0].facts, ())
+
+        run = self.workspace.view_run(processed.run_id)
+        drawing_node = next(
+            node for node in run.nodes if node.name == "drawing_analysis_completed"
+        )
+        output = dict(drawing_node.output_summary)
+        self.assertEqual(output["review_item_count"], "1")
+        self.assertEqual(output["review_item_codes"], "unverified_visual_candidate")
+        self.assertIn(
+            f"drawing:{self.attachment.sha256}:page:1:line:3",
+            drawing_node.evidence_refs,
         )
 
     def test_succeeded_analysis_is_settled_once_across_worker_passes(self) -> None:
@@ -835,6 +2002,42 @@ def _drawing_report(attachment: ArchivedAttachmentRef) -> DrawingAnalysisReport:
             policy="policy-test",
         ),
         completed_at=NOW,
+    )
+
+
+def _drawing_report_with_uncertain_material(
+    attachment: ArchivedAttachmentRef,
+) -> DrawingAnalysisReport:
+    report = _drawing_report(attachment)
+    uncertain_fact = replace(
+        report.facts[0],
+        confidence=0.72,
+        technical_status=DrawingTechnicalStatus.UNCERTAIN,
+    )
+    return replace(
+        report,
+        technical_status=DrawingTechnicalStatus.UNCERTAIN,
+        facts=(uncertain_fact,),
+        issues=(
+            DrawingAnalysisIssue(
+                code="unverified_visual_candidate",
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                severity=DrawingIssueSeverity.WARNING,
+                affected_field=DrawingFactKind.MATERIAL,
+                attachment_id=attachment.id,
+                candidate_values=("6061-T6",),
+                evidence_refs=(uncertain_fact.evidence[0].ref,),
+                page=1,
+                occurrence_count=1,
+            ),
+        ),
+        attachments=(
+            replace(
+                report.attachments[0],
+                disposition=DrawingDisposition.REVIEW_REQUIRED,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            ),
+        ),
     )
 
 

@@ -8,8 +8,25 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 
-async function loadOwnerConsole() {
+async function loadOwnerModule() {
   const componentUrl = new URL("../app/owner/trial-console.tsx", import.meta.url);
+  const readableUrl = new URL("../app/drawing-readable.ts", import.meta.url);
+  const readableSource = await readFile(readableUrl, "utf8");
+  const readableCompiled = ts.transpileModule(readableSource, {
+    compilerOptions: {
+      esModuleInterop: true,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+    fileName: fileURLToPath(readableUrl),
+  });
+  const readableModule = { exports: {} };
+  const readableRequire = createRequire(readableUrl);
+  new Function("require", "module", "exports", readableCompiled.outputText)(
+    readableRequire,
+    readableModule,
+    readableModule.exports,
+  );
   const source = await readFile(componentUrl, "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: {
@@ -23,6 +40,7 @@ async function loadOwnerConsole() {
   const loaded = { exports: {} };
   const localRequire = createRequire(componentUrl);
   const testRequire = (specifier) => {
+    if (specifier === "../drawing-readable") return readableModule.exports;
     if (specifier === "./owner-usage") {
       return {
         OwnerUsagePanel: () => React.createElement("section", null, "Token 用量面板"),
@@ -45,7 +63,11 @@ async function loadOwnerConsole() {
     fileURLToPath(componentUrl),
     dirname(fileURLToPath(componentUrl)),
   );
-  return loaded.exports.TrialConsole;
+  return loaded.exports;
+}
+
+async function loadOwnerConsole() {
+  return (await loadOwnerModule()).TrialConsole;
 }
 
 const trialGateway = new Proxy({}, {
@@ -74,6 +96,39 @@ const emptySnapshot = {
   },
   workerState: "online",
 };
+
+function snapshotWithDrawingReviews(reviewItems, ownerTasks = []) {
+  return {
+    ...emptySnapshot,
+    selectedConversationId: "conversation-review-resolution",
+    ownerTasks,
+    inquiry: {
+      id: "inquiry-review-resolution",
+      conversationId: "conversation-review-resolution",
+      sourceChannel: "internal_trial",
+      customerLabel: "测试客户",
+      version: 3,
+      clarificationAttempts: 0,
+      missingFields: [],
+      messages: [],
+      candidates: [],
+      drawingAnalyses: [{
+        messageId: "message-review-resolution",
+        attachmentId: "attachment-review-resolution",
+        attachmentSha256: "9".repeat(64),
+        disposition: "review_required",
+        facts: [],
+        reviewItems,
+        blockerCodes: [],
+        warnings: [],
+        parserVersion: "fixture-v3",
+        pagesProcessed: 1,
+        requiresOwnerReview: true,
+        schemaVersion: 2,
+      }],
+    },
+  };
+}
 
 test("/owner 未登录时呈现固定老板登录而不是客户输入框", async () => {
   const TrialConsole = await loadOwnerConsole();
@@ -118,4 +173,439 @@ test("兼容 /usage 使用老板后台而不是第二套登录平台", async () 
   assert.match(source, /OwnerApp/);
   assert.match(source, /initialView="usage"/);
   assert.doesNotMatch(source, /UsageApp/);
+});
+
+test("老板后台以可读卡片展示图纸待复核候选和证据", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = {
+    ...emptySnapshot,
+    selectedConversationId: "conversation-001",
+    inquiry: {
+      id: "inquiry-001",
+      conversationId: "conversation-001",
+      sourceChannel: "internal_trial",
+      customerLabel: "测试客户",
+      version: 1,
+      clarificationAttempts: 0,
+      missingFields: [],
+      messages: [],
+      candidates: [],
+      drawingAnalyses: [{
+        messageId: "message-001",
+        attachmentId: "attachment-001",
+        attachmentSha256: "c".repeat(64),
+        disposition: "review_required",
+        facts: [],
+        reviewItems: [{
+          id: "drawing-review-item:thread-scope",
+          reviewType: "uncertain",
+          code: "drawing_fact_requires_review",
+          severity: "warning",
+          affectedField: "thread",
+          candidates: [{
+            id: "drawing-review-candidate:thread-m42",
+            value: "M42×4-6g",
+            confidence: 0.74,
+            evidence: [{
+              reference: `drawing:${"c".repeat(64)}:page:1:line:8`,
+              page: 1,
+              line: 8,
+              kind: "vision_region",
+              excerpt: "M42×4-6g",
+              normalizedBoundingBox: [0.7, 0.4, 0.1, 0.03],
+            }],
+          }],
+          evidenceRefs: [`drawing:${"c".repeat(64)}:page:1:line:8`],
+          page: 1,
+          occurrenceCount: null,
+          reasonCodes: ["same_field_scope_not_proven"],
+          state: "open",
+          affectsQuote: true,
+          blocksQuote: true,
+          currentDecision: null,
+          decisionHistory: [],
+        }],
+        blockerCodes: [],
+        warnings: [],
+        parserVersion: "fixture-v2",
+        pagesProcessed: 1,
+        requiresOwnerReview: true,
+        schemaVersion: 2,
+      }],
+    },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /图纸待复核/);
+  assert.match(html, /螺纹/);
+  assert.match(html, /M42×4-6g/);
+  assert.match(html, /查看证据/);
+  assert.match(html, /置信度 74%/);
+  assert.match(html, /报价前必须处理/);
+  assert.match(html, /尚无法确定这些值是否属于同一特征/);
+  assert.match(html, /确认此值/);
+  assert.match(html, /其他处理/);
+  assert.match(html, /忽略误报/);
+  assert.match(html, /手动填写/);
+  assert.match(html, /暂时无法判断/);
+  assert.match(html, /高级：指定候选所属特征/);
+});
+
+test("无法判断会停止自动报价并复用现有人工报价入口", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const unable = {
+    id: "review-unable-material",
+    reviewType: "uncertain",
+    code: "drawing_fact_low_confidence",
+    severity: "warning",
+    affectedField: "material",
+    candidates: [],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: null,
+    reasonCodes: ["critical_visual_recheck_inconclusive"],
+    state: "unable_to_determine",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: {
+      id: "decision-unable-material",
+      commandId: "command-unable-material",
+      action: "unable_to_determine",
+      candidateId: null,
+      resolvedValue: null,
+      subjectRef: null,
+      note: "图纸区域模糊",
+      decidedBy: "owner-001",
+      decidedAt: "2026-07-19T10:00:00+08:00",
+      supersedesDecisionId: null,
+    },
+    decisionHistory: [],
+  };
+  const snapshot = snapshotWithDrawingReviews([unable], [{
+    id: "manual-quote-task",
+    kind: "manual_quote",
+    title: "人工报价",
+    reason: "资料已齐全",
+    createdAt: "2026-07-19T10:01:00+08:00",
+    state: "open",
+    evidenceSummary: "完整询盘",
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /自动报价已停止/);
+  assert.match(html, /转到人工报价/);
+  assert.match(html, /后续仍需报价审批/);
+  assert.doesNotMatch(html, /已自动向客户发送/);
+});
+
+test("无法判断且仍有开放复核时只给安全澄清指引", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const base = {
+    reviewType: "uncertain",
+    code: "drawing_fact_low_confidence",
+    severity: "warning",
+    candidates: [],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: null,
+    reasonCodes: [],
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  };
+  const snapshot = snapshotWithDrawingReviews([
+    { ...base, id: "review-unable-thread", affectedField: "thread", state: "unable_to_determine" },
+    { ...base, id: "review-open-tolerance", affectedField: "geometric_tolerance", state: "open" },
+  ]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /自动报价仍被 1 项图纸要求阻断/);
+  assert.match(html, /请通过现有客户渠道澄清/);
+  assert.match(html, /系统不会擅自向客户发送消息/);
+  assert.doesNotMatch(html, /转到人工报价/);
+});
+
+test("老板已裁决的图纸项显示当前结果和追加式历史，同时保留原证据", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const sha = "e".repeat(64);
+  const reference = `drawing:${sha}:page:2:line:12`;
+  const scopedDecision = {
+    id: "decision-scope",
+    commandId: "decision-command-scope",
+    action: "assign_scope",
+    candidateId: "candidate-m42",
+    resolvedValue: "M42×4-6g",
+    subjectRef: "右上角螺纹孔",
+    note: "先确认标注归属",
+    decidedBy: "owner-001",
+    decidedAt: "2026-07-19T09:55:00+08:00",
+    supersedesDecisionId: null,
+  };
+  const decision = {
+    id: "decision-001",
+    commandId: "decision-command-001",
+    action: "choose",
+    candidateId: "candidate-m42",
+    resolvedValue: "M42×4-6g",
+    subjectRef: null,
+    note: "已对照图纸确认",
+    decidedBy: "owner-001",
+    decidedAt: "2026-07-19T10:00:00+08:00",
+    supersedesDecisionId: scopedDecision.id,
+  };
+  const snapshot = {
+    ...emptySnapshot,
+    selectedConversationId: "conversation-resolved",
+    inquiry: {
+      id: "inquiry-resolved",
+      conversationId: "conversation-resolved",
+      sourceChannel: "internal_trial",
+      customerLabel: "测试客户",
+      version: 1,
+      clarificationAttempts: 0,
+      missingFields: [],
+      messages: [],
+      candidates: [],
+      drawingAnalyses: [{
+        messageId: "message-resolved",
+        attachmentId: "attachment-resolved",
+        attachmentSha256: sha,
+        disposition: "review_required",
+        facts: [],
+        reviewItems: [{
+          id: "review-resolved",
+          reviewType: "conflict",
+          code: "drawing_fact_conflict",
+          severity: "blocker",
+          affectedField: "thread",
+          candidates: [{
+            id: "candidate-m42",
+            value: "M42×4-6g",
+            confidence: 0.91,
+            evidence: [{
+              reference,
+              page: 2,
+              line: 12,
+              kind: "vision_region",
+              excerpt: "M42×4-6g",
+              normalizedBoundingBox: [0.7, 0.4, 0.1, 0.03],
+            }],
+          }],
+          evidenceRefs: [reference],
+          page: 2,
+          occurrenceCount: 1,
+          reasonCodes: ["same_subject_values_are_incompatible"],
+          state: "resolved",
+          affectsQuote: true,
+          blocksQuote: false,
+          currentDecision: decision,
+          decisionHistory: [scopedDecision, decision],
+        }],
+        blockerCodes: [],
+        warnings: [],
+        parserVersion: "fixture-v3",
+        pagesProcessed: 2,
+        requiresOwnerReview: true,
+        schemaVersion: 3,
+      }],
+    },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /已处理/);
+  assert.match(html, /老板已确认：M42，螺距 4；公差 6g/);
+  assert.match(html, /处理历史（2）/);
+  assert.match(html, /指定特征 · 所属特征：右上角螺纹孔/);
+  assert.match(html, /已对照图纸确认/);
+  assert.match(html, /查看证据/);
+});
+
+test("图纸裁决提交在忙碌时拒绝重复，并在失败重试时复用同一幂等命令号", async () => {
+  const { createDrawingReviewSubmissionCoordinator } = await loadOwnerModule();
+  const commandIds = ["command-001", "command-002"];
+  const coordinator = createDrawingReviewSubmissionCoordinator(() => commandIds.shift());
+  const decision = {
+    action: "choose",
+    candidateId: " candidate-001 ",
+    note: "  已对照图纸  ",
+  };
+
+  const first = coordinator.begin("message-001:review-001", decision);
+  assert.equal(first.commandId, "command-001");
+  assert.equal(first.decision.candidateId, "candidate-001");
+  assert.equal(first.decision.note, "已对照图纸");
+  assert.equal(coordinator.begin("message-001:review-001", decision), null);
+
+  coordinator.finish("message-001:review-001", first.commandId, false);
+  const retry = coordinator.begin("message-001:review-001", decision);
+  assert.equal(retry.commandId, "command-001");
+
+  coordinator.finish("message-001:review-001", retry.commandId, true);
+  const nextDecision = coordinator.begin("message-001:review-001", decision);
+  assert.equal(nextDecision.commandId, "command-002");
+});
+
+test("裁决开始前发出的旧刷新结果不能覆盖裁决后的工作区", async () => {
+  const { startWorkspaceAutoRefresh } = await loadOwnerModule();
+  let resolveOldSnapshot;
+  let calls = 0;
+  let scheduledRefresh = null;
+  let writeEpoch = 0;
+  const applied = [];
+  const oldSnapshot = { ...emptySnapshot, selectedConversationId: "old" };
+  const currentSnapshot = { ...emptySnapshot, selectedConversationId: "current" };
+  const gateway = {
+    loadWorkspace() {
+      calls += 1;
+      if (calls === 1) return new Promise((resolve) => { resolveOldSnapshot = resolve; });
+      return Promise.resolve(currentSnapshot);
+    },
+  };
+  const stop = startWorkspaceAutoRefresh({
+    gateway,
+    token: "owner-token",
+    onSnapshot: (snapshot) => applied.push(snapshot),
+    onError: (error) => { throw error; },
+    getWriteEpoch: () => writeEpoch,
+    schedule: (callback) => {
+      scheduledRefresh = callback;
+      return 1;
+    },
+    cancel: () => {},
+  });
+
+  writeEpoch += 1;
+  resolveOldSnapshot(oldSnapshot);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(applied, []);
+
+  scheduledRefresh();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(applied, [currentSnapshot]);
+  stop();
+});
+
+test("裁决进行中启动并读到旧状态的刷新也不能在裁决完成后回写", async () => {
+  const { createWorkspaceWriteCoordinator, startWorkspaceAutoRefresh } = await loadOwnerModule();
+  const writes = createWorkspaceWriteCoordinator();
+  const operationId = writes.begin();
+  let resolveOldSnapshot;
+  const applied = [];
+  const oldSnapshot = { ...emptySnapshot, selectedConversationId: "stale-during-write" };
+  const stop = startWorkspaceAutoRefresh({
+    gateway: {
+      loadWorkspace: () => new Promise((resolve) => { resolveOldSnapshot = resolve; }),
+    },
+    token: "owner-token",
+    onSnapshot: (snapshot) => applied.push(snapshot),
+    onError: (error) => { throw error; },
+    getWriteEpoch: () => writes.epoch,
+    isWriteInFlight: () => writes.inFlight,
+    schedule: () => 1,
+    cancel: () => {},
+  });
+
+  assert.equal(writes.inFlight, true);
+  assert.equal(writes.finish(operationId), true);
+  resolveOldSnapshot(oldSnapshot);
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.deepEqual(applied, []);
+  assert.equal(writes.inFlight, false);
+  stop();
+});
+
+test("同类低置信图纸项默认折叠，避免老板面对几十张平铺卡片", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const sha = "d".repeat(64);
+  const reviewItems = Array.from({ length: 8 }, (_, index) => ({
+    id: `drawing-review-item:tolerance-${index}`,
+    reviewType: "uncertain",
+    code: "drawing_fact_low_confidence",
+    severity: "warning",
+    affectedField: "general_tolerance",
+    candidates: [{
+      id: `drawing-review-candidate:tolerance-${index}`,
+      value: `±0.0${index + 1} mm`,
+      confidence: 0.35 + index / 100,
+      evidence: [],
+    }],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: 1,
+    reasonCodes: ["same_field_scope_not_proven"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  }));
+  const snapshot = {
+    ...emptySnapshot,
+    selectedConversationId: "conversation-grouped",
+    inquiry: {
+      id: "inquiry-grouped",
+      conversationId: "conversation-grouped",
+      sourceChannel: "internal_trial",
+      customerLabel: "测试客户",
+      version: 1,
+      clarificationAttempts: 0,
+      missingFields: [],
+      messages: [],
+      candidates: [],
+      drawingAnalyses: [{
+        messageId: "message-grouped",
+        attachmentId: "attachment-grouped",
+        attachmentSha256: sha,
+        disposition: "review_required",
+        facts: [],
+        reviewItems,
+        blockerCodes: [],
+        warnings: [],
+        parserVersion: "fixture-v2",
+        pagesProcessed: 1,
+        requiresOwnerReview: true,
+        schemaVersion: 2,
+      }],
+    },
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /tc-drawing-review-group/);
+  assert.match(html, /一般公差 · 8 项待确认/);
+  assert.match(html, /报价前必须处理 · 8 项/);
+  assert.match(html, /关键图纸信息置信度较低，请确认后用于报价/);
+  assert.doesNotMatch(html, /<details class="tc-drawing-review-secondary"/);
+  assert.doesNotMatch(html, /<details[^>]*tc-drawing-review-group[^>]*open/);
 });

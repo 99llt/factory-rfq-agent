@@ -86,6 +86,21 @@ def conversation_agent(model: ConversationModel) -> ConversationAgent:
 
 
 class ConversationAgentTests(unittest.TestCase):
+    def test_model_request_rejects_negative_drawing_fact_overflow_count(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError,
+            "Model drawing fact overflow count must not be negative.",
+        ):
+            ConversationModelRequest(
+                message_id="message-negative-overflow",
+                message_text="请按图报价",
+                recent_messages=(),
+                candidates=(),
+                missing_fields=(),
+                clarification_attempts=(),
+                drawing_fact_overflow_count=-1,
+            )
+
     def test_pending_drawing_asks_only_for_missing_customer_owned_fields(self) -> None:
         model = StubConversationModel(
             completion(
@@ -199,15 +214,15 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertIn("drawing_analysis_in_progress", outcome.reason_codes)
         self.assertNotIn("high_requirement_requires_owner", outcome.reason_codes)
 
-    def test_drawing_candidates_requiring_confirmation_are_forced_to_owner_review(self) -> None:
+    def test_unconfirmed_drawing_candidate_forces_review_without_entering_model_or_outcome(
+        self,
+    ) -> None:
         model = StubConversationModel(
             completion(
                 """{
                     "action": "ask_information",
                     "customer_intent": "inquiry_information",
-                    "candidate_requirements": [
-                        {"field": "material", "value": "6061-T6铝合金"}
-                    ],
+                    "candidate_requirements": [],
                     "questions": ["请补充数量。"],
                     "draft_response": "请补充数量。",
                     "reason_codes": ["missing_quantity"]
@@ -243,11 +258,11 @@ class ConversationAgentTests(unittest.TestCase):
             observer=observer,
         )
 
-        self.assertEqual(model.requests[0].candidates[0].field, RequirementField.MATERIAL)
-        self.assertEqual(model.requests[0].candidates[0].value, "6061-T6")
-        self.assertIn(
-            (RequirementField.MATERIAL, "6061-T6"),
-            {(item.field, item.value) for item in outcome.candidate_requirements},
+        self.assertEqual(model.requests[0].candidates, ())
+        self.assertIn(RequirementField.MATERIAL, model.requests[0].missing_fields)
+        self.assertNotIn(
+            RequirementField.MATERIAL,
+            {item.field for item in outcome.candidate_requirements},
         )
         self.assertEqual(outcome.conflicts, ())
         self.assertEqual(outcome.action, ConversationAction.HANDOFF)
@@ -255,7 +270,7 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(
             outcome.draft_response,
             "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
-            "另外，报价前还需要您补充：零件名称或用途、数量。",
+            "另外，报价前还需要您补充：零件名称或用途、材料。",
         )
         self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
         self.assertIn(
@@ -299,6 +314,15 @@ class ConversationAgentTests(unittest.TestCase):
                                 evidence_ref=f"drawing:{'b' * 64}:page:1:line:2",
                                 requires_owner_confirmation=False,
                             ),
+                            DrawingFactCandidate(
+                                kind="thread",
+                                value="M42×4(P1)-6g",
+                                requirement_field=None,
+                                confidence=0.97,
+                                evidence_ref=f"drawing:{'b' * 64}:page:1:line:8",
+                                requires_owner_confirmation=False,
+                                subject_ref="feature:main-thread",
+                            ),
                         ),
                         blocker_codes=(),
                         parser_version="verified-pdf-v1",
@@ -312,9 +336,205 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertEqual(outcome.draft_response, "图纸分析完成，请问本次预计需要多少件？")
         self.assertNotIn("drawing_requires_owner_review", outcome.reason_codes)
+        self.assertEqual(
+            tuple(
+                (fact.kind, fact.value, fact.subject_ref)
+                for fact in model.requests[0].drawing_facts
+            ),
+            (
+                ("material", "6061-T6", None),
+                ("thread", "M42×4(P1)-6g", "feature:main-thread"),
+            ),
+        )
         self.assertIn(
             (RequirementField.MATERIAL, "6061-T6"),
             {(item.field, item.value) for item in outcome.candidate_requirements},
+        )
+
+    def test_quote_critical_drawing_facts_survive_bounded_model_context(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充数量。"],
+                    "draft_response": "请补充数量。",
+                    "reason_codes": ["missing_quantity"]
+                }"""
+            )
+        )
+        ordinary_facts = tuple(
+            DrawingFactCandidate(
+                kind="drawing_identifier",
+                value=f"ID-{index:02d}",
+                requirement_field=None,
+                confidence=0.99,
+                evidence_ref=f"drawing:evidence:identifier:{index}",
+                requires_owner_confirmation=False,
+            )
+            for index in range(25)
+        )
+        critical_facts = (
+            DrawingFactCandidate(
+                kind="thread",
+                value="M42×4(P1)-6g",
+                requirement_field=None,
+                confidence=0.97,
+                evidence_ref="drawing:evidence:thread:main",
+                requires_owner_confirmation=False,
+                subject_ref="feature:main-thread",
+            ),
+            DrawingFactCandidate(
+                kind="geometric_tolerance",
+                value="位置度 0.02 A|B",
+                requirement_field=RequirementField.TOLERANCE,
+                confidence=0.88,
+                evidence_ref="drawing:evidence:gdt:position",
+                requires_owner_confirmation=False,
+                subject_ref="feature:datum-hole",
+            ),
+            DrawingFactCandidate(
+                kind="surface_treatment",
+                value="硬质阳极氧化",
+                requirement_field=RequirementField.SURFACE_TREATMENT,
+                confidence=0.88,
+                evidence_ref="drawing:evidence:finish:anodize",
+                requires_owner_confirmation=False,
+            ),
+            DrawingFactCandidate(
+                kind="material",
+                value="6061-T6",
+                requirement_field=RequirementField.MATERIAL,
+                confidence=0.70,
+                evidence_ref="drawing:evidence:material",
+                requires_owner_confirmation=False,
+            ),
+        )
+        duplicate_fact = DrawingFactCandidate(
+            kind="drawing_identifier",
+            value="ID-00",
+            requirement_field=None,
+            confidence=1.0,
+            evidence_ref="drawing:evidence:identifier:duplicate",
+            requires_owner_confirmation=False,
+        )
+        unconfirmed_fact = DrawingFactCandidate(
+            kind="heat_treatment",
+            value="T6 状态待确认",
+            requirement_field=None,
+            confidence=0.99,
+            evidence_ref="drawing:evidence:heat-treatment:unconfirmed",
+            requires_owner_confirmation=True,
+        )
+
+        conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-bounded-drawing-context",
+                inquiry_id="inquiry-001",
+                message_id="message-bounded-drawing-context",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-bounded-context",
+                        attachment_sha256="c" * 64,
+                        disposition="review_required",
+                        facts=(
+                            *ordinary_facts,
+                            *critical_facts,
+                            duplicate_fact,
+                            unconfirmed_fact,
+                        ),
+                        blocker_codes=(),
+                        parser_version="verified-pdf-v1",
+                    ),
+                ),
+            )
+        )
+
+        request = model.requests[0]
+        self.assertEqual(len(request.drawing_facts), 24)
+        self.assertEqual(request.drawing_fact_overflow_count, 5)
+        self.assertEqual(
+            tuple(fact.kind for fact in request.drawing_facts[:4]),
+            (
+                "thread",
+                "geometric_tolerance",
+                "surface_treatment",
+                "material",
+            ),
+        )
+        self.assertNotIn(
+            "heat_treatment",
+            {fact.kind for fact in request.drawing_facts},
+        )
+        self.assertEqual(
+            sum(
+                fact.kind == "drawing_identifier" and fact.value == "ID-00"
+                for fact in request.drawing_facts
+            ),
+            1,
+        )
+
+    def test_bounded_drawing_projection_cannot_bypass_budget_through_candidates(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["请补充数量。"],
+                    "draft_response": "请补充数量。",
+                    "reason_codes": ["missing_quantity"]
+                }"""
+            )
+        )
+        drawing_facts = tuple(
+            DrawingFactCandidate(
+                kind="surface_treatment",
+                value=f"表面处理方案-{index:02d}",
+                requirement_field=RequirementField.SURFACE_TREATMENT,
+                confidence=0.99 - index / 1_000,
+                evidence_ref=f"drawing:evidence:finish:{index}",
+                requires_owner_confirmation=False,
+            )
+            for index in range(25)
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-bounded-drawing-projection",
+                inquiry_id="inquiry-001",
+                message_id="message-bounded-drawing-projection",
+                message_text="请按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-bounded-projection",
+                        attachment_sha256="d" * 64,
+                        disposition="analyzed",
+                        facts=drawing_facts,
+                        blocker_codes=(),
+                        parser_version="verified-pdf-v1",
+                    ),
+                ),
+            )
+        )
+
+        request = model.requests[0]
+        self.assertEqual(len(request.drawing_facts), 24)
+        self.assertEqual(request.drawing_fact_overflow_count, 1)
+        self.assertEqual(len(request.candidates), 24)
+        self.assertEqual(len(outcome.candidate_requirements), 24)
+        selected_values = {fact.value for fact in request.drawing_facts}
+        self.assertEqual(
+            {candidate.value for candidate in request.candidates},
+            selected_values,
+        )
+        self.assertEqual(
+            {candidate.value for candidate in outcome.candidate_requirements},
+            selected_values,
         )
 
     def test_drawing_handoff_notice_stays_plain_when_nothing_is_missing(self) -> None:
@@ -2153,6 +2373,17 @@ class ConversationAgentTests(unittest.TestCase):
                 missing_fields=tuple(RequirementField),
                 clarification_attempts=(),
                 format_repair=True,
+                drawing_facts=(
+                    DrawingFactCandidate(
+                        kind="thread",
+                        value="M42×4(P1)-6g",
+                        requirement_field=None,
+                        confidence=0.99,
+                        evidence_ref="drawing:evidence:thread",
+                        requires_owner_confirmation=False,
+                        subject_ref="feature:main-thread",
+                    ),
+                ),
             )
         )
 
@@ -2174,7 +2405,66 @@ class ConversationAgentTests(unittest.TestCase):
             system_prompt,
         )
         self.assertIn("value 必须是字符串", system_prompt)
+        self.assertIn("drawing_requirements", system_prompt)
+        self.assertNotIn("不是图纸事实全集", system_prompt)
         self.assertIn("这是结构修复重试", system_prompt)
+        user_payload = json.loads(payload["messages"][1]["content"])
+        self.assertEqual(
+            user_payload["drawing_requirements"],
+            [
+                {
+                    "kind": "thread",
+                    "value": "M42×4(P1)-6g",
+                    "subject_ref": "feature:main-thread",
+                }
+            ],
+        )
+        self.assertNotIn("drawing_requirements_overflow_count", user_payload)
+
+    def test_deepseek_adapter_marks_bounded_drawing_context_as_non_exhaustive(
+        self,
+    ) -> None:
+        response_body = json.dumps(
+            {
+                "model": "deepseek-v4-pro",
+                "choices": [{"message": {"content": '{"action":"no_reply"}'}}],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 10},
+            }
+        )
+        transport = StubHttpTransport(HttpResponse(status_code=200, body=response_body))
+        model = DeepSeekConversationModel(
+            config=DeepSeekConfig(api_key="secret-api-key"),
+            transport=transport,
+        )
+
+        model.complete(
+            ConversationModelRequest(
+                message_id="message-overflow",
+                message_text="请按图报价",
+                recent_messages=(),
+                candidates=(),
+                missing_fields=(),
+                clarification_attempts=(),
+                drawing_facts=(
+                    DrawingFactCandidate(
+                        kind="material",
+                        value="6061-T6",
+                        requirement_field=RequirementField.MATERIAL,
+                        confidence=0.99,
+                        evidence_ref="drawing:evidence:material",
+                        requires_owner_confirmation=False,
+                    ),
+                ),
+                drawing_fact_overflow_count=7,
+            )
+        )
+
+        payload = json.loads(transport.requests[0].body)
+        system_prompt = payload["messages"][0]["content"]
+        user_payload = json.loads(payload["messages"][1]["content"])
+        self.assertEqual(user_payload["drawing_requirements_overflow_count"], 7)
+        self.assertIn("不是图纸事实全集", system_prompt)
+        self.assertIn("不得把未出现的图纸事实当作不存在", system_prompt)
 
     def test_deepseek_adapter_distinguishes_truncated_thinking_output(self) -> None:
         response_body = json.dumps(

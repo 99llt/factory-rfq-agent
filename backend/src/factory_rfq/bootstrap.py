@@ -63,6 +63,7 @@ from factory_rfq.drawing.analysis_module import (
     LegacyDrawingPackageProcessor,
 )
 from factory_rfq.drawing.cad import CadEnrichedDrawingPackageProcessor, OcpStepAdapter
+from factory_rfq.drawing.fact_coordination import FACT_COORDINATION_POLICY_VERSION
 from factory_rfq.drawing.promotion import DrawingPromotionGate
 from factory_rfq.drawing.vision import (
     DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
@@ -762,7 +763,8 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             f"{resolved.drawing_vision_max_provider_calls_per_task}:"
             f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
             f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
-            f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}"
+            f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
+            f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
         ),
     )
     drawing_worker: DrawingAnalysisWorker | None = None

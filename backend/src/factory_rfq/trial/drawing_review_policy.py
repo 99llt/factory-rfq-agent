@@ -1,0 +1,397 @@
+"""Pure policy for turning immutable drawing reviews into an effective quote gate."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from hashlib import sha256
+
+from .contracts import (
+    DrawingAnalysisSnapshot,
+    DrawingFactSnapshot,
+    DrawingQuoteBasis,
+    DrawingQuoteSnapshot,
+    DrawingReviewCandidateSnapshot,
+    DrawingReviewDecision,
+    DrawingReviewDecisionAction,
+    DrawingReviewItemSnapshot,
+    DrawingReviewType,
+)
+
+
+class DrawingReviewState(StrEnum):
+    OPEN = "open"
+    RESOLVED = "resolved"
+    UNABLE_TO_DETERMINE = "unable_to_determine"
+
+
+_QUOTE_AFFECTING_FIELDS = frozenset(
+    {
+        "material",
+        "declared_unit",
+        "cad_unit",
+        "general_tolerance",
+        "dimensional_tolerance",
+        "geometric_tolerance",
+        "unresolved_annotation",
+        "surface_roughness",
+        "thread",
+        "surface_treatment",
+        "heat_treatment",
+        "inspection_requirement",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class EffectiveDrawingReview:
+    message_id: str
+    attachment_id: str
+    review_item_id: str
+    review_item: DrawingReviewItemSnapshot
+    state: DrawingReviewState
+    affects_quote: bool
+    blocks_quote: bool
+    current_decision: DrawingReviewDecision | None
+    decision_history: tuple[DrawingReviewDecision, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingQuoteGate:
+    """One revision-consistent manual/automatic quote decision over a drawing package."""
+
+    snapshot: DrawingQuoteSnapshot
+    effective_reviews: tuple[EffectiveDrawingReview, ...]
+    strict_blocker_ids: tuple[str, ...]
+    manual_blocker_ids: tuple[str, ...]
+    attachment_fingerprint: str
+    fact_digest: str
+    decision_ids: tuple[str, ...]
+
+
+def evaluate_drawing_quote_snapshot(
+    snapshot: DrawingQuoteSnapshot,
+) -> DrawingQuoteGate:
+    """Derive every quote-gate value from one immutable workspace snapshot."""
+
+    if snapshot.active_message_id is None:
+        effective: tuple[EffectiveDrawingReview, ...] = ()
+    elif snapshot.pending:
+        effective = ()
+    else:
+        effective = resolve_drawing_reviews(
+            tuple(
+                (snapshot.active_message_id, analysis)
+                for analysis in snapshot.analyses
+            ),
+            snapshot.decisions,
+        )
+    pending_blocker = (
+        (f"drawing_analysis_pending:{snapshot.active_message_id}",)
+        if snapshot.pending and snapshot.active_message_id is not None
+        else ()
+    )
+    strict_blockers = (
+        *pending_blocker,
+        *(item.review_item_id for item in effective if item.blocks_quote),
+    )
+    manual_blockers = (
+        *pending_blocker,
+        *(
+            item.review_item_id
+            for item in effective
+            if item.blocks_quote
+            and item.state is not DrawingReviewState.UNABLE_TO_DETERMINE
+        ),
+    )
+    quote_decisions: list[DrawingReviewDecision] = []
+    fact_rows: list[tuple[str, ...]] = []
+    for analysis in snapshot.analyses:
+        for fact in analysis.facts:
+            if fact.requires_owner_confirmation or not drawing_field_affects_quote(
+                fact.kind
+            ):
+                continue
+            fact_rows.append(
+                (
+                    "verified",
+                    analysis.attachment_sha256,
+                    fact.kind,
+                    _canonical_value(fact.value),
+                    fact.evidence_ref,
+                )
+            )
+    for effective_review in effective:
+        decision = effective_review.current_decision
+        if not effective_review.affects_quote or decision is None:
+            continue
+        quote_decisions.append(decision)
+        fact_rows.append(
+            (
+                "decision",
+                effective_review.review_item_id,
+                effective_review.review_item.affected_field or "unknown",
+                decision.action.value,
+                _canonical_value(decision.resolved_value or ""),
+                decision.subject_ref or "",
+                decision.candidate_id or "",
+                decision.id,
+            )
+        )
+    decision_ids = tuple(sorted(item.id for item in quote_decisions))
+    return DrawingQuoteGate(
+        snapshot=snapshot,
+        effective_reviews=effective,
+        strict_blocker_ids=tuple(strict_blockers),
+        manual_blocker_ids=tuple(manual_blockers),
+        attachment_fingerprint=_canonical_digest(snapshot.attachment_sha256s),
+        fact_digest=_canonical_digest(tuple(sorted(fact_rows))),
+        decision_ids=decision_ids,
+    )
+
+
+def drawing_quote_basis_matches(
+    gate: DrawingQuoteGate,
+    basis: DrawingQuoteBasis,
+) -> bool:
+    """Compare only quote-bearing identity; workspace revision remains audit evidence."""
+
+    return (
+        gate.snapshot.conversation_id == basis.conversation_id
+        and gate.snapshot.active_message_id == basis.active_drawing_message_id
+        and gate.attachment_fingerprint == basis.attachment_fingerprint
+        and gate.fact_digest == basis.fact_digest
+        and gate.decision_ids == basis.decision_ids
+    )
+
+
+def drawing_review_items(
+    analysis: DrawingAnalysisSnapshot,
+) -> tuple[DrawingReviewItemSnapshot, ...]:
+    """Expose current review items and safely adapt legacy confirmation facts."""
+
+    items = list(analysis.review_items)
+    for fact in analysis.facts:
+        if not fact.requires_owner_confirmation or _legacy_fact_is_covered(fact, items):
+            continue
+        value_key = _canonical_value(fact.value)
+        candidate_id = _legacy_id(
+            "drawing-review-candidate",
+            analysis.attachment_sha256,
+            fact.kind,
+            value_key,
+            fact.evidence_ref,
+        )
+        items.append(
+            DrawingReviewItemSnapshot(
+                id=_legacy_id(
+                    "drawing-review-item",
+                    analysis.attachment_sha256,
+                    fact.kind,
+                    value_key,
+                    fact.evidence_ref,
+                ),
+                review_type=DrawingReviewType.UNCERTAIN,
+                code="legacy_fact_requires_owner_confirmation",
+                severity="warning",
+                affected_field=fact.kind,
+                candidates=(
+                    DrawingReviewCandidateSnapshot(
+                        id=candidate_id,
+                        value=fact.value,
+                        confidence=fact.confidence,
+                        evidence=((fact.evidence,) if fact.evidence is not None else ()),
+                    ),
+                ),
+                evidence_refs=(fact.evidence_ref,),
+                reason_codes=("legacy_snapshot_requires_confirmation",),
+            )
+        )
+    represented_codes = {item.code for item in items}
+    for code in analysis.blocker_codes:
+        if _blocker_code_is_covered(code, represented_codes):
+            continue
+        if code.startswith("drawing_technical_status_") and any(
+            _affects_quote(item) for item in items
+        ):
+            continue
+        items.append(_analysis_blocker_review(analysis, code))
+        represented_codes.add(code)
+    if analysis.disposition != "analyzed" and not any(
+        _affects_quote(item) for item in items
+    ):
+        items.append(
+            _analysis_blocker_review(
+                analysis,
+                f"drawing_disposition_{analysis.disposition}",
+            )
+        )
+    return tuple(items)
+
+
+def resolve_drawing_reviews(
+    analyses: Sequence[tuple[str, DrawingAnalysisSnapshot]],
+    decisions: Sequence[DrawingReviewDecision],
+) -> tuple[EffectiveDrawingReview, ...]:
+    """Resolve append-only decisions without mutating the frozen analysis reports."""
+
+    history_by_key: dict[tuple[str, str], list[DrawingReviewDecision]] = {}
+    for decision in decisions:
+        history_by_key.setdefault(
+            (decision.message_id, decision.review_item_id),
+            [],
+        ).append(decision)
+
+    seen: set[tuple[str, str]] = set()
+    resolved: list[EffectiveDrawingReview] = []
+    for message_id, analysis in analyses:
+        if not message_id.strip():
+            raise ValueError("drawing review message id must not be empty")
+        for item in drawing_review_items(analysis):
+            key = (message_id, item.id)
+            if key in seen:
+                raise ValueError("drawing review identity must be unique within a message")
+            seen.add(key)
+            history = tuple(history_by_key.get(key, ()))
+            current = history[-1] if history else None
+            state = _effective_state(current)
+            affects_quote = _affects_quote(item)
+            resolved.append(
+                EffectiveDrawingReview(
+                    message_id=message_id,
+                    attachment_id=analysis.attachment_id,
+                    review_item_id=item.id,
+                    review_item=item,
+                    state=state,
+                    affects_quote=affects_quote,
+                    blocks_quote=(
+                        affects_quote and state is not DrawingReviewState.RESOLVED
+                    ),
+                    current_decision=current,
+                    decision_history=history,
+                )
+            )
+    return tuple(resolved)
+
+
+def drawing_analysis_requires_owner_review(
+    analysis: DrawingAnalysisSnapshot,
+    effective_reviews: Sequence[EffectiveDrawingReview],
+) -> bool:
+    """Return the current review state without mutating the immutable snapshot."""
+
+    review_items = drawing_review_items(analysis)
+    review_ids = {item.id for item in review_items}
+    matching = tuple(
+        item for item in effective_reviews if item.review_item_id in review_ids
+    )
+    if any(item.state is not DrawingReviewState.RESOLVED for item in matching):
+        return True
+    if not review_items:
+        return analysis.requires_owner_review
+
+    represented_codes = {item.code for item in review_items}
+    return any(
+        not any(
+            code == represented or code.startswith(f"{represented}:")
+            for represented in represented_codes
+        )
+        and not code.startswith("drawing_technical_status_")
+        for code in analysis.blocker_codes
+    )
+
+
+def _effective_state(
+    decision: DrawingReviewDecision | None,
+) -> DrawingReviewState:
+    if decision is None:
+        return DrawingReviewState.OPEN
+    if decision.action is DrawingReviewDecisionAction.UNABLE_TO_DETERMINE:
+        return DrawingReviewState.UNABLE_TO_DETERMINE
+    return DrawingReviewState.RESOLVED
+
+
+def _affects_quote(item: DrawingReviewItemSnapshot) -> bool:
+    return drawing_field_affects_quote(
+        item.affected_field,
+        severity=item.severity,
+    )
+
+
+def drawing_field_affects_quote(
+    affected_field: str | None,
+    *,
+    severity: str = "warning",
+) -> bool:
+    """Single whitelist used by snapshot creation, owner UI, and quote gates."""
+
+    return (
+        severity.casefold() == "blocker"
+        or affected_field in _QUOTE_AFFECTING_FIELDS
+    )
+
+
+def _legacy_fact_is_covered(
+    fact: DrawingFactSnapshot,
+    items: Sequence[DrawingReviewItemSnapshot],
+) -> bool:
+    value_key = _canonical_value(fact.value)
+    return any(
+        item.affected_field == fact.kind
+        and (
+            not item.candidates
+            or fact.evidence_ref in item.evidence_refs
+            or any(
+                _canonical_value(candidate.value) == value_key
+                for candidate in item.candidates
+            )
+        )
+        for item in items
+    )
+
+
+def _blocker_code_is_covered(code: str, represented_codes: set[str]) -> bool:
+    return any(
+        code == represented or code.startswith(f"{represented}:")
+        for represented in represented_codes
+    )
+
+
+def _analysis_blocker_review(
+    analysis: DrawingAnalysisSnapshot,
+    code: str,
+) -> DrawingReviewItemSnapshot:
+    return DrawingReviewItemSnapshot(
+        id=_legacy_id(
+            "drawing-review-item",
+            analysis.attachment_sha256,
+            "analysis-blocker",
+            code,
+        ),
+        review_type=DrawingReviewType.UNSUPPORTED,
+        code=code,
+        severity="blocker",
+        affected_field="drawing_analysis",
+        reason_codes=("analysis_blocker_without_candidate",),
+    )
+
+
+def _legacy_id(namespace: str, *parts: str) -> str:
+    digest = sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:32]
+    return f"{namespace}:legacy-{digest}"
+
+
+def _canonical_value(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _canonical_digest(value: object) -> str:
+    payload = json.dumps(
+        value,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    return sha256(payload.encode("utf-8")).hexdigest()

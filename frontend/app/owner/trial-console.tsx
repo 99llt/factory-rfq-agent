@@ -1,6 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useRef, useState } from "react";
+import { drawingFactLabel, readableDrawingValue } from "../drawing-readable";
 import type { UsageGateway } from "../usage/usage-contracts";
 import { OwnerUsagePanel } from "./owner-usage";
 import type {
@@ -8,6 +9,9 @@ import type {
   CandidateRequirement,
   DrawingAnalysis,
   DrawingDisposition,
+  DrawingReviewDecision,
+  DrawingReviewDecisionInput,
+  DrawingReviewDecisionAction,
   EvaluationMetrics,
   EvaluationVerdict,
   InquirySummary,
@@ -16,6 +20,7 @@ import type {
   ReplayComparison,
   RequirementField,
   StoredDrawingAnalysis,
+  StoredDrawingReviewItem,
   TrialConsoleGateway,
   TrialInquiry,
   TrialSnapshot,
@@ -44,23 +49,6 @@ const DRAWING_DISPOSITIONS: Record<DrawingDisposition, string> = {
   unsupported: "格式暂不支持",
   failed: "解析失败",
 };
-const DRAWING_FACTS: Record<string, string> = {
-  drawing_number: "图号",
-  revision: "版本",
-  part_name: "零件名称",
-  material: "材料",
-  declared_unit: "单位",
-  general_tolerance: "一般公差",
-  dimensional_tolerance: "尺寸公差",
-  geometric_tolerance: "形位公差",
-  unresolved_annotation: "待视觉确认的图纸标注",
-  surface_roughness: "表面粗糙度",
-  thread: "螺纹",
-  surface_treatment: "表面处理",
-  heat_treatment: "热处理",
-  inspection_requirement: "检验要求",
-  technical_note: "技术备注",
-};
 const DRAWING_ISSUE_LABELS: Record<string, string> = {
   drawing_annotation_requires_visual_review: "图纸标注需要人工复核",
   possible_geometric_tolerance_graphics_require_visual_review: "可能存在形位公差图形，需要人工复核",
@@ -68,6 +56,8 @@ const DRAWING_ISSUE_LABELS: Record<string, string> = {
   drawing_unit_not_declared: "图纸未声明单位",
   drawing_technical_status_uncertain: "图纸技术状态不确定",
   drawing_fact_conflict: "图纸信息存在冲突",
+  drawing_fact_low_confidence: "关键图纸信息置信度较低，请确认后用于报价",
+  drawing_fact_requires_review: "图纸识别结果需要确认",
   drawing_instruction_text_detected: "图纸含可疑指令文本（已拦截）",
   no_machining_facts_detected: "未识别到加工要求",
   critical_visual_recheck_inconclusive: "关键字段复查无结论",
@@ -87,7 +77,19 @@ const DRAWING_ISSUE_LABELS: Record<string, string> = {
   critical_fact_not_vision_verified: "关键事实未获视觉核验",
   visual_cohort_not_promoted: "视觉模型版本未经晋级审核",
 };
+const DRAWING_REASON_LABELS: Record<string, string> = {
+  coordination_budget_conservative_scope: "候选较多，系统采用保守判断，需要人工核对归属",
+  canonical_values_equal: "规范化后候选值相同",
+  canonical_value_scope_not_proven: "候选值相同，但尚未确认是否属于同一特征",
+  field_allows_multiple_values: "这些要求可以同时存在",
+  approved_process_compatibility: "这些表面处理工艺可以组合使用",
+  same_field_scope_not_proven: "尚无法确定这些值是否属于同一特征",
+  subjects_clearly_differ: "这些值来自不同特征",
+  document_single_value_differs: "同一图纸中应唯一的信息出现了不同值",
+  same_subject_values_are_incompatible: "同一特征出现了不能同时成立的值",
+};
 const drawingIssueLabel = (code: string) => DRAWING_ISSUE_LABELS[code] ?? "其他内部诊断";
+const drawingReasonLabel = (code: string) => DRAWING_REASON_LABELS[code] ?? "系统无法确认该信息，需要结合图纸证据复核";
 
 function DrawingIssueSection({ tone, title, codes }: { tone: "danger" | "warning"; title: string; codes: string[] }) {
   if (!codes.length) return null;
@@ -135,6 +137,72 @@ interface RunEvaluationInput {
   note: string;
 }
 
+type DrawingReviewDecisionDraft = Omit<
+  DrawingReviewDecisionInput,
+  "commandId" | "messageId" | "reviewItemId"
+>;
+type DecideDrawingReview = (
+  item: StoredDrawingReviewItem,
+  decision: DrawingReviewDecisionDraft,
+) => void;
+
+export function createDrawingReviewSubmissionCoordinator(makeCommandId: () => string = id) {
+  const reservations = new Map<string, { signature: string; commandId: string }>();
+  let active: { itemKey: string; commandId: string } | null = null;
+  return {
+    begin(itemKey: string, decision: DrawingReviewDecisionDraft) {
+      if (active !== null) return null;
+      const clean = (value: string | null | undefined) => value?.trim() || null;
+      const normalized: DrawingReviewDecisionDraft = {
+        action: decision.action,
+        candidateId: clean(decision.candidateId),
+        manualValue: clean(decision.manualValue),
+        subjectRef: clean(decision.subjectRef),
+        note: decision.note?.trim() ?? "",
+      };
+      const signature = JSON.stringify(normalized);
+      const previous = reservations.get(itemKey);
+      const commandId = previous?.signature === signature ? previous.commandId : makeCommandId();
+      reservations.set(itemKey, { signature, commandId });
+      active = { itemKey, commandId };
+      return { commandId, decision: normalized };
+    },
+    finish(itemKey: string, commandId: string, succeeded: boolean) {
+      if (active?.itemKey !== itemKey || active.commandId !== commandId) return;
+      active = null;
+      if (succeeded && reservations.get(itemKey)?.commandId === commandId) {
+        reservations.delete(itemKey);
+      }
+    },
+  };
+}
+
+export function createWorkspaceWriteCoordinator() {
+  let writeEpoch = 0;
+  let nextOperationId = 0;
+  let activeOperationId: number | null = null;
+  return {
+    get epoch() { return writeEpoch; },
+    get inFlight() { return activeOperationId !== null; },
+    begin() {
+      writeEpoch += 1;
+      nextOperationId += 1;
+      activeOperationId = nextOperationId;
+      return activeOperationId;
+    },
+    finish(operationId: number) {
+      if (activeOperationId !== operationId) return false;
+      writeEpoch += 1;
+      activeOperationId = null;
+      return true;
+    },
+  };
+}
+
+const drawingReviewBlocksQuoteNow = (item: StoredDrawingReviewItem) => (
+  item.blocksQuote && (item.state === "open" || item.state === "unable_to_determine")
+);
+
 type WorkspaceRefreshTimer = ReturnType<typeof globalThis.setTimeout>;
 
 interface WorkspaceAutoRefreshInput {
@@ -143,6 +211,8 @@ interface WorkspaceAutoRefreshInput {
   onSnapshot: (snapshot: TrialSnapshot) => void;
   onError: (error: unknown) => void;
   getConversationId?: () => string | null;
+  getWriteEpoch?: () => number;
+  isWriteInFlight?: () => boolean;
   intervalMs?: number;
   schedule?: (callback: () => void, delayMs: number) => WorkspaceRefreshTimer;
   cancel?: (timer: WorkspaceRefreshTimer) => void;
@@ -154,6 +224,8 @@ export function startWorkspaceAutoRefresh({
   onSnapshot,
   onError,
   getConversationId,
+  getWriteEpoch,
+  isWriteInFlight,
   intervalMs = 1_500,
   schedule = (callback, delayMs) => globalThis.setTimeout(callback, delayMs),
   cancel = (timer) => globalThis.clearTimeout(timer),
@@ -162,11 +234,12 @@ export function startWorkspaceAutoRefresh({
   let timer: WorkspaceRefreshTimer | null = null;
   const refresh = async () => {
     if (!active) return;
+    const requestWriteEpoch = getWriteEpoch?.() ?? 0;
     try {
       const snapshot = await gateway.loadWorkspace(token, getConversationId?.());
-      if (active) onSnapshot(snapshot);
+      if (active && requestWriteEpoch === (getWriteEpoch?.() ?? 0) && !(isWriteInFlight?.() ?? false)) onSnapshot(snapshot);
     } catch (error) {
-      if (active) onError(error);
+      if (active && requestWriteEpoch === (getWriteEpoch?.() ?? 0) && !(isWriteInFlight?.() ?? false)) onError(error);
     } finally {
       if (active) {
         timer = schedule(() => {
@@ -223,6 +296,11 @@ function Empty({ title, detail }: { title: string; detail: string }) { return <d
 <span>{detail}</span>
 </div> }
 function Badge({ children, tone = "neutral" }: { children: React.ReactNode; tone?: string }) { return <span className={`tc-badge tc-${tone}`}>{children}</span> }
+function ConfidenceMeter({ value }: { value: number }) {
+  const pct = Math.round(value * 100);
+  const tone = pct >= 90 ? "high" : pct >= 70 ? "mid" : "low";
+  return <span className={`tc-confidence tc-${tone}`}><i><b style={{ width: `${pct}%` }} /></i>{pct}%</span>;
+}
 
 const formatActivityTime = (iso: string | null) => {
   if (!iso) return "";
@@ -288,19 +366,121 @@ function DrawingAnalysisView({ analysis }: { analysis: DrawingAnalysis }) {
 </div>
 {analysis.requiresOwnerReview && <p className="tc-drawing-review">该结果只能作为候选信息，关键要求需要老板复核。</p>}
 {analysis.facts.length > 0 ? <div className="tc-drawing-facts">{analysis.facts.map((fact, index) => <article key={`${fact.evidenceReference}:${fact.kind}:${index}`}>
-<header><strong>{DRAWING_FACTS[fact.kind] ?? fact.kind}</strong><span>{Math.round(fact.confidence * 100)}%</span></header>
-<b>{fact.value}</b>
-<small>{fact.kind} · 第 {fact.page} 页 · {fact.evidenceKind}{fact.requiresOwnerConfirmation ? " · 待老板确认" : ""}</small>
-{fact.normalizedBoundingBox && <small>框 {formatBoundingBox(fact.normalizedBoundingBox)}</small>}
+<header><strong>{drawingFactLabel(fact.kind)}</strong><ConfidenceMeter value={fact.confidence} /></header>
+<b>{readableDrawingValue(fact.kind, fact.value)}</b>
+<small>第 {fact.page} 页{fact.requiresOwnerConfirmation ? " · 待老板确认" : ""}</small>
+<details className="tc-drawing-evidence"><summary>查看原图文字和定位</summary>
+{fact.normalizedBoundingBox && <small>图纸区域：{formatBoundingBox(fact.normalizedBoundingBox)}</small>}
 <blockquote>{fact.evidenceText}</blockquote>
 <code>{fact.evidenceReference}</code>
+</details>
 </article>)}</div> : <p className="tc-drawing-empty">没有提取出可安全展示的加工要求。</p>}
 {analysis.blockerCodes.length > 0 && <DrawingIssueSection tone="danger" title="需要复核" codes={analysis.blockerCodes} />}
 {analysis.warnings.length > 0 && <DrawingIssueSection tone="warning" title="处理提示" codes={analysis.warnings} />}
 </div>;
 }
 
-function StoredDrawingAnalysisView({ analysis }: { analysis: StoredDrawingAnalysis }) {
+function DrawingReviewItemsView({ items, busy, decide }: { items: StoredDrawingAnalysis["reviewItems"]; busy: boolean; decide: DecideDrawingReview }) {
+  if (items.length === 0) return null;
+  const blocking = items.filter(drawingReviewBlocksQuoteNow);
+  const nonBlockingQuoteReviews = items.filter((item) => item.affectsQuote && !drawingReviewBlocksQuoteNow(item));
+  const secondary = items.filter((item) => !item.affectsQuote);
+  return <section className="tc-drawing-review-items">
+<header><strong>图纸待复核</strong>{blocking.length > 0 ? <Badge tone="danger">报价前必须处理 · {blocking.length} 项</Badge> : <Badge tone="success">没有未处理的报价门禁</Badge>}</header>
+<DrawingReviewGroups items={blocking} busy={busy} decide={decide} foldGroups />
+<DrawingReviewGroups items={nonBlockingQuoteReviews} busy={busy} decide={decide} foldGroups />
+{secondary.length > 0 && <details className="tc-drawing-review-secondary">
+<summary><span><strong>其他识别记录 · {secondary.length} 项</strong><small>不影响当前报价，按需展开核对</small></span><Badge>低优先级</Badge></summary>
+<div><DrawingReviewGroups items={secondary} busy={busy} decide={decide} foldGroups /></div>
+</details>}
+</section>;
+}
+
+function DrawingReviewGroups({ items, busy, decide, foldGroups }: { items: StoredDrawingReviewItem[]; busy: boolean; decide: DecideDrawingReview; foldGroups: boolean }) {
+  const groups = new Map<string, StoredDrawingReviewItem[]>();
+  for (const item of items) {
+    const key = `${item.state}\u001f${item.reviewType}\u001f${item.affectedField ?? "drawing"}\u001f${item.code}`;
+    groups.set(key, [...(groups.get(key) ?? []), item]);
+  }
+  return <>{[...groups.values()].map((group) => {
+    const first = group[0];
+    const occurrenceCount = group.reduce((total, item) => total + (item.occurrenceCount ?? 1), 0);
+    const fieldLabel = first.affectedField ? drawingFactLabel(first.affectedField) : "图纸要求";
+    const shouldFold = foldGroups && first.state !== "resolved" && first.reviewType !== "conflict" && occurrenceCount > 1;
+    const cards = group.map((item) => <DrawingReviewItemCard item={item} busy={busy} decide={decide} key={`${item.id}:${item.currentDecision?.id ?? "open"}:${item.candidates.map((candidate) => candidate.id).join(",")}`} />);
+    return shouldFold ? <details className="tc-drawing-review-group" key={`${first.state}:${first.reviewType}:${first.affectedField}:${first.code}`}>
+<summary><span><strong>{fieldLabel} · {occurrenceCount} 项待确认</strong><small>{DRAWING_ISSUE_LABELS[first.code] ?? "识别结果需要核对"}</small></span><Badge tone="warning">展开查看</Badge></summary>
+<div>{cards}</div>
+</details> : cards;
+  })}</>;
+}
+
+function DrawingReviewItemCard({ item, busy, decide }: { item: StoredDrawingReviewItem; busy: boolean; decide: DecideDrawingReview }) {
+  const [manualValue, setManualValue] = useState("");
+  const [subjectRef, setSubjectRef] = useState("");
+  const [scopeCandidateId, setScopeCandidateId] = useState(item.candidates[0]?.id ?? "");
+  const [note, setNote] = useState("");
+  const currentSummary = item.currentDecision ? drawingDecisionSummary(item.currentDecision, item.affectedField) : null;
+  const blocksQuoteNow = drawingReviewBlocksQuoteNow(item);
+  const stateTone = blocksQuoteNow ? "danger" : item.state === "resolved" ? "success" : "warning";
+  const stateLabel = item.state === "unable_to_determine" ? "自动报价已停止" : blocksQuoteNow ? "报价前必须处理" : item.state === "resolved" ? "已处理" : item.affectsQuote ? "待确认" : "仅供核对";
+  const submit = (action: DrawingReviewDecisionAction, fields: Pick<DrawingReviewDecisionDraft, "candidateId" | "manualValue" | "subjectRef"> = {}) => {
+    decide(item, { action, ...fields, note });
+  };
+  const candidates = item.candidates.length > 0 ? <div className="tc-drawing-review-candidates">{item.candidates.map((candidate) => <div key={candidate.id}>
+<b>{item.affectedField ? readableDrawingValue(item.affectedField, candidate.value) : candidate.value}</b>
+<small>{candidate.confidence === null ? "置信度未知" : `置信度 ${Math.round(candidate.confidence * 100)}%`}</small>
+<button type="button" disabled={busy} onClick={() => submit("choose", { candidateId: candidate.id })}>{item.state === "resolved" ? "改为此值" : "确认此值"}</button>
+{candidate.evidence.length > 0 && <details><summary>查看证据</summary>{candidate.evidence.map((evidence) => <blockquote key={evidence.reference}>
+<span>第 {evidence.page} 页{evidence.line ? ` · 第 ${evidence.line} 行` : ""}</span>
+<p>{evidence.excerpt}</p>
+{evidence.normalizedBoundingBox && <small>图纸区域：{formatBoundingBox(evidence.normalizedBoundingBox)}</small>}
+<code>{evidence.reference}</code>
+</blockquote>)}</details>}
+</div>)}</div> : null;
+  return <article className={`tc-drawing-review-item tc-${item.reviewType === "conflict" || blocksQuoteNow ? "danger" : "warning"} tc-review-${item.state}`}>
+<header>
+<div><strong>{item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求"}</strong><small>{DRAWING_ISSUE_LABELS[item.code] ?? "识别结果需要核对"}{item.occurrenceCount ? ` · 共 ${item.occurrenceCount} 处` : ""}</small></div>
+<Badge tone={stateTone}>{stateLabel}</Badge>
+</header>
+{item.reasonCodes.length > 0 && <ul className="tc-drawing-review-reasons">{item.reasonCodes.map((reason) => <li key={reason}>{drawingReasonLabel(reason)}</li>)}</ul>}
+{currentSummary && <div className="tc-drawing-review-decision"><strong>{currentSummary}</strong>{item.currentDecision?.subjectRef && <small>所属特征：{item.currentDecision.subjectRef}</small>}</div>}
+{candidates ? item.candidates.length > 4 ? <details className="tc-drawing-review-candidate-fold"><summary>{item.candidates.length} 个候选，展开查看</summary>{candidates}</details> : candidates : <p>系统保留了该复核原因，但没有生成可安全采用的候选值。</p>}
+<details className="tc-drawing-review-actions"><summary>{item.state === "resolved" ? "修改处理结果" : "其他处理"}</summary>
+<label>处理备注（可选）<textarea rows={2} value={note} onChange={(event) => setNote(event.target.value)} /></label>
+<div className="tc-drawing-review-action-buttons"><button type="button" disabled={busy} onClick={() => submit("ignore")}>忽略误报</button><button type="button" disabled={busy} onClick={() => submit("unable_to_determine")}>暂时无法判断</button></div>
+<label>手动填写<input value={manualValue} onChange={(event) => setManualValue(event.target.value)} placeholder="输入图纸上的正确值" /></label>
+<button type="button" disabled={busy || !manualValue.trim()} onClick={() => submit("manual_value", { manualValue: manualValue.trim() })}>采用手动填写</button>
+{item.candidates.length > 0 && <details className="tc-drawing-review-scope"><summary>高级：指定候选所属特征</summary>
+<label>候选值<select value={scopeCandidateId} onChange={(event) => setScopeCandidateId(event.target.value)}>{item.candidates.map((candidate) => <option value={candidate.id} key={candidate.id}>{candidate.value}</option>)}</select></label>
+<label>特征标识<input value={subjectRef} onChange={(event) => setSubjectRef(event.target.value)} placeholder="例如：右上角 M6 螺纹孔" /></label>
+<button type="button" disabled={busy || !scopeCandidateId || !subjectRef.trim()} onClick={() => submit("assign_scope", { candidateId: scopeCandidateId, subjectRef: subjectRef.trim() })}>确认候选及所属特征</button>
+</details>}
+</details>
+{item.decisionHistory.length > 0 && <details className="tc-drawing-review-history"><summary>处理历史（{item.decisionHistory.length}）</summary><ol>{item.decisionHistory.map((decision) => <li key={decision.id}><strong>{drawingDecisionSummary(decision, item.affectedField)}</strong><small>{drawingDecisionActionLabel(decision.action)}{decision.subjectRef ? ` · 所属特征：${decision.subjectRef}` : ""} · {decision.decidedAt} · {decision.decidedBy}{decision.note ? ` · ${decision.note}` : ""}</small></li>)}</ol></details>}
+</article>;
+}
+
+function drawingDecisionSummary(decision: DrawingReviewDecision, affectedField: string | null): string {
+  if (decision.action === "ignore") return "老板已标记：忽略误报";
+  if (decision.action === "unable_to_determine") return "老板已标记：暂时无法判断";
+  const value = decision.resolvedValue
+    ? affectedField ? readableDrawingValue(affectedField, decision.resolvedValue) : decision.resolvedValue
+    : "未填写值";
+  return `老板已确认：${value}`;
+}
+
+function drawingDecisionActionLabel(action: DrawingReviewDecisionAction): string {
+  return {
+    choose: "确认候选",
+    ignore: "忽略误报",
+    manual_value: "手动填写",
+    assign_scope: "指定特征",
+    unable_to_determine: "无法判断",
+  }[action];
+}
+
+function StoredDrawingAnalysisView({ analysis, busy, decide }: { analysis: StoredDrawingAnalysis; busy: boolean; decide: DecideDrawingReview }) {
   return <article className="tc-drawing-item">
 <header>
 <div><strong>附件 {analysis.attachmentId}</strong><small>消息 {analysis.messageId} · SHA-256 {analysis.attachmentSha256}</small></div>
@@ -310,13 +490,16 @@ function StoredDrawingAnalysisView({ analysis }: { analysis: StoredDrawingAnalys
 <div className="tc-drawing-result-head"><small>{analysis.disposition} · {analysis.pagesProcessed} 页 · {analysis.parserVersion}</small></div>
 {analysis.requiresOwnerReview && <p className="tc-drawing-review">该结果只能作为候选信息，关键要求需要老板复核。</p>}
 {analysis.facts.length > 0 ? <div className="tc-drawing-facts">{analysis.facts.map((fact, index) => <article key={`${fact.evidenceReference}:${fact.kind}:${index}`}>
-<header><strong>{DRAWING_FACTS[fact.kind] ?? fact.kind}</strong><span>{Math.round(fact.confidence * 100)}%</span></header>
-<b>{fact.value}</b>
-<small>{fact.kind}{fact.evidence ? ` · 第 ${fact.evidence.page} 页 · ${fact.evidence.kind}` : ""}{fact.requiresOwnerConfirmation ? " · 待老板确认" : ""}</small>
-{fact.evidence?.normalizedBoundingBox && <small>框 {formatBoundingBox(fact.evidence.normalizedBoundingBox)}</small>}
+<header><strong>{drawingFactLabel(fact.kind)}</strong><ConfidenceMeter value={fact.confidence} /></header>
+<b>{readableDrawingValue(fact.kind, fact.value)}</b>
+<small>{fact.evidence ? `第 ${fact.evidence.page} 页` : "图纸识别结果"}{fact.requiresOwnerConfirmation ? " · 待老板确认" : ""}</small>
+<details className="tc-drawing-evidence"><summary>查看原图文字和定位</summary>
+{fact.evidence?.normalizedBoundingBox && <small>图纸区域：{formatBoundingBox(fact.evidence.normalizedBoundingBox)}</small>}
 {fact.evidence?.excerpt && <blockquote>{fact.evidence.excerpt}</blockquote>}
 <code>{fact.evidenceReference}</code>
+</details>
 </article>)}</div> : <p className="tc-drawing-empty">没有提取出可安全展示的加工要求。</p>}
+<DrawingReviewItemsView items={analysis.reviewItems} busy={busy} decide={decide} />
 {analysis.blockerCodes.length > 0 && <DrawingIssueSection tone="danger" title="需要复核" codes={analysis.blockerCodes} />}
 {analysis.warnings.length > 0 && <DrawingIssueSection tone="warning" title="处理提示" codes={analysis.warnings} />}
 </div>
@@ -423,7 +606,17 @@ function Conversation({ inquiry, worker, busy, send, uploadAttachment, analyzeDr
 </div>;
 }
 
-function InquiryView({ inquiry, busy, confirm }: { inquiry: TrialInquiry | null; busy: boolean; confirm: (candidate: CandidateRequirement) => void }) {
+function DrawingReviewResolutionBanner({ inquiry, tasks, openManualQuote }: { inquiry: TrialInquiry | null; tasks: OwnerTask[]; openManualQuote: () => void }) {
+  const remaining = (inquiry?.drawingAnalyses ?? []).flatMap((analysis) => analysis.reviewItems).filter((item) => item.affectsQuote && item.state !== "resolved");
+  const unable = remaining.filter((item) => item.state === "unable_to_determine");
+  if (unable.length === 0) return null;
+  const stillOpen = remaining.filter((item) => item.state !== "unable_to_determine");
+  if (stillOpen.length > 0) return <div className="tc-note"><strong>自动报价仍被 {stillOpen.length} 项图纸要求阻断。</strong> 请通过现有客户渠道澄清，然后回到对应卡片选择候选或手动填写；系统不会擅自向客户发送消息。</div>;
+  const canEnterManualQuote = tasks.some((task) => task.kind === "manual_quote" && task.state === "open");
+  return <div className="tc-note"><strong>自动报价已停止。</strong> {canEnterManualQuote ? <>如果老板能够依据经验定价，可以直接转入人工报价，后续仍需报价审批。<button type="button" onClick={openManualQuote}>转到人工报价</button></> : <>请先补齐其余正式要求；资料齐全后可由老板人工报价。</>}</div>;
+}
+
+function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; openManualQuote: () => void }) {
   return <div className="tc-stack">
 <div className="tc-stats">
 <div>询单<strong>{inquiry?.id ?? "未创建"}</strong>
@@ -450,7 +643,8 @@ function InquiryView({ inquiry, busy, confirm }: { inquiry: TrialInquiry | null;
 </blockquote>)}</details>{c.status !== "confirmed" && <button disabled={busy} onClick={() => confirm(c)}>{c.status === "conflict" ? "确认此值为最终值" : "确认当前候选值"}</button>}</> : <p>将按该字段的小型澄清 Skill 引导客户。</p>}</article> })}</div>
 </Panel>
 <Panel title="图纸识别记录" detail="图纸结果随询单持久化；刷新页面后仍可按附件哈希和证据引用追溯。" aside={<Badge tone="warning">结果需老板复核</Badge>}>
-{!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} />)}</div>}
+  <DrawingReviewResolutionBanner inquiry={inquiry} tasks={ownerTasks} openManualQuote={openManualQuote} />
+  {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} />)}</div>}
 </Panel>
 <Panel title="冲突与版本" detail="客户修改说法时保留全部原值，不静默覆盖。">{!inquiry?.candidates.some((c) => c.status === "conflict") && <Empty title="当前没有待确认冲突" detail="发现数量、材料或交期前后矛盾时会在这里要求确认。" />}</Panel>
 </div>;
@@ -473,7 +667,7 @@ function OwnerView({ inquiry, tasks, busy, command }: { inquiry: TrialInquiry | 
 <time>{t.createdAt}</time>
 <h3>{t.title}</h3>
 <p>{t.reason}</p>
-<small>证据：{t.evidenceSummary}</small>{t.kind === "quote_review" && <button disabled={busy} onClick={() => command("review", { taskId: t.id, note })}>批准报价一审</button>}{t.kind === "customer_acceptance" && <button disabled={busy} onClick={() => command("accept", { taskId: t.id })}>确认客户接受</button>}{t.kind === "production_review" && <button disabled={busy || !checked} onClick={() => command("release", { taskId: t.id, note })}>批准生产二审</button>}</article>)}</div>}</Panel>
+<small>证据：{t.evidenceSummary}</small>{t.kind === "quote_review" && <button disabled={busy} onClick={() => command("review", { taskId: t.id, note })}>{t.title}</button>}{t.kind === "customer_acceptance" && <button disabled={busy} onClick={() => command("accept", { taskId: t.id })}>确认客户接受</button>}{t.kind === "production_review" && <button disabled={busy || !checked} onClick={() => command("release", { taskId: t.id, note })}>批准生产二审</button>}</article>)}</div>}</Panel>
 <div className="tc-stack">
 <Panel title="手工录入测试报价" detail="首版不让模型编造价格">
 <form className="tc-form" onSubmit={(e) => { e.preventDefault(); command("quote", { amount, validDays: 7, note }); }}>
@@ -574,7 +768,7 @@ function RunsView({ runs, metrics, comparison, busy, evaluate, replay }: { runs:
 export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", initialSession, initialSnapshot }: { gateway: TrialConsoleGateway; usageGateway: UsageGateway; initialView?: TrialView; initialSession?: OwnerSession; initialSnapshot?: TrialSnapshot }) {
   const [view, setView] = useState(initialView); const [session, setSession] = useState<OwnerSession | null>(initialSession ?? null); const [data, setData] = useState(initialSnapshot ?? EMPTY);
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [comparison, setComparison] = useState<ReplayComparison | null>(null);
-  const [pinnedId, setPinnedId] = useState<string | null>(null); const pinnedRef = useRef<string | null>(null);
+  const [pinnedId, setPinnedId] = useState<string | null>(null); const pinnedRef = useRef<string | null>(null); const workspaceWritesRef = useRef(createWorkspaceWriteCoordinator()); const drawingDecisionSubmissionsRef = useRef(createDrawingReviewSubmissionCoordinator());
   useEffect(() => {
     if (!session) return;
     return startWorkspaceAutoRefresh({
@@ -583,10 +777,12 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       onSnapshot: setData,
       onError: (error) => setError(error instanceof Error ? error.message : "加载失败"),
       getConversationId: () => pinnedRef.current,
+      getWriteEpoch: () => workspaceWritesRef.current.epoch,
+      isWriteInFlight: () => workspaceWritesRef.current.inFlight,
     });
   }, [gateway, session]);
   if (!session) return <Login gateway={gateway} ready={setSession} />;
-  const exec = async (work: () => Promise<TrialSnapshot>, message: string) => { setBusy(true); setError(""); try { setData(await work()); setNotice(message); return true; } catch (e) { setError(e instanceof Error ? e.message : "操作失败"); return false; } finally { setBusy(false); } };
+  const exec = async (work: () => Promise<TrialSnapshot>, message: string) => { const operationId = workspaceWritesRef.current.begin(); let ownsUi = false; setBusy(true); setError(""); try { const snapshot = await work(); ownsUi = workspaceWritesRef.current.finish(operationId); if (ownsUi) { setData(snapshot); setNotice(message); } return true; } catch (e) { ownsUi = workspaceWritesRef.current.finish(operationId); if (ownsUi) setError(e instanceof Error ? e.message : "操作失败"); return false; } finally { if (ownsUi) setBusy(false); } };
   const selectInquiry = (conversationId: string | null) => {
     pinnedRef.current = conversationId; setPinnedId(conversationId); setError("");
     void exec(() => gateway.loadWorkspace(session.accessToken, conversationId), conversationId ? "已固定查看选中询单" : "已恢复跟随最新询单");
@@ -595,6 +791,19 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
   const isCustomerDemo = current?.sourceChannel === "customer_demo";
   const evalRun = (runId: string, x: RunEvaluationInput) => { void exec(() => gateway.evaluateResponse(session.accessToken, { commandId: id(), runId, ...x }), "评价已保存"); };
   const ownerCommand = (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => { const q = requireInquiry(); const base = { commandId: id(), inquiryId: q.id, expectedVersion: q.version }; const work = kind === "quote" ? () => gateway.submitManualQuote(session.accessToken, { ...base, amount: input.amount!, currency: "CNY", validDays: input.validDays!, note: input.note ?? "" }) : kind === "review" ? () => gateway.approveQuote(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }) : kind === "accept" ? () => gateway.confirmCustomerAcceptance(session.accessToken, { ...base, taskId: input.taskId! }) : () => gateway.approveProduction(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }); void exec(work, "老板操作已记录"); };
+  const decideDrawingReview = (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => {
+    const pendingKey = `${analysis.messageId}:${item.id}`;
+    const submission = drawingDecisionSubmissionsRef.current.begin(pendingKey, decision);
+    if (submission === null) return;
+    void exec(() => gateway.decideDrawingReview(session.accessToken, {
+      commandId: submission.commandId,
+      messageId: analysis.messageId,
+      reviewItemId: item.id,
+      ...submission.decision,
+    }), "图纸复核决定已记录").then((succeeded) => {
+      drawingDecisionSubmissionsRef.current.finish(pendingKey, submission.commandId, succeeded);
+    });
+  };
   let content;
   if (view === "conversation") {
     content = <Conversation
@@ -607,7 +816,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })}
     />;
   } else if (view === "inquiry") {
-    content = <InquiryView inquiry={current} busy={busy} confirm={(candidate) => {
+    content = <InquiryView inquiry={current} ownerTasks={data.ownerTasks} busy={busy} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} confirm={(candidate) => {
       const inquiry = requireInquiry();
       void exec(() => gateway.confirmCandidate(session.accessToken, {
         commandId: id(),
@@ -676,9 +885,324 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
 }
 
 const CSS = String.raw`
-.tc-channel-warning{margin-bottom:12px;padding:13px 15px;display:flex;align-items:center;gap:12px;border:2px solid #d7822f;border-radius:9px;color:#713d0d;background:#fff3df}.tc-channel-warning strong{font-size:12px}.tc-channel-warning span{font-size:10px;font-weight:700}
-.tc-inquiries{display:flex;gap:10px;margin-bottom:14px;padding-bottom:4px;overflow-x:auto}.tc-inquiry{flex:0 0 230px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;text-align:left;background:#fff}.tc-inquiry:hover{border-color:#9dbfb2}.tc-inquiry.active{border-color:var(--g);box-shadow:0 0 0 1px var(--g)}.tc-inquiry header{display:flex;justify-content:space-between;gap:8px;align-items:baseline}.tc-inquiry header strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tc-inquiry header time{flex:0 0 auto;color:var(--muted);font-size:9px}.tc-inquiry>small{display:block;margin:5px 0 7px;color:var(--muted);font-size:10px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.tc-inquiry-badges{display:flex;flex-wrap:wrap;gap:5px}.tc-metrics-note{margin:4px 0 12px;color:var(--muted);font-size:10px}
-.trial-console{--g:#1f6b52;--ink:#17231f;--muted:#697872;--line:#dfe7e3;--bg:#f3f6f4;color:var(--ink);font:14px Inter,"PingFang SC","Microsoft YaHei",sans-serif;box-sizing:border-box}.trial-console *{box-sizing:border-box}.trial-console button,.trial-console input,.trial-console textarea{font:inherit}.trial-console button{cursor:pointer}.trial-console button:disabled{cursor:not-allowed;opacity:.5}.tc-shell{min-height:100vh;background:var(--bg)}.tc-side{position:fixed;inset:0 auto 0 0;width:230px;padding:24px 15px;display:flex;flex-direction:column;color:#eef7f3;background:linear-gradient(160deg,#173f34,#102c25)}.tc-brand{display:flex;gap:11px;align-items:center;margin:0 7px 28px}.tc-brand i,.tc-login i{display:grid;width:38px;height:38px;place-items:center;border-radius:10px;color:#fff;background:#2c8063;font-style:normal;font-weight:800}.tc-brand strong,.tc-brand small,.tc-side nav strong,.tc-side nav small{display:block}.tc-brand small,.tc-side nav small{margin-top:3px;color:#91a8a0;font-size:10px}.tc-side nav{display:grid;gap:7px}.tc-side nav button{padding:11px;border:1px solid transparent;border-radius:9px;color:#d8e4df;text-align:left;background:transparent}.tc-side nav button.active,.tc-side nav button:hover{border-color:#ffffff14;background:#ffffff12}.tc-worker{margin-top:auto;padding:13px;border:1px solid #ffffff17;border-radius:9px;font-size:11px}.tc-worker small{display:block;margin:5px 0 0 13px;color:#8da29a}.tc-dot{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:#e17b71}.tc-dot.tc-online{background:#55ce91}.tc-dot.tc-busy{background:#eeb95d}.tc-shell>main{margin-left:230px}.tc-head{min-height:104px;padding:21px 28px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);background:#ffffffd9}.tc-head small{color:var(--g);font-size:10px;font-weight:800}.tc-head h1{margin:6px 0 3px;font-size:24px}.tc-head p{margin:0;color:var(--muted);font-size:11px}.tc-head>button{padding:10px;border:1px solid var(--line);border-radius:8px;background:#fff}.tc-content{max-width:1450px;margin:auto;padding:20px 24px 40px}.tc-mobile{display:none}.tc-stack{display:grid;gap:15px}.tc-two{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:15px;align-items:start}.tc-panel{min-width:0;border:1px solid var(--line);border-radius:11px;background:#fff;overflow:hidden}.tc-panel>header{min-height:62px;padding:14px 17px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}.tc-panel h2{margin:0;font-size:14px}.tc-panel header p{margin:4px 0 0;color:#89968f;font-size:9px}.tc-badge{display:inline-block;padding:4px 7px;border:1px solid #d8e1dd;border-radius:15px;color:#607069;background:#f5f7f6;font-size:8px;font-weight:800}.tc-success,.tc-online,.tc-confirmed,.tc-improved,.tc-completed{color:#216b4d;border-color:#c8e2d6;background:#edf7f2}.tc-warning,.tc-candidate,.tc-unknown,.tc-running,.tc-busy{color:#8a601f;border-color:#e8d9b8;background:#fbf5e8}.tc-danger,.tc-conflict,.tc-failed,.tc-regressed,.tc-production_review{color:#983f37;border-color:#e8c9c6;background:#fbefee}.tc-violet,.tc-quote_review{color:#675199;border-color:#ded6ee;background:#f4f1fa}.tc-empty{min-height:185px;padding:26px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:#85928c;text-align:center}.tc-empty b{font-size:22px}.tc-empty strong{margin:8px 0 5px;font-size:12px}.tc-empty span{max-width:360px;font-size:9px;line-height:1.6}.tc-alert,.tc-busy{margin-bottom:10px;padding:10px 12px;border:1px solid #cce3d8;border-radius:8px;color:#226a4f;background:#eef8f3;font-size:10px}.tc-alert.error{color:#923e37;border-color:#e8cac7;background:#fbeeed}.tc-alert button{float:right;border:0;background:transparent}.tc-busy{color:#536d63;border-color:#d8e4df;background:#f5f8f7}.tc-chat{min-height:410px;padding:15px;display:flex;flex-direction:column;gap:10px}.tc-msg{max-width:78%;padding:10px 12px;border:1px solid var(--line);border-radius:5px 12px 12px;background:#f7f9f8}.tc-msg.tc-customer{align-self:flex-end;border-radius:12px 5px 12px;background:#eaf4f0}.tc-msg small{color:#89968f;font-size:8px}.tc-msg p{margin:6px 0;line-height:1.65}.tc-msg button{margin-right:4px;padding:4px 6px;border:1px solid var(--line);border-radius:5px;background:#fff;font-size:8px}.tc-msg button.active{color:var(--g);border-color:#9fc8b8}.tc-compose,.tc-form{padding:14px;display:grid;gap:10px;border-top:1px solid var(--line)}.tc-compose label,.tc-form label{display:grid;gap:5px;font-size:9px;font-weight:700}.tc-compose textarea,.tc-form input,.tc-form textarea{width:100%;padding:9px;border:1px solid #d2ddd8;border-radius:7px;resize:vertical}.tc-compose button,.tc-form>button,.tc-candidates article>button,.tc-tasks article>button,.tc-replay button{min-height:38px;padding:8px 12px;border:1px solid var(--g);border-radius:7px;color:#fff;background:var(--g);font-size:10px;font-weight:800}.tc-drawing-picker{padding:10px;border:1px dashed #9ebdaf;border-radius:8px;background:#f6faf8}.tc-drawing-picker input{padding:7px;background:#fff}.tc-drawing-picker small,.tc-drawing-hint{color:var(--muted);font-size:8px;line-height:1.5}.tc-drawing-list{display:grid;gap:8px}.tc-drawing-item{padding:10px;border:1px solid var(--line);border-radius:8px;background:#fbfcfb}.tc-drawing-item>header,.tc-drawing-result-head,.tc-drawing-facts article>header{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.tc-drawing-item>header strong,.tc-drawing-item>header small{display:block}.tc-drawing-item>header small{margin-top:3px;color:var(--muted);font-size:8px}.tc-drawing-item>header>div:last-child{display:flex;align-items:center;gap:5px}.tc-drawing-item>header button{min-height:auto;padding:4px 6px;border:1px solid var(--line);border-radius:5px;color:var(--muted);background:#fff;font-size:8px}.tc-drawing-error,.tc-drawing-review,.tc-drawing-empty{margin:8px 0 0;padding:7px;border-radius:6px;font-size:8px;line-height:1.5}.tc-drawing-error{color:#913f38;background:#fbeeed}.tc-drawing-review{color:#815d21;background:#faf4e7}.tc-drawing-empty{color:var(--muted);background:#f3f6f4}.tc-drawing-result{margin-top:9px;padding-top:9px;border-top:1px solid var(--line)}.tc-drawing-result-head small{color:var(--muted);font-size:8px}.tc-drawing-facts{margin-top:8px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px}.tc-drawing-facts article{min-width:0;padding:8px;border:1px solid #dbe6e1;border-radius:7px;background:#fff}.tc-drawing-facts article header{font-size:8px}.tc-drawing-facts article header span{color:var(--g);font-weight:800}.tc-drawing-facts article>b,.tc-drawing-facts article>small,.tc-drawing-facts article>code{display:block;margin-top:5px}.tc-drawing-facts article>b{font-size:10px}.tc-drawing-facts article>small,.tc-drawing-facts article>code{color:var(--muted);font-size:7px;overflow-wrap:anywhere}.tc-drawing-facts blockquote{margin:6px 0;padding:6px;border-left:2px solid #7eb09e;background:#f0f6f3;font-size:8px;line-height:1.5}.tc-drawing-codes{margin-top:7px;padding:7px;border-radius:6px;font-size:8px}.tc-drawing-codes strong,.tc-drawing-codes code{display:block}.tc-drawing-codes code{margin-top:4px;overflow-wrap:anywhere}.tc-drawing-codes.danger{color:#913f38;background:#fbeeed}.tc-drawing-codes.warning{color:#815d21;background:#faf4e7}.tc-drawing-codes>span{display:block;margin-top:3px;font-size:10px}.tc-drawing-codes details{margin-top:5px}.tc-drawing-codes summary{cursor:pointer;font-weight:700;font-size:9px}.tc-drawing-codes ul{margin:6px 0 0;padding-left:14px}.tc-drawing-codes li{margin-top:4px}.tc-drawing-codes li span{font-size:9px}.tc-drawing-codes li code{opacity:.75}.tc-chain{list-style:none;margin:0;padding:11px 17px}.tc-chain li{display:flex;gap:10px;align-items:center;padding:8px 0}.tc-chain li>b,.tc-flow li>b{display:grid;width:26px;height:26px;place-items:center;border-radius:8px;color:var(--g);background:#eaf4f0;font-size:9px}.tc-chain span{font-size:10px}.tc-chain small{display:block;color:#89968f;font-size:8px}.tc-note{margin:0 14px 14px;padding:10px;border-radius:7px;color:#805b22;background:#faf4e7;font-size:9px;line-height:1.6}.tc-stats,.tc-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-stats>div,.tc-metrics>div{padding:14px;border:1px solid var(--line);border-radius:9px;color:var(--muted);background:#fff;font-size:9px}.tc-stats strong,.tc-metrics strong{display:block;margin-top:6px;color:var(--ink);font-size:16px}.tc-candidates{padding:13px;display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.tc-candidates>article,.tc-tasks>article{padding:12px;border:1px solid var(--line);border-radius:8px;background:#fbfcfb}.tc-candidates article>header{display:flex;justify-content:space-between;gap:8px}.tc-candidates h3{margin:4px 0;font-size:11px}.tc-candidates p,.tc-candidates summary,.tc-candidates blockquote{font-size:8px;line-height:1.55}.tc-candidates details{margin:8px 0}.tc-candidates blockquote{margin:6px 0;padding:7px;border-left:2px solid #7eb09e;background:#f0f6f3}.tc-candidates blockquote small{display:block;color:#88958f}.tc-conflict{padding:7px;border-radius:6px;color:#8f4039;background:#faeceb;font-size:8px}.tc-flow{list-style:none;margin:0;padding:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}.tc-flow li{display:flex;gap:8px;align-items:center;font-size:9px}.tc-tasks{padding:13px;display:grid;gap:9px}.tc-tasks time{float:right;color:#89968f;font-size:8px}.tc-tasks h3{margin:9px 0 4px;font-size:11px}.tc-tasks p,.tc-tasks small{display:block;color:var(--muted);font-size:9px}.tc-tasks button{width:100%;margin-top:9px}.tc-check{display:flex;padding:15px;gap:8px;font-size:9px}.tc-metrics{grid-template-columns:repeat(5,1fr)}.tc-run-grid{display:grid;grid-template-columns:260px minmax(0,1fr);gap:15px;align-items:start}.tc-run-list{display:grid}.tc-run-list>button{padding:10px;border:0;border-bottom:1px solid var(--line);text-align:left;background:#fff}.tc-run-list>button.active{box-shadow:inset 3px 0 var(--g);background:#eef6f3}.tc-run-list strong,.tc-run-list small{display:block;margin-top:5px;font-size:9px}.tc-run-list small{color:#89968f}.tc-legend,.tc-versions{padding:9px 13px;color:#607069;background:#f2f6f4;font-size:8px}.tc-nodes{list-style:none;margin:0;padding:13px}.tc-nodes>li{display:grid;grid-template-columns:24px 1fr;gap:8px;margin-bottom:10px}.tc-nodes>li>b{display:grid;width:24px;height:24px;place-items:center;border-radius:50%;color:#fff;background:var(--g);font-size:8px}.tc-nodes article{padding:10px;border:1px solid var(--line);border-radius:8px}.tc-nodes header{display:flex;justify-content:space-between;font-size:9px}.tc-nodes header span{color:#89968f}.tc-nodes p{font-size:9px}.tc-nodes p em{margin-right:7px;color:var(--g);font-style:normal;font-weight:800}.tc-nodes details,.tc-nodes summary{font-size:8px}.tc-nodes dl{display:grid;grid-template-columns:80px 1fr;gap:5px}.tc-nodes dd{margin:0}.tc-nodes h4{margin:8px 0 4px}.tc-nodes blockquote{margin:4px 0;padding:6px;border-left:2px solid #82b09f;background:#f2f6f4}.tc-eval{margin:0 13px 13px;border:1px solid var(--line);border-radius:8px}.tc-verdicts{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}.tc-verdicts button{padding:7px;border:1px solid var(--line);border-radius:6px;background:#fff}.tc-verdicts button.active{color:var(--g);border-color:#8fbca9;background:#eaf5f0}.tc-eval fieldset{border:1px solid var(--line);border-radius:6px;font-size:8px}.tc-eval fieldset label{display:inline-flex;margin:4px 10px 4px 0}.tc-replay{margin:0 13px 13px;padding:11px;display:flex;align-items:center;justify-content:space-between;border:1px dashed #9ab9ad;border-radius:8px}.tc-replay h3,.tc-replay p{margin:0}.tc-replay p{margin-top:3px;color:var(--muted);font-size:8px}.tc-compare{padding:14px}.tc-compare p{font-size:9px}.tc-login{min-height:100vh;display:grid;place-items:center;padding:20px;background:linear-gradient(145deg,#eff6f3,#dcebe5)}.tc-login form{width:min(420px,100%);padding:30px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:0 20px 60px #153c2e20}.tc-login small{display:block;margin:18px 0 5px;color:var(--g);font-size:9px}.tc-login h1{margin:6px 0}.tc-login p{color:var(--muted);font-size:11px;line-height:1.6}.tc-login label{display:grid;gap:6px;font-size:9px;font-weight:800}.tc-login input{padding:10px;border:1px solid #cad8d2;border-radius:7px}.tc-login em{display:block;margin-top:8px;color:#963f37}.tc-login button{width:100%;margin-top:12px;padding:11px;border:0;border-radius:7px;color:#fff;background:var(--g)}
-@media(max-width:1000px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:220px 1fr}}@media(max-width:760px){.tc-side{display:none}.tc-shell>main{margin-left:0}.tc-head{padding:16px}.tc-head p{font-size:9px}.tc-mobile{position:sticky;top:0;z-index:5;padding:6px;display:grid;grid-template-columns:repeat(4,1fr);border-bottom:1px solid var(--line);background:#fff}.tc-mobile button{padding:9px 3px;border:0;border-radius:6px;background:#fff;font-size:9px}.tc-mobile button.active{color:var(--g);background:#eaf4f0}.tc-content{padding:10px}.tc-run-grid{grid-template-columns:1fr}}@media(max-width:540px){.tc-head>button{font-size:9px}.tc-stats,.tc-metrics{grid-template-columns:1fr 1fr}.tc-candidates,.tc-flow,.tc-drawing-facts{grid-template-columns:1fr}.tc-msg{max-width:92%}.tc-panel>header{align-items:flex-start}.tc-replay{align-items:flex-start;flex-direction:column;gap:9px}}
-.tc-side-link{display:block;padding:11px;border:1px solid transparent;border-radius:9px;color:#d8e4df;text-align:left;text-decoration:none}.tc-side-link:hover{border-color:#ffffff14;background:#ffffff12}.tc-side-link strong,.tc-side-link small{display:block}.tc-side-link small{margin-top:3px;color:#91a8a0;font-size:9px}
+/* ================= 设计令牌与基础 ================= */
+.trial-console{
+  --g:#1d6b4f;--g-strong:#155a41;--g-soft:#e9f4ef;--g-line:#b7d6c8;
+  --ink:#1b2521;--muted:#5c6c65;--faint:#8a9791;
+  --line:#dfe7e2;--line-strong:#c9d6d0;
+  --bg:#edf1ef;--surface:#fff;
+  --radius:12px;
+  --shadow:0 1px 2px rgba(18,32,27,.05),0 8px 24px rgba(18,32,27,.06);
+  color:var(--ink);
+  font:13px/1.55 Inter,"PingFang SC","Microsoft YaHei",sans-serif;
+  box-sizing:border-box;
+}
+.trial-console *{box-sizing:border-box}
+.trial-console button,.trial-console input,.trial-console textarea{font:inherit}
+.trial-console button{cursor:pointer}
+.trial-console button:disabled{cursor:not-allowed;opacity:.55}
+.trial-console :focus-visible{outline:2px solid rgba(29,107,79,.45);outline-offset:2px}
+.trial-console code{font-family:"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+
+/* ================= 布局骨架：侧边栏 ================= */
+.tc-shell{min-height:100vh;background:var(--bg)}
+.tc-side{position:fixed;inset:0 auto 0 0;width:236px;padding:22px 14px;display:flex;flex-direction:column;color:#e7f2ed;background:linear-gradient(168deg,#153f33 0%,#0e2c24 72%)}
+.tc-brand{display:flex;gap:11px;align-items:center;margin:0 8px 26px}
+.tc-brand i,.tc-login i{display:grid;width:38px;height:38px;place-items:center;border-radius:11px;color:#fff;background:linear-gradient(135deg,#2f8d69,#1d6b4f);box-shadow:0 5px 16px rgba(0,0,0,.28);font-style:normal;font-weight:800;font-size:15px}
+.tc-brand strong,.tc-brand small,.tc-side nav strong,.tc-side nav small{display:block}
+.tc-brand strong{font-size:14px;letter-spacing:.02em}
+.tc-brand small,.tc-side nav small{margin-top:3px;color:#8faba1;font-size:10.5px;font-weight:400}
+.tc-side nav{display:grid;gap:4px}
+.tc-side nav button{padding:10px 12px;border:1px solid transparent;border-radius:9px;color:#cbded6;text-align:left;background:transparent;font-size:13px;transition:background .15s,color .15s,box-shadow .15s}
+.tc-side nav button strong{font-weight:600}
+.tc-side nav button:hover{background:rgba(255,255,255,.06);color:#fff}
+.tc-side nav button.active{border-color:rgba(255,255,255,.1);background:rgba(255,255,255,.1);color:#fff;box-shadow:inset 3px 0 #4cc294}
+.tc-side-link{display:block;padding:10px 12px;border:1px solid transparent;border-radius:9px;color:#cbded6;text-align:left;text-decoration:none;font-size:13px;transition:background .15s,color .15s}
+.tc-side-link:hover{background:rgba(255,255,255,.06);color:#fff}
+.tc-side-link strong,.tc-side-link small{display:block}
+.tc-side-link strong{font-weight:600}
+.tc-side-link small{margin-top:3px;color:#8faba1;font-size:10.5px}
+.tc-worker{margin-top:auto;padding:12px;border:1px solid rgba(255,255,255,.1);border-radius:10px;background:rgba(255,255,255,.05);font-size:11.5px}
+.tc-worker small{display:block;margin:5px 0 0 15px;color:#8ba69c;font-size:10.5px}
+.tc-dot{display:inline-block;width:7px;height:7px;margin-right:6px;border-radius:50%;background:#e17b71}
+.tc-dot.tc-online{background:#55ce91}
+.tc-dot.tc-busy{background:#eeb95d}
+
+/* ================= 布局骨架：头部与内容区 ================= */
+.tc-shell>main{margin-left:236px}
+.tc-head{position:sticky;top:0;z-index:30;min-height:86px;padding:16px 28px;display:flex;align-items:center;justify-content:space-between;gap:14px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.86);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+.tc-head small{color:var(--g);font-size:11px;font-weight:700;letter-spacing:.1em}
+.tc-head h1{margin:3px 0 0;font-size:22px;font-weight:700;letter-spacing:.01em}
+.tc-head>button{padding:9px 13px;border:1px solid var(--line-strong);border-radius:8px;color:var(--muted);background:#fff;font-size:12px;font-weight:600;transition:color .15s,border-color .15s}
+.tc-head>button:hover{color:var(--ink);border-color:var(--faint)}
+.tc-content{max-width:1440px;margin:auto;padding:22px 26px 48px}
+.tc-mobile{display:none}
+.tc-stack{display:grid;gap:14px}
+.tc-two{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:14px;align-items:start}
+
+/* ================= 通用元件：面板 / 徽章 / 空态 / 提示条 ================= */
+.tc-panel{min-width:0;border:1px solid var(--line);border-radius:var(--radius);background:var(--surface);box-shadow:var(--shadow);overflow:hidden}
+.tc-panel>header{padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}
+.tc-panel h2{margin:0;font-size:15px;font-weight:700;letter-spacing:.01em}
+.tc-panel header p{margin:4px 0 0;color:var(--muted);font-size:12px}
+.tc-badge{display:inline-flex;align-items:center;padding:3px 9px;border:1px solid var(--line-strong);border-radius:999px;color:var(--muted);background:#f4f7f5;font-size:11px;font-weight:600;letter-spacing:.02em;white-space:nowrap}
+.tc-success,.tc-online,.tc-confirmed,.tc-improved,.tc-completed{color:#1c7a4e;border-color:#bde0cf;background:#e9f6ef}
+.tc-warning,.tc-candidate,.tc-unknown,.tc-running,.tc-busy{color:#97690f;border-color:#ecd8a8;background:#fdf5df}
+.tc-danger,.tc-conflict,.tc-failed,.tc-regressed,.tc-production_review{color:#ae382d;border-color:#eec7c2;background:#fdecea}
+.tc-violet,.tc-quote_review{color:#674ea3;border-color:#dcd1ef;background:#f3effb}
+.tc-empty{min-height:190px;padding:30px;display:flex;flex-direction:column;align-items:center;justify-content:center;color:var(--faint);text-align:center}
+.tc-empty b{font-size:24px;font-weight:400;color:#c2cfc8}
+.tc-empty strong{margin:8px 0 4px;color:var(--muted);font-size:13px}
+.tc-empty span{max-width:380px;font-size:12px;line-height:1.7}
+.tc-alert,.tc-busy{margin-bottom:12px;padding:11px 14px;border:1px solid var(--g-line);border-left-width:3px;border-radius:9px;color:#1e6a4c;background:#eef8f2;font-size:12px}
+.tc-alert.error{color:#a93a30;border-color:#ecc8c3;background:#fdecea}
+.tc-alert button{float:right;border:0;color:inherit;background:transparent;font-size:13px}
+.tc-busy{color:var(--muted);border-color:var(--line);background:#f4f7f5}
+.tc-channel-warning{margin-bottom:14px;padding:12px 15px;display:flex;align-items:center;gap:12px;border:1px solid #ecc27f;border-left-width:4px;border-radius:10px;color:#7a4a10;background:#fdf3e0}
+.tc-channel-warning strong{font-size:12.5px}
+.tc-channel-warning span{font-size:11.5px}
+
+/* ================= 询单列表 ================= */
+.tc-inquiries{display:flex;gap:10px;margin-bottom:16px;padding-bottom:4px;overflow-x:auto}
+.tc-inquiry{flex:0 0 240px;padding:12px 13px;border:1px solid var(--line);border-radius:10px;text-align:left;background:#fff;transition:border-color .15s,box-shadow .15s}
+.tc-inquiry:hover{border-color:#9dbfb2;box-shadow:var(--shadow)}
+.tc-inquiry.active{border-color:var(--g);box-shadow:0 0 0 1px var(--g)}
+.tc-inquiry header{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.tc-inquiry header strong{font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tc-inquiry header time{flex:0 0 auto;color:var(--faint);font-size:10.5px}
+.tc-inquiry>small{display:block;margin:6px 0 8px;color:var(--muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tc-inquiry-badges{display:flex;flex-wrap:wrap;gap:5px}
+.tc-metrics-note{margin:4px 0 12px;color:var(--muted);font-size:11.5px}
+
+/* ================= 测试会话：聊天与发送 ================= */
+.tc-chat{min-height:420px;padding:18px;display:flex;flex-direction:column;gap:12px;scrollbar-color:#b9c7c0 transparent}
+.tc-msg{max-width:76%;padding:11px 13px;border:1px solid var(--line);border-radius:4px 14px 14px 14px;background:#f8faf9}
+.tc-msg.tc-customer{align-self:flex-end;border-color:#cde2d8;border-radius:14px 4px 14px 14px;background:#e9f4ee}
+.tc-msg.tc-system{align-self:center;max-width:92%;border-style:dashed;border-radius:9px;color:var(--muted);background:transparent}
+.tc-msg small{color:var(--faint);font-size:11px}
+.tc-msg p{margin:5px 0 0;font-size:13px;line-height:1.7}
+.tc-msg>div{margin-top:9px;display:flex;gap:6px}
+.tc-msg>div button{padding:5px 10px;border:1px solid var(--line-strong);border-radius:7px;color:var(--muted);background:#fff;font-size:11px;font-weight:600}
+.tc-msg>div button.active{color:var(--g);border-color:#8fbca9;background:var(--g-soft)}
+.tc-compose,.tc-form{padding:16px;display:grid;gap:12px;border-top:1px solid var(--line)}
+.tc-compose label,.tc-form label{display:grid;gap:6px;color:var(--muted);font-size:12px;font-weight:600}
+.tc-compose textarea,.tc-form input,.tc-form textarea{width:100%;padding:10px 12px;border:1px solid var(--line-strong);border-radius:8px;color:var(--ink);background:#fbfdfc;resize:vertical;transition:border-color .15s,box-shadow .15s}
+.tc-compose textarea:focus,.tc-form input:focus,.tc-form textarea:focus{border-color:var(--g);box-shadow:0 0 0 3px rgba(29,107,79,.14);outline:none}
+.tc-compose button,.tc-form>button,.tc-candidates article>button,.tc-tasks article>button,.tc-replay button{min-height:38px;padding:9px 14px;border:1px solid var(--g);border-radius:8px;color:#fff;background:var(--g);font-size:12.5px;font-weight:700;letter-spacing:.02em;box-shadow:0 2px 6px rgba(21,90,65,.16);transition:background .15s,box-shadow .15s}
+.tc-compose button:hover,.tc-form>button:hover,.tc-candidates article>button:hover,.tc-tasks article>button:hover,.tc-replay button:hover{background:var(--g-strong)}
+.tc-compose>button[type=button]{color:var(--g);border-color:#9fc4b4;background:#fff;box-shadow:none}
+.tc-compose>button[type=button]:hover{background:var(--g-soft)}
+
+/* ================= 图纸上传与识别结果 ================= */
+.tc-drawing-picker{padding:12px;border:1.5px dashed #a8c4b7;border-radius:10px;background:#f5faf7}
+.tc-drawing-picker input{width:100%;padding:8px;border:1px solid var(--line);border-radius:7px;background:#fff}
+.tc-drawing-picker small,.tc-drawing-hint{color:var(--muted);font-size:11px;line-height:1.6}
+.tc-panel>.tc-drawing-list{padding:14px}
+.tc-drawing-list{display:grid;gap:10px}
+.tc-drawing-item{padding:12px;border:1px solid var(--line);border-radius:10px;background:#fbfdfc}
+.tc-drawing-item>header,.tc-drawing-result-head,.tc-drawing-facts article>header{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}
+.tc-drawing-item>header strong,.tc-drawing-item>header small{display:block}
+.tc-drawing-item>header strong{font-size:13px}
+.tc-drawing-item>header small{margin-top:3px;color:var(--muted);font-size:11px}
+.tc-drawing-item>header>div:last-child{display:flex;align-items:center;gap:6px}
+.tc-drawing-item>header button{min-height:auto;padding:5px 9px;border:1px solid var(--line-strong);border-radius:7px;color:var(--muted);background:#fff;font-size:11px;font-weight:600}
+.tc-drawing-item>header button:hover{color:#a93a30;border-color:#eec7c2}
+.tc-drawing-error,.tc-drawing-review,.tc-drawing-empty{margin:10px 0 0;padding:9px 11px;border-radius:8px;font-size:11.5px;line-height:1.6}
+.tc-drawing-error{color:#a93a30;background:#fdecea}
+.tc-drawing-review{color:#8a6310;background:#fdf5df}
+.tc-drawing-empty{color:var(--muted);background:#f3f6f4}
+.tc-drawing-result{margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.tc-drawing-result-head small{color:var(--muted);font-size:11px}
+.tc-drawing-facts{margin-top:10px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}
+.tc-drawing-facts article{min-width:0;padding:11px 12px;border:1px solid #dde7e2;border-radius:9px;background:#fff}
+.tc-drawing-facts article header strong{font-size:11px;font-weight:600;color:var(--muted);letter-spacing:.03em}
+.tc-drawing-facts article>b{display:block;margin-top:6px;font-size:13.5px;font-weight:650}
+.tc-drawing-facts article>small,.tc-drawing-facts article>code{display:block;margin-top:5px;color:var(--faint);font-size:10.5px;overflow-wrap:anywhere}
+.tc-drawing-facts blockquote{margin:8px 0 0;padding:8px 10px;border-left:3px solid #9cc3b3;border-radius:0 6px 6px 0;background:#f2f7f4;font-size:11.5px;line-height:1.6}
+.tc-confidence{display:inline-flex;align-items:center;gap:7px;font-size:11px;font-weight:700;font-variant-numeric:tabular-nums}
+.tc-confidence i{width:44px;height:4px;border-radius:99px;background:#e3eae6;overflow:hidden}
+.tc-confidence i b{display:block;height:100%;border-radius:99px}
+.tc-confidence.tc-high{color:#1c7a4e}.tc-confidence.tc-high i b{background:#2e9e6c}
+.tc-confidence.tc-mid{color:#97690f}.tc-confidence.tc-mid i b{background:#d9a83f}
+.tc-confidence.tc-low{color:#ae382d}.tc-confidence.tc-low i b{background:#d05a4b}
+.tc-drawing-evidence{margin-top:9px;padding-top:8px;border-top:1px dashed var(--line-strong);color:var(--muted);font-size:11px}
+.tc-drawing-evidence summary{cursor:pointer;font-weight:600}
+.tc-drawing-evidence summary:hover{color:var(--g)}
+.tc-drawing-evidence small,.tc-drawing-evidence code{display:block;margin-top:6px;overflow-wrap:anywhere}
+.tc-drawing-review-items{margin-top:12px;padding-top:11px;border-top:1px solid var(--line)}
+.tc-drawing-review-items>header,.tc-drawing-review-item>header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.tc-drawing-review-items>header{margin-bottom:8px}
+.tc-drawing-review-group{margin-top:8px;border:1px solid #ead9ae;border-radius:9px;background:#fffaf0}
+.tc-drawing-review-group>summary{padding:11px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px;cursor:pointer;list-style-position:inside}
+.tc-drawing-review-group>summary span{min-width:0}
+.tc-drawing-review-group>summary strong,.tc-drawing-review-group>summary small{display:block}
+.tc-drawing-review-group>summary small{margin-top:3px;color:var(--muted);font-size:11px}
+.tc-drawing-review-group>div{padding:0 8px 8px}
+.tc-drawing-review-secondary{margin-top:10px;border:1px solid var(--line);border-radius:9px;background:#f7f9f8}
+.tc-drawing-review-secondary>summary{padding:11px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px;cursor:pointer;list-style-position:inside;color:var(--muted)}
+.tc-drawing-review-secondary>summary span{min-width:0}
+.tc-drawing-review-secondary>summary strong,.tc-drawing-review-secondary>summary small{display:block}
+.tc-drawing-review-secondary>summary small{margin-top:3px;color:var(--faint);font-size:11px}
+.tc-drawing-review-secondary>div{padding:0 8px 8px}
+.tc-drawing-review-item{margin-top:8px;padding:11px;border:1px solid #ead9ae;border-radius:9px;background:#fffaf0}
+.tc-drawing-review-item.tc-danger{border-color:#edc7c2;background:#fff4f2}
+.tc-drawing-review-item.tc-review-resolved{border-color:#bde0cf;background:#f2faf5}
+.tc-drawing-review-item header small{display:block;margin-top:3px;color:var(--muted);font-size:11px}
+.tc-drawing-review-reasons{margin:8px 0 0;padding-left:18px;color:var(--muted);font-size:11.5px}
+.tc-drawing-review-reasons li+li{margin-top:3px}
+.tc-drawing-review-decision{margin-top:9px;padding:9px 10px;border:1px solid #bde0cf;border-radius:8px;color:#1c6e49;background:#eaf7f0}
+.tc-drawing-review-decision strong,.tc-drawing-review-decision small{display:block}
+.tc-drawing-review-decision small{margin-top:3px;font-size:11px}
+.tc-drawing-review-candidates{margin-top:9px;display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px}
+.tc-drawing-review-candidates>div{padding:9px;border:1px solid var(--line);border-radius:8px;background:#fff}
+.tc-drawing-review-candidates>div>b,.tc-drawing-review-candidates>div>small{display:block}
+.tc-drawing-review-candidates>div>small{margin-top:4px;color:var(--muted);font-size:11px}
+.tc-drawing-review-candidates>div>button,.tc-drawing-review-actions button{margin-top:8px;padding:7px 10px;border:1px solid var(--g);border-radius:7px;color:#fff;background:var(--g);font-size:11.5px;font-weight:700}
+.tc-drawing-review-candidates details{margin-top:7px;color:var(--muted);font-size:11px}
+.tc-drawing-review-candidates summary{cursor:pointer;font-weight:600}
+.tc-drawing-review-candidate-fold{margin-top:9px;color:var(--muted);font-size:11px}
+.tc-drawing-review-candidate-fold>summary{cursor:pointer;font-weight:700}
+.tc-drawing-review-candidates blockquote{margin:7px 0 0;padding:8px;border-left:3px solid #7eb09e;background:#f4f8f6}
+.tc-drawing-review-candidates blockquote span,.tc-drawing-review-candidates blockquote small,.tc-drawing-review-candidates blockquote code{display:block;color:var(--muted);font-size:10px;overflow-wrap:anywhere}
+.tc-drawing-review-candidates blockquote p{margin:4px 0;font-size:11px}
+.tc-drawing-review-actions,.tc-drawing-review-history{margin-top:10px;padding-top:8px;border-top:1px dashed var(--line-strong);color:var(--muted);font-size:11.5px}
+.tc-drawing-review-actions>summary,.tc-drawing-review-history>summary,.tc-drawing-review-scope>summary{cursor:pointer;font-weight:700}
+.tc-drawing-review-actions>label,.tc-drawing-review-scope>label{margin-top:9px;display:grid;gap:5px}
+.tc-drawing-review-actions input,.tc-drawing-review-actions textarea,.tc-drawing-review-actions select{width:100%;padding:8px 9px;border:1px solid var(--line-strong);border-radius:7px;color:var(--ink);background:#fff}
+.tc-drawing-review-action-buttons{display:flex;flex-wrap:wrap;gap:7px}
+.tc-drawing-review-action-buttons button{color:var(--muted);border-color:var(--line-strong);background:#fff}
+.tc-drawing-review-scope{margin-top:10px;padding:9px;border:1px solid var(--line);border-radius:8px;background:#f7f9f8}
+.tc-drawing-review-history ol{margin:8px 0 0;padding-left:20px}
+.tc-drawing-review-history li+li{margin-top:7px}
+.tc-drawing-review-history li strong,.tc-drawing-review-history li small{display:block}
+.tc-drawing-review-history li small{margin-top:2px;color:var(--faint);overflow-wrap:anywhere}
+.tc-drawing-codes{margin-top:9px;padding:10px 12px;border:1px solid;border-left-width:3px;border-radius:9px;font-size:11.5px}
+.tc-drawing-codes strong,.tc-drawing-codes code{display:block}
+.tc-drawing-codes code{margin-top:4px;font-size:10.5px;overflow-wrap:anywhere}
+.tc-drawing-codes.danger{color:#a93a30;border-color:#eec7c2;background:#fdecea}
+.tc-drawing-codes.warning{color:#8a6310;border-color:#ecd8a8;background:#fdf5df}
+.tc-drawing-codes>span{display:block;margin-top:4px;font-size:12px}
+.tc-drawing-codes details{margin-top:6px}
+.tc-drawing-codes summary{cursor:pointer;font-weight:600;font-size:11px}
+.tc-drawing-codes ul{margin:7px 0 0;padding-left:16px}
+.tc-drawing-codes li{margin-top:5px}
+.tc-drawing-codes li span{font-size:11px}
+.tc-drawing-codes li code{opacity:.7}
+
+/* ================= 处理链路 / 流程 / 备注 ================= */
+.tc-chain{list-style:none;margin:0;padding:14px 18px}
+.tc-chain li{display:flex;gap:11px;align-items:center;padding:7px 0}
+.tc-chain li>b,.tc-flow li>b{display:grid;flex:0 0 auto;width:26px;height:26px;place-items:center;border-radius:8px;color:var(--g);background:var(--g-soft);font-size:11px;font-weight:700}
+.tc-chain span{font-size:12.5px}
+.tc-chain small{display:block;color:var(--faint);font-size:11px}
+.tc-flow{list-style:none;margin:0;padding:16px;display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.tc-flow li{display:flex;gap:9px;align-items:center;font-size:12px;font-weight:600}
+.tc-note{margin:0 16px 16px;padding:11px 12px;border:1px solid #f0e0b8;border-radius:8px;color:#8a6310;background:#fdf5df;font-size:11.5px;line-height:1.65}
+
+/* ================= 统计卡与候选要求 ================= */
+.tc-stats,.tc-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.tc-metrics{grid-template-columns:repeat(5,1fr)}
+.tc-stats>div,.tc-metrics>div{padding:13px 15px;border:1px solid var(--line);border-radius:10px;color:var(--muted);background:#fff;font-size:11px;font-weight:600;letter-spacing:.04em;box-shadow:var(--shadow)}
+.tc-stats strong,.tc-metrics strong{display:block;margin-top:6px;color:var(--ink);font-size:21px;font-weight:700;letter-spacing:0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tc-candidates{padding:14px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.tc-candidates>article,.tc-tasks>article{padding:14px;border:1px solid var(--line);border-radius:10px;background:#fbfdfc;transition:border-color .15s,box-shadow .15s}
+.tc-candidates>article:hover{border-color:var(--g-line);box-shadow:var(--shadow)}
+.tc-candidates article>header{display:flex;justify-content:space-between;gap:8px;align-items:flex-start}
+.tc-candidates article>header small{font-size:11px;color:var(--muted);letter-spacing:.03em}
+.tc-candidates h3{margin:5px 0 0;font-size:14px;font-weight:650}
+.tc-candidates p{margin:9px 0 0;color:var(--muted);font-size:11.5px;line-height:1.6}
+.tc-candidates details{margin:9px 0;font-size:11.5px}
+.tc-candidates summary{cursor:pointer;color:var(--muted);font-weight:600}
+.tc-candidates summary:hover{color:var(--g)}
+.tc-candidates blockquote{margin:7px 0 0;padding:8px 10px;border-left:3px solid #9cc3b3;border-radius:0 6px 6px;background:#f2f7f4;font-size:11.5px;line-height:1.6}
+.tc-candidates blockquote small{display:block;margin-top:4px;color:var(--faint);font-size:10.5px}
+.tc-candidates article>button{width:100%;margin-top:11px}
+.tc-conflict{margin-top:9px;padding:8px 10px;border-radius:7px;color:#a93a30;background:#fdecea;font-size:11.5px}
+.tc-conflict b{display:block;margin-bottom:2px}
+
+/* ================= 老板待办 ================= */
+.tc-tasks{padding:14px;display:grid;gap:10px}
+.tc-tasks time{float:right;color:var(--faint);font-size:11px}
+.tc-tasks h3{margin:9px 0 5px;font-size:13.5px}
+.tc-tasks p,.tc-tasks small{display:block;margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.6}
+.tc-tasks button{width:100%;margin-top:10px}
+.tc-check{display:flex;padding:16px;gap:9px;align-items:flex-start;font-size:12px;line-height:1.6}
+.tc-check input{margin-top:2px}
+
+/* ================= 运行记录 / 评价重放 ================= */
+.tc-run-grid{display:grid;grid-template-columns:270px minmax(0,1fr);gap:14px;align-items:start}
+.tc-run-list{display:grid}
+.tc-run-list>button{padding:11px 13px;display:grid;gap:5px;justify-items:start;border:0;border-bottom:1px solid var(--line);text-align:left;background:#fff;transition:background .15s}
+.tc-run-list>button:hover{background:#f4f8f6}
+.tc-run-list>button.active{box-shadow:inset 3px 0 var(--g);background:var(--g-soft)}
+.tc-run-list strong{font-size:12.5px}
+.tc-run-list small{color:var(--faint);font-size:11px;font-variant-numeric:tabular-nums}
+.tc-legend,.tc-versions{padding:10px 14px;border-bottom:1px solid var(--line);color:var(--muted);background:#f2f6f4;font-size:11px}
+.tc-nodes{list-style:none;margin:0;padding:14px}
+.tc-nodes>li{position:relative;display:grid;grid-template-columns:26px 1fr;gap:10px;padding-bottom:12px}
+.tc-nodes>li:not(:last-child)::before{content:"";position:absolute;left:12.5px;top:30px;bottom:2px;width:2px;background:#e2e9e5}
+.tc-nodes>li>b{position:relative;z-index:1;display:grid;width:26px;height:26px;place-items:center;border-radius:50%;color:#fff;background:var(--g);font-size:11px;font-weight:700}
+.tc-nodes article{padding:12px 13px;border:1px solid var(--line);border-radius:9px;background:#fff}
+.tc-nodes header{display:flex;justify-content:space-between;gap:10px;font-size:12px}
+.tc-nodes header span{color:var(--faint);font-size:11px;font-variant-numeric:tabular-nums}
+.tc-nodes p{margin:8px 0 0;font-size:12px;line-height:1.65}
+.tc-nodes p em{margin-right:7px;color:var(--g);font-style:normal;font-weight:700;font-size:11px}
+.tc-nodes details{margin-top:9px;font-size:11.5px}
+.tc-nodes summary{cursor:pointer;color:var(--muted);font-weight:600}
+.tc-nodes summary:hover{color:var(--g)}
+.tc-nodes dl{margin:9px 0 0;display:grid;grid-template-columns:88px 1fr;gap:6px 10px;font-size:11.5px}
+.tc-nodes dt{color:var(--faint)}
+.tc-nodes dd{margin:0;overflow-wrap:anywhere}
+.tc-nodes h4{margin:11px 0 5px;font-size:11.5px}
+.tc-nodes blockquote{margin:6px 0 0;padding:8px 10px;border-left:3px solid #9cc3b3;border-radius:0 6px 6px;background:#f2f7f4;font-size:11px;line-height:1.6}
+.tc-nodes blockquote p{margin:4px 0 0;font-size:11px}
+.tc-eval{margin:0 14px 14px;border:1px solid var(--line);border-radius:10px;background:#fbfdfc}
+.tc-eval h3{margin:0;font-size:13px}
+.tc-verdicts{display:grid;grid-template-columns:repeat(3,1fr);gap:7px}
+.tc-verdicts button{padding:8px;border:1px solid var(--line-strong);border-radius:7px;color:var(--muted);background:#fff;font-size:12px;font-weight:600}
+.tc-verdicts button.active{color:var(--g);border-color:#8fbca9;background:var(--g-soft)}
+.tc-eval em{color:#a93a30;font-size:11.5px;font-style:normal}
+.tc-eval fieldset{margin:0;border:1px solid var(--line);border-radius:7px;font-size:11.5px;color:var(--muted)}
+.tc-eval fieldset label{display:inline-flex;align-items:center;gap:5px;margin:4px 12px 4px 0;font-weight:400;color:var(--ink);white-space:nowrap}
+.tc-replay{margin:0 14px 14px;padding:13px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;border:1.5px dashed #9ab9ad;border-radius:10px;background:#f6fbf8}
+.tc-replay h3{margin:0;font-size:13px}
+.tc-replay p{margin:3px 0 0;color:var(--muted);font-size:11.5px}
+.tc-compare{padding:15px;display:grid;gap:8px}
+.tc-compare>strong{font-size:12.5px}
+.tc-compare p{margin:0;display:flex;align-items:center;gap:8px;font-size:12px}
+
+/* ================= 登录页 ================= */
+.tc-login{min-height:100vh;display:grid;place-items:center;padding:20px;background:radial-gradient(circle at 18% 12%,#dcebe3 0,transparent 45%),radial-gradient(circle at 82% 88%,#d2e4db 0,transparent 42%),#edf2ef}
+.tc-login form{width:min(400px,100%);padding:34px 30px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:0 24px 70px rgba(19,44,36,.14)}
+.tc-login i{width:44px;height:44px;border-radius:12px;font-size:17px}
+.tc-login small{display:block;margin:16px 0 4px;color:var(--g);font-size:10.5px;font-weight:800;letter-spacing:.14em}
+.tc-login h1{margin:5px 0 8px;font-size:21px;font-weight:700}
+.tc-login p{margin:0 0 18px;color:var(--muted);font-size:12.5px;line-height:1.7}
+.tc-login label{display:grid;gap:7px;color:var(--muted);font-size:12px;font-weight:600}
+.tc-login input{padding:11px 12px;border:1px solid var(--line-strong);border-radius:8px;background:#fbfdfc;transition:border-color .15s,box-shadow .15s}
+.tc-login input:focus{border-color:var(--g);box-shadow:0 0 0 3px rgba(29,107,79,.14);outline:none}
+.tc-login em{display:block;margin-top:10px;color:#a93a30;font-size:12px;font-style:normal}
+.tc-login button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:8px;color:#fff;background:var(--g);font-size:13px;font-weight:700;box-shadow:0 4px 12px rgba(21,90,65,.2);transition:background .15s}
+.tc-login button:hover{background:var(--g-strong)}
+
+/* ================= 响应式 ================= */
+@media(max-width:1080px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:230px 1fr}}
+@media(max-width:760px){
+  .tc-side{display:none}
+  .tc-shell>main{margin-left:0}
+  .tc-head{position:static;min-height:0;padding:14px 16px}
+  .tc-head h1{font-size:19px}
+  .tc-mobile{position:sticky;top:0;z-index:30;padding:6px;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;border-bottom:1px solid var(--line);background:rgba(255,255,255,.92);backdrop-filter:blur(8px)}
+  .tc-mobile button{padding:9px 3px;border:0;border-radius:7px;color:var(--muted);background:transparent;font-size:11px;font-weight:600}
+  .tc-mobile button.active{color:var(--g);background:var(--g-soft)}
+  .tc-content{padding:12px}
+  .tc-run-grid{grid-template-columns:1fr}
+}
+@media(max-width:540px){
+  .tc-stats,.tc-metrics{grid-template-columns:1fr 1fr}
+  .tc-candidates,.tc-flow,.tc-drawing-facts{grid-template-columns:1fr}
+  .tc-msg{max-width:94%}
+  .tc-panel>header{align-items:flex-start}
+  .tc-replay{align-items:flex-start;flex-direction:column;gap:10px}
+}
 `;

@@ -13,24 +13,38 @@ fingerprint contract already guarantees the content set is identical).
 from __future__ import annotations
 
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
+from hashlib import sha256
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisIssue,
     DrawingAnalysisReport,
     DrawingAttachmentRole,
     DrawingIssueSeverity,
     DrawingTechnicalStatus,
+    PackageDrawingFact,
 )
+from factory_rfq.drawing.model import DrawingEvidence
 
 from .contracts import (
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
+    DrawingReviewCandidateSnapshot,
+    DrawingReviewItemSnapshot,
+    DrawingReviewType,
 )
+from .drawing_review_policy import drawing_field_affects_quote
 
 _EVIDENCE_REF_SHA = re.compile(r"drawing:([0-9a-f]{64})\b")
 _AUTO_ACCEPT_MIN_CONFIDENCE = 0.9
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewFact:
+    fact: PackageDrawingFact
+    evidence: tuple[DrawingEvidenceSnapshot, ...]
 
 
 def drawing_analysis_snapshots(
@@ -46,52 +60,131 @@ def drawing_analysis_snapshots(
         for item in rebound.attachments
         if item.role is DrawingAttachmentRole.PRIMARY_DRAWING
     )
+    review_facts_by_attachment: dict[str, list[_ReviewFact]] = {
+        item.attachment_id: [] for item in rebound.attachments
+    }
+    for fact in rebound.facts:
+        if fact.technical_status is DrawingTechnicalStatus.VERIFIED:
+            continue
+        for attachment_result in rebound.attachments:
+            evidence_snapshots = tuple(
+                _evidence_snapshot(item)
+                for item in fact.evidence
+                if item.attachment_id == attachment_result.attachment_id
+            )
+            if evidence_snapshots:
+                review_facts_by_attachment[attachment_result.attachment_id].append(
+                    _ReviewFact(fact=fact, evidence=evidence_snapshots)
+                )
+    all_review_facts = [
+        review_fact
+        for attachment_result in rebound.attachments
+        for review_fact in review_facts_by_attachment[attachment_result.attachment_id]
+    ]
+    primary_attachment = attachments_by_id[primary_id]
+    package_anchor = _review_identity_anchor(
+        tuple(attachments_by_id[item.attachment_id].sha256 for item in rebound.attachments)
+    )
+    package_review_items: list[DrawingReviewItemSnapshot] = []
+    package_covered_review_facts: set[_ReviewFact] = set()
+    for issue in rebound.issues:
+        if issue.attachment_id is not None or not _issue_requires_owner_review(issue):
+            continue
+        item, covered = _review_item_from_issue(
+            issue,
+            all_review_facts,
+            identity_anchor=package_anchor,
+            snapshot_attachment_sha256=primary_attachment.sha256,
+        )
+        package_review_items.append(item)
+        package_covered_review_facts.update(covered)
     snapshots: list[DrawingAnalysisSnapshot] = []
     for attachment_result in rebound.attachments:
         attachment = attachments_by_id[attachment_result.attachment_id]
         facts: list[DrawingFactSnapshot] = []
+        review_items = (
+            list(package_review_items) if attachment.id == primary_id else []
+        )
+        review_facts = review_facts_by_attachment[attachment_result.attachment_id]
         for fact in rebound.facts:
+            matching_evidence = tuple(
+                item
+                for item in fact.evidence
+                if item.attachment_id == attachment_result.attachment_id
+            )
+            if not matching_evidence:
+                continue
             if fact.technical_status is not DrawingTechnicalStatus.VERIFIED:
                 continue
-            evidence = next(
-                (
-                    item
-                    for item in fact.evidence
-                    if item.attachment_id == attachment_result.attachment_id
-                ),
-                None,
-            )
-            if evidence is None:
+            if (
+                fact.confidence < _AUTO_ACCEPT_MIN_CONFIDENCE
+                and drawing_field_affects_quote(fact.kind.value)
+            ):
+                review_items.append(
+                    _review_item_from_fact(
+                        fact,
+                        tuple(_evidence_snapshot(item) for item in matching_evidence),
+                        attachment_sha256=attachment.sha256,
+                        low_confidence=True,
+                    )
+                )
                 continue
+            evidence = matching_evidence[0]
             facts.append(
                 DrawingFactSnapshot(
                     kind=fact.kind.value,
                     value=fact.value,
                     confidence=fact.confidence,
                     evidence_ref=evidence.ref,
-                    # VERIFIED evidence may flow automatically only when it also
-                    # clears the business confidence gate. Blockers and non-
-                    # verified attachment statuses below remain hard review gates.
-                    requires_owner_confirmation=(
-                        fact.confidence < _AUTO_ACCEPT_MIN_CONFIDENCE
-                    ),
-                    evidence=DrawingEvidenceSnapshot(
-                        attachment_id=evidence.attachment_id,
-                        attachment_sha256=evidence.attachment_sha256,
-                        ref=evidence.ref,
-                        page=evidence.page,
-                        line=evidence.line,
-                        kind=evidence.kind.value,
-                        excerpt=evidence.text[:500],
-                        normalized_bbox=evidence.normalized_bbox,
-                    ),
+                    requires_owner_confirmation=False,
+                    evidence=_evidence_snapshot(evidence),
                 )
             )
-        relevant_issues = tuple(
+        attachment_issues = tuple(
             issue
             for issue in rebound.issues
             if issue.attachment_id == attachment_result.attachment_id
-            or (issue.attachment_id is None and attachment.id == primary_id)
+        )
+        relevant_issues = (
+            (
+                *attachment_issues,
+                *(issue for issue in rebound.issues if issue.attachment_id is None),
+            )
+            if attachment.id == primary_id
+            else attachment_issues
+        )
+        covered_review_facts = {
+            review_fact
+            for review_fact in review_facts
+            if review_fact in package_covered_review_facts
+        }
+        for issue in attachment_issues:
+            if not _issue_requires_owner_review(issue):
+                continue
+            item, covered = _review_item_from_issue(
+                issue,
+                review_facts,
+                identity_anchor=_review_identity_anchor((attachment.sha256,)),
+                snapshot_attachment_sha256=attachment.sha256,
+            )
+            review_items.append(item)
+            covered_review_facts.update(covered)
+        review_items.extend(
+            _review_item_from_fact(
+                review_fact.fact,
+                review_fact.evidence,
+                attachment_sha256=attachment.sha256,
+            )
+            for review_fact in review_facts
+            if review_fact not in covered_review_facts
+        )
+        review_items.sort(
+            key=lambda item: (
+                0 if item.review_type is DrawingReviewType.CONFLICT else 1,
+                item.affected_field or "",
+                item.code,
+                item.id,
+            )
         )
         blocker_codes = tuple(
             dict.fromkeys(
@@ -127,9 +220,235 @@ def drawing_analysis_snapshots(
                 parser_version=attachment_result.parser_version,
                 warnings=warning_codes,
                 pages_processed=attachment_result.pages_processed,
+                review_items=tuple(review_items),
             )
         )
     return tuple(snapshots)
+
+
+def _issue_requires_owner_review(issue: DrawingAnalysisIssue) -> bool:
+    return (
+        issue.severity is DrawingIssueSeverity.BLOCKER
+        or issue.affected_field is not None
+    )
+
+
+def _review_item_from_issue(
+    issue: DrawingAnalysisIssue,
+    review_facts: list[_ReviewFact],
+    *,
+    identity_anchor: str,
+    snapshot_attachment_sha256: str,
+) -> tuple[DrawingReviewItemSnapshot, set[_ReviewFact]]:
+    current_prefix = f"drawing:{snapshot_attachment_sha256}:"
+    known_review_refs = {
+        evidence.ref for review_fact in review_facts for evidence in review_fact.evidence
+    }
+    issue_refs = tuple(
+        dict.fromkeys(
+            ref
+            for ref in issue.evidence_refs
+            if ref in known_review_refs or ref.startswith(current_prefix)
+        )
+    )
+    candidate_value_keys = {
+        _canonical_review_value(value) for value in issue.candidate_values
+    }
+    matching = {
+        review_fact
+        for review_fact in review_facts
+        if (
+            issue.affected_field is not None
+            and review_fact.fact.kind is issue.affected_field
+            and (
+                not issue.candidate_values
+                or _canonical_review_value(review_fact.fact.value)
+                in candidate_value_keys
+            )
+        )
+        or bool(
+            issue_refs
+            and {item.ref for item in review_fact.evidence}.intersection(issue_refs)
+        )
+    }
+    candidate_values = _unique_review_values(
+        issue.candidate_values
+        or tuple(item.fact.value for item in review_facts if item in matching)
+    )
+    candidates: list[DrawingReviewCandidateSnapshot] = []
+    for value in candidate_values:
+        matched = tuple(
+            review_fact
+            for review_fact in review_facts
+            if review_fact in matching
+            and (
+                _canonical_review_value(review_fact.fact.value)
+                == _canonical_review_value(value)
+                or len(candidate_values) == 1
+            )
+        )
+        evidence = tuple(
+            dict.fromkeys(
+                item for review_fact in matched for item in review_fact.evidence
+            )
+        )
+        refs = tuple(item.ref for item in evidence)
+        candidate_id = _stable_id(
+            "drawing-review-candidate",
+            identity_anchor,
+            issue.affected_field.value if issue.affected_field is not None else "unknown",
+            _canonical_review_value(value),
+            *sorted(refs),
+        )
+        candidates.append(
+            DrawingReviewCandidateSnapshot(
+                id=candidate_id,
+                value=value,
+                confidence=(
+                    max(item.fact.confidence for item in matched) if matched else None
+                ),
+                evidence=evidence,
+            )
+        )
+    candidate_evidence_refs = tuple(
+        item.ref for candidate in candidates for item in candidate.evidence
+    )
+    evidence_refs = tuple(
+        dict.fromkeys(
+            (
+                *(
+                    ref
+                    for ref in issue_refs
+                    if ref in candidate_evidence_refs or ref.startswith(current_prefix)
+                ),
+                *candidate_evidence_refs,
+            )
+        )
+    )
+    affected_field = (
+        issue.affected_field.value if issue.affected_field is not None else None
+    )
+    review_type = DrawingReviewType(issue.technical_status.value)
+    return (
+        DrawingReviewItemSnapshot(
+            id=_stable_id(
+                "drawing-review-item",
+                identity_anchor,
+                issue.code,
+                review_type.value,
+                affected_field or "unknown",
+                *sorted(candidate.id for candidate in candidates),
+                *sorted(evidence_refs),
+                str(issue.page or 0),
+                str(issue.occurrence_count or 0),
+            ),
+            review_type=review_type,
+            code=issue.code,
+            severity=issue.severity.value,
+            affected_field=affected_field,
+            candidates=tuple(candidates),
+            evidence_refs=evidence_refs,
+            page=issue.page,
+            occurrence_count=issue.occurrence_count,
+            reason_codes=issue.reason_codes,
+        ),
+        matching,
+    )
+
+
+def _review_item_from_fact(
+    fact: PackageDrawingFact,
+    evidence: tuple[DrawingEvidenceSnapshot, ...],
+    *,
+    attachment_sha256: str,
+    low_confidence: bool = False,
+) -> DrawingReviewItemSnapshot:
+    review_type = (
+        DrawingReviewType.UNCERTAIN
+        if low_confidence
+        else DrawingReviewType(fact.technical_status.value)
+    )
+    code = (
+        "drawing_fact_low_confidence"
+        if low_confidence
+        else "drawing_fact_requires_review"
+    )
+    candidate_id = _stable_id(
+        "drawing-review-candidate",
+        attachment_sha256,
+        fact.kind.value,
+        _canonical_review_value(fact.value),
+        *sorted(item.ref for item in evidence),
+    )
+    return DrawingReviewItemSnapshot(
+        id=_stable_id(
+            "drawing-review-item",
+            attachment_sha256,
+            code,
+            review_type.value,
+            fact.kind.value,
+            candidate_id,
+        ),
+        review_type=review_type,
+        code=code,
+        severity=(
+            DrawingIssueSeverity.WARNING.value
+            if low_confidence
+            else DrawingIssueSeverity.BLOCKER.value
+            if fact.technical_status
+            in {
+                DrawingTechnicalStatus.CONFLICT,
+                DrawingTechnicalStatus.UNSUPPORTED,
+            }
+            else DrawingIssueSeverity.WARNING.value
+        ),
+        affected_field=fact.kind.value,
+        candidates=(
+            DrawingReviewCandidateSnapshot(
+                id=candidate_id,
+                value=fact.value,
+                confidence=fact.confidence,
+                evidence=evidence,
+            ),
+        ),
+        evidence_refs=tuple(item.ref for item in evidence),
+    )
+
+
+def _evidence_snapshot(evidence: DrawingEvidence) -> DrawingEvidenceSnapshot:
+    return DrawingEvidenceSnapshot(
+        attachment_id=evidence.attachment_id,
+        attachment_sha256=evidence.attachment_sha256,
+        ref=evidence.ref,
+        page=evidence.page,
+        line=evidence.line,
+        kind=evidence.kind.value,
+        excerpt=evidence.text[:500],
+        normalized_bbox=evidence.normalized_bbox,
+    )
+
+
+def _stable_id(namespace: str, *parts: str) -> str:
+    digest = sha256("\x1f".join((namespace, *parts)).encode("utf-8")).hexdigest()
+    return f"{namespace}:{digest}"
+
+
+def _review_identity_anchor(attachment_sha256s: tuple[str, ...]) -> str:
+    return _stable_id(
+        "drawing-review-source",
+        *sorted(set(attachment_sha256s)),
+    )
+
+
+def _canonical_review_value(value: str) -> str:
+    return " ".join(value.casefold().split())
+
+
+def _unique_review_values(values: tuple[str, ...]) -> tuple[str, ...]:
+    unique: dict[str, str] = {}
+    for value in values:
+        unique.setdefault(_canonical_review_value(value), value)
+    return tuple(unique.values())
 
 
 def _rebind_report(

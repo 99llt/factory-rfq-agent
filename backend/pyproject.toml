@@ -29,6 +29,7 @@ factory-rfq-drawing-eval = "factory_rfq.drawing.evaluation_cli:main"
 factory-rfq-drawing-worker = "factory_rfq.drawing.worker_cli:main"
 factory-rfq-drawing-vision-eval = "factory_rfq.drawing.vision_evaluation_cli:main"
 factory-rfq-drawing-promotion = "factory_rfq.drawing.promotion_cli:main"
+factory-rfq-fact-coordination-eval = "factory_rfq.drawing.fact_coordination_evaluation_cli:main"
 
 [project.optional-dependencies]
 cad = [

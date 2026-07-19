@@ -26,6 +26,7 @@ from factory_rfq.drawing import (
     UniversalDrawingParser,
     WindowsMediaOcrAdapter,
 )
+from factory_rfq.drawing.application import _conflict_codes
 
 DRAWING_TEXT = """\
 图号：BRKT-042
@@ -1308,6 +1309,40 @@ class DrawingUnderstandingTests(unittest.TestCase):
         self.assertEqual(result.disposition, DrawingDisposition.REVIEW_REQUIRED)
         self.assertIn("drawing_fact_conflict:material", result.blocker_codes)
         self.assertEqual(material_values, {"6061-T6", "7075-T6"})
+
+    def test_equivalent_material_spelling_does_not_create_a_false_conflict(self) -> None:
+        payload = b"synthetic-equivalent-material"
+        request = _request(filename="equivalent-material.pdf", payload=payload)
+        result = DrawingUnderstandingApplication(
+            files=MemoryDrawingFiles({request.storage_key: payload}),
+            parser=StaticTextDrawingParser(
+                "图号：PART-007\n材料：6061-T6",
+                "图号：PART-007\n材料：6061 T6",
+            ),
+        ).analyze(request)
+
+        self.assertNotIn("drawing_fact_conflict:material", result.blocker_codes)
+
+    def test_equivalent_material_from_the_same_evidence_is_one_observation(self) -> None:
+        evidence = DrawingEvidence(
+            attachment_id="attachment-001",
+            attachment_sha256="a" * 64,
+            page=1,
+            line=1,
+            text="MATERIAL: 6061-T6",
+            kind=DrawingEvidenceKind.PDF_TEXT,
+        )
+        facts = tuple(
+            DrawingFact(
+                kind=DrawingFactKind.MATERIAL,
+                value=value,
+                confidence=0.98,
+                evidence=evidence,
+            )
+            for value in ("6061-T6", "6061 T6")
+        )
+
+        self.assertEqual(_conflict_codes(facts), ())
 
     def test_native_cad_is_never_guessed_when_no_cad_adapter_exists(self) -> None:
         cases = (

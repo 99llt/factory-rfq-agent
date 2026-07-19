@@ -8,6 +8,7 @@ redacted; raw credentials and hidden model reasoning are not part of any contrac
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -95,6 +96,20 @@ class EvaluationVerdict(StrEnum):
     CORRECT = "correct"
     PARTIAL = "partial"
     INCORRECT = "incorrect"
+
+
+class DrawingReviewType(StrEnum):
+    UNCERTAIN = "uncertain"
+    CONFLICT = "conflict"
+    UNSUPPORTED = "unsupported"
+
+
+class DrawingReviewDecisionAction(StrEnum):
+    CHOOSE = "choose"
+    IGNORE = "ignore"
+    MANUAL_VALUE = "manual_value"
+    ASSIGN_SCOPE = "assign_scope"
+    UNABLE_TO_DETERMINE = "unable_to_determine"
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +241,116 @@ class AgentRun:
     started_at: datetime
     completed_at: datetime | None = None
     error_code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class FrozenDrawingInput:
+    """Exact drawing review input consumed by one Agent run."""
+
+    run_id: str
+    source_message_id: str | None
+    decision_ids: tuple[str, ...]
+    frozen_at: datetime
+
+    def __post_init__(self) -> None:
+        _required("frozen drawing run id", self.run_id)
+        if self.source_message_id is not None:
+            _required("frozen drawing source message id", self.source_message_id)
+        if any(not item.strip() for item in self.decision_ids):
+            raise ValueError("frozen drawing decision ids must not be empty")
+        if len(set(self.decision_ids)) != len(self.decision_ids):
+            raise ValueError("frozen drawing decision ids must be unique")
+        if self.source_message_id is None and self.decision_ids:
+            raise ValueError("frozen drawing decisions require a source message")
+        _aware("frozen drawing time", self.frozen_at)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingQuoteBasis:
+    """Immutable drawing facts against which one manual quote was prepared."""
+
+    id: str
+    command_id: str
+    conversation_id: str
+    inquiry_id: str
+    quote_version: int
+    active_drawing_message_id: str | None
+    attachment_fingerprint: str
+    fact_digest: str
+    decision_ids: tuple[str, ...]
+    workspace_revision: int
+    recorded_at: datetime
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("drawing quote basis id", self.id),
+            ("drawing quote basis command id", self.command_id),
+            ("drawing quote basis conversation id", self.conversation_id),
+            ("drawing quote basis inquiry id", self.inquiry_id),
+        ):
+            _required(name, value)
+        if self.quote_version < 1:
+            raise ValueError("drawing quote basis version must be positive")
+        if self.active_drawing_message_id is not None:
+            _required(
+                "drawing quote basis active message id",
+                self.active_drawing_message_id,
+            )
+        _lower_hex_digest(
+            "drawing quote attachment fingerprint",
+            self.attachment_fingerprint,
+        )
+        _lower_hex_digest("drawing quote fact digest", self.fact_digest)
+        if any(not item.strip() for item in self.decision_ids):
+            raise ValueError("drawing quote basis decision ids must not be empty")
+        if tuple(sorted(set(self.decision_ids))) != self.decision_ids:
+            raise ValueError(
+                "drawing quote basis decision ids must be sorted and unique"
+            )
+        if self.active_drawing_message_id is None and self.decision_ids:
+            raise ValueError("drawing quote decisions require an active drawing message")
+        if self.workspace_revision < 0:
+            raise ValueError("drawing quote workspace revision must not be negative")
+        _aware("drawing quote basis time", self.recorded_at)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingQuoteBasisValidation:
+    """Append-only proof that a drawing basis passed one approval-boundary CAS check.
+
+    This is deliberately not a quote approval.  The authoritative inquiry module
+    may still reject its approval command (for example on version conflict).  The
+    final pre-presentation validation is the drawing-revision linearization point;
+    drawing events appended after it are subsequent customer revisions.
+    """
+
+    id: str
+    command_id: str
+    basis_id: str
+    conversation_id: str
+    inquiry_id: str
+    quote_version: int
+    validated_by: str
+    workspace_revision: int
+    validated_at: datetime
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("drawing quote basis validation id", self.id),
+            ("drawing quote basis validation command id", self.command_id),
+            ("drawing quote basis validation basis id", self.basis_id),
+            ("drawing quote basis validation conversation id", self.conversation_id),
+            ("drawing quote basis validation inquiry id", self.inquiry_id),
+            ("drawing quote basis validation actor", self.validated_by),
+        ):
+            _required(name, value)
+        if self.quote_version < 1:
+            raise ValueError("drawing quote basis validation version must be positive")
+        if self.workspace_revision < 0:
+            raise ValueError(
+                "drawing quote basis validation revision must not be negative"
+            )
+        _aware("drawing quote basis validation time", self.validated_at)
 
 
 TraceSummary = tuple[tuple[str, str], ...]
@@ -544,6 +669,143 @@ class DrawingFactSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingReviewCandidateSnapshot:
+    """One bounded candidate retained for owner review and deterministic replay."""
+
+    id: str
+    value: str
+    confidence: float | None
+    evidence: tuple[DrawingEvidenceSnapshot, ...] = ()
+
+    def __post_init__(self) -> None:
+        _required("drawing review candidate id", self.id)
+        _required("drawing review candidate value", self.value)
+        if self.confidence is not None and not 0 <= self.confidence <= 1:
+            raise ValueError(
+                "drawing review candidate confidence must be between zero and one"
+            )
+        if len({item.ref for item in self.evidence}) != len(self.evidence):
+            raise ValueError("drawing review candidate evidence must be unique")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingReviewItemSnapshot:
+    """Immutable, owner-facing reason why a drawing fact is not yet verified."""
+
+    id: str
+    review_type: DrawingReviewType
+    code: str
+    severity: str
+    affected_field: str | None
+    candidates: tuple[DrawingReviewCandidateSnapshot, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    page: int | None = None
+    occurrence_count: int | None = None
+    reason_codes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _required("drawing review item id", self.id)
+        _required("drawing review item code", self.code)
+        _required("drawing review item severity", self.severity)
+        if self.affected_field is not None:
+            _required("drawing review item affected field", self.affected_field)
+        if len({item.id for item in self.candidates}) != len(self.candidates):
+            raise ValueError("drawing review candidates must be unique")
+        if any(not ref.strip() for ref in self.evidence_refs):
+            raise ValueError("drawing review evidence refs must not be empty")
+        if self.page is not None and self.page < 1:
+            raise ValueError("drawing review item page must be positive")
+        if self.occurrence_count is not None and self.occurrence_count < 1:
+            raise ValueError("drawing review occurrence count must be positive")
+        if any(not item.strip() for item in self.reason_codes):
+            raise ValueError("drawing review reason codes must not be empty")
+        if len(set(self.reason_codes)) != len(self.reason_codes):
+            raise ValueError("drawing review reason codes must be unique")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingReviewDecisionInput:
+    command_id: str
+    message_id: str
+    review_item_id: str
+    action: DrawingReviewDecisionAction
+    decided_by: str
+    decided_at: datetime
+    candidate_id: str | None = None
+    manual_value: str | None = None
+    subject_ref: str | None = None
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        _required("drawing review decision command id", self.command_id)
+        _required("drawing review decision message id", self.message_id)
+        _required("drawing review decision item id", self.review_item_id)
+        _required("drawing review decision actor", self.decided_by)
+        _aware("drawing review decision time", self.decided_at)
+        _validate_drawing_review_decision_fields(
+            action=self.action,
+            candidate_id=self.candidate_id,
+            manual_value=self.manual_value,
+            subject_ref=self.subject_ref,
+            note=self.note,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingReviewDecision:
+    id: str
+    command_id: str
+    message_id: str
+    review_item_id: str
+    action: DrawingReviewDecisionAction
+    decided_by: str
+    decided_at: datetime
+    candidate_id: str | None = None
+    resolved_value: str | None = None
+    subject_ref: str | None = None
+    note: str = ""
+    supersedes_decision_id: str | None = None
+
+    def __post_init__(self) -> None:
+        _required("drawing review decision id", self.id)
+        _required("drawing review decision command id", self.command_id)
+        _required("drawing review decision message id", self.message_id)
+        _required("drawing review decision item id", self.review_item_id)
+        _required("drawing review decision actor", self.decided_by)
+        _aware("drawing review decision time", self.decided_at)
+        if self.resolved_value is not None:
+            _required("drawing review resolved value", self.resolved_value)
+        if self.supersedes_decision_id is not None:
+            _required(
+                "drawing review superseded decision id",
+                self.supersedes_decision_id,
+            )
+        _validate_drawing_review_decision_fields(
+            action=self.action,
+            candidate_id=self.candidate_id,
+            manual_value=(
+                self.resolved_value
+                if self.action is DrawingReviewDecisionAction.MANUAL_VALUE
+                else None
+            ),
+            subject_ref=self.subject_ref,
+            note=self.note,
+        )
+        if self.action in {
+            DrawingReviewDecisionAction.CHOOSE,
+            DrawingReviewDecisionAction.ASSIGN_SCOPE,
+        } and self.resolved_value is None:
+            raise ValueError("chosen drawing review decisions require a resolved value")
+        if self.action in {
+            DrawingReviewDecisionAction.IGNORE,
+            DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+        } and self.resolved_value is not None:
+            raise ValueError(
+                "drawing review action must not include a resolved value"
+            )
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingAnalysisSnapshot:
     """Immutable analysis input restored when an evaluated response is replayed."""
 
@@ -555,6 +817,8 @@ class DrawingAnalysisSnapshot:
     parser_version: str
     warnings: tuple[str, ...] = ()
     pages_processed: int = 0
+    review_items: tuple[DrawingReviewItemSnapshot, ...] = ()
+    schema_version: int = 3
 
     def __post_init__(self) -> None:
         _required("drawing attachment_id", self.attachment_id)
@@ -568,6 +832,8 @@ class DrawingAnalysisSnapshot:
             raise ValueError("drawing analysis codes must not be empty")
         if self.pages_processed < 0:
             raise ValueError("drawing pages processed must not be negative")
+        if self.schema_version < 1:
+            raise ValueError("drawing analysis schema version must be positive")
         evidence_prefix = f"drawing:{self.attachment_sha256}:"
         if any(not fact.evidence_ref.startswith(evidence_prefix) for fact in self.facts):
             raise ValueError("drawing fact snapshot evidence must match its attachment")
@@ -580,14 +846,70 @@ class DrawingAnalysisSnapshot:
             for fact in self.facts
         ):
             raise ValueError("drawing evidence snapshot must match its analysis attachment")
+        for item in self.review_items:
+            candidate_evidence_refs = {
+                evidence.ref
+                for candidate in item.candidates
+                for evidence in candidate.evidence
+            }
+            if any(
+                ref not in candidate_evidence_refs
+                and not ref.startswith(evidence_prefix)
+                for ref in item.evidence_refs
+            ):
+                raise ValueError(
+                    "cross-attachment drawing review refs require candidate evidence"
+                )
 
     @property
     def requires_owner_review(self) -> bool:
         return (
             self.disposition != "analyzed"
             or bool(self.blocker_codes)
+            or bool(self.review_items)
             or any(fact.requires_owner_confirmation for fact in self.facts)
         )
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingQuoteSnapshot:
+    """One revision-consistent view of the active drawing package and decisions."""
+
+    conversation_id: str
+    workspace_revision: int
+    active_message_id: str | None
+    attachment_sha256s: tuple[str, ...]
+    analyses: tuple[DrawingAnalysisSnapshot, ...]
+    decisions: tuple[DrawingReviewDecision, ...]
+    pending: bool = False
+
+    def __post_init__(self) -> None:
+        _required("drawing quote snapshot conversation id", self.conversation_id)
+        if self.workspace_revision < 0:
+            raise ValueError("drawing quote snapshot revision must not be negative")
+        if tuple(sorted(self.attachment_sha256s)) != self.attachment_sha256s:
+            raise ValueError("drawing quote attachment hashes must be sorted")
+        if any(
+            len(value) != 64
+            or any(char not in "0123456789abcdef" for char in value)
+            for value in self.attachment_sha256s
+        ):
+            raise ValueError("drawing quote attachment hashes must be lowercase hexadecimal")
+        if self.active_message_id is None:
+            if self.attachment_sha256s or self.analyses or self.decisions or self.pending:
+                raise ValueError("drawing quote content requires an active message")
+            return
+        _required("drawing quote active message id", self.active_message_id)
+        if any(
+            analysis.attachment_sha256 not in self.attachment_sha256s
+            for analysis in self.analyses
+        ):
+            raise ValueError("drawing quote analyses must belong to the active package")
+        if any(
+            decision.message_id != self.active_message_id
+            for decision in self.decisions
+        ):
+            raise ValueError("drawing quote decisions must belong to the active message")
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,10 +929,12 @@ class ReplayInput:
     requirements: tuple[CandidateRequirement, ...]
     reference_evaluation: ResponseEvaluation
     drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
+    drawing_review_decisions: tuple[DrawingReviewDecision, ...] = ()
     drawing_processing: bool = False
     guided_fields: tuple[str, ...] = ()
     price_negotiation_attempts: int = 0
     dry_run: bool = True
+    drawing_message_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.price_negotiation_attempts < 0:
@@ -620,6 +944,11 @@ class ReplayInput:
         attachment_ids = tuple(item.attachment_id for item in self.drawing_analyses)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise ValueError("replay drawing analyses must be unique per attachment")
+        decision_ids = tuple(item.id for item in self.drawing_review_decisions)
+        if len(set(decision_ids)) != len(decision_ids):
+            raise ValueError("replay drawing review decisions must be unique")
+        if self.drawing_message_id is not None:
+            _required("replay drawing message id", self.drawing_message_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -666,10 +995,58 @@ class TrialEventStore(Protocol):
         expected_revision: int,
     ) -> bool: ...
 
+    def append_and_execute_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+        operation: Callable[[], None],
+    ) -> bool:
+        """Append a permit and execute its local side effect under one store lock."""
+        ...
+
 
 def _required(name: str, value: str) -> None:
     if not value.strip():
         raise ValueError(f"{name} must not be empty")
+
+
+def _lower_hex_digest(name: str, value: str) -> None:
+    if len(value) != 64 or any(char not in "0123456789abcdef" for char in value):
+        raise ValueError(f"{name} must be lowercase hexadecimal")
+
+
+def _validate_drawing_review_decision_fields(
+    *,
+    action: DrawingReviewDecisionAction,
+    candidate_id: str | None,
+    manual_value: str | None,
+    subject_ref: str | None,
+    note: str,
+) -> None:
+    for name, value in (
+        ("candidate id", candidate_id),
+        ("manual value", manual_value),
+        ("subject ref", subject_ref),
+    ):
+        if value is not None:
+            _required(f"drawing review {name}", value)
+    if len(note) > 4_000:
+        raise ValueError("drawing review decision note is too long")
+    if manual_value is not None and len(manual_value) > 500:
+        raise ValueError("drawing review manual value is too long")
+    if subject_ref is not None and len(subject_ref) > 200:
+        raise ValueError("drawing review subject ref is too long")
+    if action is DrawingReviewDecisionAction.CHOOSE:
+        valid = candidate_id is not None and manual_value is None and subject_ref is None
+    elif action is DrawingReviewDecisionAction.MANUAL_VALUE:
+        valid = candidate_id is None and manual_value is not None and subject_ref is None
+    elif action is DrawingReviewDecisionAction.ASSIGN_SCOPE:
+        valid = candidate_id is not None and manual_value is None and subject_ref is not None
+    else:
+        valid = candidate_id is None and manual_value is None and subject_ref is None
+    if not valid:
+        raise ValueError(f"drawing review {action.value} fields are ambiguous")
 
 
 def _aware(name: str, value: datetime) -> None:

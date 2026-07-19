@@ -84,6 +84,7 @@ from factory_rfq.trial.application import (
     TrialReplayRequiresEvaluation,
 )
 from factory_rfq.trial.contracts import (
+    DrawingReviewDecisionAction,
     EvaluationVerdict,
     ReplayRunner,
     TrialAgentAction,
@@ -265,6 +266,17 @@ class TrialInquiryMutationPayload(BaseModel):
 
     inquiry_id: str = Field(min_length=1)
     expected_version: int = Field(ge=1)
+
+
+class TrialDrawingReviewDecisionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: str = Field(min_length=1)
+    action: DrawingReviewDecisionAction
+    candidate_id: str | None = Field(default=None, min_length=1)
+    manual_value: str | None = Field(default=None, min_length=1, max_length=500)
+    subject_ref: str | None = Field(default=None, min_length=1, max_length=200)
+    note: str = Field(default="", max_length=4000)
 
 
 class TrialEvaluationPayload(BaseModel):
@@ -500,6 +512,33 @@ def create_app(
         )
 
     def execute_versioned(command: InquiryCommand, context: VersionedCommandContext) -> object:
+        if isinstance(
+            command,
+            (
+                CreateQuoteDraft,
+                SubmitQuoteDraft,
+                DecideQuoteReview,
+                MarkFormalQuoteSent,
+                RecordCustomerAcceptance,
+                DecideProductionReview,
+                RevokeProductionRelease,
+            ),
+        ):
+            try:
+                command_inquiry = inquiry_module.get(command.inquiry_id)
+            except InquiryNotFound:
+                command_inquiry = None
+            if command_inquiry is not None and command_inquiry.source_ref.startswith("trial:"):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail={
+                        "code": "trial_inquiry_requires_trial_workflow",
+                        "message": (
+                            "Trial-managed inquiries must use the owner trial workflow "
+                            "so drawing review and quote gates cannot be bypassed."
+                        ),
+                    },
+                )
         result = inquiry_module.execute(
             command,
             actor=context.actor,
@@ -811,6 +850,42 @@ def create_app(
             raise _trial_command_error(error) from error
         except (TrialFlowError, ValueError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+        return jsonable_encoder(
+            trial_presenter.snapshot(conversation_id=conversation_id)
+        )
+
+    @api.post(
+        "/api/v1/trial/drawing-reviews/{review_item_id}/decisions",
+        tags=["trial"],
+    )
+    def decide_trial_drawing_review(
+        review_item_id: str,
+        payload: TrialDrawingReviewDecisionPayload,
+        context: CommandContext = Depends(authenticated_owner_command),
+    ) -> object:
+        if trial_presenter is None or trial_commands is None:
+            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
+        try:
+            conversation_id = trial_commands.decide_drawing_review(
+                command_id=context.command_id,
+                actor=context.actor,
+                message_id=payload.message_id,
+                review_item_id=review_item_id,
+                action=payload.action,
+                candidate_id=payload.candidate_id,
+                manual_value=payload.manual_value,
+                subject_ref=payload.subject_ref,
+                note=payload.note,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Drawing review item or message not found.",
+            ) from error
+        except TrialIdempotencyConflict as error:
+            raise _trial_idempotency_conflict() from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )

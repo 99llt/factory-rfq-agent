@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from threading import RLock
 
 from factory_rfq.trial.contracts import StoredTrialEvent
@@ -30,4 +31,18 @@ class InMemoryTrialEventStore:
             if len(self._events) != expected_revision:
                 return False
             self._events.extend(events)
+            return True
+
+    def append_and_execute_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+        operation: Callable[[], None],
+    ) -> bool:
+        with self._lock:
+            if len(self._events) != expected_revision:
+                return False
+            self._events.extend(events)
+            operation()
             return True

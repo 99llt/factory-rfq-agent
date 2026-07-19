@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +15,8 @@ from factory_rfq.trial.contracts import (
     CompleteAgentRun,
     ConfirmCandidate,
     CustomerIntent,
+    DrawingAnalysisRevisionDraft,
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingQuoteBasis,
@@ -30,6 +33,8 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     ReplayOutput,
     ResponseEvaluationInput,
+    SettleDrawingReanalysis,
+    SettleInitialDrawingAnalysis,
     StoredTrialEvent,
     TrialAgentAction,
     WorkTrigger,
@@ -801,6 +806,35 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             )
         )
 
+    def settle_initial(
+        self,
+        workspace: TrialWorkspace,
+        *,
+        message_id: str,
+        analyses: tuple[DrawingAnalysisSnapshot, ...],
+        task_id: str = "drawing-task-pending",
+        command_id: str | None = None,
+    ):
+        return workspace.settle_drawing_analyses(
+            SettleInitialDrawingAnalysis(
+                command_id=command_id or f"settle-initial:{message_id}:{task_id}",
+                message_id=message_id,
+                revision=DrawingAnalysisRevisionDraft(
+                    analyses=analyses,
+                    versions=DrawingAnalysisRevisionVersions(
+                        analyzer="fixture-analyzer-v1",
+                        model="fixture-vision-v1",
+                        prompt="fixture-prompt-v1",
+                        verifier="fixture-verifier-v1",
+                        policy="fixture-policy-v1",
+                    ),
+                    recorded_at=NOW,
+                    source_task_id=task_id,
+                    source_report_id=f"report:{task_id}",
+                ),
+            )
+        )
+
     def prepare_quote_basis(
         self,
         workspace: TrialWorkspace,
@@ -825,6 +859,129 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             recorded_at=NOW,
         )
         return receipt.conversation_id, basis
+
+    def test_active_drawing_package_snapshot_selects_latest_message_atomically(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        first_attachment = _pending_attachment(
+            "attachment-first",
+            "1" * 64,
+        )
+        first = self.receive_pending(
+            workspace,
+            first_attachment,
+            source_message_id="source-first-drawing",
+            task_id="drawing-task-first",
+        )
+        self.settle_initial(
+            workspace,
+            message_id=first.message_id,
+            task_id="drawing-task-first",
+            analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id=first_attachment.id,
+                    attachment_sha256=first_attachment.sha256,
+                    disposition="completed",
+                    facts=(),
+                    blocker_codes=(),
+                    parser_version="fixture-v3",
+                ),
+            ),
+        )
+        stale_view = workspace.view_conversation(first.conversation_id)
+
+        second_attachment = _pending_attachment(
+            "attachment-second",
+            "2" * 64,
+        )
+        second = self.receive_pending(
+            workspace,
+            second_attachment,
+            source_message_id="source-second-drawing",
+            task_id="drawing-task-second",
+        )
+
+        package = workspace.active_drawing_package_snapshot(
+            stale_view.id,
+            include_history=True,
+        )
+
+        assert package is not None
+        self.assertEqual(package.message_id, second.message_id)
+        self.assertTrue(package.pending)
+        self.assertIsNone(package.analysis_revision_id)
+        self.assertEqual(package.analyses, ())
+        self.assertEqual(package.revision_history, ())
+
+    def test_initial_settle_persists_explicit_v1_provenance_and_bound_work(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        attachment = _pending_attachment("attachment-provenance", "3" * 64)
+        receipt = self.receive_pending(
+            workspace,
+            attachment,
+            source_message_id="source-initial-provenance",
+            task_id="drawing-task-provenance",
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="analyzed",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+        )
+
+        work = workspace.settle_drawing_analyses(
+            SettleInitialDrawingAnalysis(
+                command_id="settle-initial-provenance",
+                message_id=receipt.message_id,
+                revision=DrawingAnalysisRevisionDraft(
+                    analyses=(analysis,),
+                    versions=DrawingAnalysisRevisionVersions(
+                        analyzer="analyzer-real-v1",
+                        model="vision-real-v1",
+                        prompt="prompt-real-v1",
+                        verifier="verifier-real-v1",
+                        policy="policy-real-v1",
+                    ),
+                    recorded_at=NOW + timedelta(seconds=1),
+                    source_task_id="drawing-task-provenance",
+                    source_report_id="drawing-report-provenance",
+                ),
+            )
+        )
+
+        revision = workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0]
+        self.assertEqual(revision.version, 1)
+        self.assertIsNone(revision.supersedes_revision_id)
+        self.assertEqual(revision.source_task_id, "drawing-task-provenance")
+        self.assertEqual(revision.source_report_id, "drawing-report-provenance")
+        self.assertEqual(revision.versions.model, "vision-real-v1")
+        self.assertEqual(revision.recorded_at, NOW + timedelta(seconds=1))
+        self.assertEqual(work.analysis_revision_id, revision.id)
+
+        reloaded = self.make_workspace(store)
+        self.assertEqual(
+            reloaded.drawing_analysis_revisions_for_message(receipt.message_id),
+            (revision,),
+        )
+        self.assertEqual(
+            reloaded.work_items_for_message(receipt.message_id)[-1].analysis_revision_id,
+            revision.id,
+        )
+        self.assertEqual(
+            sum(
+                event.kind == "drawing_analysis_revision_recorded"
+                for event in store.read_all()
+            ),
+            1,
+        )
 
     def test_quote_basis_and_validation_are_append_only_and_idempotent(self) -> None:
         store = InMemoryTrialEventStore()
@@ -1154,10 +1311,10 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             review_items=(review,),
         )
 
-        workspace.settle_drawing_analyses(
+        self.settle_initial(
+            workspace,
             message_id=receipt.message_id,
             analyses=(snapshot,),
-            recorded_at=NOW,
         )
 
         reloaded = self.make_workspace(store)
@@ -1183,27 +1340,38 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             blocker_codes=(),
             parser_version="fixture-v1",
         )
-        workspace.settle_drawing_analyses(
+        self.settle_initial(
+            workspace,
             message_id=receipt.message_id,
             analyses=(snapshot,),
-            recorded_at=NOW,
         )
         legacy_store = InMemoryTrialEventStore()
         legacy_events: list[StoredTrialEvent] = []
         for event in current_store.read_all():
-            if event.kind != "drawing_analysis_recorded":
-                legacy_events.append(event)
-                continue
             payload = json.loads(event.payload_json)
-            payload.pop("review_items")
-            payload.pop("schema_version")
-            legacy_events.append(
-                StoredTrialEvent(
-                    kind=event.kind,
-                    occurred_at=event.occurred_at,
-                    payload_json=json.dumps(payload),
+            if event.kind == "drawing_analysis_revision_recorded":
+                analysis_payload = payload["analyses"][0]
+                analysis_payload.pop("review_items")
+                analysis_payload.pop("schema_version")
+                legacy_events.append(
+                    StoredTrialEvent(
+                        kind="drawing_analysis_recorded",
+                        occurred_at=event.occurred_at,
+                        payload_json=json.dumps(analysis_payload),
+                    )
                 )
-            )
+                continue
+            if event.kind == "work_queued":
+                payload.pop("analysis_revision_id", None)
+                legacy_events.append(
+                    StoredTrialEvent(
+                        kind=event.kind,
+                        occurred_at=event.occurred_at,
+                        payload_json=json.dumps(payload),
+                    )
+                )
+                continue
+            legacy_events.append(event)
         legacy_store.append(tuple(legacy_events))
 
         restored = self.make_workspace(legacy_store).drawing_analyses_for_message(
@@ -1284,10 +1452,10 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                 ),
             ),
         )
-        workspace.settle_drawing_analyses(
+        self.settle_initial(
+            workspace,
             message_id=receipt.message_id,
             analyses=(snapshot,),
-            recorded_at=NOW,
         )
         decision = workspace.decide_drawing_review(
             DrawingReviewDecisionInput(
@@ -1397,6 +1565,9 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                 drawing_analyses=(snapshot,),
             )
         )
+        first_revision = workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0]
         work = workspace.claim_next(worker_id="worker-001", claimed_at=NOW)
         assert work is not None
         run = workspace.begin_agent_run(
@@ -1416,17 +1587,6 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             decision_ids=(),
             frozen_at=NOW,
         )
-        workspace.decide_drawing_review(
-            DrawingReviewDecisionInput(
-                command_id="decision-during-model",
-                message_id=receipt.message_id,
-                review_item_id=review.id,
-                action=DrawingReviewDecisionAction.CHOOSE,
-                candidate_id="candidate-concurrent-decision",
-                decided_by="owner-001",
-                decided_at=NOW,
-            )
-        )
         response = workspace.complete_agent_run(
             CompleteAgentRun(
                 run_id=run.id,
@@ -1436,6 +1596,17 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                 requested_fields=(),
                 guided_fields=(),
                 completed_at=NOW,
+            )
+        )
+        workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="decision-after-model",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id="candidate-concurrent-decision",
+                decided_by="owner-001",
+                decided_at=NOW,
             )
         )
         workspace.evaluate_response(
@@ -1448,6 +1619,29 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                 issue_tags=(),
                 note="",
                 evaluated_at=NOW,
+            )
+        )
+        reanalyzed = replace(
+            snapshot,
+            parser_version="fixture-v4",
+            warnings=("new-model-output",),
+        )
+        workspace.settle_drawing_reanalysis(
+            SettleDrawingReanalysis(
+                command_id="reanalysis-after-model-run",
+                message_id=receipt.message_id,
+                source_task_id="drawing-task-replay-v2",
+                source_report_id="drawing-report-replay-v2",
+                analyses=(reanalyzed,),
+                versions=DrawingAnalysisRevisionVersions(
+                    analyzer="analyzer-v2",
+                    model="vision-v2",
+                    prompt="prompt-v2",
+                    verifier="verifier-v2",
+                    policy="policy-v2",
+                ),
+                recorded_at=NOW + timedelta(seconds=1),
+                expected_active_revision_id=first_revision.id,
             )
         )
         runner = CapturingReplayRunner(
@@ -1507,6 +1701,9 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                 drawing_analyses=(snapshot,),
             )
         )
+        first_revision = workspace.drawing_analysis_revisions_for_message(
+            first.message_id
+        )[0]
         first_work = workspace.claim_next(worker_id="worker-first", claimed_at=NOW)
         assert first_work is not None
         self.complete_work(workspace, first_work, text="图纸已收到。")
@@ -1580,6 +1777,30 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                 evaluated_at=NOW,
             )
         )
+        workspace.settle_drawing_reanalysis(
+            SettleDrawingReanalysis(
+                command_id="reanalysis-after-legacy-frozen-node",
+                message_id=first.message_id,
+                source_task_id="drawing-task-legacy-node-v2",
+                source_report_id="drawing-report-legacy-node-v2",
+                expected_active_revision_id=first_revision.id,
+                analyses=(
+                    replace(
+                        snapshot,
+                        parser_version="fixture-v4",
+                        warnings=("new-model-output",),
+                    ),
+                ),
+                versions=DrawingAnalysisRevisionVersions(
+                    analyzer="analyzer-v2",
+                    model="vision-v2",
+                    prompt="prompt-v2",
+                    verifier="verifier-v2",
+                    policy="policy-v2",
+                ),
+                recorded_at=NOW,
+            )
+        )
         runner = CapturingReplayRunner(
             ReplayOutput(
                 action=TrialAgentAction.REPLY,
@@ -1631,10 +1852,10 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             blocker_codes=(),
             parser_version="fixture-v1",
         )
-        followup = workspace.settle_drawing_analyses(
+        followup = self.settle_initial(
+            workspace,
             message_id=receipt.message_id,
             analyses=(snapshot,),
-            recorded_at=NOW,
         )
 
         self.assertEqual(workspace.pending_drawing_messages(), ())
@@ -1645,10 +1866,10 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
         assert work is not None
         self.assertEqual(work.id, followup.id)
 
-        duplicate = workspace.settle_drawing_analyses(
+        duplicate = self.settle_initial(
+            workspace,
             message_id=receipt.message_id,
             analyses=(snapshot,),
-            recorded_at=NOW,
         )
         self.assertEqual(duplicate.id, followup.id)
 
@@ -1681,7 +1902,8 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
         attachment = _pending_attachment()
         receipt = self.receive_pending(workspace, attachment, source_message_id="source-failed")
 
-        workspace.settle_drawing_analyses(
+        self.settle_initial(
+            workspace,
             message_id=receipt.message_id,
             analyses=(
                 DrawingAnalysisSnapshot(
@@ -1693,7 +1915,6 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
                     parser_version="none",
                 ),
             ),
-            recorded_at=NOW,
         )
 
         self.assertEqual(workspace.pending_drawing_messages(), ())

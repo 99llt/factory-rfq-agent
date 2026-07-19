@@ -26,6 +26,8 @@ from factory_rfq.trial.contracts import (
     AgentRunStatus,
     AgentRunView,
     ConversationView,
+    DrawingAnalysisRevisionDraft,
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     EvaluationVerdict,
     InboundChannel,
@@ -158,6 +160,7 @@ class WorkspaceDemoChannel:
             open_attachment=open_attachment,
         )
         drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
+        initial_drawing_revision: DrawingAnalysisRevisionDraft | None = None
         pending_task_id: str | None = None
         if archived:
             if drawing_analysis_task_id is None:
@@ -172,6 +175,19 @@ class WorkspaceDemoChannel:
                         task.report,
                         archived,
                         allow_rebind=task.receipt.reused,
+                    )
+                    initial_drawing_revision = DrawingAnalysisRevisionDraft(
+                        analyses=drawing_analyses,
+                        versions=DrawingAnalysisRevisionVersions(
+                            analyzer=task.report.versions.analyzer,
+                            model=task.report.versions.model,
+                            prompt=task.report.versions.prompt,
+                            verifier=task.report.versions.verifier,
+                            policy=task.report.versions.policy,
+                        ),
+                        recorded_at=task.report.completed_at,
+                        source_task_id=task.report.task_id,
+                        source_report_id=task.report.report_id,
                     )
                 except (KeyError, ValueError) as error:
                     raise DemoChannelError("图纸分析结果与本次附件不匹配。") from error
@@ -197,7 +213,7 @@ class WorkspaceDemoChannel:
                     received_at=self._clock(),
                     safety=safety,
                     attachments=archived,
-                    drawing_analyses=drawing_analyses,
+                    initial_drawing_revision=initial_drawing_revision,
                     channel=InboundChannel.CUSTOMER_DEMO,
                     pending_drawing_analysis_task_id=pending_task_id,
                 )

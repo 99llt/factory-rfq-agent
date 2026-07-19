@@ -5,21 +5,33 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import PurePath
 from typing import Literal
 
-from factory_rfq.domain.model import Actor
+from factory_rfq.domain.model import Actor, ArchivedAttachmentRef
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAttachmentRole,
+    DrawingPackage,
+    DrawingPackageAttachment,
+    DrawingTaskStatus,
+)
 from factory_rfq.files import AttachmentRegistry
 from factory_rfq.trial.contracts import (
     ConversationView,
     CustomerMessage,
+    DrawingAnalysisRevisionDraft,
+    DrawingAnalysisRevisionVersions,
     DrawingReviewDecisionAction,
     DrawingReviewDecisionInput,
     EvaluationVerdict,
     ReceiveCustomerMessage,
     ReplayRunner,
+    RequestDrawingReanalysis,
     ResponseEvaluationInput,
     TrialAgentAction,
 )
+from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.flow import (
     InboundMessagePolicy,
     TrialFlowError,
@@ -27,7 +39,11 @@ from factory_rfq.trial.flow import (
     drawing_manual_quote_blockers,
     quote_amount_to_minor,
 )
-from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
+from factory_rfq.trial.workspace import (
+    TrialDrawingAnalysisRevisionStale,
+    TrialIdempotencyConflict,
+    TrialWorkspace,
+)
 
 
 class TrialFeatureUnavailable(RuntimeError):
@@ -65,6 +81,12 @@ class TrialReplayResult:
     comparison: ReplayComparison
 
 
+@dataclass(frozen=True, slots=True)
+class _InitialDrawingAnalysis:
+    pending_task_id: str | None = None
+    revision: DrawingAnalysisRevisionDraft | None = None
+
+
 class TrialCommandService:
     """Owns trial command lookup, idempotency, and workflow preconditions."""
 
@@ -77,6 +99,7 @@ class TrialCommandService:
         attachment_registry: AttachmentRegistry | None = None,
         owner_operations: TrialOwnerOperations | None = None,
         replay_runner: ReplayRunner | None = None,
+        drawing_analysis: DrawingAnalysisModule | None = None,
     ) -> None:
         self._workspace = workspace
         self._inbound_policy = inbound_policy
@@ -84,6 +107,7 @@ class TrialCommandService:
         self._attachment_registry = attachment_registry
         self._owner_operations = owner_operations
         self._replay_runner = replay_runner
+        self._drawing_analysis = drawing_analysis
 
     def receive_message(
         self,
@@ -141,6 +165,12 @@ class TrialCommandService:
             if self._attachment_registry is not None
             else ()
         )
+        drawing_analysis = self._submit_initial_drawing_analysis(
+            source_message_id=source_message_id,
+            customer_ref=customer_ref,
+            conversation=requested_conversation,
+            attachments=attachments,
+        )
         receipt = self._workspace.receive_customer_message(
             ReceiveCustomerMessage(
                 source_message_id=source_message_id,
@@ -149,6 +179,8 @@ class TrialCommandService:
                 received_at=self._clock(),
                 safety=prepared.safety,
                 attachments=attachments,
+                initial_drawing_revision=drawing_analysis.revision,
+                pending_drawing_analysis_task_id=drawing_analysis.pending_task_id,
             )
         )
         if (
@@ -160,6 +192,84 @@ class TrialCommandService:
                 "The message resolved to a different current conversation."
             )
         return receipt.conversation_id
+
+    def _submit_initial_drawing_analysis(
+        self,
+        *,
+        source_message_id: str,
+        customer_ref: str,
+        conversation: ConversationView | None,
+        attachments: tuple[ArchivedAttachmentRef, ...],
+    ) -> _InitialDrawingAnalysis:
+        analyzer = self._drawing_analysis
+        primary_id = next(
+            (
+                attachment.id
+                for attachment in attachments
+                if PurePath(attachment.filename).suffix.casefold()
+                not in {".step", ".stp"}
+            ),
+            None,
+        )
+        if analyzer is None or primary_id is None:
+            return _InitialDrawingAnalysis()
+        receipt = analyzer.submit(
+            DrawingPackage(
+                package_id=f"trial-drawing:{source_message_id}",
+                package_version=1,
+                customer_ref=customer_ref,
+                inquiry_id=(
+                    conversation.inquiry_id
+                    if conversation is not None and conversation.inquiry_id is not None
+                    else f"trial:{source_message_id}"
+                ),
+                inquiry_version=1,
+                attachments=tuple(
+                    DrawingPackageAttachment(
+                        attachment_id=attachment.id,
+                        role=(
+                            DrawingAttachmentRole.COMPANION_MODEL
+                            if PurePath(attachment.filename).suffix.casefold()
+                            in {".step", ".stp"}
+                            else DrawingAttachmentRole.PRIMARY_DRAWING
+                            if attachment.id == primary_id
+                            else DrawingAttachmentRole.SUPPLEMENTARY_DRAWING
+                        ),
+                        filename=attachment.filename,
+                        media_type=attachment.media_type,
+                        size_bytes=attachment.size_bytes,
+                        sha256=attachment.sha256,
+                        storage_key=attachment.storage_key,
+                    )
+                    for attachment in attachments
+                ),
+                cloud_processing_allowed=True,
+            )
+        )
+        if receipt.status is DrawingTaskStatus.SUCCEEDED:
+            report = analyzer.get_report(receipt.task_id)
+            return _InitialDrawingAnalysis(
+                revision=DrawingAnalysisRevisionDraft(
+                    analyses=drawing_analysis_snapshots(
+                        report,
+                        attachments,
+                        allow_rebind=receipt.reused,
+                    ),
+                    versions=DrawingAnalysisRevisionVersions(
+                        analyzer=report.versions.analyzer,
+                        model=report.versions.model,
+                        prompt=report.versions.prompt,
+                        verifier=report.versions.verifier,
+                        policy=report.versions.policy,
+                    ),
+                    recorded_at=report.completed_at,
+                    source_task_id=report.task_id,
+                    source_report_id=report.report_id,
+                )
+            )
+        if receipt.status in {DrawingTaskStatus.QUEUED, DrawingTaskStatus.RUNNING}:
+            return _InitialDrawingAnalysis(pending_task_id=receipt.task_id)
+        raise TrialFlowError("Drawing analysis task could not be queued.")
 
     def confirm_candidate(
         self,
@@ -199,6 +309,7 @@ class TrialCommandService:
         command_id: str,
         actor: Actor,
         message_id: str,
+        expected_analysis_revision_id: str,
         review_item_id: str,
         action: DrawingReviewDecisionAction,
         candidate_id: str | None,
@@ -228,6 +339,104 @@ class TrialCommandService:
                 note=note,
                 decided_by=actor.id,
                 decided_at=self._clock(),
+                expected_analysis_revision_id=expected_analysis_revision_id,
+            )
+        )
+        return conversation.id
+
+    def request_drawing_reanalysis(
+        self,
+        *,
+        command_id: str,
+        message_id: str,
+        expected_analysis_revision_id: str,
+    ) -> str:
+        existing = self._workspace.drawing_reanalysis_request_for_command(
+            command_id
+        )
+        if existing is not None:
+            if (
+                existing.message_id != message_id
+                or existing.base_revision_id != expected_analysis_revision_id
+            ):
+                raise TrialIdempotencyConflict(
+                    "drawing reanalysis command id was reused with different content"
+                )
+            return self._conversation_for_message(message_id).id
+        analyzer = self._drawing_analysis
+        if analyzer is None:
+            raise TrialFeatureUnavailable("drawing_reanalysis")
+        conversation = self._conversation_for_message(message_id)
+        message = next(item for item in conversation.messages if item.id == message_id)
+        package_snapshot = self._workspace.active_drawing_package_snapshot(
+            conversation.id,
+            include_history=True,
+        )
+        if package_snapshot is None or package_snapshot.message_id != message.id:
+            raise TrialConversationConflict(
+                "Only the active drawing message can be reanalyzed."
+            )
+        if package_snapshot.pending:
+            raise TrialFlowError("Drawing analysis is already in progress.")
+        revision = next(
+            (
+                item
+                for item in package_snapshot.revision_history
+                if item.id == package_snapshot.analysis_revision_id
+            ),
+            None,
+        )
+        if revision is None or revision.id != expected_analysis_revision_id:
+            raise TrialDrawingAnalysisRevisionStale(
+                "drawing reanalysis was requested for an inactive revision"
+            )
+        primary_id = next(
+            (
+                attachment.id
+                for attachment in message.attachments
+                if PurePath(attachment.filename).suffix.casefold()
+                not in {".step", ".stp"}
+            ),
+            None,
+        )
+        if primary_id is None:
+            raise TrialFeatureUnavailable("drawing_reanalysis_primary_drawing")
+        task = analyzer.submit(
+            DrawingPackage(
+                package_id=f"trial-drawing:{message.id}",
+                package_version=revision.version + 1,
+                customer_ref=conversation.customer_ref,
+                inquiry_id=(conversation.inquiry_id or f"trial:{conversation.id}"),
+                inquiry_version=1,
+                attachments=tuple(
+                    DrawingPackageAttachment(
+                        attachment_id=attachment.id,
+                        role=(
+                            DrawingAttachmentRole.COMPANION_MODEL
+                            if PurePath(attachment.filename).suffix.casefold()
+                            in {".step", ".stp"}
+                            else DrawingAttachmentRole.PRIMARY_DRAWING
+                            if attachment.id == primary_id
+                            else DrawingAttachmentRole.SUPPLEMENTARY_DRAWING
+                        ),
+                        filename=attachment.filename,
+                        media_type=attachment.media_type,
+                        size_bytes=attachment.size_bytes,
+                        sha256=attachment.sha256,
+                        storage_key=attachment.storage_key,
+                    )
+                    for attachment in message.attachments
+                ),
+                cloud_processing_allowed=True,
+            )
+        )
+        self._workspace.request_drawing_reanalysis(
+            RequestDrawingReanalysis(
+                command_id=command_id,
+                message_id=message.id,
+                expected_active_revision_id=revision.id,
+                source_task_id=task.task_id,
+                requested_at=self._clock(),
             )
         )
         return conversation.id
@@ -398,6 +607,19 @@ class TrialCommandService:
         )
         if conversation is None:
             raise KeyError(inquiry_id)
+        return conversation
+
+    def _conversation_for_message(self, message_id: str) -> ConversationView:
+        conversation = next(
+            (
+                item
+                for item in self._workspace.list_conversations()
+                if any(message.id == message_id for message in item.messages)
+            ),
+            None,
+        )
+        if conversation is None:
+            raise KeyError(message_id)
         return conversation
 
     def _response_for_run(self, run_id: str) -> tuple[ConversationView, str]:

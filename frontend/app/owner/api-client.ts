@@ -3,6 +3,8 @@ import type {
   CandidateRequirement,
   DrawingAnalysis,
   DrawingDisposition,
+  DrawingAnalysisRevisionDetail,
+  DrawingAnalysisRevisionSummary,
   DrawingReviewDecision,
   DrawingReviewDecisionAction,
   EvidenceReference,
@@ -93,6 +95,38 @@ interface BackendTrialInquiry {
   messages: BackendTrialMessage[];
   candidates: BackendCandidateRequirement[];
   drawing_analyses?: BackendStoredDrawingAnalysis[];
+  active_drawing_analysis_revision?: BackendDrawingAnalysisRevisionSummary | null;
+  drawing_analysis_revision_history?: BackendDrawingAnalysisRevisionSummary[];
+}
+
+interface BackendDrawingAnalysisRevisionSummary {
+  id: string;
+  message_id: string;
+  version: number;
+  recorded_at: string;
+  source_task_id: string | null;
+  source_report_id: string | null;
+  supersedes_revision_id: string | null;
+  provenance: {
+    analyzer: string;
+    model: string;
+    prompt: string;
+    verifier: string;
+    policy: string;
+  };
+  attachment_count: number;
+  fact_count: number;
+  review_item_count: number;
+  inherited_count: number;
+  invalidated_count: number;
+  open_review_count: number;
+  reanalysis_pending?: boolean;
+  is_active: boolean;
+}
+
+interface BackendDrawingAnalysisRevisionDetail {
+  revision: BackendDrawingAnalysisRevisionSummary;
+  analyses: BackendStoredDrawingAnalysis[];
 }
 
 interface BackendStoredDrawingFact {
@@ -112,6 +146,8 @@ interface BackendStoredDrawingFact {
 
 interface BackendStoredDrawingReviewEvidence {
   reference: string;
+  attachment_id?: string;
+  attachment_sha256?: string;
   page: number;
   line: number | null;
   kind: string;
@@ -137,6 +173,8 @@ interface BackendDrawingReviewDecision {
   decided_by: string;
   decided_at: string;
   supersedes_decision_id: string | null;
+  analysis_revision_id: string | null;
+  inherited_from_decision_id: string | null;
 }
 
 interface BackendStoredDrawingReviewItem {
@@ -159,6 +197,7 @@ interface BackendStoredDrawingReviewItem {
 
 interface BackendStoredDrawingAnalysis {
   message_id: string;
+  analysis_revision_id?: string | null;
   attachment_id: string;
   attachment_sha256: string;
   disposition: DrawingDisposition;
@@ -441,12 +480,38 @@ function mapDrawingReviewDecision(value: BackendDrawingReviewDecision): DrawingR
     decidedBy: value.decided_by,
     decidedAt: value.decided_at,
     supersedesDecisionId: value.supersedes_decision_id,
+    analysisRevisionId: value.analysis_revision_id,
+    inheritedFromDecisionId: value.inherited_from_decision_id,
+  };
+}
+
+function mapDrawingAnalysisRevisionSummary(
+  value: BackendDrawingAnalysisRevisionSummary,
+): DrawingAnalysisRevisionSummary {
+  return {
+    id: value.id,
+    messageId: value.message_id,
+    version: value.version,
+    recordedAt: value.recorded_at,
+    sourceTaskId: value.source_task_id,
+    sourceReportId: value.source_report_id,
+    supersedesRevisionId: value.supersedes_revision_id,
+    provenance: value.provenance,
+    attachmentCount: value.attachment_count,
+    factCount: value.fact_count,
+    reviewItemCount: value.review_item_count,
+    inheritedCount: value.inherited_count,
+    invalidatedCount: value.invalidated_count,
+    openReviewCount: value.open_review_count,
+    reanalysisPending: value.reanalysis_pending ?? false,
+    isActive: value.is_active,
   };
 }
 
 function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDrawingAnalysis {
   return {
     messageId: value.message_id,
+    analysisRevisionId: value.analysis_revision_id ?? null,
     attachmentId: value.attachment_id,
     attachmentSha256: value.attachment_sha256,
     disposition: value.disposition,
@@ -476,6 +541,8 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
         confidence: candidate.confidence,
         evidence: candidate.evidence.map((evidence) => ({
           reference: evidence.reference,
+          attachmentId: evidence.attachment_id ?? value.attachment_id,
+          attachmentSha256: evidence.attachment_sha256 ?? value.attachment_sha256,
           page: evidence.page,
           line: evidence.line,
           kind: evidence.kind,
@@ -509,6 +576,15 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
   };
 }
 
+function mapDrawingAnalysisRevisionDetail(
+  value: BackendDrawingAnalysisRevisionDetail,
+): DrawingAnalysisRevisionDetail {
+  return {
+    revision: mapDrawingAnalysisRevisionSummary(value.revision),
+    analyses: value.analyses.map(mapStoredDrawingAnalysis),
+  };
+}
+
 function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
   return {
     id: value.id,
@@ -523,6 +599,12 @@ function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
     messages: value.messages.map(mapMessage),
     candidates: value.candidates.map(mapCandidate),
     drawingAnalyses: (value.drawing_analyses ?? []).map(mapStoredDrawingAnalysis),
+    activeDrawingAnalysisRevision: value.active_drawing_analysis_revision
+      ? mapDrawingAnalysisRevisionSummary(value.active_drawing_analysis_revision)
+      : null,
+    drawingAnalysisRevisionHistory: (
+      value.drawing_analysis_revision_history ?? []
+    ).map(mapDrawingAnalysisRevisionSummary),
   };
 }
 
@@ -819,6 +901,7 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
         input.commandId,
         {
           message_id: input.messageId,
+          expected_analysis_revision_id: input.expectedAnalysisRevisionId,
           action: input.action,
           candidate_id: input.candidateId ?? null,
           manual_value: input.manualValue ?? null,
@@ -826,6 +909,51 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
           note: input.note ?? "",
         },
       );
+    },
+
+    requestDrawingReanalysis(token, input) {
+      return mutation(
+        `/drawing-messages/${encodeURIComponent(input.messageId)}/reanalysis`,
+        token,
+        input.commandId,
+        {
+          expected_analysis_revision_id: input.expectedAnalysisRevisionId,
+        },
+      );
+    },
+
+    async fetchDrawingEvidenceImage(token, input) {
+      const query = new URLSearchParams({
+        evidence_ref: input.evidenceReference,
+        mode: input.mode,
+      });
+      const response = await fetcher(
+        trialUrl(
+          `/drawing-messages/${encodeURIComponent(input.messageId)}`
+          + `/revisions/${encodeURIComponent(input.analysisRevisionId)}`
+          + `/evidence-image?${query.toString()}`,
+        ),
+        {
+          headers: {
+            Accept: "image/png",
+            Authorization: `Bearer ${token}`,
+          },
+        },
+      );
+      if (!response.ok) throw await responseError(response);
+      return response.blob();
+    },
+
+    async loadDrawingAnalysisRevision(token, input) {
+      const value = await requestJson<BackendDrawingAnalysisRevisionDetail>(
+        fetcher,
+        trialUrl(
+          `/drawing-messages/${encodeURIComponent(input.messageId)}`
+          + `/revisions/${encodeURIComponent(input.analysisRevisionId)}`,
+        ),
+        { headers: authHeaders(token) },
+      );
+      return mapDrawingAnalysisRevisionDetail(value);
     },
 
     confirmCandidate(token, input) {

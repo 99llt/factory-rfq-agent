@@ -111,6 +111,7 @@ from factory_rfq.security import (
     JwtActorAuthenticator,
     OwnerSessionManager,
 )
+from factory_rfq.trial.contracts import DrawingAnalysisRevisionVersions
 from factory_rfq.trial.flow import (
     ConversationReplayRunner,
     InboundMessagePolicy,
@@ -739,12 +740,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         else None
     )
     drawing_repository = SqlAlchemyDrawingAnalysisRepository(sessions)
-    drawing_analysis = DrawingAnalysisModule(
-        repository=drawing_repository,
-        clock=clock,
-        id_factory=lambda: str(uuid4()),
-        analyzer_version="package-analysis-v2",
-        model_version=(
+    drawing_model_version = (
             (
                 f"{resolved.drawing_vision_model}@{resolved.drawing_vision_model_revision}"
                 f":profile:{resolved.drawing_vision_api_profile.value}"
@@ -753,10 +749,8 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             )
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
-        ),
-        prompt_version="drawing-vision-v5",
-        verifier_version="drawing-verifier-v3",
-        policy_version=(
+        )
+    drawing_policy_version = (
             "drawing-review-policy-v4:vision-budget-"
             f"{resolved.drawing_vision_max_pages_per_task}-"
             f"{resolved.drawing_vision_max_rechecks_per_task}-"
@@ -765,7 +759,23 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
             f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
             f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
-        ),
+        )
+    drawing_revision_versions = DrawingAnalysisRevisionVersions(
+        analyzer="package-analysis-v2",
+        model=drawing_model_version,
+        prompt="drawing-vision-v5",
+        verifier="drawing-verifier-v3",
+        policy=drawing_policy_version,
+    )
+    drawing_analysis = DrawingAnalysisModule(
+        repository=drawing_repository,
+        clock=clock,
+        id_factory=lambda: str(uuid4()),
+        analyzer_version=drawing_revision_versions.analyzer,
+        model_version=drawing_revision_versions.model,
+        prompt_version=drawing_revision_versions.prompt,
+        verifier_version=drawing_revision_versions.verifier,
+        policy_version=drawing_revision_versions.policy,
     )
     drawing_worker: DrawingAnalysisWorker | None = None
     if drawing_understanding is not None and file_archive is not None:

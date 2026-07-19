@@ -59,6 +59,40 @@ export interface TrialInquiry {
   messages: TrialMessage[];
   candidates: CandidateRequirement[];
   drawingAnalyses: StoredDrawingAnalysis[];
+  activeDrawingAnalysisRevision: DrawingAnalysisRevisionSummary | null;
+  drawingAnalysisRevisionHistory: DrawingAnalysisRevisionSummary[];
+}
+
+export interface DrawingAnalysisRevisionProvenance {
+  analyzer: string;
+  model: string;
+  prompt: string;
+  verifier: string;
+  policy: string;
+}
+
+export interface DrawingAnalysisRevisionSummary {
+  id: string;
+  messageId: string;
+  version: number;
+  recordedAt: string;
+  sourceTaskId: string | null;
+  sourceReportId: string | null;
+  supersedesRevisionId: string | null;
+  provenance: DrawingAnalysisRevisionProvenance;
+  attachmentCount: number;
+  factCount: number;
+  reviewItemCount: number;
+  inheritedCount: number;
+  invalidatedCount: number;
+  openReviewCount: number;
+  reanalysisPending: boolean;
+  isActive: boolean;
+}
+
+export interface DrawingAnalysisRevisionDetail {
+  revision: DrawingAnalysisRevisionSummary;
+  analyses: StoredDrawingAnalysis[];
 }
 
 export type OwnerTaskKind =
@@ -233,6 +267,8 @@ export interface StoredDrawingEvidence {
 
 export interface StoredDrawingReviewEvidence extends StoredDrawingEvidence {
   reference: string;
+  attachmentId: string;
+  attachmentSha256: string;
 }
 
 export interface StoredDrawingReviewCandidate {
@@ -262,12 +298,15 @@ export interface DrawingReviewDecision {
   decidedBy: string;
   decidedAt: string;
   supersedesDecisionId: string | null;
+  analysisRevisionId: string | null;
+  inheritedFromDecisionId: string | null;
 }
 
 export interface DrawingReviewDecisionInput {
   commandId: string;
   messageId: string;
   reviewItemId: string;
+  expectedAnalysisRevisionId: string;
   action: DrawingReviewDecisionAction;
   candidateId?: string | null;
   manualValue?: string | null;
@@ -295,6 +334,7 @@ export interface StoredDrawingReviewItem {
 
 export interface StoredDrawingAnalysis {
   messageId: string;
+  analysisRevisionId: string | null;
   attachmentId: string;
   attachmentSha256: string;
   disposition: DrawingDisposition;
@@ -315,6 +355,9 @@ export interface TrialConsoleGateway {
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
   decideDrawingReview(token: string, input: DrawingReviewDecisionInput): Promise<TrialSnapshot>;
+  requestDrawingReanalysis(token: string, input: { commandId: string; messageId: string; expectedAnalysisRevisionId: string }): Promise<TrialSnapshot>;
+  fetchDrawingEvidenceImage(token: string, input: { messageId: string; analysisRevisionId: string; evidenceReference: string; mode: "crop" | "page" }): Promise<Blob>;
+  loadDrawingAnalysisRevision(token: string, input: { messageId: string; analysisRevisionId: string }): Promise<DrawingAnalysisRevisionDetail>;
   confirmCandidate(token: string, input: { commandId: string; inquiryId: string; candidateId: string; expectedVersion: number }): Promise<TrialSnapshot>;
   submitManualQuote(token: string, input: { commandId: string; inquiryId: string; expectedVersion: number; amount: string; currency: "CNY"; validDays: number; note: string }): Promise<TrialSnapshot>;
   approveQuote(token: string, input: { commandId: string; inquiryId: string; taskId: string; expectedVersion: number; note: string }): Promise<TrialSnapshot>;

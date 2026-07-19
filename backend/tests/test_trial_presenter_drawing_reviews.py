@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from itertools import count
 
 from factory_rfq.api.trial_presenter import TrialPresenter
 from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.contracts import (
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingReviewCandidateSnapshot,
@@ -14,6 +16,7 @@ from factory_rfq.trial.contracts import (
     DrawingReviewItemSnapshot,
     DrawingReviewType,
     ReceiveCustomerMessage,
+    SettleDrawingReanalysis,
 )
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
@@ -28,6 +31,286 @@ class NoInquiries:
 
 
 class TrialPresenterDrawingReviewTests(unittest.TestCase):
+    def test_unable_quote_review_presents_the_existing_manual_quote_entry(self) -> None:
+        ids = count(1)
+        workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: f"generated-{next(ids):04d}",
+        )
+        attachment = ArchivedAttachmentRef(
+            id="attachment-unable-manual-quote",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256=SHA,
+            storage_key="accepted/attachment-unable-manual-quote",
+        )
+        review = DrawingReviewItemSnapshot(
+            id="drawing-review-item:unable-material",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_requires_review",
+            severity="warning",
+            affected_field="material",
+        )
+        receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-unable-manual-quote",
+                customer_ref="customer-001",
+                redacted_text="Please quote this drawing.",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(
+                    DrawingAnalysisSnapshot(
+                        attachment_id=attachment.id,
+                        attachment_sha256=attachment.sha256,
+                        disposition="review_required",
+                        facts=(),
+                        blocker_codes=(),
+                        parser_version="fixture-v3",
+                        review_items=(review,),
+                    ),
+                ),
+            )
+        )
+        workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="decision-unable-manual-quote",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+                decided_by="owner-001",
+                decided_at=NOW,
+            )
+        )
+
+        payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=NoInquiries(),
+            clock=lambda: NOW,
+        ).snapshot()
+
+        tasks = payload["owner_tasks"]
+        assert isinstance(tasks, list)
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["kind"], "manual_quote")
+        self.assertEqual(tasks[0]["title"], "录入人工报价")
+        self.assertEqual(
+            tasks[0]["reason"],
+            "图纸关键项无法确定，需老板人工报价。",
+        )
+        self.assertIn("图纸复核裁决", tasks[0]["evidence_summary"])
+
+    def test_nonquote_review_stays_visible_without_alerting_the_owner(self) -> None:
+        workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: "generated-id",
+        )
+        attachment = ArchivedAttachmentRef(
+            id="attachment-note-only",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256=SHA,
+            storage_key="accepted/attachment-note-only",
+        )
+        note = DrawingReviewItemSnapshot(
+            id="drawing-review-item:note-only",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_requires_review",
+            severity="warning",
+            affected_field="technical_note",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="drawing-review-candidate:note-only",
+                    value="Deburr all sharp edges",
+                    confidence=0.77,
+                ),
+            ),
+        )
+        workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-note-only",
+                customer_ref="customer-001",
+                redacted_text="Please quote this drawing.",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(
+                    DrawingAnalysisSnapshot(
+                        attachment_id=attachment.id,
+                        attachment_sha256=attachment.sha256,
+                        disposition="review_required",
+                        facts=(),
+                        blocker_codes=(),
+                        parser_version="fixture-v3",
+                        review_items=(note,),
+                    ),
+                ),
+            )
+        )
+
+        payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=NoInquiries(),
+            clock=lambda: NOW,
+        ).snapshot()
+
+        inquiry = payload["inquiry"]
+        assert isinstance(inquiry, dict)
+        stored = inquiry["drawing_analyses"][0]
+        self.assertEqual(stored["review_items"][0]["id"], note.id)
+        self.assertFalse(stored["review_items"][0]["affects_quote"])
+        self.assertFalse(stored["review_items"][0]["blocks_quote"])
+        self.assertFalse(stored["requires_owner_review"])
+        self.assertFalse(payload["inquiries"][0]["has_drawing_review"])
+
+    def test_owner_snapshot_exposes_active_revision_and_compact_history(self) -> None:
+        ids = count(1)
+        workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: f"generated-{next(ids):04d}",
+        )
+        attachment = ArchivedAttachmentRef(
+            id="attachment-revision-001",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256=SHA,
+            storage_key="accepted/attachment-revision-001",
+        )
+        review = DrawingReviewItemSnapshot(
+            id="drawing-review-item:material",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_requires_review",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="drawing-review-candidate:material-6061",
+                    value="6061-T6",
+                    confidence=0.81,
+                    evidence=(),
+                ),
+            ),
+            evidence_refs=(),
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-revision-001",
+                customer_ref="customer-001",
+                redacted_text="请按图报价",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+        first_revision = workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0]
+        workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="decision-revision-001",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id=review.candidates[0].id,
+                decided_by="owner-001",
+                decided_at=NOW,
+                expected_analysis_revision_id=first_revision.id,
+            )
+        )
+        new_thread_review = DrawingReviewItemSnapshot(
+            id="drawing-review-item:thread-m6",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_requires_review",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="drawing-review-candidate:thread-m6",
+                    value="M6x1-6H",
+                    confidence=0.79,
+                    evidence=(),
+                ),
+            ),
+            evidence_refs=(),
+        )
+        new_nonquote_note = DrawingReviewItemSnapshot(
+            id="drawing-review-item:technical-note",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_requires_review",
+            severity="warning",
+            affected_field="technical_note",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="drawing-review-candidate:technical-note",
+                    value="Deburr all sharp edges",
+                    confidence=0.77,
+                    evidence=(),
+                ),
+            ),
+            evidence_refs=(),
+        )
+        second_analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(review, new_thread_review, new_nonquote_note),
+        )
+        workspace.settle_drawing_reanalysis(
+            SettleDrawingReanalysis(
+                command_id="settle-revision-002",
+                message_id=receipt.message_id,
+                source_task_id="drawing-task-002",
+                source_report_id="drawing-report-002",
+                expected_active_revision_id=first_revision.id,
+                analyses=(second_analysis,),
+                versions=DrawingAnalysisRevisionVersions(
+                    analyzer="analyzer-v2",
+                    model="vision-v2",
+                    prompt="prompt-v2",
+                    verifier="verifier-v2",
+                    policy="policy-v2",
+                ),
+                recorded_at=NOW + timedelta(minutes=1),
+            )
+        )
+
+        payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=NoInquiries(),
+            clock=lambda: NOW + timedelta(minutes=1),
+        ).snapshot()
+
+        inquiry = payload["inquiry"]
+        assert isinstance(inquiry, dict)
+        active = inquiry["active_drawing_analysis_revision"]
+        history = inquiry["drawing_analysis_revision_history"]
+        self.assertEqual(active["version"], 2)
+        self.assertEqual(active["message_id"], receipt.message_id)
+        self.assertEqual(active["source_report_id"], "drawing-report-002")
+        self.assertEqual(active["provenance"]["model"], "vision-v2")
+        self.assertEqual(active["inherited_count"], 1)
+        self.assertEqual(active["invalidated_count"], 0)
+        self.assertEqual(active["open_review_count"], 1)
+        self.assertEqual([item["version"] for item in history], [1, 2])
+        self.assertTrue(history[-1]["is_active"])
+        self.assertNotIn("analyses", history[-1])
+        self.assertNotIn("facts", history[-1])
+        self.assertNotIn("review_items", history[-1])
+        self.assertEqual(len(inquiry["drawing_analyses"]), 1)
+
     def test_owner_snapshot_exposes_review_candidates_and_bounded_evidence(self) -> None:
         workspace = TrialWorkspace(
             event_store=InMemoryTrialEventStore(),
@@ -107,6 +390,18 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
         self.assertEqual(
             stored["review_items"][0]["candidates"][0]["evidence"][0]["excerpt"],
             "M42×4-6g",
+        )
+        self.assertEqual(
+            stored["review_items"][0]["candidates"][0]["evidence"][0][
+                "attachment_id"
+            ],
+            attachment.id,
+        )
+        self.assertEqual(
+            stored["review_items"][0]["candidates"][0]["evidence"][0][
+                "attachment_sha256"
+            ],
+            attachment.sha256,
         )
         self.assertEqual(
             stored["review_items"][0]["reason_codes"],

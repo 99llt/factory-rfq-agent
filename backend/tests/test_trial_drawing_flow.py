@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from factory_rfq.adapters.memory import InMemoryInquiryRepository
 from factory_rfq.application.inquiry_module import InquiryModule
-from factory_rfq.domain.model import ArchivedAttachmentRef
+from factory_rfq.domain.model import Actor, ActorRole, ArchivedAttachmentRef
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
 from factory_rfq.drawing import (
     DrawingAnalysisResult,
@@ -16,10 +17,23 @@ from factory_rfq.drawing import (
     DrawingFact,
     DrawingFactKind,
 )
+from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisModule,
+    DrawingAnalysisWorker,
+    DrawingAttachmentRole,
+    DrawingPackage,
+    DrawingPackageAttachment,
+    DrawingTaskStatus,
+    InMemoryDrawingAnalysisRepository,
+    LegacyDrawingPackageProcessor,
+)
+from factory_rfq.files import ArchiveResult, ArchiveStatus, InMemoryAttachmentRegistry
+from factory_rfq.trial.application import TrialCommandService
 from factory_rfq.trial.contracts import (
     ConversationTurn as TrialConversationTurn,
 )
 from factory_rfq.trial.contracts import (
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
@@ -27,9 +41,11 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     ReplayInput,
     ResponseEvaluation,
+    SettleDrawingReanalysis,
 )
 from factory_rfq.trial.flow import (
     ConversationReplayRunner,
+    InboundMessagePolicy,
     TrialWorker,
     TrialWorkerVersions,
 )
@@ -52,6 +68,36 @@ class RecordingDrawingUnderstanding:
     def analyze(self, request):  # type: ignore[no-untyped-def]
         self.requests.append(request)
         return self.result
+
+
+class ReanalysisAfterInitialDrawingStore(InMemoryTrialEventStore):
+    """Inject a real V2 commit immediately after the initial analysis commit."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.after_initial_analysis: Callable[[], None] | None = None
+
+    def append_if_revision(self, events, *, expected_revision):  # type: ignore[no-untyped-def]
+        committed = super().append_if_revision(
+            events,
+            expected_revision=expected_revision,
+        )
+        callback = self.after_initial_analysis
+        if (
+            committed
+            and callback is not None
+            and any(
+                event.kind
+                in {
+                    "drawing_analysis_recorded",
+                    "drawing_analysis_revision_recorded",
+                }
+                for event in events
+            )
+        ):
+            self.after_initial_analysis = None
+            callback()
+        return committed
 
 
 class TrialDrawingFlowTests(unittest.TestCase):
@@ -106,6 +152,287 @@ class TrialDrawingFlowTests(unittest.TestCase):
                 blocker_codes=(),
                 parser_version="fixture-v1",
             )
+
+    def test_owner_attachment_message_uses_a_report_backed_package_v1(self) -> None:
+        attachment = _attachment(
+            attachment_id="attachment-owner-package",
+            sha256_value="e" * 64,
+        )
+        registry = InMemoryAttachmentRegistry(clock=self.clock)
+        registry.register(
+            ArchiveResult(
+                id=attachment.id,
+                filename=attachment.filename,
+                media_type=attachment.media_type,
+                size_bytes=attachment.size_bytes,
+                sha256=attachment.sha256,
+                storage_key=attachment.storage_key,
+                status=ArchiveStatus.ACCEPTED,
+            ),
+            uploaded_by=Actor("owner-001", ActorRole.OWNER),
+            customer_ref="trial-customer",
+        )
+        drawing_repository = InMemoryDrawingAnalysisRepository()
+        drawing_analysis = DrawingAnalysisModule(
+            repository=drawing_repository,
+            clock=self.clock,
+            id_factory=lambda: "drawing-task-owner-v1",
+            analyzer_version="package-analysis-owner-v1",
+            model_version="vision-model-owner-v1",
+            prompt_version="drawing-prompt-owner-v1",
+            verifier_version="drawing-verifier-owner-v1",
+            policy_version="drawing-policy-owner-v1",
+        )
+        commands = TrialCommandService(
+            workspace=self.workspace,
+            inbound_policy=InboundMessagePolicy(),
+            clock=self.clock,
+            attachment_registry=registry,
+            drawing_analysis=drawing_analysis,
+        )
+
+        conversation_id = commands.receive_message(
+            command_id="owner-package-message-v1",
+            actor=Actor("owner-001", ActorRole.OWNER),
+            conversation_id=None,
+            body="请按图报价。",
+            attachment_ids=(attachment.id,),
+        )
+
+        conversation = self.workspace.view_conversation(conversation_id)
+        message = conversation.messages[0]
+        self.assertIsNotNone(message.pending_drawing_analysis_task_id)
+        task_id = message.pending_drawing_analysis_task_id
+        assert task_id is not None
+        self.assertEqual(
+            drawing_analysis.get_receipt(task_id).status,
+            DrawingTaskStatus.QUEUED,
+        )
+
+        package_analyzer = RecordingDrawingUnderstanding(_analyzed_result(attachment))
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸分析完成。", "include_drawing_candidates": True},
+            ]
+        )
+        trial_worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            drawing_understanding=package_analyzer,
+            drawing_analysis=drawing_analysis,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-owner-package",
+        )
+
+        first = trial_worker.run_once()
+
+        self.assertIsNotNone(first)
+        assert first is not None
+        self.assertEqual(first.status, "completed")
+        self.assertTrue(agent.turns[0].drawing_processing)
+        self.assertEqual(agent.turns[0].drawing_analyses, ())
+        self.assertEqual(package_analyzer.requests, [])
+
+        drawing_worker = DrawingAnalysisWorker(
+            repository=drawing_repository,
+            processor=LegacyDrawingPackageProcessor(package_analyzer),
+            clock=self.clock,
+            id_factory=lambda: "drawing-report-owner-v1",
+        )
+        report = drawing_worker.run_once()
+        self.assertIsNotNone(report)
+        assert report is not None
+        self.assertEqual(len(package_analyzer.requests), 1)
+
+        follow_up = trial_worker.run_once()
+
+        self.assertIsNotNone(follow_up)
+        assert follow_up is not None
+        self.assertEqual(follow_up.status, "completed")
+        self.assertEqual(len(package_analyzer.requests), 1)
+        revisions = self.workspace.drawing_analysis_revisions_for_message(message.id)
+        self.assertEqual(len(revisions), 1)
+        revision = revisions[0]
+        self.assertEqual(revision.version, 1)
+        self.assertEqual(revision.source_task_id, report.task_id)
+        self.assertEqual(revision.source_report_id, report.report_id)
+        self.assertEqual(revision.versions.analyzer, "package-analysis-owner-v1")
+        self.assertEqual(revision.versions.model, "vision-model-owner-v1")
+        self.assertEqual(revision.versions.prompt, "drawing-prompt-owner-v1")
+        self.assertEqual(revision.versions.verifier, "drawing-verifier-owner-v1")
+        self.assertEqual(revision.versions.policy, "drawing-policy-owner-v1")
+        self.assertEqual(agent.turns[1].drawing_analyses[0].facts[0].value, "6061-T6")
+
+    def test_owner_attachment_keeps_inline_fallback_without_package_module(self) -> None:
+        attachment = _attachment(
+            attachment_id="attachment-owner-inline-fallback",
+            sha256_value="f" * 64,
+        )
+        registry = InMemoryAttachmentRegistry(clock=self.clock)
+        registry.register(
+            ArchiveResult(
+                id=attachment.id,
+                filename=attachment.filename,
+                media_type=attachment.media_type,
+                size_bytes=attachment.size_bytes,
+                sha256=attachment.sha256,
+                storage_key=attachment.storage_key,
+                status=ArchiveStatus.ACCEPTED,
+            ),
+            uploaded_by=Actor("owner-001", ActorRole.OWNER),
+            customer_ref="trial-customer",
+        )
+        commands = TrialCommandService(
+            workspace=self.workspace,
+            inbound_policy=InboundMessagePolicy(),
+            clock=self.clock,
+            attachment_registry=registry,
+        )
+        conversation_id = commands.receive_message(
+            command_id="owner-inline-fallback-message",
+            actor=Actor("owner-001", ActorRole.OWNER),
+            conversation_id=None,
+            body="请按图报价。",
+            attachment_ids=(attachment.id,),
+        )
+        message = self.workspace.view_conversation(conversation_id).messages[0]
+        self.assertIsNone(message.pending_drawing_analysis_task_id)
+        inline_analyzer = RecordingDrawingUnderstanding(_analyzed_result(attachment))
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [{"draft": "已读取图纸。", "include_drawing_candidates": True}]
+            ),
+            drawing_understanding=inline_analyzer,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-owner-inline-fallback",
+        )
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        self.assertEqual(len(inline_analyzer.requests), 1)
+        revision = self.workspace.drawing_analysis_revisions_for_message(message.id)[0]
+        self.assertEqual(revision.versions.model, "deterministic-no-model")
+        self.assertIsNone(revision.source_task_id)
+        self.assertIsNone(revision.source_report_id)
+
+    def test_owner_reuploaded_drawing_freezes_a_reused_report_without_inline(self) -> None:
+        original = _attachment(
+            attachment_id="attachment-owner-original",
+            sha256_value="9" * 64,
+        )
+        reuploaded = _attachment(
+            attachment_id="attachment-owner-reuploaded",
+            sha256_value=original.sha256,
+        )
+        drawing_repository = InMemoryDrawingAnalysisRepository()
+        drawing_analysis = DrawingAnalysisModule(
+            repository=drawing_repository,
+            clock=self.clock,
+            id_factory=lambda: "drawing-task-reused-owner-v1",
+            analyzer_version="package-analysis-reuse-v1",
+            model_version="vision-model-reuse-v1",
+            prompt_version="drawing-prompt-reuse-v1",
+            verifier_version="drawing-verifier-reuse-v1",
+            policy_version="drawing-policy-reuse-v1",
+        )
+        drawing_analysis.submit(
+            DrawingPackage(
+                package_id="seed-reusable-owner-drawing",
+                package_version=1,
+                customer_ref="seed-customer",
+                inquiry_id="seed-inquiry",
+                inquiry_version=1,
+                attachments=(
+                    DrawingPackageAttachment(
+                        attachment_id=original.id,
+                        role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                        filename=original.filename,
+                        media_type=original.media_type,
+                        size_bytes=original.size_bytes,
+                        sha256=original.sha256,
+                        storage_key=original.storage_key,
+                    ),
+                ),
+            )
+        )
+        package_analyzer = RecordingDrawingUnderstanding(_analyzed_result(original))
+        report = DrawingAnalysisWorker(
+            repository=drawing_repository,
+            processor=LegacyDrawingPackageProcessor(package_analyzer),
+            clock=self.clock,
+            id_factory=lambda: "drawing-report-reused-owner-v1",
+        ).run_once()
+        self.assertIsNotNone(report)
+        assert report is not None
+        registry = InMemoryAttachmentRegistry(clock=self.clock)
+        registry.register(
+            ArchiveResult(
+                id=reuploaded.id,
+                filename=reuploaded.filename,
+                media_type=reuploaded.media_type,
+                size_bytes=reuploaded.size_bytes,
+                sha256=reuploaded.sha256,
+                storage_key=reuploaded.storage_key,
+                status=ArchiveStatus.ACCEPTED,
+            ),
+            uploaded_by=Actor("owner-001", ActorRole.OWNER),
+            customer_ref="trial-customer",
+        )
+        commands = TrialCommandService(
+            workspace=self.workspace,
+            inbound_policy=InboundMessagePolicy(),
+            clock=self.clock,
+            attachment_registry=registry,
+            drawing_analysis=drawing_analysis,
+        )
+
+        conversation_id = commands.receive_message(
+            command_id="owner-reuploaded-message",
+            actor=Actor("owner-001", ActorRole.OWNER),
+            conversation_id=None,
+            body="这是同一份图纸，请继续报价。",
+            attachment_ids=(reuploaded.id,),
+        )
+
+        message = self.workspace.view_conversation(conversation_id).messages[0]
+        self.assertIsNone(message.pending_drawing_analysis_task_id)
+        revisions = self.workspace.drawing_analysis_revisions_for_message(message.id)
+        self.assertEqual(len(revisions), 1)
+        self.assertEqual(revisions[0].source_task_id, report.task_id)
+        self.assertEqual(revisions[0].source_report_id, report.report_id)
+        self.assertEqual(revisions[0].analyses[0].attachment_id, reuploaded.id)
+        self.assertEqual(
+            revisions[0].versions,
+            DrawingAnalysisRevisionVersions(
+                analyzer="package-analysis-reuse-v1",
+                model="vision-model-reuse-v1",
+                prompt="drawing-prompt-reuse-v1",
+                verifier="drawing-verifier-reuse-v1",
+                policy="drawing-policy-reuse-v1",
+            ),
+        )
+        inline_analyzer = RecordingDrawingUnderstanding(_analyzed_result(reuploaded))
+        processed = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [{"draft": "已复用图纸分析。", "include_drawing_candidates": True}]
+            ),
+            drawing_understanding=inline_analyzer,
+            drawing_analysis=drawing_analysis,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-owner-reused-report",
+        ).run_once()
+        self.assertIsNotNone(processed)
+        self.assertEqual(inline_analyzer.requests, [])
 
     def test_customer_message_attachments_survive_memory_and_jsonl_replay(self) -> None:
         attachment = _attachment()
@@ -168,6 +495,13 @@ class TrialDrawingFlowTests(unittest.TestCase):
             jsonl_workspace.record_drawing_analysis(
                 message_id=jsonl_receipt.message_id,
                 analysis=snapshot,
+                versions=DrawingAnalysisRevisionVersions(
+                    analyzer="fixture-inline-v1",
+                    model="deterministic-no-model",
+                    prompt="not-applicable-inline-analysis",
+                    verifier="fixture-verifier-v1",
+                    policy="fixture-policy-v1",
+                ),
                 recorded_at=self.clock(),
             )
             reloaded_after_analysis = TrialWorkspace(
@@ -283,6 +617,27 @@ class TrialDrawingFlowTests(unittest.TestCase):
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(snapshots[0].warnings, analysis.warnings)
         self.assertEqual(snapshots[0].pages_processed, 2)
+        revisions = self.workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )
+        self.assertEqual(len(revisions), 1)
+        self.assertEqual(revisions[0].version, 1)
+        self.assertIsNone(revisions[0].supersedes_revision_id)
+        self.assertEqual(
+            revisions[0].versions.analyzer,
+            "inline-drawing-understanding-v1",
+        )
+        self.assertEqual(revisions[0].versions.model, "deterministic-no-model")
+        self.assertEqual(
+            revisions[0].versions.prompt,
+            "not-applicable-inline-analysis",
+        )
+        self.assertEqual(
+            revisions[0].versions.verifier,
+            "drawing-snapshot-contract-v3",
+        )
+        self.assertIsNone(revisions[0].source_task_id)
+        self.assertIsNone(revisions[0].source_report_id)
         self.assertEqual(
             snapshots[0].facts[0].evidence.normalized_bbox,  # type: ignore[union-attr]
             (0.1, 0.2, 0.3, 0.04),
@@ -331,6 +686,108 @@ class TrialDrawingFlowTests(unittest.TestCase):
         self.assertEqual(
             replay_agent.turns[0].drawing_analyses[0].attachment_sha256,
             attachment.sha256,
+        )
+
+    def test_agent_context_and_frozen_revision_come_from_one_atomic_package(self) -> None:
+        store = ReanalysisAfterInitialDrawingStore()
+        workspace = TrialWorkspace(event_store=store, id_factory=self.ids)
+        attachment = _attachment()
+        receipt = workspace.receive_customer_message(
+            _receive(
+                self.clock,
+                attachment=attachment,
+                source_message_id="source-atomic-drawing-package",
+            )
+        )
+        second = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="analyzed",
+            facts=(
+                DrawingFactSnapshot(
+                    kind="material",
+                    value="7075-T6",
+                    confidence=0.99,
+                    evidence_ref=f"drawing:{attachment.sha256}:page:1:line:9",
+                    requires_owner_confirmation=False,
+                ),
+            ),
+            blocker_codes=(),
+            parser_version="fixture-v2",
+        )
+
+        def activate_second_revision() -> None:
+            first_revision = workspace.drawing_analysis_revisions_for_message(
+                receipt.message_id
+            )[-1]
+            workspace.settle_drawing_reanalysis(
+                SettleDrawingReanalysis(
+                    command_id="settle-atomic-drawing-v2",
+                    message_id=receipt.message_id,
+                    source_task_id="drawing-task-atomic-v2",
+                    source_report_id="drawing-report-atomic-v2",
+                    expected_active_revision_id=first_revision.id,
+                    analyses=(second,),
+                    versions=DrawingAnalysisRevisionVersions(
+                        analyzer="analyzer-v2",
+                        model="vision-v2",
+                        prompt="prompt-v2",
+                        verifier="verifier-v2",
+                        policy="policy-v2",
+                    ),
+                    recorded_at=self.clock(),
+                )
+            )
+
+        store.after_initial_analysis = activate_second_revision
+        agent = ScriptedConversationAgent(
+            [{"questions": (), "draft": "Drawing checked."}]
+        )
+        worker = TrialWorker(
+            workspace=workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            drawing_understanding=RecordingDrawingUnderstanding(
+                _analyzed_result(attachment)
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-atomic-drawing-package",
+        )
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        active_revision = workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[-1]
+        frozen = workspace.frozen_drawing_input_for_run(processed.run_id)
+        self.assertIsNotNone(frozen)
+        assert frozen is not None
+        self.assertEqual(active_revision.version, 2)
+        self.assertEqual(frozen.analysis_revision_id, active_revision.id)
+        self.assertEqual(
+            tuple(
+                fact.value
+                for drawing in agent.turns[0].drawing_analyses
+                for fact in drawing.facts
+            ),
+            ("7075-T6",),
+        )
+        completed_nodes = tuple(
+            node
+            for node in workspace.view_run(processed.run_id).nodes
+            if node.name == "drawing_analysis_completed"
+        )
+        self.assertEqual(len(completed_nodes), 1)
+        self.assertIn(
+            f"drawing:{attachment.sha256}:page:1:line:9",
+            completed_nodes[0].evidence_refs,
+        )
+        self.assertNotIn(
+            _analyzed_result(attachment).facts[0].evidence.ref,
+            completed_nodes[0].evidence_refs,
         )
 
     def test_follow_up_drawing_is_appended_to_the_authoritative_inquiry(self) -> None:

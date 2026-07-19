@@ -192,6 +192,7 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
       candidates: [],
       drawingAnalyses: [{
         messageId: "message-001",
+        analysisRevisionId: "analysis-revision-001",
         attachmentId: "attachment-001",
         attachmentSha256: "c".repeat(64),
         disposition: "review_required",
@@ -208,6 +209,8 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
             confidence: 0.74,
             evidence: [{
               reference: `drawing:${"c".repeat(64)}:page:1:line:8`,
+              attachmentId: "attachment-001",
+              attachmentSha256: "c".repeat(64),
               page: 1,
               line: 8,
               kind: "vision_region",
@@ -245,7 +248,9 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
   assert.match(html, /图纸待复核/);
   assert.match(html, /螺纹/);
   assert.match(html, /M42×4-6g/);
-  assert.match(html, /查看证据/);
+  assert.match(html, /查看图纸证据/);
+  assert.doesNotMatch(html, /正在加载原图证据/);
+  assert.doesNotMatch(html, /查看整页上下文/);
   assert.match(html, /置信度 74%/);
   assert.match(html, /报价前必须处理/);
   assert.match(html, /尚无法确定这些值是否属于同一特征/);
@@ -255,6 +260,160 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
   assert.match(html, /手动填写/);
   assert.match(html, /暂时无法判断/);
   assert.match(html, /高级：指定候选所属特征/);
+});
+
+test("相同不可变图纸证据只读取一次，清空会话缓存后才重新读取", async () => {
+  const { createDrawingEvidenceBlobCache } = await loadOwnerModule();
+  const blobs = [new Blob(["first"]), new Blob(["second"])];
+  const calls = [];
+  const cache = createDrawingEvidenceBlobCache(async (...input) => {
+    calls.push(input);
+    return blobs[calls.length - 1];
+  });
+
+  const input = ["message-001", "revision-001", "drawing:sha:page:1:line:8", "crop"];
+  const first = cache.load(...input);
+  const concurrent = cache.load(...input);
+
+  assert.strictEqual(first, concurrent);
+  assert.strictEqual(await first, blobs[0]);
+  assert.strictEqual(await cache.load(...input), blobs[0]);
+  assert.equal(calls.length, 1);
+
+  cache.clear();
+  assert.strictEqual(await cache.load(...input), blobs[1]);
+  assert.equal(calls.length, 2);
+});
+
+test("老板后台突出当前图纸分析版本和沿用结果但不展开历史证据", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  const firstRevision = {
+    id: "analysis-revision-001",
+    messageId: "message-review-resolution",
+    version: 1,
+    recordedAt: "2026-07-19T09:00:00+08:00",
+    sourceTaskId: null,
+    sourceReportId: null,
+    supersedesRevisionId: null,
+    provenance: {
+      analyzer: "analyzer-v1",
+      model: "vision-v1",
+      prompt: "prompt-v1",
+      verifier: "verifier-v1",
+      policy: "policy-v1",
+    },
+    attachmentCount: 1,
+    factCount: 12,
+    reviewItemCount: 4,
+    inheritedCount: 0,
+    invalidatedCount: 0,
+    openReviewCount: 0,
+    reanalysisPending: false,
+    isActive: false,
+    evidence: "SHOULD_NOT_RENDER_HISTORICAL_EVIDENCE",
+  };
+  const activeRevision = {
+    ...firstRevision,
+    id: "analysis-revision-002",
+    version: 2,
+    recordedAt: "2026-07-19T10:00:00+08:00",
+    sourceTaskId: "drawing-task-002",
+    sourceReportId: "drawing-report-002",
+    supersedesRevisionId: firstRevision.id,
+    provenance: { ...firstRevision.provenance, model: "vision-v2" },
+    factCount: 14,
+    reviewItemCount: 2,
+    inheritedCount: 3,
+    invalidatedCount: 1,
+    openReviewCount: 1,
+    isActive: true,
+  };
+  snapshot.inquiry = {
+    ...snapshot.inquiry,
+    activeDrawingAnalysisRevision: activeRevision,
+    drawingAnalysisRevisionHistory: [firstRevision, activeRevision],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /第 2 次分析/);
+  assert.match(html, /自动沿用 3 项/);
+  assert.match(html, /需重新确认 1 项/);
+  assert.match(html, /分析历史（2）/);
+  assert.match(html, /只读查看此版/);
+  assert.match(html, /vision-v2/);
+  assert.match(html, /\u91cd\u65b0\u89e3\u6790\u56fe\u7eb8/);
+  assert.doesNotMatch(html, /SHOULD_NOT_RENDER_HISTORICAL_EVIDENCE/);
+});
+
+test("owner drawing revision shows a disabled pending state during reanalysis", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  snapshot.inquiry = {
+    ...snapshot.inquiry,
+    activeDrawingAnalysisRevision: {
+      id: "analysis-revision-001",
+      messageId: "message-review-resolution",
+      version: 1,
+      recordedAt: "2026-07-19T10:00:00+08:00",
+      sourceTaskId: "drawing-task-001",
+      sourceReportId: "drawing-report-001",
+      supersedesRevisionId: null,
+      provenance: {
+        analyzer: "analyzer-v1",
+        model: "vision-v1",
+        prompt: "prompt-v1",
+        verifier: "verifier-v1",
+        policy: "policy-v1",
+      },
+      attachmentCount: 1,
+      factCount: 12,
+      reviewItemCount: 0,
+      inheritedCount: 0,
+      invalidatedCount: 0,
+      openReviewCount: 0,
+      reanalysisPending: true,
+      isActive: true,
+    },
+    drawingAnalysisRevisionHistory: [],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "owner" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /<button[^>]*disabled=""[^>]*>\u6b63\u5728\u91cd\u65b0\u89e3\u6790<\/button>/);
+  assert.doesNotMatch(html, />\u91cd\u65b0\u89e3\u6790\u56fe\u7eb8<\/button>/);
+});
+
+test("owner inquiry upload archives drawings but leaves visual analysis to the backend worker", async () => {
+  const source = await readFile(
+    new URL("../app/owner/trial-console.tsx", import.meta.url),
+    "utf8",
+  );
+  const conversationStart = source.indexOf("function Conversation(");
+  const conversationEnd = source.indexOf("function DrawingReviewResolutionBanner", conversationStart);
+  assert.notEqual(conversationStart, -1);
+  assert.notEqual(conversationEnd, -1);
+  const conversationSource = source.slice(conversationStart, conversationEnd);
+
+  assert.match(conversationSource, /await uploadAttachment\(item\.file\)/);
+  assert.doesNotMatch(conversationSource, /analyzeDrawing|DrawingAnalysisView/);
+  assert.doesNotMatch(source, /analyzeDrawing=\{/);
+  const apiClientSource = await readFile(
+    new URL("../app/owner/api-client.ts", import.meta.url),
+    "utf8",
+  );
+  assert.match(apiClientSource, /async analyzeDrawing\(token, input\)/);
 });
 
 test("无法判断会停止自动报价并复用现有人工报价入口", async () => {
@@ -442,7 +601,7 @@ test("老板已裁决的图纸项显示当前结果和追加式历史，同时�
   assert.match(html, /处理历史（2）/);
   assert.match(html, /指定特征 · 所属特征：右上角螺纹孔/);
   assert.match(html, /已对照图纸确认/);
-  assert.match(html, /查看证据/);
+  assert.match(html, /查看图纸证据/);
 });
 
 test("图纸裁决提交在忙碌时拒绝重复，并在失败重试时复用同一幂等命令号", async () => {

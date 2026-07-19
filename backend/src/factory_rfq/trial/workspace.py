@@ -6,6 +6,7 @@ import json
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from hashlib import sha256
 from threading import RLock
 from typing import cast
 from uuid import uuid4
@@ -29,13 +30,20 @@ from factory_rfq.trial.contracts import (
     ConversationView,
     CustomerIntent,
     CustomerMessage,
+    DrawingAnalysisRevision,
+    DrawingAnalysisRevisionDraft,
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
+    DrawingPackageSnapshot,
     DrawingQuoteBasis,
     DrawingQuoteBasisValidation,
     DrawingQuoteSnapshot,
+    DrawingReanalysisRequest,
     DrawingReviewCandidateSnapshot,
+    DrawingReviewCarryForwardEvaluation,
+    DrawingReviewCarryForwardStatus,
     DrawingReviewDecision,
     DrawingReviewDecisionAction,
     DrawingReviewDecisionInput,
@@ -55,8 +63,11 @@ from factory_rfq.trial.contracts import (
     ReplayInput,
     ReplayReport,
     ReplayRunner,
+    RequestDrawingReanalysis,
     ResponseEvaluation,
     ResponseEvaluationInput,
+    SettleDrawingReanalysis,
+    SettleInitialDrawingAnalysis,
     StoredTrialEvent,
     TrialAgentAction,
     TrialEventStore,
@@ -67,9 +78,14 @@ from factory_rfq.trial.contracts import (
 )
 from factory_rfq.trial.drawing_review_policy import (
     DrawingQuoteGate,
+    DrawingReviewCarryForwardDisposition,
+    DrawingReviewState,
+    drawing_field_affects_quote,
     drawing_quote_basis_matches,
     drawing_review_items,
     evaluate_drawing_quote_snapshot,
+    plan_drawing_review_carry_forward,
+    resolve_drawing_reviews,
 )
 
 
@@ -87,6 +103,33 @@ class TrialQuoteBasisMissing(RuntimeError):
 
 class TrialQuoteBasisStale(RuntimeError):
     """Raised when current drawing facts no longer match a quote's frozen basis."""
+
+
+class TrialDrawingAnalysisRevisionStale(RuntimeError):
+    """Raised when an owner or worker writes against an inactive drawing revision."""
+
+
+class TrialDrawingInputStale(TrialDrawingAnalysisRevisionStale):
+    """Raised when a run's frozen drawing revision or owner decisions changed."""
+
+
+class TrialWorkSuperseded(RuntimeError):
+    """Raised when a newer customer message makes a drawing follow-up redundant."""
+
+
+_DRAWING_REVIEW_MANUAL_QUOTE_REASON = (
+    "drawing_review_unable_requires_manual_quote"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingEvidenceSource:
+    """One immutable revision-owned evidence item and its archived source file."""
+
+    message_id: str
+    analysis_revision_id: str
+    attachment: ArchivedAttachmentRef
+    evidence: DrawingEvidenceSnapshot
 
 
 @dataclass(slots=True)
@@ -139,6 +182,33 @@ class _State:
     drawing_analyses_by_message: dict[
         str, dict[str, DrawingAnalysisSnapshot]
     ] = field(default_factory=dict)
+    drawing_analysis_revisions: dict[str, DrawingAnalysisRevision] = field(
+        default_factory=dict
+    )
+    drawing_analysis_revision_ids_by_message: dict[str, list[str]] = field(
+        default_factory=dict
+    )
+    drawing_analysis_revision_id_by_command: dict[str, str] = field(
+        default_factory=dict
+    )
+    drawing_reanalysis_followup_work_id_by_revision: dict[str, str] = field(
+        default_factory=dict
+    )
+    drawing_reanalysis_requests: dict[str, DrawingReanalysisRequest] = field(
+        default_factory=dict
+    )
+    drawing_reanalysis_request_id_by_command: dict[str, str] = field(
+        default_factory=dict
+    )
+    pending_drawing_reanalysis_request_id_by_message: dict[str, str] = field(
+        default_factory=dict
+    )
+    drawing_review_carry_forwards: dict[
+        str, DrawingReviewCarryForwardEvaluation
+    ] = field(default_factory=dict)
+    drawing_review_carry_forward_ids_by_revision: dict[str, list[str]] = field(
+        default_factory=dict
+    )
     drawing_review_decisions: dict[str, DrawingReviewDecision] = field(
         default_factory=dict
     )
@@ -210,6 +280,29 @@ class _State:
             worker_heartbeats=dict(self.worker_heartbeats),
             drawing_analyses_by_message={
                 key: dict(value) for key, value in self.drawing_analyses_by_message.items()
+            },
+            drawing_analysis_revisions=dict(self.drawing_analysis_revisions),
+            drawing_analysis_revision_ids_by_message={
+                key: list(value)
+                for key, value in self.drawing_analysis_revision_ids_by_message.items()
+            },
+            drawing_analysis_revision_id_by_command=dict(
+                self.drawing_analysis_revision_id_by_command
+            ),
+            drawing_reanalysis_followup_work_id_by_revision=dict(
+                self.drawing_reanalysis_followup_work_id_by_revision
+            ),
+            drawing_reanalysis_requests=dict(self.drawing_reanalysis_requests),
+            drawing_reanalysis_request_id_by_command=dict(
+                self.drawing_reanalysis_request_id_by_command
+            ),
+            pending_drawing_reanalysis_request_id_by_message=dict(
+                self.pending_drawing_reanalysis_request_id_by_message
+            ),
+            drawing_review_carry_forwards=dict(self.drawing_review_carry_forwards),
+            drawing_review_carry_forward_ids_by_revision={
+                key: list(value)
+                for key, value in self.drawing_review_carry_forward_ids_by_revision.items()
             },
             drawing_review_decisions=dict(self.drawing_review_decisions),
             drawing_review_decision_ids_by_item={
@@ -290,27 +383,44 @@ class TrialWorkspace:
         )
 
     def receive_customer_message(self, command: ReceiveCustomerMessage) -> MessageReceipt:
+        initial_revision_draft = _drawing_revision_draft_for_receive(command)
         for _ in range(20):
             state = self._load()
             duplicate = self._receipt_for_source(state, command.source_message_id)
             if duplicate is not None:
                 original = state.messages[duplicate.message_id]
                 original_conversation = state.conversations[original.conversation_id]
-                original_analyses = tuple(
-                    state.drawing_analyses_by_message.get(original.id, {}).get(
-                        attachment.id
+                original_revisions = _drawing_analysis_revisions(state, original.id)
+                original_analyses = (
+                    original_revisions[0].analyses
+                    if original_revisions
+                    else tuple(
+                        state.drawing_analyses_by_message.get(original.id, {}).get(
+                            attachment.id
+                        )
+                        for attachment in original.attachments
+                        if attachment.id
+                        in state.drawing_analyses_by_message.get(original.id, {})
                     )
-                    for attachment in original.attachments
-                    if attachment.id
-                    in state.drawing_analyses_by_message.get(original.id, {})
                 )
                 if (
                     original.redacted_text != command.redacted_text
                     or original_conversation.customer_ref != command.customer_ref
                     or original.attachments != command.attachments
                     or (
-                        bool(command.drawing_analyses)
-                        and original_analyses != command.drawing_analyses
+                        initial_revision_draft is not None
+                        and original_analyses != initial_revision_draft.analyses
+                    )
+                    or (
+                        initial_revision_draft is not None
+                        and bool(original_revisions)
+                        and not original_revisions[0].command_id.startswith(
+                            "legacy-drawing-analysis:"
+                        )
+                        and not _drawing_revision_matches_draft(
+                            original_revisions[0],
+                            initial_revision_draft,
+                        )
                     )
                     or original_conversation.channel is not command.channel
                 ):
@@ -380,16 +490,86 @@ class TrialWorkspace:
                     },
                 )
             )
-            events.extend(
-                _drawing_analysis_event(
-                    message_id=message_id,
-                    analysis=analysis,
-                    recorded_at=command.received_at,
+            if initial_revision_draft is not None:
+                events.append(
+                    _drawing_analysis_revision_event(
+                        DrawingAnalysisRevision(
+                            id=self._new_id(),
+                            command_id=(
+                                "receive-initial-drawing-analysis:"
+                                f"{command.source_message_id}"
+                            ),
+                            message_id=message_id,
+                            version=1,
+                            analyses=initial_revision_draft.analyses,
+                            versions=initial_revision_draft.versions,
+                            recorded_at=initial_revision_draft.recorded_at,
+                            source_task_id=initial_revision_draft.source_task_id,
+                            source_report_id=initial_revision_draft.source_report_id,
+                            supersedes_revision_id=None,
+                        )
+                    )
                 )
-                for analysis in command.drawing_analyses
-            )
             work_item_id: str | None = None
             if accepted:
+                if command.attachments:
+                    for prior_message_id in conversation.message_ids:
+                        prior_message = state.messages[prior_message_id]
+                        drawing_content_changed = _drawing_content_changed(
+                            prior_message.attachments,
+                            command.attachments,
+                        )
+                        prior_task_id = (
+                            prior_message.pending_drawing_analysis_task_id
+                        )
+                        recorded = state.drawing_analyses_by_message.get(
+                            prior_message.id,
+                            {},
+                        )
+                        if (
+                            drawing_content_changed
+                            and prior_task_id is not None
+                            and not all(
+                                attachment.id in recorded
+                                for attachment in prior_message.attachments
+                            )
+                        ):
+                            events.append(
+                                _drawing_analysis_cancelled_event(
+                                    message_id=prior_message.id,
+                                    source_task_id=prior_task_id,
+                                    superseded_by_message_id=message_id,
+                                    cancelled_at=command.received_at,
+                                )
+                            )
+                        request_id = (
+                            state.pending_drawing_reanalysis_request_id_by_message.get(
+                                prior_message.id
+                            )
+                        )
+                        if drawing_content_changed and request_id is not None:
+                            events.append(
+                                _drawing_reanalysis_cancelled_event(
+                                    request=state.drawing_reanalysis_requests[
+                                        request_id
+                                    ],
+                                    superseded_by_message_id=message_id,
+                                    cancelled_at=command.received_at,
+                                )
+                            )
+                for work in state.work_items.values():
+                    if (
+                        work.conversation_id == conversation.id
+                        and work.trigger is WorkTrigger.DRAWING_ANALYSIS_COMPLETED
+                        and work.status is WorkStatus.PENDING
+                    ):
+                        events.append(
+                            _event(
+                                "work_cancelled",
+                                command.received_at,
+                                {"work_item_id": work.id},
+                            )
+                        )
                 work_item_id = self._new_id()
                 events.append(
                     _event(
@@ -435,6 +615,107 @@ class TrialWorkspace:
                 )
         raise TrialConcurrencyError("Could not receive a customer message after 20 retries.")
 
+    def cancel_initial_drawing_analysis_if_stale(
+        self,
+        *,
+        message_id: str,
+        source_task_id: str,
+        cancelled_at: datetime,
+    ) -> bool:
+        """Append a terminal cancellation when an unfinished V1 is inactive."""
+
+        if not message_id.strip() or not source_task_id.strip():
+            raise ValueError("drawing analysis cancellation identity must not be empty")
+        _require_aware("cancelled_at", cancelled_at)
+        for _ in range(20):
+            state = self._load()
+            message = state.messages.get(message_id)
+            if message is None:
+                raise KeyError(message_id)
+            pending_task_id = message.pending_drawing_analysis_task_id
+            if pending_task_id is None:
+                return False
+            if pending_task_id != source_task_id:
+                raise TrialIdempotencyConflict(
+                    "drawing analysis cancellation task identity changed"
+                )
+            conversation = state.conversations[message.conversation_id]
+            superseding_message_id = _superseding_drawing_message_id(
+                state,
+                conversation,
+                message.id,
+            )
+            if superseding_message_id is None:
+                return False
+            event = _drawing_analysis_cancelled_event(
+                message_id=message.id,
+                source_task_id=source_task_id,
+                superseded_by_message_id=superseding_message_id,
+                cancelled_at=cancelled_at,
+            )
+            if self._commit(state, (event,)):
+                return True
+        raise TrialConcurrencyError(
+            "Could not cancel stale initial drawing analysis after 20 retries."
+        )
+
+    def cancel_drawing_reanalysis_if_stale(
+        self,
+        *,
+        request_id: str,
+        cancelled_at: datetime,
+    ) -> bool:
+        """Append a terminal cancellation when a registered V2+ task is inactive."""
+
+        if not request_id.strip():
+            raise ValueError("drawing reanalysis cancellation identity must not be empty")
+        _require_aware("cancelled_at", cancelled_at)
+        for _ in range(20):
+            state = self._load()
+            request = state.drawing_reanalysis_requests.get(request_id)
+            if request is None:
+                raise KeyError(request_id)
+            pending_request_id = (
+                state.pending_drawing_reanalysis_request_id_by_message.get(
+                    request.message_id
+                )
+            )
+            if pending_request_id is None:
+                return False
+            if pending_request_id != request.id:
+                raise TrialIdempotencyConflict(
+                    "drawing reanalysis cancellation request identity changed"
+                )
+            message = state.messages[request.message_id]
+            conversation = state.conversations[message.conversation_id]
+            superseding_message_id = _superseding_drawing_message_id(
+                state,
+                conversation,
+                message.id,
+            )
+            active_revision = _active_drawing_analysis_revision(
+                state,
+                request.message_id,
+            )
+            if (
+                superseding_message_id is None
+                and active_revision is not None
+                and active_revision.id == request.base_revision_id
+            ):
+                return False
+            event = _drawing_reanalysis_cancelled_event(
+                request=request,
+                superseded_by_message_id=(
+                    superseding_message_id or request.message_id
+                ),
+                cancelled_at=cancelled_at,
+            )
+            if self._commit(state, (event,)):
+                return True
+        raise TrialConcurrencyError(
+            "Could not cancel stale drawing reanalysis after 20 retries."
+        )
+
     def link_inquiry(self, conversation_id: str, inquiry_id: str) -> ConversationView:
         if not inquiry_id.strip():
             raise ValueError("inquiry_id must not be empty")
@@ -459,11 +740,20 @@ class TrialWorkspace:
         *,
         message_id: str,
         analysis: DrawingAnalysisSnapshot,
+        versions: DrawingAnalysisRevisionVersions,
         recorded_at: datetime,
+        source_task_id: str | None = None,
+        source_report_id: str | None = None,
     ) -> DrawingAnalysisSnapshot:
-        """Freeze one normalized analysis once so retries and replays use identical input."""
+        """Stage a partial package or persist a complete explicit inline V1."""
 
         _require_aware("recorded_at", recorded_at)
+        for name, value in (
+            ("source_task_id", source_task_id),
+            ("source_report_id", source_report_id),
+        ):
+            if value is not None and not value.strip():
+                raise ValueError(f"drawing analysis {name} must not be empty")
         for _ in range(20):
             state = self._load()
             message = state.messages.get(message_id)
@@ -475,109 +765,584 @@ class TrialWorkspace:
             )
             if attachment is None or attachment.sha256 != analysis.attachment_sha256:
                 raise ValueError("drawing analysis must match an attachment on its message")
-            existing = state.drawing_analyses_by_message.get(message_id, {}).get(
-                analysis.attachment_id
+            revisions = _drawing_analysis_revisions(state, message_id)
+            initial_by_attachment = (
+                {
+                    item.attachment_id: item
+                    for item in revisions[0].analyses
+                }
+                if revisions
+                else state.drawing_analyses_by_message.get(message_id, {})
             )
+            existing = initial_by_attachment.get(analysis.attachment_id)
             if existing is not None:
                 if existing == analysis:
                     return existing
                 raise TrialIdempotencyConflict(
                     "a frozen drawing analysis cannot be replaced with different content"
                 )
-            event = _drawing_analysis_event(
-                message_id=message_id,
-                analysis=analysis,
-                recorded_at=recorded_at,
-            )
-            if self._commit(state, (event,)):
+            prospective = {**initial_by_attachment, analysis.attachment_id: analysis}
+            if len(prospective) == len(message.attachments):
+                ordered = tuple(
+                    prospective[item.id] for item in message.attachments
+                )
+                revision = DrawingAnalysisRevision(
+                    id=self._new_id(),
+                    command_id=f"record-initial-drawing-analysis:{message_id}",
+                    message_id=message_id,
+                    version=1,
+                    analyses=ordered,
+                    versions=versions,
+                    recorded_at=recorded_at,
+                    source_task_id=source_task_id,
+                    source_report_id=source_report_id,
+                    supersedes_revision_id=None,
+                )
+                events = (_drawing_analysis_revision_event(revision),)
+            else:
+                events = (
+                    _drawing_analysis_event(
+                        message_id=message_id,
+                        analysis=analysis,
+                        recorded_at=recorded_at,
+                    ),
+                )
+            if self._commit(state, events):
                 return analysis
         raise TrialConcurrencyError("Could not record drawing analysis after 20 retries.")
 
     def settle_drawing_analyses(
         self,
-        *,
-        message_id: str,
-        analyses: tuple[DrawingAnalysisSnapshot, ...],
-        recorded_at: datetime,
+        command: SettleInitialDrawingAnalysis,
     ) -> WorkItem:
-        """Atomically freeze a completed drawing task and queue its follow-up run."""
+        """Persist a complete explicit V1 and queue its revision-bound follow-up."""
 
-        _require_aware("recorded_at", recorded_at)
-        if not analyses:
-            raise ValueError("settled drawing analyses must not be empty")
         for _ in range(20):
             state = self._load()
-            message = state.messages.get(message_id)
+            message = state.messages.get(command.message_id)
             if message is None:
-                raise KeyError(message_id)
+                raise KeyError(command.message_id)
             if message.pending_drawing_analysis_task_id is None:
+                conversation = state.conversations[message.conversation_id]
+                if (
+                    _superseding_drawing_message_id(
+                        state,
+                        conversation,
+                        message.id,
+                    )
+                    is not None
+                ):
+                    raise TrialDrawingAnalysisRevisionStale(
+                        "initial drawing analysis requires the active drawing message"
+                    )
                 raise ValueError("only a pending drawing message can be settled")
+            if (
+                command.revision.source_task_id
+                != message.pending_drawing_analysis_task_id
+            ):
+                raise ValueError(
+                    "initial drawing analysis must preserve its pending task identity"
+                )
             attachments = {item.id: item for item in message.attachments}
-            by_attachment = {item.attachment_id: item for item in analyses}
-            if len(by_attachment) != len(analyses) or set(by_attachment) != set(attachments):
+            by_attachment = {
+                item.attachment_id: item for item in command.revision.analyses
+            }
+            if set(by_attachment) != set(attachments):
                 raise ValueError("settled analyses must cover every message attachment once")
             if any(
                 attachments[attachment_id].sha256 != analysis.attachment_sha256
                 for attachment_id, analysis in by_attachment.items()
             ):
                 raise ValueError("settled drawing analyses must match attachment hashes")
+            ordered_incoming = tuple(
+                by_attachment[attachment.id] for attachment in message.attachments
+            )
 
-            recorded = state.drawing_analyses_by_message.get(message_id, {})
+            existing_revision_id = state.drawing_analysis_revision_id_by_command.get(
+                command.command_id
+            )
+            if existing_revision_id is not None:
+                existing_revision = state.drawing_analysis_revisions[
+                    existing_revision_id
+                ]
+                if not _same_initial_drawing_analysis(existing_revision, command):
+                    raise TrialIdempotencyConflict(
+                        "initial drawing analysis command id was reused with different content"
+                    )
+                work_id = state.drawing_followup_work_id_by_message.get(message.id)
+                if work_id is None:
+                    work_id = state.drawing_reanalysis_followup_work_id_by_revision.get(
+                        existing_revision.id
+                    )
+                if work_id is None:
+                    raise ValueError("initial drawing analysis has no follow-up work")
+                return state.work_items[work_id]
+
+            conversation = state.conversations[message.conversation_id]
+            if (
+                _superseding_drawing_message_id(
+                    state,
+                    conversation,
+                    message.id,
+                )
+                is not None
+            ):
+                raise TrialDrawingAnalysisRevisionStale(
+                    "initial drawing analysis requires the active drawing message"
+                )
+            revisions = _drawing_analysis_revisions(state, message.id)
+            initial_analyses = revisions[0].analyses if revisions else ()
+            initial_by_attachment = (
+                {item.attachment_id: item for item in initial_analyses}
+                if revisions
+                else state.drawing_analyses_by_message.get(message.id, {})
+            )
+            existing_work_id = state.drawing_followup_work_id_by_message.get(message.id)
+            if existing_work_id is not None:
+                if initial_analyses != ordered_incoming:
+                    raise TrialIdempotencyConflict(
+                        "a frozen drawing analysis cannot be replaced with different content"
+                    )
+                return state.work_items[existing_work_id]
+            if state.drawing_analysis_revision_ids_by_message.get(message.id):
+                raise TrialIdempotencyConflict(
+                    "an initial drawing analysis revision already exists"
+                )
+
+            recorded = initial_by_attachment
             for attachment_id, existing in recorded.items():
                 incoming = by_attachment.get(attachment_id)
                 if incoming is None or incoming != existing:
                     raise TrialIdempotencyConflict(
                         "a frozen drawing analysis cannot be replaced with different content"
                     )
-            existing_work_id = state.drawing_followup_work_id_by_message.get(message_id)
-            if existing_work_id is not None:
-                return state.work_items[existing_work_id]
-
+            revision = DrawingAnalysisRevision(
+                id=self._new_id(),
+                command_id=command.command_id,
+                message_id=message.id,
+                version=1,
+                analyses=ordered_incoming,
+                versions=command.revision.versions,
+                recorded_at=command.revision.recorded_at,
+                source_task_id=command.revision.source_task_id,
+                source_report_id=command.revision.source_report_id,
+                supersedes_revision_id=None,
+            )
             work_item_id = self._new_id()
-            events = [
-                _drawing_analysis_event(
-                    message_id=message_id,
-                    analysis=analysis,
-                    recorded_at=recorded_at,
-                )
-                for attachment_id, analysis in by_attachment.items()
-                if attachment_id not in recorded
-            ]
-            events.append(
+            events = (
+                _drawing_analysis_revision_event(revision),
                 _event(
                     "work_queued",
-                    recorded_at,
+                    command.revision.recorded_at,
                     {
                         "id": work_item_id,
                         "conversation_id": message.conversation_id,
                         "message_id": message.id,
                         "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
+                        "analysis_revision_id": revision.id,
                     },
-                )
+                ),
             )
-            if self._commit(state, tuple(events)):
+            if self._commit(state, events):
                 return WorkItem(
                     id=work_item_id,
                     conversation_id=message.conversation_id,
                     message_id=message.id,
                     status=WorkStatus.PENDING,
-                    created_at=recorded_at,
+                    created_at=command.revision.recorded_at,
                     trigger=WorkTrigger.DRAWING_ANALYSIS_COMPLETED,
+                    analysis_revision_id=revision.id,
                 )
         raise TrialConcurrencyError("Could not settle drawing analyses after 20 retries.")
 
     def drawing_analyses_for_message(
-        self, message_id: str
+        self,
+        message_id: str,
+        *,
+        analysis_revision_id: str | None = None,
     ) -> tuple[DrawingAnalysisSnapshot, ...]:
         state = self._load()
         message = state.messages.get(message_id)
         if message is None:
             raise KeyError(message_id)
+        if analysis_revision_id is not None:
+            return _drawing_analysis_revision_by_id(
+                state,
+                message_id,
+                analysis_revision_id,
+            ).analyses
         by_attachment = state.drawing_analyses_by_message.get(message_id, {})
         return tuple(
             by_attachment[attachment.id]
             for attachment in message.attachments
             if attachment.id in by_attachment
+        )
+
+    def drawing_package_snapshot(
+        self,
+        message_id: str,
+        *,
+        analysis_revision_id: str | None = None,
+        include_history: bool = False,
+    ) -> DrawingPackageSnapshot:
+        """Read analyses, decisions and revision identity from one state load."""
+
+        state = self._load()
+        if message_id not in state.messages:
+            raise KeyError(message_id)
+        return _drawing_package_snapshot_from_state(
+            state,
+            message_id,
+            analysis_revision_id=analysis_revision_id,
+            include_history=include_history,
+        )
+
+    def drawing_evidence_source(
+        self,
+        message_id: str,
+        analysis_revision_id: str,
+        evidence_ref: str,
+    ) -> DrawingEvidenceSource:
+        """Resolve only evidence persisted on the requested immutable revision."""
+
+        if not evidence_ref.strip():
+            raise ValueError("drawing evidence ref must not be empty")
+        state = self._load()
+        message = state.messages.get(message_id)
+        if message is None:
+            raise KeyError(message_id)
+        revision = _drawing_analysis_revision_by_id(
+            state,
+            message_id,
+            analysis_revision_id,
+        )
+        matches = {
+            evidence
+            for analysis in revision.analyses
+            for evidence in (
+                *(
+                    fact.evidence
+                    for fact in analysis.facts
+                    if fact.evidence is not None and fact.evidence.ref == evidence_ref
+                ),
+                *(
+                    candidate_evidence
+                    for item in drawing_review_items(analysis)
+                    for candidate in item.candidates
+                    for candidate_evidence in candidate.evidence
+                    if candidate_evidence.ref == evidence_ref
+                ),
+            )
+        }
+        if not matches:
+            raise KeyError(evidence_ref)
+        if len(matches) != 1:
+            raise ValueError("drawing evidence ref is ambiguous on the requested revision")
+        evidence = next(iter(matches))
+        attachment = next(
+            (
+                item
+                for item in message.attachments
+                if item.id == evidence.attachment_id
+                and item.sha256 == evidence.attachment_sha256
+            ),
+            None,
+        )
+        if attachment is None:
+            raise ValueError("drawing evidence does not match the message attachments")
+        return DrawingEvidenceSource(
+            message_id=message.id,
+            analysis_revision_id=revision.id,
+            attachment=attachment,
+            evidence=evidence,
+        )
+
+    def active_drawing_package_snapshot(
+        self,
+        conversation_id: str,
+        *,
+        include_history: bool = False,
+    ) -> DrawingPackageSnapshot | None:
+        """Read the latest drawing message and its package from one state load."""
+
+        state = self._load()
+        conversation = self._conversation(state, conversation_id)
+        message_id = _active_drawing_message_id(state, conversation)
+        if message_id is None:
+            return None
+        return _drawing_package_snapshot_from_state(
+            state,
+            message_id,
+            include_history=include_history,
+        )
+
+    def drawing_analysis_revisions_for_message(
+        self,
+        message_id: str,
+    ) -> tuple[DrawingAnalysisRevision, ...]:
+        state = self._load()
+        if message_id not in state.messages:
+            raise KeyError(message_id)
+        return _drawing_analysis_revisions(state, message_id)
+
+    def drawing_review_carry_forwards_for_revision(
+        self,
+        revision_id: str,
+    ) -> tuple[DrawingReviewCarryForwardEvaluation, ...]:
+        """Return the append-only carry-forward audit for one analysis revision."""
+
+        if not revision_id.strip():
+            raise ValueError("drawing analysis revision id must not be empty")
+        state = self._load()
+        if not any(
+            revision.id == revision_id
+            for message_id in state.messages
+            for revision in _drawing_analysis_revisions(state, message_id)
+        ):
+            raise KeyError(revision_id)
+        return tuple(
+            state.drawing_review_carry_forwards[item]
+            for item in state.drawing_review_carry_forward_ids_by_revision.get(
+                revision_id,
+                (),
+            )
+        )
+
+    def request_drawing_reanalysis(
+        self,
+        command: RequestDrawingReanalysis,
+    ) -> DrawingReanalysisRequest:
+        """Register one in-flight vision task before it can replace active facts."""
+
+        for _ in range(20):
+            state = self._load()
+            message = state.messages.get(command.message_id)
+            if message is None:
+                raise KeyError(command.message_id)
+            existing_id = state.drawing_reanalysis_request_id_by_command.get(
+                command.command_id
+            )
+            if existing_id is not None:
+                existing = state.drawing_reanalysis_requests[existing_id]
+                if _same_drawing_reanalysis_request(existing, command):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "drawing reanalysis request command id was reused"
+                )
+            current = _active_drawing_analysis_revision(state, command.message_id)
+            if current is None:
+                raise ValueError("drawing reanalysis requires an existing analysis")
+            if current.id != command.expected_active_revision_id:
+                raise TrialDrawingAnalysisRevisionStale(
+                    "drawing reanalysis was requested for an inactive revision"
+                )
+            conversation = state.conversations[message.conversation_id]
+            if (
+                _superseding_drawing_message_id(
+                    state,
+                    conversation,
+                    message.id,
+                )
+                is not None
+            ):
+                raise TrialDrawingAnalysisRevisionStale(
+                    "drawing reanalysis requires the active drawing message"
+                )
+            if message.id in state.pending_drawing_reanalysis_request_id_by_message:
+                raise ValueError("drawing reanalysis is already pending for this message")
+            request = DrawingReanalysisRequest(
+                id=self._new_id(),
+                command_id=command.command_id,
+                message_id=message.id,
+                base_revision_id=current.id,
+                source_task_id=command.source_task_id,
+                attachment_sha256s=tuple(
+                    attachment.sha256 for attachment in message.attachments
+                ),
+                requested_at=command.requested_at,
+            )
+            event = _event(
+                "drawing_reanalysis_requested",
+                command.requested_at,
+                {
+                    "id": request.id,
+                    "command_id": request.command_id,
+                    "message_id": request.message_id,
+                    "base_revision_id": request.base_revision_id,
+                    "source_task_id": request.source_task_id,
+                    "attachment_sha256s": list(request.attachment_sha256s),
+                },
+            )
+            if self._commit(state, (event,)):
+                return request
+        raise TrialConcurrencyError(
+            "Could not request drawing reanalysis after 20 retries."
+        )
+
+    def drawing_reanalysis_request_for_command(
+        self,
+        command_id: str,
+    ) -> DrawingReanalysisRequest | None:
+        if not command_id.strip():
+            raise ValueError("drawing reanalysis request command id must not be empty")
+        state = self._load()
+        request_id = state.drawing_reanalysis_request_id_by_command.get(command_id)
+        return (
+            state.drawing_reanalysis_requests[request_id]
+            if request_id is not None
+            else None
+        )
+
+    def settle_drawing_reanalysis(
+        self,
+        command: SettleDrawingReanalysis,
+    ) -> WorkItem:
+        """Append a complete drawing revision and queue its follow-up Agent run."""
+
+        for _ in range(20):
+            state = self._load()
+            message = state.messages.get(command.message_id)
+            if message is None:
+                raise KeyError(command.message_id)
+            existing_revision_id = state.drawing_analysis_revision_id_by_command.get(
+                command.command_id
+            )
+            if existing_revision_id is not None:
+                existing = state.drawing_analysis_revisions[existing_revision_id]
+                if not _same_drawing_reanalysis(existing, command):
+                    raise TrialIdempotencyConflict(
+                        "drawing reanalysis command id was reused with different content"
+                    )
+                work_id = state.drawing_reanalysis_followup_work_id_by_revision.get(
+                    existing.id
+                )
+                if work_id is None:
+                    raise ValueError("drawing reanalysis revision has no follow-up work")
+                return state.work_items[work_id]
+
+            conversation = state.conversations[message.conversation_id]
+            if (
+                _superseding_drawing_message_id(
+                    state,
+                    conversation,
+                    message.id,
+                )
+                is not None
+            ):
+                raise TrialDrawingAnalysisRevisionStale(
+                    "drawing reanalysis requires the active drawing message"
+                )
+            current = _active_drawing_analysis_revision(state, command.message_id)
+            if current is None:
+                raise ValueError("drawing reanalysis requires an existing analysis")
+            if current.id != command.expected_active_revision_id:
+                raise TrialDrawingAnalysisRevisionStale(
+                    "drawing reanalysis was completed against an inactive revision"
+                )
+            pending_request_id = (
+                state.pending_drawing_reanalysis_request_id_by_message.get(
+                    command.message_id
+                )
+            )
+            if pending_request_id is not None:
+                pending_request = state.drawing_reanalysis_requests[
+                    pending_request_id
+                ]
+                if (
+                    pending_request.base_revision_id
+                    != command.expected_active_revision_id
+                    or pending_request.source_task_id != command.source_task_id
+                ):
+                    raise ValueError(
+                        "drawing reanalysis settlement does not match its pending task"
+                    )
+            attachments = {item.id: item for item in message.attachments}
+            by_attachment = {item.attachment_id: item for item in command.analyses}
+            if len(by_attachment) != len(command.analyses) or set(by_attachment) != set(
+                attachments
+            ):
+                raise ValueError(
+                    "drawing reanalysis must cover every message attachment once"
+                )
+            if any(
+                attachments[attachment_id].sha256 != analysis.attachment_sha256
+                for attachment_id, analysis in by_attachment.items()
+            ):
+                raise ValueError("drawing reanalysis must match attachment hashes")
+
+            revision = DrawingAnalysisRevision(
+                id=self._new_id(),
+                command_id=command.command_id,
+                message_id=command.message_id,
+                version=current.version + 1,
+                analyses=tuple(
+                    by_attachment[attachment.id] for attachment in message.attachments
+                ),
+                versions=command.versions,
+                recorded_at=command.recorded_at,
+                source_task_id=command.source_task_id,
+                source_report_id=command.source_report_id,
+                supersedes_revision_id=current.id,
+            )
+            work_item_id = self._new_id()
+            carry_forward_events = _drawing_review_carry_forward_events(
+                state,
+                source_revision=current,
+                target_revision=revision,
+                evaluated_at=command.recorded_at,
+                new_id=self._new_id,
+            )
+            superseded_work_events = tuple(
+                _event(
+                    "work_cancelled",
+                    command.recorded_at,
+                    {"work_item_id": work.id},
+                )
+                for work in state.work_items.values()
+                if work.message_id == message.id
+                and work.analysis_revision_id is not None
+                and work.status is WorkStatus.PENDING
+            )
+            superseded_manual_quote_task_events = tuple(
+                _event(
+                    "owner_task_resolved",
+                    command.recorded_at,
+                    {"id": task.id},
+                )
+                for task in _drawing_review_manual_quote_tasks_for_revision(
+                    state,
+                    current,
+                )
+            )
+            events = (
+                _drawing_analysis_revision_event(revision),
+                *carry_forward_events,
+                *superseded_work_events,
+                *superseded_manual_quote_task_events,
+                _event(
+                    "work_queued",
+                    command.recorded_at,
+                    {
+                        "id": work_item_id,
+                        "conversation_id": message.conversation_id,
+                        "message_id": message.id,
+                        "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
+                        "analysis_revision_id": revision.id,
+                    },
+                ),
+            )
+            if self._commit(state, events):
+                return WorkItem(
+                    id=work_item_id,
+                    conversation_id=message.conversation_id,
+                    message_id=message.id,
+                    status=WorkStatus.PENDING,
+                    created_at=command.recorded_at,
+                    trigger=WorkTrigger.DRAWING_ANALYSIS_COMPLETED,
+                    analysis_revision_id=revision.id,
+                )
+        raise TrialConcurrencyError(
+            "Could not settle drawing reanalysis after 20 retries."
         )
 
     def decide_drawing_review(
@@ -590,21 +1355,51 @@ class TrialWorkspace:
             state = self._load()
             if command.message_id not in state.messages:
                 raise KeyError(command.message_id)
-            review_item = _find_drawing_review_item(
+            active_revision = _active_drawing_analysis_revision(
                 state,
-                message_id=command.message_id,
-                review_item_id=command.review_item_id,
+                command.message_id,
             )
+            if active_revision is None:
+                raise ValueError("drawing review requires an existing analysis")
             existing_id = state.drawing_review_decision_id_by_command.get(
                 command.command_id
             )
             if existing_id is not None:
                 existing = state.drawing_review_decisions[existing_id]
+                existing_revision_id = existing.analysis_revision_id
+                if existing_revision_id is None:
+                    raise ValueError("drawing review decision has no analysis revision")
+                review_item = _find_drawing_review_item(
+                    state,
+                    message_id=command.message_id,
+                    review_item_id=command.review_item_id,
+                    revision_id=existing_revision_id,
+                )
                 if _same_drawing_review_decision(existing, command, review_item):
                     return existing
                 raise TrialIdempotencyConflict(
                     "drawing review command id was reused with different content"
                 )
+            if (
+                command.message_id
+                in state.pending_drawing_reanalysis_request_id_by_message
+            ):
+                raise TrialDrawingAnalysisRevisionStale(
+                    "drawing review is unavailable while reanalysis is pending"
+                )
+            if (
+                command.expected_analysis_revision_id is not None
+                and command.expected_analysis_revision_id != active_revision.id
+            ):
+                raise TrialDrawingAnalysisRevisionStale(
+                    "drawing review was submitted for an inactive analysis revision"
+                )
+            review_item = _find_drawing_review_item(
+                state,
+                message_id=command.message_id,
+                review_item_id=command.review_item_id,
+                revision_id=active_revision.id,
+            )
 
             candidates = {item.id: item for item in review_item.candidates}
             candidate = (
@@ -619,7 +1414,7 @@ class TrialWorkspace:
                 if command.action is DrawingReviewDecisionAction.MANUAL_VALUE
                 else (candidate.value if candidate is not None else None)
             )
-            history_key = (command.message_id, command.review_item_id)
+            history_key = (active_revision.id, command.review_item_id)
             history = state.drawing_review_decision_ids_by_item.get(
                 history_key,
                 [],
@@ -637,25 +1432,77 @@ class TrialWorkspace:
                 subject_ref=command.subject_ref,
                 note=command.note,
                 supersedes_decision_id=(history[-1] if history else None),
+                analysis_revision_id=active_revision.id,
             )
-            event = _event(
-                "drawing_review_decided",
-                command.decided_at,
-                {
-                    "id": decision.id,
-                    "command_id": decision.command_id,
-                    "message_id": decision.message_id,
-                    "review_item_id": decision.review_item_id,
-                    "action": decision.action.value,
-                    "decided_by": decision.decided_by,
-                    "candidate_id": decision.candidate_id,
-                    "resolved_value": decision.resolved_value,
-                    "subject_ref": decision.subject_ref,
-                    "note": decision.note,
-                    "supersedes_decision_id": decision.supersedes_decision_id,
-                },
+            events = [_drawing_review_decision_event(decision)]
+            existing_manual_quote_task = _drawing_review_manual_quote_task(
+                state,
+                history,
             )
-            if self._commit(state, (event,)):
+            requires_manual_quote = _drawing_review_requires_manual_quote(
+                state,
+                revision=active_revision,
+                review_item=review_item,
+                decision=decision,
+            )
+            if existing_manual_quote_task is not None:
+                events.append(
+                    _event(
+                        "owner_task_resolved",
+                        command.decided_at,
+                        {
+                            "id": existing_manual_quote_task.id,
+                            "resolution": (
+                                "superseded_by_drawing_review_decision"
+                                if requires_manual_quote
+                                else "drawing_review_resolved"
+                            ),
+                            "superseded_by_decision_id": (
+                                decision.id if requires_manual_quote else None
+                            ),
+                        },
+                    )
+                )
+            if requires_manual_quote:
+                events.append(
+                    _event(
+                        "owner_task_opened",
+                        command.decided_at,
+                        {
+                            "id": self._new_id(),
+                            "conversation_id": state.messages[
+                                command.message_id
+                            ].conversation_id,
+                            "response_id": (
+                                f"drawing-review-decision:{decision.id}"
+                            ),
+                            "kind": OwnerTaskKind.HUMAN_HANDOFF.value,
+                            "reason_code": _DRAWING_REVIEW_MANUAL_QUOTE_REASON,
+                        },
+                    )
+                )
+            if _drawing_review_decision_needs_followup(
+                state,
+                revision=active_revision,
+                review_item=review_item,
+                decision=decision,
+            ):
+                events.append(
+                    _event(
+                        "work_queued",
+                        command.decided_at,
+                        {
+                            "id": self._new_id(),
+                            "conversation_id": state.messages[
+                                command.message_id
+                            ].conversation_id,
+                            "message_id": command.message_id,
+                            "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
+                            "analysis_revision_id": active_revision.id,
+                        },
+                    )
+                )
+            if self._commit(state, tuple(events)):
                 return decision
         raise TrialConcurrencyError(
             "Could not record the drawing review decision after 20 retries."
@@ -670,45 +1517,49 @@ class TrialWorkspace:
         if not review_item_id.strip():
             raise ValueError("drawing review item id must not be empty")
         state = self._load()
-        keys = (
-            ((message_id, review_item_id),)
-            if message_id is not None
-            else tuple(
-                sorted(
-                    key
-                    for key in state.drawing_review_decision_ids_by_item
-                    if key[1] == review_item_id
-                )
-            )
-        )
+        active_revision_id: str | None = None
+        if message_id is not None:
+            if message_id not in state.messages:
+                raise KeyError(message_id)
+            active_revision = _active_drawing_analysis_revision(state, message_id)
+            active_revision_id = active_revision.id if active_revision is not None else None
         return tuple(
-            state.drawing_review_decisions[decision_id]
-            for key in keys
-            for decision_id in state.drawing_review_decision_ids_by_item.get(key, ())
+            decision
+            for decision in sorted(
+                state.drawing_review_decisions.values(),
+                key=lambda item: state.drawing_review_decision_ordinal_by_id[item.id],
+            )
+            if decision.review_item_id == review_item_id
+            and (message_id is None or decision.message_id == message_id)
+            and (
+                message_id is None
+                or decision.analysis_revision_id == active_revision_id
+            )
         )
 
     def drawing_review_decisions_for_message(
         self,
         message_id: str,
+        *,
+        analysis_revision_id: str | None = None,
     ) -> tuple[DrawingReviewDecision, ...]:
         """Return one message's decision history with a single event-log replay."""
 
         state = self._load()
         if message_id not in state.messages:
             raise KeyError(message_id)
-        review_item_ids = {
-            item.id
-            for analysis in state.drawing_analyses_by_message.get(message_id, {}).values()
-            for item in drawing_review_items(analysis)
-        }
-        return tuple(
-            state.drawing_review_decisions[decision_id]
-            for review_item_id in sorted(review_item_ids)
-            for decision_id in state.drawing_review_decision_ids_by_item.get(
-                (message_id, review_item_id),
-                (),
+        active_revision = (
+            _drawing_analysis_revision_by_id(
+                state,
+                message_id,
+                analysis_revision_id,
             )
+            if analysis_revision_id is not None
+            else _active_drawing_analysis_revision(state, message_id)
         )
+        if active_revision is None:
+            return ()
+        return _drawing_review_decisions_for_revision(state, active_revision)
 
     def claim_next(self, *, worker_id: str, claimed_at: datetime) -> WorkItem | None:
         if not worker_id.strip():
@@ -763,6 +1614,22 @@ class TrialWorkspace:
             pending.append((message, task_id))
         return tuple(pending)
 
+    def pending_drawing_reanalyses(
+        self,
+    ) -> tuple[tuple[CustomerMessage, DrawingReanalysisRequest], ...]:
+        """Registered V2+ tasks that have not yet produced an immutable revision."""
+
+        state = self._load()
+        return tuple(
+            (
+                state.messages[message_id],
+                state.drawing_reanalysis_requests[request_id],
+            )
+            for message_id, request_id in sorted(
+                state.pending_drawing_reanalysis_request_id_by_message.items()
+            )
+        )
+
     def begin_agent_run(self, spec: AgentRunSpec) -> AgentRun:
         for _ in range(20):
             state = self._load()
@@ -813,23 +1680,36 @@ class TrialWorkspace:
         source_message_id: str | None,
         decision_ids: tuple[str, ...],
         frozen_at: datetime,
+        analysis_revision_id: str | None = None,
     ) -> FrozenDrawingInput:
         """Append the exact drawing input once before the run enters the model."""
 
-        requested = FrozenDrawingInput(
-            run_id=run_id,
-            source_message_id=source_message_id,
-            decision_ids=decision_ids,
-            frozen_at=frozen_at,
-        )
         for _ in range(20):
             state = self._load()
             run = self._run(state, run_id)
+            resolved_revision_id = analysis_revision_id
+            if source_message_id is not None and resolved_revision_id is None:
+                active_revision = _active_drawing_analysis_revision(
+                    state,
+                    source_message_id,
+                )
+                resolved_revision_id = (
+                    active_revision.id if active_revision is not None else None
+                )
+            requested = FrozenDrawingInput(
+                run_id=run_id,
+                source_message_id=source_message_id,
+                decision_ids=decision_ids,
+                frozen_at=frozen_at,
+                analysis_revision_id=resolved_revision_id,
+            )
             existing = state.frozen_drawing_input_by_run.get(run_id)
             if existing is not None:
                 if (
                     existing.source_message_id == requested.source_message_id
                     and existing.decision_ids == requested.decision_ids
+                    and existing.analysis_revision_id
+                    == requested.analysis_revision_id
                 ):
                     return existing
                 raise TrialIdempotencyConflict(
@@ -845,6 +1725,7 @@ class TrialWorkspace:
                     "run_id": run_id,
                     "source_message_id": source_message_id,
                     "decision_ids": list(decision_ids),
+                    "analysis_revision_id": resolved_revision_id,
                 },
             )
             if self._commit(state, (event,)):
@@ -927,6 +1808,9 @@ class TrialWorkspace:
                 inquiry_id=inquiry_id,
                 quote_version=quote_version,
                 active_drawing_message_id=gate.snapshot.active_message_id,
+                active_analysis_revision_id=(
+                    gate.snapshot.active_analysis_revision_id
+                ),
                 attachment_fingerprint=gate.attachment_fingerprint,
                 fact_digest=gate.fact_digest,
                 decision_ids=gate.decision_ids,
@@ -1123,6 +2007,20 @@ class TrialWorkspace:
             work = self._work_item(state, run.work_item_id)
             if work.status is not WorkStatus.CLAIMED:
                 raise ValueError("the Agent work item is no longer claimed")
+            _require_work_not_superseded(state, work)
+            _require_current_frozen_drawing_input(state, run.id)
+            if work.analysis_revision_id is not None:
+                active_revision = _active_drawing_analysis_revision(
+                    state,
+                    work.message_id,
+                )
+                if (
+                    active_revision is None
+                    or active_revision.id != work.analysis_revision_id
+                ):
+                    raise TrialDrawingAnalysisRevisionStale(
+                        "Agent response belongs to an inactive drawing revision"
+                    )
             conversation = self._conversation(state, run.conversation_id)
             repeated = sorted(set(command.guided_fields) & conversation.guided_fields)
             if repeated:
@@ -1240,6 +2138,12 @@ class TrialWorkspace:
             if run.status is not AgentRunStatus.RUNNING:
                 raise ValueError("only a running Agent run can fail")
             work = self._work_item(state, run.work_item_id)
+            work_event_kind = (
+                "work_cancelled"
+                if error_code
+                in {"drawing_analysis_revision_stale", "work_superseded"}
+                else "work_failed"
+            )
             events = (
                 _event(
                     "run_failed",
@@ -1247,7 +2151,7 @@ class TrialWorkspace:
                     {"run_id": run.id, "error_code": error_code},
                 ),
                 _event(
-                    "work_failed",
+                    work_event_kind,
                     failed_at,
                     {"work_item_id": work.id},
                 ),
@@ -1429,16 +2333,20 @@ class TrialWorkspace:
                 expected_conversation_id=conversation.id,
             )
             if frozen_drawing_input is not None:
-                drawing_message_id, frozen_decision_ids = frozen_drawing_input
+                (
+                    drawing_message_id,
+                    frozen_analysis_revision_id,
+                    frozen_decision_ids,
+                ) = frozen_drawing_input
                 drawing_analyses = (
                     ()
                     if drawing_processing or drawing_message_id is None
-                    else tuple(
-                        state.drawing_analyses_by_message.get(
-                            drawing_message_id,
-                            {},
-                        ).values()
+                    else _drawing_analysis_revision_by_id(
+                        state,
+                        drawing_message_id,
+                        frozen_analysis_revision_id,
                     )
+                    .analyses
                 )
                 drawing_review_decisions = tuple(
                     state.drawing_review_decisions[decision_id]
@@ -1557,6 +2465,56 @@ class TrialWorkspace:
         state = self._load()
         return tuple(reversed(tuple(state.owner_tasks.values())))
 
+    def resolve_drawing_review_manual_quote_tasks(
+        self,
+        *,
+        conversation_id: str,
+        decision_ids: tuple[str, ...],
+        command_id: str,
+        resolved_at: datetime,
+    ) -> tuple[str, ...]:
+        """Close only the review handoffs covered by one submitted manual quote."""
+
+        _require_aware("owner task resolution time", resolved_at)
+        if not conversation_id.strip() or not command_id.strip():
+            raise ValueError("owner task resolution identity must not be empty")
+        source_refs = {
+            f"drawing-review-decision:{decision_id}"
+            for decision_id in decision_ids
+        }
+        if not source_refs:
+            return ()
+        for _ in range(20):
+            state = self._load()
+            conversation = self._conversation(state, conversation_id)
+            tasks = tuple(
+                state.owner_tasks[task_id]
+                for task_id in conversation.owner_task_ids
+                if state.owner_tasks[task_id].status is OwnerTaskStatus.OPEN
+                and state.owner_tasks[task_id].reason_code
+                == _DRAWING_REVIEW_MANUAL_QUOTE_REASON
+                and state.owner_tasks[task_id].response_id in source_refs
+            )
+            if not tasks:
+                return ()
+            events = tuple(
+                _event(
+                    "owner_task_resolved",
+                    resolved_at,
+                    {
+                        "id": task.id,
+                        "command_id": command_id,
+                        "resolution": "manual_quote_submitted",
+                    },
+                )
+                for task in tasks
+            )
+            if self._commit(state, events):
+                return tuple(task.id for task in tasks)
+        raise TrialConcurrencyError(
+            "Could not resolve drawing review manual quote tasks after 20 retries."
+        )
+
     def _load(self) -> _State:
         """Replay only new events over a cached state and hand out a stable copy.
 
@@ -1621,17 +2579,192 @@ class TrialWorkspace:
             state.messages[message.id] = message
             state.message_id_by_source[message.source_message_id] = message.id
             state.conversations[message.conversation_id].message_ids.append(message.id)
+        elif event.kind == "drawing_analysis_cancelled":
+            message_id = _text(payload, "message_id")
+            source_task_id = _text(payload, "source_task_id")
+            superseded_by_message_id = _text(
+                payload,
+                "superseded_by_message_id",
+            )
+            cancelled_message = state.messages.get(message_id)
+            superseding_message = state.messages.get(superseded_by_message_id)
+            if cancelled_message is None or superseding_message is None:
+                raise ValueError("drawing analysis cancellation message is missing")
+            if (
+                cancelled_message.conversation_id
+                != superseding_message.conversation_id
+            ):
+                raise ValueError(
+                    "drawing analysis cancellation must stay in one conversation"
+                )
+            if cancelled_message.pending_drawing_analysis_task_id != source_task_id:
+                raise ValueError(
+                    "drawing analysis cancellation does not match its pending task"
+                )
+            state.messages[cancelled_message.id] = replace(
+                cancelled_message,
+                pending_drawing_analysis_task_id=None,
+            )
         elif event.kind == "drawing_analysis_recorded":
             analysis = _drawing_analysis(payload)
             message_id = _text(payload, "message_id")
             state.drawing_analyses_by_message.setdefault(message_id, {})[
                 analysis.attachment_id
             ] = analysis
-        elif event.kind == "drawing_review_decided":
-            decision = DrawingReviewDecision(
+        elif event.kind == "drawing_reanalysis_requested":
+            request = DrawingReanalysisRequest(
                 id=_text(payload, "id"),
                 command_id=_text(payload, "command_id"),
                 message_id=_text(payload, "message_id"),
+                base_revision_id=_text(payload, "base_revision_id"),
+                source_task_id=_text(payload, "source_task_id"),
+                attachment_sha256s=_strings(payload, "attachment_sha256s"),
+                requested_at=event.occurred_at,
+            )
+            if request.id in state.drawing_reanalysis_requests:
+                raise ValueError("duplicate drawing reanalysis request id")
+            if request.command_id in state.drawing_reanalysis_request_id_by_command:
+                raise ValueError("duplicate drawing reanalysis request command id")
+            if request.message_id in (
+                state.pending_drawing_reanalysis_request_id_by_message
+            ):
+                raise ValueError("drawing reanalysis request is already pending")
+            active = _active_drawing_analysis_revision(state, request.message_id)
+            if active is None or active.id != request.base_revision_id:
+                raise ValueError("drawing reanalysis request base revision is inactive")
+            request_message = state.messages.get(request.message_id)
+            if request_message is None or request.attachment_sha256s != tuple(
+                attachment.sha256 for attachment in request_message.attachments
+            ):
+                raise ValueError("drawing reanalysis request attachment hashes changed")
+            state.drawing_reanalysis_requests[request.id] = request
+            state.drawing_reanalysis_request_id_by_command[
+                request.command_id
+            ] = request.id
+            state.pending_drawing_reanalysis_request_id_by_message[
+                request.message_id
+            ] = request.id
+        elif event.kind == "drawing_reanalysis_cancelled":
+            request_id = _text(payload, "request_id")
+            message_id = _text(payload, "message_id")
+            source_task_id = _text(payload, "source_task_id")
+            superseded_by_message_id = _text(
+                payload,
+                "superseded_by_message_id",
+            )
+            cancelled_request = state.drawing_reanalysis_requests.get(request_id)
+            superseding_message = state.messages.get(superseded_by_message_id)
+            if cancelled_request is None or superseding_message is None:
+                raise ValueError("drawing reanalysis cancellation source is missing")
+            request_message = state.messages[cancelled_request.message_id]
+            if (
+                cancelled_request.message_id != message_id
+                or cancelled_request.source_task_id != source_task_id
+                or request_message.conversation_id
+                != superseding_message.conversation_id
+            ):
+                raise ValueError(
+                    "drawing reanalysis cancellation does not match its request"
+                )
+            if (
+                state.pending_drawing_reanalysis_request_id_by_message.get(
+                    cancelled_request.message_id
+                )
+                != cancelled_request.id
+            ):
+                raise ValueError("drawing reanalysis cancellation is not pending")
+            state.pending_drawing_reanalysis_request_id_by_message.pop(
+                cancelled_request.message_id
+            )
+        elif event.kind == "drawing_analysis_revision_recorded":
+            revision = _drawing_analysis_revision(payload, event.occurred_at)
+            if revision.id in state.drawing_analysis_revisions:
+                raise ValueError("duplicate drawing analysis revision id")
+            if revision.command_id in state.drawing_analysis_revision_id_by_command:
+                raise ValueError("duplicate drawing analysis revision command id")
+            explicit_revision_ids = state.drawing_analysis_revision_ids_by_message.get(
+                revision.message_id
+            )
+            current = _active_drawing_analysis_revision(state, revision.message_id)
+            if revision.version == 1:
+                if explicit_revision_ids or revision.supersedes_revision_id is not None:
+                    raise ValueError("initial drawing analysis revision must be first")
+                if current is not None and current.analyses != revision.analyses:
+                    raise ValueError(
+                        "initial drawing analysis revision must match staged snapshots"
+                    )
+            else:
+                if current is None:
+                    raise ValueError("drawing reanalysis requires an existing revision")
+                if not explicit_revision_ids:
+                    _store_drawing_analysis_revision(
+                        state,
+                        current,
+                        track_command=False,
+                    )
+                if (
+                    revision.version != current.version + 1
+                    or revision.supersedes_revision_id != current.id
+                ):
+                    raise ValueError(
+                        "drawing analysis revision history is not append-only"
+                    )
+                pending_request_id = (
+                    state.pending_drawing_reanalysis_request_id_by_message.get(
+                        revision.message_id
+                    )
+                )
+                if pending_request_id is not None:
+                    pending_request = state.drawing_reanalysis_requests[
+                        pending_request_id
+                    ]
+                    if (
+                        pending_request.base_revision_id
+                        != revision.supersedes_revision_id
+                        or pending_request.source_task_id
+                        != revision.source_task_id
+                    ):
+                        raise ValueError(
+                            "drawing reanalysis revision does not match its request"
+                        )
+            revision_message = state.messages.get(revision.message_id)
+            if revision_message is None:
+                raise ValueError("drawing analysis revision message is missing")
+            attachment_by_id = {
+                item.id: item for item in revision_message.attachments
+            }
+            revision_by_attachment = {
+                item.attachment_id: item for item in revision.analyses
+            }
+            if set(revision_by_attachment) != set(attachment_by_id) or any(
+                attachment_by_id[attachment_id].sha256
+                != analysis.attachment_sha256
+                for attachment_id, analysis in revision_by_attachment.items()
+            ):
+                raise ValueError(
+                    "drawing analysis revision must cover its message attachments"
+                )
+            _store_drawing_analysis_revision(state, revision)
+            state.drawing_analyses_by_message[revision.message_id] = {
+                analysis.attachment_id: analysis for analysis in revision.analyses
+            }
+            if revision.version > 1:
+                state.pending_drawing_reanalysis_request_id_by_message.pop(
+                    revision.message_id,
+                    None,
+                )
+        elif event.kind == "drawing_review_decided":
+            message_id = _text(payload, "message_id")
+            analysis_revision_id = _optional_text(payload, "analysis_revision_id")
+            if analysis_revision_id is None:
+                active_revision = _active_drawing_analysis_revision(state, message_id)
+                if active_revision is None:
+                    raise ValueError("drawing review decision requires an analysis revision")
+                analysis_revision_id = active_revision.id
+            decision = DrawingReviewDecision(
+                id=_text(payload, "id"),
+                command_id=_text(payload, "command_id"),
+                message_id=message_id,
                 review_item_id=_text(payload, "review_item_id"),
                 action=DrawingReviewDecisionAction(_text(payload, "action")),
                 decided_by=_text(payload, "decided_by"),
@@ -1644,6 +2777,11 @@ class TrialWorkspace:
                     payload,
                     "supersedes_decision_id",
                 ),
+                analysis_revision_id=analysis_revision_id,
+                inherited_from_decision_id=_optional_text(
+                    payload,
+                    "inherited_from_decision_id",
+                ),
             )
             if decision.id in state.drawing_review_decisions:
                 raise ValueError("duplicate drawing review decision id")
@@ -1653,6 +2791,7 @@ class TrialWorkspace:
                 state,
                 message_id=decision.message_id,
                 review_item_id=decision.review_item_id,
+                revision_id=analysis_revision_id,
             )
             if decision.candidate_id is not None:
                 candidate = next(
@@ -1671,8 +2810,27 @@ class TrialWorkspace:
                     raise ValueError(
                         "drawing review resolved value does not match its candidate"
                     )
+            if decision.inherited_from_decision_id is not None:
+                source = state.drawing_review_decisions.get(
+                    decision.inherited_from_decision_id
+                )
+                if source is None or source.message_id != decision.message_id:
+                    raise ValueError("inherited drawing review source is invalid")
+                target_revision = _drawing_analysis_revision_by_id(
+                    state,
+                    decision.message_id,
+                    analysis_revision_id,
+                )
+                if (
+                    source.analysis_revision_id
+                    != target_revision.supersedes_revision_id
+                    or source.review_item_id != decision.review_item_id
+                ):
+                    raise ValueError(
+                        "inherited drawing review must come from the prior revision item"
+                    )
             history = state.drawing_review_decision_ids_by_item.setdefault(
-                (decision.message_id, decision.review_item_id),
+                (analysis_revision_id, decision.review_item_id),
                 [],
             )
             expected_supersedes = history[-1] if history else None
@@ -1682,17 +2840,102 @@ class TrialWorkspace:
             state.drawing_review_decision_ordinal_by_id[decision.id] = ordinal
             history.append(decision.id)
             state.drawing_review_decision_id_by_command[decision.command_id] = decision.id
+        elif event.kind == "drawing_review_carry_forward_evaluated":
+            carry_forward = DrawingReviewCarryForwardEvaluation(
+                id=_text(payload, "id"),
+                source_revision_id=_text(payload, "source_revision_id"),
+                target_revision_id=_text(payload, "target_revision_id"),
+                source_decision_id=_text(payload, "source_decision_id"),
+                source_review_item_id=_text(payload, "source_review_item_id"),
+                status=DrawingReviewCarryForwardStatus(_text(payload, "status")),
+                reason_code=_text(payload, "reason_code"),
+                evaluated_at=event.occurred_at,
+                target_review_item_id=_optional_text(
+                    payload,
+                    "target_review_item_id",
+                ),
+                target_decision_id=_optional_text(payload, "target_decision_id"),
+            )
+            if carry_forward.id in state.drawing_review_carry_forwards:
+                raise ValueError("duplicate drawing review carry-forward id")
+            source_revision = state.drawing_analysis_revisions.get(
+                carry_forward.source_revision_id
+            )
+            carry_target_revision = state.drawing_analysis_revisions.get(
+                carry_forward.target_revision_id
+            )
+            if source_revision is None or carry_target_revision is None:
+                raise ValueError("drawing review carry-forward revision is missing")
+            if carry_target_revision.supersedes_revision_id != source_revision.id:
+                raise ValueError("drawing review carry-forward must target the next revision")
+            source_decision = state.drawing_review_decisions.get(
+                carry_forward.source_decision_id
+            )
+            if source_decision is None:
+                raise ValueError("drawing review carry-forward source decision is missing")
+            if (
+                source_decision.analysis_revision_id != source_revision.id
+                or source_decision.review_item_id
+                != carry_forward.source_review_item_id
+            ):
+                raise ValueError("drawing review carry-forward source linkage is invalid")
+            target_decision = (
+                state.drawing_review_decisions.get(carry_forward.target_decision_id)
+                if carry_forward.target_decision_id is not None
+                else None
+            )
+            if (
+                carry_forward.target_decision_id is not None
+                and target_decision is None
+            ):
+                raise ValueError("drawing review carry-forward target decision is missing")
+            if target_decision is not None and (
+                target_decision.analysis_revision_id != carry_target_revision.id
+                or target_decision.review_item_id
+                != carry_forward.target_review_item_id
+                or target_decision.inherited_from_decision_id != source_decision.id
+            ):
+                raise ValueError("drawing review carry-forward target linkage is invalid")
+            if carry_forward.target_review_item_id is not None:
+                _find_drawing_review_item(
+                    state,
+                    message_id=carry_target_revision.message_id,
+                    review_item_id=carry_forward.target_review_item_id,
+                    revision_id=carry_target_revision.id,
+                )
+            state.drawing_review_carry_forwards[carry_forward.id] = carry_forward
+            state.drawing_review_carry_forward_ids_by_revision.setdefault(
+                carry_forward.target_revision_id,
+                [],
+            ).append(carry_forward.id)
         elif event.kind == "drawing_quote_basis_recorded":
+            active_drawing_message_id = _optional_text(
+                payload,
+                "active_drawing_message_id",
+            )
+            active_analysis_revision_id = _optional_text(
+                payload,
+                "active_analysis_revision_id",
+            )
+            if (
+                active_analysis_revision_id is None
+                and active_drawing_message_id is not None
+            ):
+                active_revision = _active_drawing_analysis_revision(
+                    state,
+                    active_drawing_message_id,
+                )
+                active_analysis_revision_id = (
+                    active_revision.id if active_revision is not None else None
+                )
             basis = DrawingQuoteBasis(
                 id=_text(payload, "id"),
                 command_id=_text(payload, "command_id"),
                 conversation_id=_text(payload, "conversation_id"),
                 inquiry_id=_text(payload, "inquiry_id"),
                 quote_version=_integer(payload, "quote_version"),
-                active_drawing_message_id=_optional_text(
-                    payload,
-                    "active_drawing_message_id",
-                ),
+                active_drawing_message_id=active_drawing_message_id,
+                active_analysis_revision_id=active_analysis_revision_id,
                 attachment_fingerprint=_text(payload, "attachment_fingerprint"),
                 fact_digest=_text(payload, "fact_digest"),
                 decision_ids=_strings(payload, "decision_ids"),
@@ -1762,10 +3005,30 @@ class TrialWorkspace:
                 trigger=WorkTrigger(
                     str(payload.get("trigger", WorkTrigger.CUSTOMER_MESSAGE.value))
                 ),
+                analysis_revision_id=_optional_text(
+                    payload,
+                    "analysis_revision_id",
+                ),
             )
             state.work_items[work.id] = work
             if work.trigger is WorkTrigger.DRAWING_ANALYSIS_COMPLETED:
-                state.drawing_followup_work_id_by_message[work.message_id] = work.id
+                if work.analysis_revision_id is None:
+                    state.drawing_followup_work_id_by_message[work.message_id] = work.id
+                else:
+                    if work.analysis_revision_id not in state.drawing_analysis_revisions:
+                        raise ValueError(
+                            "drawing follow-up work requires its analysis revision"
+                        )
+                    revision = state.drawing_analysis_revisions[
+                        work.analysis_revision_id
+                    ]
+                    state.drawing_reanalysis_followup_work_id_by_revision[
+                        work.analysis_revision_id
+                    ] = work.id
+                    if revision.version == 1:
+                        state.drawing_followup_work_id_by_message[
+                            work.message_id
+                        ] = work.id
             else:
                 state.work_id_by_message[work.message_id] = work.id
         elif event.kind == "work_claimed":
@@ -1808,11 +3071,25 @@ class TrialWorkspace:
             state.run_ids_in_order.append(run.id)
             state.nodes_by_run[run.id] = []
         elif event.kind == "drawing_input_frozen":
+            source_message_id = _optional_text(payload, "source_message_id")
+            analysis_revision_id = _optional_text(
+                payload,
+                "analysis_revision_id",
+            )
+            if source_message_id is not None and analysis_revision_id is None:
+                active_revision = _active_drawing_analysis_revision(
+                    state,
+                    source_message_id,
+                )
+                analysis_revision_id = (
+                    active_revision.id if active_revision is not None else None
+                )
             frozen = FrozenDrawingInput(
                 run_id=_text(payload, "run_id"),
-                source_message_id=_optional_text(payload, "source_message_id"),
+                source_message_id=source_message_id,
                 decision_ids=_strings(payload, "decision_ids"),
                 frozen_at=event.occurred_at,
+                analysis_revision_id=analysis_revision_id,
             )
             frozen_run = state.runs.get(frozen.run_id)
             if frozen_run is None:
@@ -1931,9 +3208,21 @@ class TrialWorkspace:
                 kind=OwnerTaskKind(_text(payload, "kind")),
                 status=OwnerTaskStatus.OPEN,
                 created_at=event.occurred_at,
+                reason_code=_optional_text(payload, "reason_code"),
             )
             state.owner_tasks[task.id] = task
             state.conversations[task.conversation_id].owner_task_ids.append(task.id)
+        elif event.kind == "owner_task_resolved":
+            task_id = _text(payload, "id")
+            resolved_task = state.owner_tasks.get(task_id)
+            if resolved_task is None:
+                raise ValueError("owner task resolution references an unknown task")
+            if resolved_task.status is not OwnerTaskStatus.OPEN:
+                raise ValueError("only an open owner task can be resolved")
+            state.owner_tasks[task_id] = replace(
+                resolved_task,
+                status=OwnerTaskStatus.RESOLVED,
+            )
         else:
             raise ValueError(f"unknown trial event kind: {event.kind}")
 
@@ -2217,7 +3506,7 @@ def _frozen_drawing_input(
     run_id: str,
     *,
     expected_conversation_id: str,
-) -> tuple[str | None, tuple[str, ...]] | None:
+) -> tuple[str | None, str | None, tuple[str, ...]] | None:
     frozen = state.frozen_drawing_input_by_run.get(run_id)
     if frozen is not None:
         _validate_frozen_drawing_input(
@@ -2225,7 +3514,11 @@ def _frozen_drawing_input(
             frozen,
             expected_conversation_id=expected_conversation_id,
         )
-        return frozen.source_message_id, frozen.decision_ids
+        return (
+            frozen.source_message_id,
+            frozen.analysis_revision_id,
+            frozen.decision_ids,
+        )
 
     return _legacy_frozen_drawing_input(
         state,
@@ -2239,7 +3532,7 @@ def _legacy_frozen_drawing_input(
     run_id: str,
     *,
     expected_conversation_id: str,
-) -> tuple[str | None, tuple[str, ...]] | None:
+) -> tuple[str | None, str | None, tuple[str, ...]] | None:
     """Read the transitional trace-node format written before the typed event."""
 
     node = next(
@@ -2267,18 +3560,27 @@ def _legacy_frozen_drawing_input(
         if raw_decision_ids == "none"
         else tuple(item for item in raw_decision_ids.split(",") if item)
     )
+    analysis_revision_id: str | None = None
+    if source_message_id is not None:
+        revisions = _drawing_analysis_revisions(state, source_message_id)
+        if revisions:
+            # This fallback only reads trace nodes written before typed drawing
+            # input events existed. Those nodes always consumed the original V1;
+            # wall-clock timestamps cannot safely order later reanalysis events.
+            analysis_revision_id = revisions[0].id
     legacy = FrozenDrawingInput(
         run_id=run_id,
         source_message_id=source_message_id,
         decision_ids=decision_ids,
         frozen_at=node.observed_at,
+        analysis_revision_id=analysis_revision_id,
     )
     _validate_frozen_drawing_input(
         state,
         legacy,
         expected_conversation_id=expected_conversation_id,
     )
-    return source_message_id, decision_ids
+    return source_message_id, analysis_revision_id, decision_ids
 
 
 def _validate_frozen_drawing_input(
@@ -2300,6 +3602,13 @@ def _validate_frozen_drawing_input(
         raise ValueError("frozen drawing input references an unknown message")
     if source_message.conversation_id != conversation_id:
         raise ValueError("frozen drawing message does not belong to the Agent conversation")
+    if frozen.analysis_revision_id is None:
+        raise ValueError("frozen drawing message requires an analysis revision")
+    _drawing_analysis_revision_by_id(
+        state,
+        frozen.source_message_id,
+        frozen.analysis_revision_id,
+    )
     decisions: list[DrawingReviewDecision] = []
     for decision_id in frozen.decision_ids:
         decision = state.drawing_review_decisions.get(decision_id)
@@ -2310,6 +3619,60 @@ def _validate_frozen_drawing_input(
         decision.message_id != frozen.source_message_id for decision in decisions
     ):
         raise ValueError("frozen drawing decision does not match its source message")
+    if any(
+        decision.analysis_revision_id != frozen.analysis_revision_id
+        for decision in decisions
+    ):
+        raise ValueError("frozen drawing decision does not match its analysis revision")
+
+
+def _require_current_frozen_drawing_input(state: _State, run_id: str) -> None:
+    frozen = state.frozen_drawing_input_by_run.get(run_id)
+    if frozen is None or frozen.source_message_id is None:
+        return
+    run = state.runs[run_id]
+    conversation = state.conversations[run.conversation_id]
+    active_message_id = _active_drawing_message_id(state, conversation)
+    if active_message_id != frozen.source_message_id:
+        raise TrialDrawingInputStale(
+            "Agent response used a drawing message that is no longer active"
+        )
+    active_revision = _active_drawing_analysis_revision(
+        state,
+        frozen.source_message_id,
+    )
+    if (
+        active_revision is None
+        or active_revision.id != frozen.analysis_revision_id
+    ):
+        raise TrialDrawingInputStale(
+            "Agent response used an inactive drawing analysis revision"
+        )
+    current_decision_ids = {
+        decision.id
+        for decision in _effective_drawing_review_decisions(
+            state,
+            active_revision.id,
+        )
+    }
+    if current_decision_ids != set(frozen.decision_ids):
+        raise TrialDrawingInputStale(
+            "Agent response used drawing review decisions that have changed"
+        )
+
+
+def _require_work_not_superseded(state: _State, work: WorkItem) -> None:
+    if work.trigger is not WorkTrigger.DRAWING_ANALYSIS_COMPLETED:
+        return
+    conversation = state.conversations[work.conversation_id]
+    message_index = conversation.message_ids.index(work.message_id)
+    if any(
+        state.messages[message_id].accepted_for_processing
+        for message_id in conversation.message_ids[message_index + 1 :]
+    ):
+        raise TrialWorkSuperseded(
+            "drawing follow-up was superseded by a newer customer message"
+        )
 
 
 def _response_was_sent_while_drawing_processing(
@@ -2340,6 +3703,62 @@ def _same_evaluation(
     )
 
 
+def _active_drawing_message_id(
+    state: _State,
+    conversation: _Conversation,
+) -> str | None:
+    return next(
+        (
+            message_id
+            for message_id in reversed(conversation.message_ids)
+            if state.messages[message_id].attachments
+        ),
+        None,
+    )
+
+
+def _drawing_attachment_fingerprint(
+    attachments: tuple[ArchivedAttachmentRef, ...],
+) -> tuple[str, ...]:
+    """Identify drawing content without coupling lifecycle to upload IDs."""
+
+    return tuple(sorted(attachment.sha256 for attachment in attachments))
+
+
+def _drawing_content_changed(
+    source: tuple[ArchivedAttachmentRef, ...],
+    candidate: tuple[ArchivedAttachmentRef, ...],
+) -> bool:
+    return _drawing_attachment_fingerprint(source) != _drawing_attachment_fingerprint(
+        candidate
+    )
+
+
+def _superseding_drawing_message_id(
+    state: _State,
+    conversation: _Conversation,
+    message_id: str,
+) -> str | None:
+    """Return the first later accepted drawing whose content actually changed."""
+
+    message = state.messages[message_id]
+    message_index = conversation.message_ids.index(message_id)
+    return next(
+        (
+            later_message.id
+            for later_message_id in conversation.message_ids[message_index + 1 :]
+            for later_message in (state.messages[later_message_id],)
+            if later_message.accepted_for_processing
+            and later_message.attachments
+            and _drawing_content_changed(
+                message.attachments,
+                later_message.attachments,
+            )
+        ),
+        None,
+    )
+
+
 def _drawing_quote_snapshot(
     state: _State,
     conversation_id: str,
@@ -2347,15 +3766,13 @@ def _drawing_quote_snapshot(
     conversation = state.conversations.get(conversation_id)
     if conversation is None:
         raise KeyError(conversation_id)
-    for message_id in reversed(conversation.message_ids):
+    message_id = _active_drawing_message_id(state, conversation)
+    if message_id is not None:
         message = state.messages[message_id]
-        if not message.attachments:
-            continue
-        by_attachment = state.drawing_analyses_by_message.get(message_id, {})
-        analyses = tuple(
-            by_attachment[attachment.id]
-            for attachment in message.attachments
-            if attachment.id in by_attachment
+        active_revision = _active_drawing_analysis_revision(state, message_id)
+        analyses = active_revision.analyses if active_revision is not None else ()
+        active_revision_id = (
+            active_revision.id if active_revision is not None else None
         )
         decisions = tuple(
             decision
@@ -2364,22 +3781,29 @@ def _drawing_quote_snapshot(
                 key=lambda item: state.drawing_review_decision_ordinal_by_id[item.id],
             )
             if decision.message_id == message_id
+            and decision.analysis_revision_id == active_revision_id
         )
         return DrawingQuoteSnapshot(
             conversation_id=conversation_id,
             workspace_revision=state.revision,
             active_message_id=message_id,
+            active_analysis_revision_id=active_revision_id,
             attachment_sha256s=tuple(
                 sorted(attachment.sha256 for attachment in message.attachments)
             ),
             analyses=analyses,
             decisions=decisions,
-            pending=len(analyses) != len(message.attachments),
+            pending=(
+                len(analyses) != len(message.attachments)
+                or message_id
+                in state.pending_drawing_reanalysis_request_id_by_message
+            ),
         )
     return DrawingQuoteSnapshot(
         conversation_id=conversation_id,
         workspace_revision=state.revision,
         active_message_id=None,
+        active_analysis_revision_id=None,
         attachment_sha256s=(),
         analyses=(),
         decisions=(),
@@ -2393,6 +3817,8 @@ def _same_drawing_quote_gate(
     return (
         left.snapshot.conversation_id == right.snapshot.conversation_id
         and left.snapshot.active_message_id == right.snapshot.active_message_id
+        and left.snapshot.active_analysis_revision_id
+        == right.snapshot.active_analysis_revision_id
         and left.attachment_fingerprint == right.attachment_fingerprint
         and left.fact_digest == right.fact_digest
         and left.decision_ids == right.decision_ids
@@ -2442,6 +3868,7 @@ def _drawing_quote_basis_payload(basis: DrawingQuoteBasis) -> dict[str, object]:
         "inquiry_id": basis.inquiry_id,
         "quote_version": basis.quote_version,
         "active_drawing_message_id": basis.active_drawing_message_id,
+        "active_analysis_revision_id": basis.active_analysis_revision_id,
         "attachment_fingerprint": basis.attachment_fingerprint,
         "fact_digest": basis.fact_digest,
         "decision_ids": list(basis.decision_ids),
@@ -2469,10 +3896,12 @@ def _find_drawing_review_item(
     *,
     message_id: str,
     review_item_id: str,
+    revision_id: str,
 ) -> DrawingReviewItemSnapshot:
+    revision = _drawing_analysis_revision_by_id(state, message_id, revision_id)
     matches = tuple(
         item
-        for analysis in state.drawing_analyses_by_message.get(message_id, {}).values()
+        for analysis in revision.analyses
         for item in drawing_review_items(analysis)
         if item.id == review_item_id
     )
@@ -2481,6 +3910,270 @@ def _find_drawing_review_item(
     if len(matches) > 1:
         raise ValueError("drawing review item identity is not unique on the message")
     return matches[0]
+
+
+def _drawing_analysis_revisions(
+    state: _State,
+    message_id: str,
+) -> tuple[DrawingAnalysisRevision, ...]:
+    revision_ids = state.drawing_analysis_revision_ids_by_message.get(message_id, ())
+    if revision_ids:
+        return tuple(state.drawing_analysis_revisions[item] for item in revision_ids)
+    legacy = _legacy_drawing_analysis_revision(state, message_id)
+    return (legacy,) if legacy is not None else ()
+
+
+def _active_drawing_analysis_revision(
+    state: _State,
+    message_id: str,
+) -> DrawingAnalysisRevision | None:
+    revisions = _drawing_analysis_revisions(state, message_id)
+    return revisions[-1] if revisions else None
+
+
+def _drawing_package_snapshot_from_state(
+    state: _State,
+    message_id: str,
+    *,
+    analysis_revision_id: str | None = None,
+    include_history: bool = False,
+) -> DrawingPackageSnapshot:
+    message = state.messages[message_id]
+    revisions = _drawing_analysis_revisions(state, message_id)
+    revision = (
+        _drawing_analysis_revision_by_id(
+            state,
+            message_id,
+            analysis_revision_id,
+        )
+        if analysis_revision_id is not None
+        else (revisions[-1] if revisions else None)
+    )
+    if revision is not None:
+        analyses = revision.analyses
+        decisions = _drawing_review_decisions_for_revision(state, revision)
+    else:
+        by_attachment = state.drawing_analyses_by_message.get(message_id, {})
+        analyses = tuple(
+            by_attachment[attachment.id]
+            for attachment in message.attachments
+            if attachment.id in by_attachment
+        )
+        decisions = ()
+    history = revisions if include_history else ()
+    revision_ids = {item.id for item in history}
+    carry_forwards = (
+        tuple(
+            evaluation
+            for revision_id in revision_ids
+            for evaluation in (
+                state.drawing_review_carry_forwards[item]
+                for item in state.drawing_review_carry_forward_ids_by_revision.get(
+                    revision_id,
+                    (),
+                )
+            )
+        )
+        if include_history
+        else ()
+    )
+    pending_request_id = state.pending_drawing_reanalysis_request_id_by_message.get(
+        message_id
+    )
+    pending_reanalysis = (
+        state.drawing_reanalysis_requests[pending_request_id]
+        if pending_request_id is not None
+        else None
+    )
+    return DrawingPackageSnapshot(
+        message_id=message_id,
+        analysis_revision_id=(revision.id if revision is not None else None),
+        analyses=analyses,
+        decisions=decisions,
+        pending=(
+            len(analyses) != len(message.attachments)
+            or pending_reanalysis is not None
+        ),
+        revision_history=history,
+        carry_forwards=carry_forwards,
+        pending_reanalysis=pending_reanalysis,
+    )
+
+
+def _drawing_analysis_revision_by_id(
+    state: _State,
+    message_id: str,
+    revision_id: str | None,
+) -> DrawingAnalysisRevision:
+    if revision_id is None:
+        raise ValueError("drawing analysis revision id is required")
+    revision = next(
+        (
+            item
+            for item in _drawing_analysis_revisions(state, message_id)
+            if item.id == revision_id
+        ),
+        None,
+    )
+    if revision is None:
+        raise ValueError("drawing analysis revision does not belong to the message")
+    return revision
+
+
+def _legacy_drawing_analysis_revision(
+    state: _State,
+    message_id: str,
+) -> DrawingAnalysisRevision | None:
+    message = state.messages.get(message_id)
+    if message is None:
+        raise KeyError(message_id)
+    by_attachment = state.drawing_analyses_by_message.get(message_id, {})
+    analyses = tuple(
+        by_attachment[attachment.id]
+        for attachment in message.attachments
+        if attachment.id in by_attachment
+    )
+    if not analyses or len(analyses) != len(message.attachments):
+        return None
+    fingerprint_payload = [
+        _payload(
+            _drawing_analysis_event(
+                message_id=message_id,
+                analysis=analysis,
+                recorded_at=message.received_at,
+            )
+        )
+        for analysis in analyses
+    ]
+    digest = sha256(
+        json.dumps(
+            fingerprint_payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    return DrawingAnalysisRevision(
+        id=f"drawing-analysis-revision:{digest}",
+        command_id=f"legacy-drawing-analysis:{message_id}",
+        message_id=message_id,
+        version=1,
+        analyses=analyses,
+        versions=DrawingAnalysisRevisionVersions(
+            analyzer="legacy-snapshot",
+            model="legacy-unknown",
+            prompt="legacy-unknown",
+            verifier="legacy-unknown",
+            policy="legacy-unknown",
+        ),
+        recorded_at=message.received_at,
+        source_task_id=message.pending_drawing_analysis_task_id,
+        source_report_id=None,
+        supersedes_revision_id=None,
+    )
+
+
+def _drawing_revision_draft_for_receive(
+    command: ReceiveCustomerMessage,
+) -> DrawingAnalysisRevisionDraft | None:
+    if command.initial_drawing_revision is not None:
+        return command.initial_drawing_revision
+    if not command.drawing_analyses:
+        return None
+    parser_versions = tuple(
+        dict.fromkeys(item.parser_version for item in command.drawing_analyses)
+    )
+    vision_models = tuple(
+        dict.fromkeys(
+            parser_version.rsplit("vision:", maxsplit=1)[1]
+            for parser_version in parser_versions
+            if "vision:" in parser_version
+        )
+    )
+    return DrawingAnalysisRevisionDraft(
+        analyses=command.drawing_analyses,
+        versions=DrawingAnalysisRevisionVersions(
+            analyzer="inline:" + "+".join(parser_versions),
+            model=("+".join(vision_models) if vision_models else "deterministic-no-model"),
+            prompt="not-applicable-inline-analysis",
+            verifier="drawing-snapshot-contract-v3",
+            policy="drawing-review-policy-v1",
+        ),
+        recorded_at=command.received_at,
+    )
+
+
+def _drawing_revision_matches_draft(
+    revision: DrawingAnalysisRevision,
+    draft: DrawingAnalysisRevisionDraft,
+) -> bool:
+    return (
+        revision.version == 1
+        and revision.supersedes_revision_id is None
+        and revision.analyses == draft.analyses
+        and revision.versions == draft.versions
+        and revision.source_task_id == draft.source_task_id
+        and revision.source_report_id == draft.source_report_id
+        and revision.recorded_at == draft.recorded_at
+    )
+
+
+def _store_drawing_analysis_revision(
+    state: _State,
+    revision: DrawingAnalysisRevision,
+    *,
+    track_command: bool = True,
+) -> None:
+    state.drawing_analysis_revisions[revision.id] = revision
+    state.drawing_analysis_revision_ids_by_message.setdefault(
+        revision.message_id,
+        [],
+    ).append(revision.id)
+    if track_command:
+        state.drawing_analysis_revision_id_by_command[revision.command_id] = revision.id
+
+
+def _same_drawing_reanalysis(
+    revision: DrawingAnalysisRevision,
+    command: SettleDrawingReanalysis,
+) -> bool:
+    return (
+        revision.command_id == command.command_id
+        and revision.message_id == command.message_id
+        and revision.source_task_id == command.source_task_id
+        and revision.source_report_id == command.source_report_id
+        and revision.supersedes_revision_id == command.expected_active_revision_id
+        and revision.analyses == command.analyses
+        and revision.versions == command.versions
+    )
+
+
+def _same_drawing_reanalysis_request(
+    request: DrawingReanalysisRequest,
+    command: RequestDrawingReanalysis,
+) -> bool:
+    return (
+        request.command_id == command.command_id
+        and request.message_id == command.message_id
+        and request.base_revision_id == command.expected_active_revision_id
+        and request.source_task_id == command.source_task_id
+    )
+
+
+def _same_initial_drawing_analysis(
+    revision: DrawingAnalysisRevision,
+    command: SettleInitialDrawingAnalysis,
+) -> bool:
+    return (
+        revision.command_id == command.command_id
+        and revision.message_id == command.message_id
+        and revision.version == 1
+        and revision.supersedes_revision_id is None
+        and revision.analyses == command.revision.analyses
+        and revision.versions == command.revision.versions
+        and revision.source_task_id == command.revision.source_task_id
+        and revision.source_report_id == command.revision.source_report_id
+    )
 
 
 def _same_drawing_review_decision(
@@ -2511,6 +4204,294 @@ def _same_drawing_review_decision(
         and decision.resolved_value == resolved_value
         and decision.subject_ref == command.subject_ref
         and decision.note == command.note
+        and (
+            command.expected_analysis_revision_id is None
+            or decision.analysis_revision_id == command.expected_analysis_revision_id
+        )
+    )
+
+
+def _drawing_review_carry_forward_events(
+    state: _State,
+    *,
+    source_revision: DrawingAnalysisRevision,
+    target_revision: DrawingAnalysisRevision,
+    evaluated_at: datetime,
+    new_id: Callable[[], str],
+) -> tuple[StoredTrialEvent, ...]:
+    """Conservatively carry only exact, still-valid owner decisions to one revision."""
+
+    target_items = _drawing_review_items_by_id(target_revision)
+    events: list[StoredTrialEvent] = []
+    plans = plan_drawing_review_carry_forward(
+        _effective_drawing_review_decisions(state, source_revision.id),
+        tuple(target_items.values()),
+    )
+    for plan in plans:
+        source_decision = plan.source_decision
+        target_item = plan.target_review_item
+        target_decision: DrawingReviewDecision | None = None
+        if (
+            plan.disposition is DrawingReviewCarryForwardDisposition.INHERIT
+            and target_item is not None
+        ):
+            target_decision = DrawingReviewDecision(
+                id=new_id(),
+                command_id=f"carry-forward:{target_revision.id}:{source_decision.id}",
+                message_id=target_revision.message_id,
+                review_item_id=target_item.id,
+                action=source_decision.action,
+                decided_by=source_decision.decided_by,
+                decided_at=evaluated_at,
+                candidate_id=plan.candidate_id,
+                resolved_value=plan.resolved_value,
+                subject_ref=source_decision.subject_ref,
+                note=source_decision.note,
+                supersedes_decision_id=None,
+                analysis_revision_id=target_revision.id,
+                inherited_from_decision_id=source_decision.id,
+            )
+            events.append(_drawing_review_decision_event(target_decision))
+
+        evaluation = DrawingReviewCarryForwardEvaluation(
+            id=new_id(),
+            source_revision_id=source_revision.id,
+            target_revision_id=target_revision.id,
+            source_decision_id=source_decision.id,
+            source_review_item_id=source_decision.review_item_id,
+            status=(
+                DrawingReviewCarryForwardStatus.INHERITED
+                if target_decision is not None
+                else DrawingReviewCarryForwardStatus.INVALIDATED
+            ),
+            reason_code=plan.reason_code,
+            evaluated_at=evaluated_at,
+            target_review_item_id=(target_item.id if target_item is not None else None),
+            target_decision_id=(
+                target_decision.id if target_decision is not None else None
+            ),
+        )
+        events.append(_drawing_review_carry_forward_event(evaluation))
+    return tuple(events)
+
+
+def _drawing_review_items_by_id(
+    revision: DrawingAnalysisRevision,
+) -> dict[str, DrawingReviewItemSnapshot]:
+    items: dict[str, DrawingReviewItemSnapshot] = {}
+    for analysis in revision.analyses:
+        for item in drawing_review_items(analysis):
+            if item.id in items:
+                raise ValueError(
+                    "drawing review item identity is not unique on the revision"
+                )
+            items[item.id] = item
+    return items
+
+
+def _effective_drawing_review_decisions(
+    state: _State,
+    revision_id: str,
+) -> tuple[DrawingReviewDecision, ...]:
+    decisions = tuple(
+        state.drawing_review_decisions[history[-1]]
+        for (candidate_revision_id, _), history in (
+            state.drawing_review_decision_ids_by_item.items()
+        )
+        if candidate_revision_id == revision_id and history
+    )
+    return tuple(
+        sorted(
+            decisions,
+            key=lambda item: state.drawing_review_decision_ordinal_by_id[item.id],
+        )
+    )
+
+
+def _drawing_review_decision_needs_followup(
+    state: _State,
+    *,
+    revision: DrawingAnalysisRevision,
+    review_item: DrawingReviewItemSnapshot,
+    decision: DrawingReviewDecision,
+) -> bool:
+    if not drawing_field_affects_quote(
+        review_item.affected_field,
+        severity=review_item.severity,
+    ):
+        return False
+    effective = resolve_drawing_reviews(
+        tuple((revision.message_id, analysis) for analysis in revision.analyses),
+        (*_drawing_review_decisions_for_revision(state, revision), decision),
+    )
+    if any(
+        review.affects_quote and review.state is not DrawingReviewState.RESOLVED
+        for review in effective
+    ):
+        return False
+    return not any(
+        work.message_id == revision.message_id and work.status is WorkStatus.PENDING
+        for work in state.work_items.values()
+    )
+
+
+def _drawing_review_requires_manual_quote(
+    state: _State,
+    *,
+    revision: DrawingAnalysisRevision,
+    review_item: DrawingReviewItemSnapshot,
+    decision: DrawingReviewDecision,
+) -> bool:
+    if decision.action is not DrawingReviewDecisionAction.UNABLE_TO_DETERMINE:
+        return False
+    effective = resolve_drawing_reviews(
+        tuple((revision.message_id, analysis) for analysis in revision.analyses),
+        (*_drawing_review_decisions_for_revision(state, revision), decision),
+    )
+    current = next(
+        item for item in effective if item.review_item_id == review_item.id
+    )
+    return (
+        current.affects_quote
+        and current.blocks_quote
+        and current.state is DrawingReviewState.UNABLE_TO_DETERMINE
+    )
+
+
+def _drawing_review_manual_quote_task(
+    state: _State,
+    decision_ids: list[str],
+) -> OwnerTask | None:
+    source_refs = {
+        f"drawing-review-decision:{decision_id}" for decision_id in decision_ids
+    }
+    return next(
+        (
+            task
+            for task in reversed(tuple(state.owner_tasks.values()))
+            if task.status is OwnerTaskStatus.OPEN
+            and task.reason_code == _DRAWING_REVIEW_MANUAL_QUOTE_REASON
+            and task.response_id in source_refs
+        ),
+        None,
+    )
+
+
+def _drawing_review_manual_quote_tasks_for_revision(
+    state: _State,
+    revision: DrawingAnalysisRevision,
+) -> tuple[OwnerTask, ...]:
+    source_refs = {
+        f"drawing-review-decision:{decision.id}"
+        for decision in _drawing_review_decisions_for_revision(state, revision)
+    }
+    return tuple(
+        task
+        for task in state.owner_tasks.values()
+        if task.status is OwnerTaskStatus.OPEN
+        and task.reason_code == _DRAWING_REVIEW_MANUAL_QUOTE_REASON
+        and task.response_id in source_refs
+    )
+
+
+def _drawing_review_decisions_for_revision(
+    state: _State,
+    revision: DrawingAnalysisRevision,
+) -> tuple[DrawingReviewDecision, ...]:
+    review_item_ids = set(_drawing_review_items_by_id(revision))
+    return tuple(
+        state.drawing_review_decisions[decision_id]
+        for review_item_id in sorted(review_item_ids)
+        for decision_id in state.drawing_review_decision_ids_by_item.get(
+            (revision.id, review_item_id),
+            (),
+        )
+    )
+
+def _drawing_review_decision_event(
+    decision: DrawingReviewDecision,
+) -> StoredTrialEvent:
+    return _event(
+        "drawing_review_decided",
+        decision.decided_at,
+        {
+            "id": decision.id,
+            "command_id": decision.command_id,
+            "message_id": decision.message_id,
+            "review_item_id": decision.review_item_id,
+            "action": decision.action.value,
+            "decided_by": decision.decided_by,
+            "candidate_id": decision.candidate_id,
+            "resolved_value": decision.resolved_value,
+            "subject_ref": decision.subject_ref,
+            "note": decision.note,
+            "supersedes_decision_id": decision.supersedes_decision_id,
+            "analysis_revision_id": decision.analysis_revision_id,
+            "inherited_from_decision_id": decision.inherited_from_decision_id,
+        },
+    )
+
+
+def _drawing_review_carry_forward_event(
+    evaluation: DrawingReviewCarryForwardEvaluation,
+) -> StoredTrialEvent:
+    return _event(
+        "drawing_review_carry_forward_evaluated",
+        evaluation.evaluated_at,
+        {
+            "id": evaluation.id,
+            "source_revision_id": evaluation.source_revision_id,
+            "target_revision_id": evaluation.target_revision_id,
+            "source_decision_id": evaluation.source_decision_id,
+            "source_review_item_id": evaluation.source_review_item_id,
+            "status": evaluation.status.value,
+            "reason_code": evaluation.reason_code,
+            "target_review_item_id": evaluation.target_review_item_id,
+            "target_decision_id": evaluation.target_decision_id,
+        },
+    )
+
+
+def _drawing_analysis_cancelled_event(
+    *,
+    message_id: str,
+    source_task_id: str,
+    superseded_by_message_id: str,
+    cancelled_at: datetime,
+) -> StoredTrialEvent:
+    return _event(
+        "drawing_analysis_cancelled",
+        cancelled_at,
+        {
+            "message_id": message_id,
+            "source_task_id": source_task_id,
+            "superseded_by_message_id": superseded_by_message_id,
+            "reason_code": "newer_drawing_message_accepted",
+        },
+    )
+
+
+def _drawing_reanalysis_cancelled_event(
+    *,
+    request: DrawingReanalysisRequest,
+    superseded_by_message_id: str,
+    cancelled_at: datetime,
+) -> StoredTrialEvent:
+    return _event(
+        "drawing_reanalysis_cancelled",
+        cancelled_at,
+        {
+            "request_id": request.id,
+            "message_id": request.message_id,
+            "source_task_id": request.source_task_id,
+            "base_revision_id": request.base_revision_id,
+            "superseded_by_message_id": superseded_by_message_id,
+            "reason_code": (
+                "newer_drawing_message_accepted"
+                if superseded_by_message_id != request.message_id
+                else "analysis_revision_superseded"
+            ),
+        },
     )
 
 
@@ -2591,6 +4572,41 @@ def _drawing_analysis_event(
             "parser_version": analysis.parser_version,
             "pages_processed": analysis.pages_processed,
             "schema_version": analysis.schema_version,
+        },
+    )
+
+
+def _drawing_analysis_revision_event(
+    revision: DrawingAnalysisRevision,
+) -> StoredTrialEvent:
+    return _event(
+        "drawing_analysis_revision_recorded",
+        revision.recorded_at,
+        {
+            "id": revision.id,
+            "command_id": revision.command_id,
+            "message_id": revision.message_id,
+            "version": revision.version,
+            "analyses": [
+                _payload(
+                    _drawing_analysis_event(
+                        message_id=revision.message_id,
+                        analysis=analysis,
+                        recorded_at=revision.recorded_at,
+                    )
+                )
+                for analysis in revision.analyses
+            ],
+            "versions": {
+                "analyzer": revision.versions.analyzer,
+                "model": revision.versions.model,
+                "prompt": revision.versions.prompt,
+                "verifier": revision.versions.verifier,
+                "policy": revision.versions.policy,
+            },
+            "source_task_id": revision.source_task_id,
+            "source_report_id": revision.source_report_id,
+            "supersedes_revision_id": revision.supersedes_revision_id,
         },
     )
 
@@ -2701,6 +4717,13 @@ def _object_list(payload: dict[str, object], key: str) -> tuple[dict[str, object
     return tuple(cast(list[dict[str, object]], value))
 
 
+def _object(payload: dict[str, object], key: str) -> dict[str, object]:
+    value = payload.get(key)
+    if not isinstance(value, dict):
+        raise ValueError(f"trial event field {key} must be an object")
+    return cast(dict[str, object], value)
+
+
 def _attachments(payload: dict[str, object]) -> tuple[ArchivedAttachmentRef, ...]:
     if "attachments" not in payload:  # backward-compatible JSONL replay
         return ()
@@ -2770,6 +4793,33 @@ def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
             if "schema_version" in payload
             else 1
         ),
+    )
+
+
+def _drawing_analysis_revision(
+    payload: dict[str, object],
+    recorded_at: datetime,
+) -> DrawingAnalysisRevision:
+    versions = _object(payload, "versions")
+    return DrawingAnalysisRevision(
+        id=_text(payload, "id"),
+        command_id=_text(payload, "command_id"),
+        message_id=_text(payload, "message_id"),
+        version=_integer(payload, "version"),
+        analyses=tuple(
+            _drawing_analysis(item) for item in _object_list(payload, "analyses")
+        ),
+        versions=DrawingAnalysisRevisionVersions(
+            analyzer=_text(versions, "analyzer"),
+            model=_text(versions, "model"),
+            prompt=_text(versions, "prompt"),
+            verifier=_text(versions, "verifier"),
+            policy=_text(versions, "policy"),
+        ),
+        recorded_at=recorded_at,
+        source_task_id=_optional_text(payload, "source_task_id"),
+        source_report_id=_optional_text(payload, "source_report_id"),
+        supersedes_revision_id=_optional_text(payload, "supersedes_revision_id"),
     )
 
 

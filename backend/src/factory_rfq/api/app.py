@@ -8,6 +8,7 @@ from typing import Annotated, Literal, Protocol
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from factory_rfq.api.trial_presenter import TrialPresenter
@@ -45,6 +46,16 @@ from factory_rfq.drawing.analysis_module import (
     DrawingAttachmentRole,
     DrawingPackage,
     DrawingPackageAttachment,
+)
+from factory_rfq.drawing.evidence_images import (
+    DrawingEvidenceImageError,
+    DrawingEvidenceImageIntegrityError,
+    DrawingEvidenceImageLimitExceeded,
+    DrawingEvidenceImageMode,
+    DrawingEvidenceImageRegion,
+    DrawingEvidenceImageRenderer,
+    DrawingEvidenceImageUnavailable,
+    PdfiumDrawingEvidenceImageRenderer,
 )
 from factory_rfq.files import (
     ArchiveSizeLimitExceeded,
@@ -95,7 +106,11 @@ from factory_rfq.trial.flow import (
     TrialFlowError,
     TrialOwnerOperations,
 )
-from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
+from factory_rfq.trial.workspace import (
+    TrialDrawingAnalysisRevisionStale,
+    TrialIdempotencyConflict,
+    TrialWorkspace,
+)
 from factory_rfq.usage import TokenUsageModule
 
 
@@ -272,6 +287,7 @@ class TrialDrawingReviewDecisionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message_id: str = Field(min_length=1)
+    expected_analysis_revision_id: str = Field(min_length=1)
     action: DrawingReviewDecisionAction
     candidate_id: str | None = Field(default=None, min_length=1)
     manual_value: str | None = Field(default=None, min_length=1, max_length=500)
@@ -310,6 +326,12 @@ class TrialOwnerDecisionPayload(TrialInquiryMutationPayload):
     note: str = Field(default="", max_length=4000)
 
 
+class TrialDrawingReanalysisPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_analysis_revision_id: str = Field(min_length=1, max_length=200)
+
+
 def create_app(
     module: InquiryModule | InquiryApplication | None = None,
     *,
@@ -318,6 +340,7 @@ def create_app(
     attachment_registry: AttachmentRegistry | None = None,
     drawing_understanding: DrawingUnderstanding | None = None,
     drawing_analysis_module: DrawingAnalysisModule | None = None,
+    drawing_evidence_image_renderer: DrawingEvidenceImageRenderer | None = None,
     knowledge_module: KnowledgeDocumentModule | None = None,
     knowledge_worker: KnowledgeProcessingWorker | None = None,
     knowledge_search: KnowledgeSearchModule | None = None,
@@ -347,6 +370,7 @@ def create_app(
     trial_commands: TrialCommandService | None
     drawing_analyzer: DrawingUnderstanding | None
     package_analyzer: DrawingAnalysisModule | None
+    evidence_image_renderer: DrawingEvidenceImageRenderer | None
     if (
         owner_actor_id is not None
         and trial_owner_actor_id is not None
@@ -395,6 +419,11 @@ def create_app(
         allowed_origins = () if cors_origins is None else cors_origins
         required_owner_id = configured_owner_id
         readiness_check = readiness or (lambda: True)
+    evidence_image_renderer = drawing_evidence_image_renderer or (
+        PdfiumDrawingEvidenceImageRenderer(files=archive)
+        if archive is not None
+        else None
+    )
     inbound_policy = trial_inbound_policy or InboundMessagePolicy()
     command_clock = trial_clock or (lambda: datetime.now(UTC))
     trial_commands = (
@@ -405,6 +434,7 @@ def create_app(
             attachment_registry=registry,
             owner_operations=owner_operations,
             replay_runner=replay_runner,
+            drawing_analysis=package_analyzer,
         )
         if trial_space is not None
         else None
@@ -870,6 +900,9 @@ def create_app(
                 command_id=context.command_id,
                 actor=context.actor,
                 message_id=payload.message_id,
+                expected_analysis_revision_id=(
+                    payload.expected_analysis_revision_id
+                ),
                 review_item_id=review_item_id,
                 action=payload.action,
                 candidate_id=payload.candidate_id,
@@ -884,6 +917,138 @@ def create_app(
             ) from error
         except TrialIdempotencyConflict as error:
             raise _trial_idempotency_conflict() from error
+        except TrialDrawingAnalysisRevisionStale as error:
+            raise HTTPException(
+                status_code=409,
+                detail="图纸分析结果已更新，请刷新页面后重新确认。",
+            ) from error
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return jsonable_encoder(
+            trial_presenter.snapshot(conversation_id=conversation_id)
+        )
+
+    @api.get(
+        "/api/v1/trial/drawing-messages/{message_id}/revisions/{revision_id}",
+        tags=["trial"],
+    )
+    def get_trial_drawing_revision(
+        message_id: str,
+        revision_id: str,
+        actor: Actor = Depends(authenticated_owner),
+    ) -> object:
+        del actor
+        if trial_presenter is None:
+            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
+        try:
+            revision = trial_presenter.drawing_revision(
+                message_id=message_id,
+                revision_id=revision_id,
+            )
+        except (KeyError, StopIteration, ValueError) as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Drawing analysis revision was not found.",
+            ) from error
+        return jsonable_encoder(revision)
+
+    @api.get(
+        (
+            "/api/v1/trial/drawing-messages/{message_id}/revisions/"
+            "{revision_id}/evidence-image"
+        ),
+        tags=["trial"],
+    )
+    def get_trial_drawing_evidence_image(
+        message_id: str,
+        revision_id: str,
+        evidence_ref: Annotated[str, Query(min_length=1, max_length=1000)],
+        mode: Annotated[DrawingEvidenceImageMode, Query()] = (
+            DrawingEvidenceImageMode.CROP
+        ),
+        actor: Actor = Depends(authenticated_owner),
+    ) -> Response:
+        del actor
+        if trial_space is None or evidence_image_renderer is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Drawing evidence image rendering is not configured.",
+            )
+        try:
+            source = trial_space.drawing_evidence_source(
+                message_id,
+                revision_id,
+                evidence_ref,
+            )
+        except (KeyError, ValueError) as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Drawing evidence was not found on the requested revision.",
+            ) from error
+        try:
+            rendered = evidence_image_renderer.render(
+                source.attachment,
+                DrawingEvidenceImageRegion(
+                    attachment_id=source.evidence.attachment_id,
+                    attachment_sha256=source.evidence.attachment_sha256,
+                    page=source.evidence.page,
+                    normalized_bbox=source.evidence.normalized_bbox,
+                ),
+                mode=mode,
+            )
+        except DrawingEvidenceImageLimitExceeded as error:
+            raise HTTPException(status_code=413, detail=str(error)) from error
+        except DrawingEvidenceImageUnavailable as error:
+            raise HTTPException(status_code=415, detail=str(error)) from error
+        except DrawingEvidenceImageIntegrityError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        except DrawingEvidenceImageError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return Response(
+            content=rendered,
+            media_type="image/png",
+            headers={
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @api.post(
+        "/api/v1/trial/drawing-messages/{message_id}/reanalysis",
+        status_code=status.HTTP_202_ACCEPTED,
+        tags=["trial"],
+    )
+    def request_trial_drawing_reanalysis(
+        message_id: str,
+        payload: TrialDrawingReanalysisPayload,
+        context: CommandContext = Depends(authenticated_owner_command),
+    ) -> object:
+        if trial_presenter is None or trial_commands is None:
+            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
+        try:
+            conversation_id = trial_commands.request_drawing_reanalysis(
+                command_id=context.command_id,
+                message_id=message_id,
+                expected_analysis_revision_id=(
+                    payload.expected_analysis_revision_id
+                ),
+            )
+        except KeyError as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Drawing message not found.",
+            ) from error
+        except TrialFeatureUnavailable as error:
+            raise _trial_feature_error(error) from error
+        except TrialIdempotencyConflict as error:
+            raise _trial_idempotency_conflict() from error
+        except TrialDrawingAnalysisRevisionStale as error:
+            raise HTTPException(
+                status_code=409,
+                detail="图纸分析版本已更新，请刷新后重试。",
+            ) from error
+        except (TrialConversationConflict, TrialFlowError) as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
         return jsonable_encoder(

@@ -20,8 +20,10 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
 )
 from factory_rfq.trial.drawing_review_policy import (
+    DrawingReviewCarryForwardDisposition,
     DrawingReviewState,
     drawing_review_items,
+    plan_drawing_review_carry_forward,
     resolve_drawing_reviews,
 )
 from factory_rfq.trial.flow import (
@@ -49,6 +51,139 @@ class _RecordingOwnerOperations:
 
 
 class TrialDrawingReviewPolicyTests(unittest.TestCase):
+    def test_carry_forward_policy_requires_the_exact_candidate_identity_and_value(
+        self,
+    ) -> None:
+        target = DrawingReviewItemSnapshot(
+            id="review-material",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-6061",
+                    value="6061-T6",
+                    confidence=0.91,
+                ),
+            ),
+        )
+        cases = (
+            (
+                "choose exact",
+                DrawingReviewDecisionAction.CHOOSE,
+                "candidate-6061",
+                "  6061-t6 ",
+                DrawingReviewCarryForwardDisposition.INHERIT,
+                "exact_review_item_candidate_and_value",
+            ),
+            (
+                "assign exact",
+                DrawingReviewDecisionAction.ASSIGN_SCOPE,
+                "candidate-6061",
+                "6061-T6",
+                DrawingReviewCarryForwardDisposition.INHERIT,
+                "exact_review_item_candidate_and_value",
+            ),
+            (
+                "candidate identity changed",
+                DrawingReviewDecisionAction.CHOOSE,
+                "candidate-old",
+                "6061-T6",
+                DrawingReviewCarryForwardDisposition.INVALIDATE,
+                "candidate_changed",
+            ),
+            (
+                "candidate value changed",
+                DrawingReviewDecisionAction.CHOOSE,
+                "candidate-6061",
+                "6063-T6",
+                DrawingReviewCarryForwardDisposition.INVALIDATE,
+                "candidate_changed",
+            ),
+            (
+                "manual values require confirmation",
+                DrawingReviewDecisionAction.MANUAL_VALUE,
+                None,
+                "6061-T6",
+                DrawingReviewCarryForwardDisposition.INVALIDATE,
+                "action_requires_reconfirmation",
+            ),
+            (
+                "ignore requires confirmation",
+                DrawingReviewDecisionAction.IGNORE,
+                None,
+                None,
+                DrawingReviewCarryForwardDisposition.INVALIDATE,
+                "action_requires_reconfirmation",
+            ),
+            (
+                "unable requires confirmation",
+                DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+                None,
+                None,
+                DrawingReviewCarryForwardDisposition.INVALIDATE,
+                "action_requires_reconfirmation",
+            ),
+        )
+
+        for (
+            label,
+            action,
+            candidate_id,
+            resolved_value,
+            expected_disposition,
+            expected_reason,
+        ) in cases:
+            with self.subTest(label=label):
+                decision = DrawingReviewDecision(
+                    id=f"decision-{label}",
+                    command_id=f"command-{label}",
+                    message_id="message-001",
+                    review_item_id=target.id,
+                    action=action,
+                    decided_by="owner-001",
+                    decided_at=NOW,
+                    candidate_id=candidate_id,
+                    resolved_value=resolved_value,
+                    subject_ref=(
+                        "feature:body"
+                        if action is DrawingReviewDecisionAction.ASSIGN_SCOPE
+                        else None
+                    ),
+                )
+
+                plan = plan_drawing_review_carry_forward((decision,), (target,))[0]
+
+                self.assertEqual(plan.disposition, expected_disposition)
+                self.assertEqual(plan.reason_code, expected_reason)
+                if expected_disposition is DrawingReviewCarryForwardDisposition.INHERIT:
+                    self.assertEqual(plan.target_review_item, target)
+                    self.assertEqual(plan.candidate_id, "candidate-6061")
+                    self.assertEqual(plan.resolved_value, "6061-T6")
+
+    def test_carry_forward_policy_invalidates_a_missing_review_item(self) -> None:
+        decision = DrawingReviewDecision(
+            id="decision-missing-review",
+            command_id="command-missing-review",
+            message_id="message-001",
+            review_item_id="review-old",
+            action=DrawingReviewDecisionAction.CHOOSE,
+            decided_by="owner-001",
+            decided_at=NOW,
+            candidate_id="candidate-6061",
+            resolved_value="6061-T6",
+        )
+
+        plan = plan_drawing_review_carry_forward((decision,), ())[0]
+
+        self.assertEqual(
+            plan.disposition,
+            DrawingReviewCarryForwardDisposition.INVALIDATE,
+        )
+        self.assertEqual(plan.reason_code, "review_item_changed")
+        self.assertIsNone(plan.target_review_item)
+
     def test_legacy_confirmation_fact_becomes_a_resolvable_quote_review(self) -> None:
         analysis = DrawingAnalysisSnapshot(
             attachment_id="attachment-001",
@@ -315,6 +450,22 @@ class TrialDrawingReviewPolicyTests(unittest.TestCase):
         self.assertTrue(by_id[material.id].blocks_quote)
         self.assertFalse(by_id[note.id].affects_quote)
         self.assertFalse(by_id[note.id].blocks_quote)
+
+    def test_nonquote_review_does_not_create_a_synthetic_quote_blocker(self) -> None:
+        note = self._item(
+            item_id="review-note-only",
+            field="technical_note",
+            severity="warning",
+        )
+
+        resolved = resolve_drawing_reviews(
+            (("message-001", self._analysis(note)),),
+            (),
+        )
+
+        self.assertEqual(tuple(item.review_item_id for item in resolved), (note.id,))
+        self.assertFalse(resolved[0].affects_quote)
+        self.assertFalse(resolved[0].blocks_quote)
 
     def test_latest_append_only_decision_defines_effective_state(self) -> None:
         material = self._item(

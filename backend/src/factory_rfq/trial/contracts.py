@@ -112,6 +112,11 @@ class DrawingReviewDecisionAction(StrEnum):
     UNABLE_TO_DETERMINE = "unable_to_determine"
 
 
+class DrawingReviewCarryForwardStatus(StrEnum):
+    INHERITED = "inherited"
+    INVALIDATED = "invalidated"
+
+
 @dataclass(frozen=True, slots=True)
 class ReceiveCustomerMessage:
     source_message_id: str
@@ -121,6 +126,7 @@ class ReceiveCustomerMessage:
     safety: MessageSafety = MessageSafety.NORMAL
     attachments: tuple[ArchivedAttachmentRef, ...] = ()
     drawing_analyses: tuple[DrawingAnalysisSnapshot, ...] = ()
+    initial_drawing_revision: DrawingAnalysisRevisionDraft | None = None
     channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
     pending_drawing_analysis_task_id: str | None = None
 
@@ -134,7 +140,16 @@ class ReceiveCustomerMessage:
                 "pending_drawing_analysis_task_id",
                 self.pending_drawing_analysis_task_id,
             )
-        if self.pending_drawing_analysis_task_id is not None and self.drawing_analyses:
+        if self.drawing_analyses and self.initial_drawing_revision is not None:
+            raise ValueError(
+                "a customer message cannot carry both legacy snapshots and a revision draft"
+            )
+        effective_analyses = (
+            self.initial_drawing_revision.analyses
+            if self.initial_drawing_revision is not None
+            else self.drawing_analyses
+        )
+        if self.pending_drawing_analysis_task_id is not None and effective_analyses:
             raise ValueError(
                 "a customer message cannot carry both frozen and pending drawing analyses"
             )
@@ -145,15 +160,19 @@ class ReceiveCustomerMessage:
             )
         if len(set(attachment_ids)) != len(attachment_ids):
             raise ValueError("customer message attachments must not be duplicated")
-        analysis_ids = tuple(item.attachment_id for item in self.drawing_analyses)
+        analysis_ids = tuple(item.attachment_id for item in effective_analyses)
         if len(set(analysis_ids)) != len(analysis_ids):
             raise ValueError("customer message drawing analyses must not be duplicated")
         attachments_by_id = {item.id: item for item in self.attachments}
+        if effective_analyses and set(analysis_ids) != set(attachments_by_id):
+            raise ValueError(
+                "a complete customer message drawing revision must cover all attachments"
+            )
         if any(
             analysis.attachment_id not in attachments_by_id
             or attachments_by_id[analysis.attachment_id].sha256
             != analysis.attachment_sha256
-            for analysis in self.drawing_analyses
+            for analysis in effective_analyses
         ):
             raise ValueError("drawing analyses must match the customer message attachments")
 
@@ -190,6 +209,15 @@ class WorkItem:
     trigger: WorkTrigger = WorkTrigger.CUSTOMER_MESSAGE
     worker_id: str | None = None
     claimed_at: datetime | None = None
+    analysis_revision_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.analysis_revision_id is not None:
+            _required("work item analysis revision id", self.analysis_revision_id)
+            if self.trigger is not WorkTrigger.DRAWING_ANALYSIS_COMPLETED:
+                raise ValueError(
+                    "only drawing follow-up work can bind an analysis revision"
+                )
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,17 +279,25 @@ class FrozenDrawingInput:
     source_message_id: str | None
     decision_ids: tuple[str, ...]
     frozen_at: datetime
+    analysis_revision_id: str | None = None
 
     def __post_init__(self) -> None:
         _required("frozen drawing run id", self.run_id)
         if self.source_message_id is not None:
             _required("frozen drawing source message id", self.source_message_id)
+        if self.analysis_revision_id is not None:
+            _required(
+                "frozen drawing analysis revision id",
+                self.analysis_revision_id,
+            )
         if any(not item.strip() for item in self.decision_ids):
             raise ValueError("frozen drawing decision ids must not be empty")
         if len(set(self.decision_ids)) != len(self.decision_ids):
             raise ValueError("frozen drawing decision ids must be unique")
         if self.source_message_id is None and self.decision_ids:
             raise ValueError("frozen drawing decisions require a source message")
+        if self.source_message_id is None and self.analysis_revision_id is not None:
+            raise ValueError("frozen drawing revision requires a source message")
         _aware("frozen drawing time", self.frozen_at)
 
 
@@ -275,6 +311,7 @@ class DrawingQuoteBasis:
     inquiry_id: str
     quote_version: int
     active_drawing_message_id: str | None
+    active_analysis_revision_id: str | None
     attachment_fingerprint: str
     fact_digest: str
     decision_ids: tuple[str, ...]
@@ -296,6 +333,11 @@ class DrawingQuoteBasis:
                 "drawing quote basis active message id",
                 self.active_drawing_message_id,
             )
+        if self.active_analysis_revision_id is not None:
+            _required(
+                "drawing quote basis active analysis revision id",
+                self.active_analysis_revision_id,
+            )
         _lower_hex_digest(
             "drawing quote attachment fingerprint",
             self.attachment_fingerprint,
@@ -309,6 +351,11 @@ class DrawingQuoteBasis:
             )
         if self.active_drawing_message_id is None and self.decision_ids:
             raise ValueError("drawing quote decisions require an active drawing message")
+        if (
+            self.active_drawing_message_id is None
+            and self.active_analysis_revision_id is not None
+        ):
+            raise ValueError("drawing quote analysis revision requires an active message")
         if self.workspace_revision < 0:
             raise ValueError("drawing quote workspace revision must not be negative")
         _aware("drawing quote basis time", self.recorded_at)
@@ -537,6 +584,15 @@ class OwnerTask:
     kind: OwnerTaskKind
     status: OwnerTaskStatus
     created_at: datetime
+    reason_code: str | None = None
+
+    def __post_init__(self) -> None:
+        _required("owner task id", self.id)
+        _required("owner task conversation id", self.conversation_id)
+        _required("owner task response id", self.response_id)
+        _aware("owner task created time", self.created_at)
+        if self.reason_code is not None:
+            _required("owner task reason code", self.reason_code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -735,6 +791,7 @@ class DrawingReviewDecisionInput:
     manual_value: str | None = None
     subject_ref: str | None = None
     note: str = ""
+    expected_analysis_revision_id: str | None = None
 
     def __post_init__(self) -> None:
         _required("drawing review decision command id", self.command_id)
@@ -742,6 +799,11 @@ class DrawingReviewDecisionInput:
         _required("drawing review decision item id", self.review_item_id)
         _required("drawing review decision actor", self.decided_by)
         _aware("drawing review decision time", self.decided_at)
+        if self.expected_analysis_revision_id is not None:
+            _required(
+                "expected drawing analysis revision id",
+                self.expected_analysis_revision_id,
+            )
         _validate_drawing_review_decision_fields(
             action=self.action,
             candidate_id=self.candidate_id,
@@ -765,6 +827,8 @@ class DrawingReviewDecision:
     subject_ref: str | None = None
     note: str = ""
     supersedes_decision_id: str | None = None
+    analysis_revision_id: str | None = None
+    inherited_from_decision_id: str | None = None
 
     def __post_init__(self) -> None:
         _required("drawing review decision id", self.id)
@@ -779,6 +843,16 @@ class DrawingReviewDecision:
             _required(
                 "drawing review superseded decision id",
                 self.supersedes_decision_id,
+            )
+        if self.analysis_revision_id is not None:
+            _required(
+                "drawing review decision analysis revision id",
+                self.analysis_revision_id,
+            )
+        if self.inherited_from_decision_id is not None:
+            _required(
+                "inherited drawing review source decision id",
+                self.inherited_from_decision_id,
             )
         _validate_drawing_review_decision_fields(
             action=self.action,
@@ -803,6 +877,52 @@ class DrawingReviewDecision:
             raise ValueError(
                 "drawing review action must not include a resolved value"
             )
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingReviewCarryForwardEvaluation:
+    """Auditable result of evaluating one prior decision against a new revision."""
+
+    id: str
+    source_revision_id: str
+    target_revision_id: str
+    source_decision_id: str
+    source_review_item_id: str
+    status: DrawingReviewCarryForwardStatus
+    reason_code: str
+    evaluated_at: datetime
+    target_review_item_id: str | None = None
+    target_decision_id: str | None = None
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("carry-forward id", self.id),
+            ("carry-forward source revision id", self.source_revision_id),
+            ("carry-forward target revision id", self.target_revision_id),
+            ("carry-forward source decision id", self.source_decision_id),
+            ("carry-forward source review item id", self.source_review_item_id),
+            ("carry-forward reason code", self.reason_code),
+        ):
+            _required(f"drawing review {name}", value)
+        _aware("drawing review carry-forward time", self.evaluated_at)
+        if self.target_review_item_id is not None:
+            _required(
+                "drawing review carry-forward target item id",
+                self.target_review_item_id,
+            )
+        if self.target_decision_id is not None:
+            _required(
+                "drawing review carry-forward target decision id",
+                self.target_decision_id,
+            )
+        if self.status is DrawingReviewCarryForwardStatus.INHERITED and (
+            self.target_review_item_id is None or self.target_decision_id is None
+        ):
+            raise ValueError("inherited drawing reviews require target item and decision")
+        if self.status is DrawingReviewCarryForwardStatus.INVALIDATED and (
+            self.target_decision_id is not None
+        ):
+            raise ValueError("invalidated drawing reviews must not have a target decision")
 
 
 @dataclass(frozen=True, slots=True)
@@ -872,12 +992,230 @@ class DrawingAnalysisSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingAnalysisRevisionVersions:
+    """Versioned analyzer provenance for one immutable drawing revision."""
+
+    analyzer: str
+    model: str
+    prompt: str
+    verifier: str
+    policy: str
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("analyzer", self.analyzer),
+            ("model", self.model),
+            ("prompt", self.prompt),
+            ("verifier", self.verifier),
+            ("policy", self.policy),
+        ):
+            _required(f"drawing analysis {name} version", value)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingAnalysisRevisionDraft:
+    """Complete normalized package plus the provenance needed to persist V1."""
+
+    analyses: tuple[DrawingAnalysisSnapshot, ...]
+    versions: DrawingAnalysisRevisionVersions
+    recorded_at: datetime
+    source_task_id: str | None = None
+    source_report_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.analyses:
+            raise ValueError("drawing analysis revision draft must contain analyses")
+        _aware("drawing analysis revision draft recorded time", self.recorded_at)
+        attachment_ids = tuple(item.attachment_id for item in self.analyses)
+        if len(set(attachment_ids)) != len(attachment_ids):
+            raise ValueError(
+                "drawing analysis revision draft attachments must be unique"
+            )
+        if self.source_task_id is not None:
+            _required("drawing analysis revision source task id", self.source_task_id)
+        if self.source_report_id is not None:
+            _required("drawing analysis revision source report id", self.source_report_id)
+
+
+@dataclass(frozen=True, slots=True)
+class SettleInitialDrawingAnalysis:
+    """Persist one explicit V1 and queue the revision-bound follow-up run."""
+
+    command_id: str
+    message_id: str
+    revision: DrawingAnalysisRevisionDraft
+
+    def __post_init__(self) -> None:
+        _required("initial drawing analysis command id", self.command_id)
+        _required("initial drawing analysis message id", self.message_id)
+
+
+@dataclass(frozen=True, slots=True)
+class RequestDrawingReanalysis:
+    """Bind one queued vision task to the active package revision by CAS."""
+
+    command_id: str
+    message_id: str
+    expected_active_revision_id: str
+    source_task_id: str
+    requested_at: datetime
+
+    def __post_init__(self) -> None:
+        _required("drawing reanalysis request command id", self.command_id)
+        _required("drawing reanalysis request message id", self.message_id)
+        _required(
+            "drawing reanalysis request expected active revision id",
+            self.expected_active_revision_id,
+        )
+        _required("drawing reanalysis request source task id", self.source_task_id)
+        _aware("drawing reanalysis request time", self.requested_at)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingReanalysisRequest:
+    """Append-only identity for one in-flight package reanalysis."""
+
+    id: str
+    command_id: str
+    message_id: str
+    base_revision_id: str
+    source_task_id: str
+    attachment_sha256s: tuple[str, ...]
+    requested_at: datetime
+
+    def __post_init__(self) -> None:
+        _required("drawing reanalysis request id", self.id)
+        _required("drawing reanalysis request command id", self.command_id)
+        _required("drawing reanalysis request message id", self.message_id)
+        _required("drawing reanalysis request base revision id", self.base_revision_id)
+        _required("drawing reanalysis request source task id", self.source_task_id)
+        if not self.attachment_sha256s:
+            raise ValueError("drawing reanalysis request must bind attachment hashes")
+        if any(
+            len(item) != 64
+            or any(char not in "0123456789abcdef" for char in item)
+            for item in self.attachment_sha256s
+        ):
+            raise ValueError("drawing reanalysis request attachment hashes are invalid")
+        _aware("drawing reanalysis request time", self.requested_at)
+
+
+@dataclass(frozen=True, slots=True)
+class SettleDrawingReanalysis:
+    """Freeze one completed reanalysis without replacing an older revision."""
+
+    command_id: str
+    message_id: str
+    source_task_id: str
+    source_report_id: str
+    expected_active_revision_id: str
+    analyses: tuple[DrawingAnalysisSnapshot, ...]
+    versions: DrawingAnalysisRevisionVersions
+    recorded_at: datetime
+
+    def __post_init__(self) -> None:
+        _required("drawing reanalysis command id", self.command_id)
+        _required("drawing reanalysis message id", self.message_id)
+        _required("drawing reanalysis source task id", self.source_task_id)
+        _required("drawing reanalysis source report id", self.source_report_id)
+        _required(
+            "drawing reanalysis expected active revision id",
+            self.expected_active_revision_id,
+        )
+        _aware("drawing reanalysis recorded time", self.recorded_at)
+        if not self.analyses:
+            raise ValueError("drawing reanalysis must contain analyses")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingAnalysisRevision:
+    """One append-only analysis generation for all attachments on a message."""
+
+    id: str
+    command_id: str
+    message_id: str
+    version: int
+    analyses: tuple[DrawingAnalysisSnapshot, ...]
+    versions: DrawingAnalysisRevisionVersions
+    recorded_at: datetime
+    source_task_id: str | None
+    source_report_id: str | None
+    supersedes_revision_id: str | None
+
+    def __post_init__(self) -> None:
+        _required("drawing analysis revision id", self.id)
+        _required("drawing analysis revision command id", self.command_id)
+        _required("drawing analysis revision message id", self.message_id)
+        _aware("drawing analysis revision recorded time", self.recorded_at)
+        if self.version < 1:
+            raise ValueError("drawing analysis revision version must be positive")
+        if not self.analyses:
+            raise ValueError("drawing analysis revision must contain analyses")
+        if self.source_task_id is not None:
+            _required("drawing analysis revision source task id", self.source_task_id)
+        if self.source_report_id is not None:
+            _required("drawing analysis revision source report id", self.source_report_id)
+        if self.supersedes_revision_id is not None:
+            _required(
+                "drawing analysis superseded revision id",
+                self.supersedes_revision_id,
+            )
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingPackageSnapshot:
+    """One state-revision-consistent drawing package for Agent and owner reads."""
+
+    message_id: str
+    analysis_revision_id: str | None
+    analyses: tuple[DrawingAnalysisSnapshot, ...]
+    decisions: tuple[DrawingReviewDecision, ...]
+    pending: bool
+    revision_history: tuple[DrawingAnalysisRevision, ...] = ()
+    carry_forwards: tuple[DrawingReviewCarryForwardEvaluation, ...] = ()
+    pending_reanalysis: DrawingReanalysisRequest | None = None
+
+    def __post_init__(self) -> None:
+        _required("drawing package message id", self.message_id)
+        if self.analysis_revision_id is not None:
+            _required("drawing package analysis revision id", self.analysis_revision_id)
+        if self.analyses and self.analysis_revision_id is None and not self.pending:
+            raise ValueError("complete drawing package requires an analysis revision")
+        if any(decision.message_id != self.message_id for decision in self.decisions):
+            raise ValueError("drawing package decisions must belong to its message")
+        if any(
+            decision.analysis_revision_id != self.analysis_revision_id
+            for decision in self.decisions
+        ):
+            raise ValueError("drawing package decisions must belong to its revision")
+        if (
+            self.revision_history
+            and self.analysis_revision_id is not None
+            and self.analysis_revision_id
+            not in {revision.id for revision in self.revision_history}
+        ):
+            raise ValueError("drawing package history must contain its active revision")
+        if any(
+            item.target_revision_id
+            not in {revision.id for revision in self.revision_history}
+            for item in self.carry_forwards
+        ):
+            raise ValueError("drawing carry-forward audit must belong to package history")
+        if (
+            self.pending_reanalysis is not None
+            and self.pending_reanalysis.message_id != self.message_id
+        ):
+            raise ValueError("pending drawing reanalysis must belong to package message")
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingQuoteSnapshot:
     """One revision-consistent view of the active drawing package and decisions."""
 
     conversation_id: str
     workspace_revision: int
     active_message_id: str | None
+    active_analysis_revision_id: str | None
     attachment_sha256s: tuple[str, ...]
     analyses: tuple[DrawingAnalysisSnapshot, ...]
     decisions: tuple[DrawingReviewDecision, ...]
@@ -896,10 +1234,23 @@ class DrawingQuoteSnapshot:
         ):
             raise ValueError("drawing quote attachment hashes must be lowercase hexadecimal")
         if self.active_message_id is None:
-            if self.attachment_sha256s or self.analyses or self.decisions or self.pending:
+            if (
+                self.active_analysis_revision_id is not None
+                or self.attachment_sha256s
+                or self.analyses
+                or self.decisions
+                or self.pending
+            ):
                 raise ValueError("drawing quote content requires an active message")
             return
         _required("drawing quote active message id", self.active_message_id)
+        if self.active_analysis_revision_id is not None:
+            _required(
+                "drawing quote active analysis revision id",
+                self.active_analysis_revision_id,
+            )
+        if (self.analyses or self.decisions) and self.active_analysis_revision_id is None:
+            raise ValueError("drawing quote content requires an analysis revision")
         if any(
             analysis.attachment_sha256 not in self.attachment_sha256s
             for analysis in self.analyses
@@ -910,6 +1261,11 @@ class DrawingQuoteSnapshot:
             for decision in self.decisions
         ):
             raise ValueError("drawing quote decisions must belong to the active message")
+        if any(
+            decision.analysis_revision_id != self.active_analysis_revision_id
+            for decision in self.decisions
+        ):
+            raise ValueError("drawing quote decisions must belong to the active revision")
 
 
 @dataclass(frozen=True, slots=True)

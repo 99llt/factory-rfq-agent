@@ -52,6 +52,7 @@ from factory_rfq.drawing.analysis_module import (
 from factory_rfq.trial.contracts import ConversationTurn as TrialConversationTurn
 from factory_rfq.trial.contracts import ConversationView as TrialConversationView
 from factory_rfq.trial.contracts import (
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingFactSnapshot,
     DrawingReviewCandidateSnapshot,
@@ -63,8 +64,11 @@ from factory_rfq.trial.contracts import (
     EvaluationVerdict,
     ReceiveCustomerMessage,
     ReplayInput,
+    RequestDrawingReanalysis,
     ResponseEvaluation,
+    SettleDrawingReanalysis,
     TrialAgentAction,
+    WorkStatus,
 )
 from factory_rfq.trial.flow import (
     _SETTLE_MAX_FAILURES,
@@ -189,12 +193,28 @@ class ExplodingAgent:
         raise RuntimeError("secret upstream payload")
 
 
+class BlockingConversationAgent(ScriptedConversationAgent):
+    def __init__(self, outcomes: list[dict[str, object]]) -> None:
+        super().__init__(outcomes)
+        self.entered = Event()
+        self.release = Event()
+        self.blocked_turn = None
+
+    def handle(self, turn, *, observer=None):  # type: ignore[no-untyped-def]
+        self.blocked_turn = turn
+        self.entered.set()
+        if not self.release.wait(timeout=2):
+            raise TimeoutError("blocking Agent was not released")
+        return super().handle(turn, observer=observer)
+
+
 class TrialFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.clock = MutableClock()
         self.ids = SequenceIds()
+        self.event_store = InMemoryTrialEventStore()
         self.workspace = TrialWorkspace(
-            event_store=InMemoryTrialEventStore(),
+            event_store=self.event_store,
             id_factory=self.ids,
         )
         self.inquiries = InquiryModule(
@@ -559,6 +579,316 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(quoted.requirements.material, "6061-T6")
         self.assertEqual(repeated, quoted)
 
+    def test_worker_does_not_publish_after_its_frozen_drawing_revision_is_replaced(
+        self,
+    ) -> None:
+        attachment = ArchivedAttachmentRef(
+            id="attachment-stale-run",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256="a" * 64,
+            storage_key="accepted/attachment-stale-run",
+        )
+        first = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="analyzed",
+            facts=(
+                DrawingFactSnapshot(
+                    kind="material",
+                    value="6061-T6",
+                    confidence=0.99,
+                    evidence_ref=f"drawing:{attachment.sha256}:page:1:line:3",
+                    requires_owner_confirmation=False,
+                ),
+            ),
+            blocker_codes=(),
+            parser_version="fixture-v1",
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-stale-run-v1",
+                customer_ref="trial-customer",
+                redacted_text="Please quote this drawing.",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(first,),
+            )
+        )
+        first_revision = self.workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0]
+        agent = BlockingConversationAgent(
+            [{"questions": (), "draft": "The material is 6061-T6."}]
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-stale-revision",
+        )
+        results = []
+        thread = Thread(target=lambda: results.append(worker.run_once()), daemon=True)
+        thread.start()
+        self.assertTrue(agent.entered.wait(timeout=1))
+        assert agent.blocked_turn is not None
+        self.assertEqual(
+            agent.blocked_turn.drawing_analyses[0].facts[0].value,
+            "6061-T6",
+        )
+        second = replace(
+            first,
+            facts=(replace(first.facts[0], value="7075-T6"),),
+            parser_version="fixture-v2",
+        )
+        second_work = self.workspace.settle_drawing_reanalysis(
+            SettleDrawingReanalysis(
+                command_id="settle-stale-run-v2",
+                message_id=receipt.message_id,
+                source_task_id="drawing-task-stale-run-v2",
+                source_report_id="drawing-report-stale-run-v2",
+                expected_active_revision_id=first_revision.id,
+                analyses=(second,),
+                versions=DrawingAnalysisRevisionVersions(
+                    analyzer="analyzer-v2",
+                    model="vision-v2",
+                    prompt="prompt-v2",
+                    verifier="verifier-v2",
+                    policy="policy-v2",
+                ),
+                recorded_at=self.clock(),
+            )
+        )
+        agent.release.set()
+        thread.join(timeout=2)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0].status, "failed")
+        self.assertEqual(
+            self.workspace.view_conversation(receipt.conversation_id).responses,
+            (),
+        )
+        self.assertEqual(
+            self.workspace.work_items_for_message(receipt.message_id)[-1].id,
+            second_work.id,
+        )
+        self.assertEqual(
+            self.workspace.work_items_for_message(receipt.message_id)[-1].status,
+            WorkStatus.PENDING,
+        )
+
+    def test_claimed_drawing_followup_does_not_reply_after_a_new_customer_message(
+        self,
+    ) -> None:
+        attachment = ArchivedAttachmentRef(
+            id="attachment-superseded-followup",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256="f" * 64,
+            storage_key="accepted/attachment-superseded-followup",
+        )
+        review = DrawingReviewItemSnapshot(
+            id="review-superseded-followup",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_low_confidence",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-superseded-followup",
+                    value="6061-T6",
+                    confidence=0.82,
+                ),
+            ),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-superseded-followup",
+                customer_ref="trial-customer",
+                redacted_text="Please quote this drawing.",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(
+                    DrawingAnalysisSnapshot(
+                        attachment_id=attachment.id,
+                        attachment_sha256=attachment.sha256,
+                        disposition="review_required",
+                        facts=(),
+                        blocker_codes=(),
+                        parser_version="fixture-v1",
+                        review_items=(review,),
+                    ),
+                ),
+            )
+        )
+        TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [{"action": ConversationAction.NO_REPLY, "questions": (), "draft": None}]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-initial-drawing",
+        ).run_once()
+        baseline_responses = self.workspace.view_conversation(
+            receipt.conversation_id
+        ).responses
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="choose-superseded-followup",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id=review.candidates[0].id,
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+        agent = BlockingConversationAgent(
+            [{"action": ConversationAction.NO_REPLY, "questions": (), "draft": None}]
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-claimed-followup",
+        )
+        results = []
+        thread = Thread(target=lambda: results.append(worker.run_once()), daemon=True)
+        thread.start()
+        self.assertTrue(agent.entered.wait(timeout=1))
+
+        latest = self.receive(
+            "source-after-claimed-followup",
+            "The delivery date is flexible.",
+        )
+        agent.release.set()
+        thread.join(timeout=2)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0].status, "failed")
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(conversation.responses, baseline_responses)
+        latest_work = self.workspace.work_items_for_message(latest.message_id)[0]
+        self.assertEqual(latest_work.status, WorkStatus.PENDING)
+        followup = self.workspace.work_items_for_message(receipt.message_id)[-1]
+        self.assertEqual(followup.status, WorkStatus.CANCELLED)
+
+    def test_worker_does_not_publish_after_owner_supersedes_a_frozen_decision(
+        self,
+    ) -> None:
+        attachment = ArchivedAttachmentRef(
+            id="attachment-stale-decision",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256="b" * 64,
+            storage_key="accepted/attachment-stale-decision",
+        )
+        review = DrawingReviewItemSnapshot(
+            id="review-stale-material",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_requires_review",
+            severity="warning",
+            affected_field="material",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-stale-material",
+                    value="6061-T6",
+                    confidence=0.82,
+                ),
+            ),
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v1",
+            review_items=(review,),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-stale-decision",
+                customer_ref="trial-customer",
+                redacted_text="Please quote this drawing.",
+                received_at=self.clock(),
+                attachments=(attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+        revision = self.workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0]
+        first_decision = self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="choose-stale-material",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.CHOOSE,
+                candidate_id=review.candidates[0].id,
+                decided_by="owner-001",
+                decided_at=self.clock(),
+                expected_analysis_revision_id=revision.id,
+            )
+        )
+        agent = BlockingConversationAgent(
+            [{"questions": (), "draft": "The material is 6061-T6."}]
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-stale-decision",
+        )
+        results = []
+        thread = Thread(target=lambda: results.append(worker.run_once()), daemon=True)
+        thread.start()
+        self.assertTrue(agent.entered.wait(timeout=1))
+        assert agent.blocked_turn is not None
+        self.assertEqual(
+            agent.blocked_turn.drawing_analyses[0].applied_decision_ids,
+            (first_decision.id,),
+        )
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="replace-stale-material",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.MANUAL_VALUE,
+                manual_value="7075-T6",
+                decided_by="owner-001",
+                decided_at=self.clock(),
+                expected_analysis_revision_id=revision.id,
+            )
+        )
+        agent.release.set()
+        thread.join(timeout=2)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results[0].status, "failed")
+        self.assertEqual(
+            self.workspace.view_conversation(receipt.conversation_id).responses,
+            (),
+        )
+        pending = tuple(
+            item
+            for item in self.workspace.work_items_for_message(receipt.message_id)
+            if item.status is WorkStatus.PENDING
+        )
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0].analysis_revision_id, revision.id)
+
     def test_unable_drawing_review_can_fall_back_to_owner_manual_quote(self) -> None:
         attachment = ArchivedAttachmentRef(
             id="attachment-unable-thread",
@@ -639,7 +969,7 @@ class TrialFlowTests(unittest.TestCase):
                 expected_version=inquiry.version,
                 command_id=f"confirm-unable-quote-{index}",
             )
-        decision = self.workspace.decide_drawing_review(
+        first_decision = self.workspace.decide_drawing_review(
             DrawingReviewDecisionInput(
                 command_id="unable-thread",
                 message_id=receipt.message_id,
@@ -649,6 +979,21 @@ class TrialFlowTests(unittest.TestCase):
                 decided_at=self.clock(),
             )
         )
+        decision = self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="unable-thread-again",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+                decided_by="owner-001",
+                decided_at=self.clock(),
+            )
+        )
+        manual_quote_task, superseded_manual_quote_task = (
+            self.workspace.list_owner_tasks()
+        )
+        self.assertEqual(manual_quote_task.status.value, "open")
+        self.assertEqual(superseded_manual_quote_task.status.value, "resolved")
         runs_before = self.workspace.list_runs()
         responses_before = self.workspace.view_conversation(conversation.id).responses
 
@@ -673,13 +1018,35 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(basis.decision_ids, (decision.id,))
         self.assertEqual(
             self.workspace.drawing_review_decisions_for_message(receipt.message_id),
-            (decision,),
+            (first_decision, decision),
         )
         self.assertEqual(self.workspace.list_runs(), runs_before)
         self.assertEqual(
             self.workspace.view_conversation(conversation.id).responses,
             responses_before,
         )
+        resolved_manual_quote_task, historical_manual_quote_task = (
+            self.workspace.list_owner_tasks()
+        )
+        self.assertEqual(resolved_manual_quote_task.id, manual_quote_task.id)
+        self.assertEqual(resolved_manual_quote_task.status.value, "resolved")
+        self.assertEqual(historical_manual_quote_task.status.value, "resolved")
+        repeated = operations.submit_manual_quote(
+            conversation_id=conversation.id,
+            total_minor=138_800,
+            currency="CNY",
+            valid_days=7,
+            note="owner manual quote retry",
+            expected_version=inquiry.version,
+            command_id="manual-quote-unable-thread",
+        )
+        self.assertEqual(repeated, quoted)
+        resolved_events = tuple(
+            event
+            for event in self.event_store.read_all()
+            if event.kind == "owner_task_resolved"
+        )
+        self.assertEqual(len(resolved_events), 2)
 
     def test_quote_approval_rejects_a_new_pending_drawing_revision(self) -> None:
         conversation, inquiry, operations, _, _ = self._prepare_thread_quote()
@@ -1665,6 +2032,11 @@ class TrialFlowTests(unittest.TestCase):
             {
                 "source_message_id": first.message_id,
                 "decision_count": "1",
+                "analysis_revision_id": (
+                    self.workspace.drawing_analysis_revisions_for_message(
+                        first.message_id
+                    )[-1].id
+                ),
             },
         )
         frozen_input = self.workspace.frozen_drawing_input_for_run(latest_run.run.id)
@@ -1689,9 +2061,11 @@ class StaticDrawingAnalysisModule:
     ) -> None:
         self.receipt = receipt
         self.report = report
+        self.receipt_requests: list[str] = []
         self.report_requests: list[str] = []
 
     def get_receipt(self, task_id: str) -> DrawingAnalysisReceipt:
+        self.receipt_requests.append(task_id)
         return self.receipt
 
     def get_report(self, task_id: str) -> DrawingAnalysisReport:
@@ -1704,8 +2078,9 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.clock = MutableClock()
         self.ids = SequenceIds()
+        self.event_store = InMemoryTrialEventStore()
         self.workspace = TrialWorkspace(
-            event_store=InMemoryTrialEventStore(),
+            event_store=self.event_store,
             id_factory=self.ids,
         )
         self.inquiries = InquiryModule(
@@ -1805,6 +2180,107 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             turn_analysis.facts[0].evidence_ref,
             f"drawing:{self.attachment.sha256}:page:1:line:3",
         )
+        revisions = self.workspace.drawing_analysis_revisions_for_message(
+            self.receipt_message.message_id
+        )
+        self.assertEqual(len(revisions), 1)
+        revision = revisions[0]
+        self.assertEqual(revision.version, 1)
+        self.assertEqual(revision.source_task_id, "drawing-task-async")
+        self.assertEqual(revision.source_report_id, "report-async")
+        self.assertEqual(revision.versions.analyzer, "analyzer-test")
+        self.assertEqual(revision.versions.model, "model-test")
+        self.assertEqual(revision.versions.prompt, "prompt-test")
+        self.assertEqual(revision.versions.verifier, "verifier-test")
+        self.assertEqual(revision.versions.policy, "policy-test")
+        processed_work = next(
+            item
+            for item in self.workspace.work_items_for_message(
+                self.receipt_message.message_id
+            )
+            if item.id == processed.work_item_id
+        )
+        self.assertEqual(processed_work.analysis_revision_id, revision.id)
+        frozen = self.workspace.frozen_drawing_input_for_run(processed.run_id)
+        assert frozen is not None
+        self.assertEqual(frozen.analysis_revision_id, revision.id)
+
+    def test_worker_settles_a_registered_reanalysis_task_as_version_two(self) -> None:
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {"draft": "图纸初次分析完成。"},
+                {"draft": "图纸重新分析完成。"},
+            ]
+        )
+        queued_worker = self.make_worker(
+            StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.QUEUED)),
+            agent,
+        )
+        self.assertEqual(queued_worker.run_once().status, "completed")  # type: ignore[union-attr]
+        initial_worker = self.make_worker(
+            StaticDrawingAnalysisModule(
+                _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
+                report=_drawing_report(self.attachment),
+            ),
+            agent,
+        )
+        self.assertEqual(initial_worker.run_once().status, "completed")  # type: ignore[union-attr]
+        first_revision = self.workspace.drawing_analysis_revisions_for_message(
+            self.receipt_message.message_id
+        )[0]
+        request = self.workspace.request_drawing_reanalysis(
+            RequestDrawingReanalysis(
+                command_id="request-worker-reanalysis-v2",
+                message_id=self.receipt_message.message_id,
+                expected_active_revision_id=first_revision.id,
+                source_task_id="drawing-task-reanalysis-v2",
+                requested_at=self.clock(),
+            )
+        )
+        report = replace(
+            _drawing_report(self.attachment),
+            task_id=request.source_task_id,
+            report_id="drawing-report-reanalysis-v2",
+            package_version=2,
+            versions=DrawingAnalysisVersions(
+                analyzer="analyzer-reanalysis-v2",
+                model="model-reanalysis-v2",
+                prompt="prompt-reanalysis-v2",
+                verifier="verifier-reanalysis-v2",
+                policy="policy-reanalysis-v2",
+            ),
+        )
+        reanalysis_worker = self.make_worker(
+            StaticDrawingAnalysisModule(
+                replace(
+                    _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
+                    task_id=request.source_task_id,
+                    package_version=2,
+                    report_id=report.report_id,
+                ),
+                report=report,
+            ),
+            agent,
+        )
+
+        processed = reanalysis_worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        revisions = self.workspace.drawing_analysis_revisions_for_message(
+            self.receipt_message.message_id
+        )
+        self.assertEqual(tuple(item.version for item in revisions), (1, 2))
+        self.assertEqual(revisions[-1].source_task_id, request.source_task_id)
+        self.assertEqual(revisions[-1].source_report_id, report.report_id)
+        self.assertEqual(revisions[-1].versions.model, "model-reanalysis-v2")
+        self.assertFalse(
+            self.workspace.drawing_package_snapshot(
+                self.receipt_message.message_id
+            ).pending
+        )
 
     def test_drawing_followup_logs_review_items_without_sending_unverified_fact_to_agent(
         self,
@@ -1876,6 +2352,175 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertIsNone(worker.run_once())
         self.assertEqual(analysis.report_requests, ["drawing-task-async"])
         self.assertEqual(len(agent.turns), 2)
+
+    def test_worker_does_not_poll_a_superseded_initial_drawing_task(self) -> None:
+        replacement = ArchivedAttachmentRef(
+            id="attachment-replacement",
+            filename="replacement.pdf",
+            media_type="application/pdf",
+            size_bytes=2_048,
+            sha256="e" * 64,
+            storage_key="accepted/attachment-replacement",
+        )
+        replacement_receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-replacement-drawing",
+                customer_ref="trial-customer",
+                redacted_text="Use this revised drawing.",
+                received_at=self.clock(),
+                attachments=(replacement,),
+                pending_drawing_analysis_task_id="drawing-task-replacement",
+            )
+        )
+        legacy_store = InMemoryTrialEventStore()
+        legacy_store.append(
+            tuple(
+                event
+                for event in self.event_store.read_all()
+                if event.kind != "drawing_analysis_cancelled"
+            )
+        )
+        self.event_store = legacy_store
+        self.workspace = TrialWorkspace(
+            event_store=self.event_store,
+            id_factory=self.ids,
+        )
+        analysis = StaticDrawingAnalysisModule(
+            replace(
+                _drawing_receipt(DrawingTaskStatus.QUEUED),
+                task_id="drawing-task-replacement",
+            )
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "The original drawing was superseded."},
+                {"draft": "The revised drawing is still being analyzed."},
+            ]
+        )
+        worker = self.make_worker(analysis, agent)
+
+        self.assertIsNotNone(worker.run_once())
+        self.assertIsNotNone(worker.run_once())
+        self.assertIsNone(worker.run_once())
+
+        self.assertEqual(
+            analysis.receipt_requests,
+            [
+                "drawing-task-replacement",
+                "drawing-task-replacement",
+                "drawing-task-replacement",
+            ],
+        )
+        self.assertNotIn("drawing-task-async", analysis.receipt_requests)
+        pending_by_message = {
+            message.id: task_id
+            for message, task_id in self.workspace.pending_drawing_messages()
+        }
+        self.assertNotIn(self.receipt_message.message_id, pending_by_message)
+        self.assertEqual(
+            pending_by_message[replacement_receipt.message_id],
+            "drawing-task-replacement",
+        )
+        cancellation_events = tuple(
+            event
+            for event in self.event_store.read_all()
+            if event.kind == "drawing_analysis_cancelled"
+        )
+        self.assertEqual(len(cancellation_events), 1)
+
+    def test_worker_does_not_poll_a_superseded_reanalysis_task(self) -> None:
+        self.workspace.record_drawing_analysis(
+            message_id=self.receipt_message.message_id,
+            analysis=DrawingAnalysisSnapshot(
+                attachment_id=self.attachment.id,
+                attachment_sha256=self.attachment.sha256,
+                disposition="analyzed",
+                facts=(),
+                blocker_codes=(),
+                parser_version="fixture-v1",
+                warnings=(),
+                pages_processed=1,
+            ),
+            versions=DrawingAnalysisRevisionVersions(
+                analyzer="fixture-v1",
+                model="fixture-v1",
+                prompt="fixture-v1",
+                verifier="fixture-v1",
+                policy="fixture-v1",
+            ),
+            recorded_at=self.clock(),
+            source_task_id="drawing-task-async",
+            source_report_id="drawing-report-initial",
+        )
+        initial_revision = self.workspace.drawing_analysis_revisions_for_message(
+            self.receipt_message.message_id
+        )[0]
+        request = self.workspace.request_drawing_reanalysis(
+            RequestDrawingReanalysis(
+                command_id="request-worker-stale-reanalysis",
+                message_id=self.receipt_message.message_id,
+                expected_active_revision_id=initial_revision.id,
+                source_task_id="drawing-task-stale-reanalysis",
+                requested_at=self.clock(),
+            )
+        )
+        replacement = ArchivedAttachmentRef(
+            id="attachment-replacement-v2",
+            filename="replacement-v2.pdf",
+            media_type="application/pdf",
+            size_bytes=2_048,
+            sha256="f" * 64,
+            storage_key="accepted/attachment-replacement-v2",
+        )
+        self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-replacement-v2",
+                customer_ref="trial-customer",
+                redacted_text="Use this newer revision.",
+                received_at=self.clock(),
+                attachments=(replacement,),
+                pending_drawing_analysis_task_id="drawing-task-replacement-v2",
+            )
+        )
+        legacy_store = InMemoryTrialEventStore()
+        legacy_store.append(
+            tuple(
+                event
+                for event in self.event_store.read_all()
+                if event.kind != "drawing_reanalysis_cancelled"
+            )
+        )
+        self.event_store = legacy_store
+        self.workspace = TrialWorkspace(
+            event_store=self.event_store,
+            id_factory=self.ids,
+        )
+        analysis = StaticDrawingAnalysisModule(
+            replace(
+                _drawing_receipt(DrawingTaskStatus.QUEUED),
+                task_id="drawing-task-replacement-v2",
+            )
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "The original drawing was superseded."},
+                {"draft": "The revised drawing is still being analyzed."},
+            ]
+        )
+        worker = self.make_worker(analysis, agent)
+
+        self.assertIsNotNone(worker.run_once())
+        self.assertIsNotNone(worker.run_once())
+        self.assertIsNone(worker.run_once())
+
+        self.assertNotIn(request.source_task_id, analysis.receipt_requests)
+        self.assertEqual(self.workspace.pending_drawing_reanalyses(), ())
+        cancellation_events = tuple(
+            event
+            for event in self.event_store.read_all()
+            if event.kind == "drawing_reanalysis_cancelled"
+        )
+        self.assertEqual(len(cancellation_events), 1)
 
     def test_failed_analysis_releases_the_gate_with_failed_snapshots(self) -> None:
         analysis = StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.FAILED))

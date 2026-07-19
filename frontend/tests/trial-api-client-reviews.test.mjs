@@ -57,8 +57,34 @@ test("trial adapter maps drawing review items without losing candidate evidence"
       missing_fields: [],
       messages: [],
       candidates: [],
+      active_drawing_analysis_revision: {
+        id: "analysis-revision-002",
+        message_id: "message-001",
+        version: 2,
+        recorded_at: "2026-07-19T10:01:00+08:00",
+        source_task_id: "drawing-task-002",
+        source_report_id: "drawing-report-002",
+        supersedes_revision_id: "analysis-revision-001",
+        provenance: {
+          analyzer: "analyzer-v2",
+          model: "vision-v2",
+          prompt: "prompt-v2",
+          verifier: "verifier-v2",
+          policy: "policy-v2",
+        },
+        attachment_count: 1,
+        fact_count: 0,
+        review_item_count: 1,
+        inherited_count: 1,
+        invalidated_count: 0,
+        open_review_count: 0,
+        reanalysis_pending: true,
+        is_active: true,
+      },
+      drawing_analysis_revision_history: [],
       drawing_analyses: [{
         message_id: "message-001",
+        analysis_revision_id: "analysis-revision-002",
         attachment_id: "attachment-001",
         attachment_sha256: sha,
         disposition: "review_required",
@@ -75,6 +101,8 @@ test("trial adapter maps drawing review items without losing candidate evidence"
             confidence: 0.74,
             evidence: [{
               reference,
+              attachment_id: "attachment-001",
+              attachment_sha256: sha,
               page: 1,
               line: 8,
               kind: "vision_region",
@@ -120,16 +148,170 @@ test("trial adapter maps drawing review items without losing candidate evidence"
   assert.equal(review.affectedField, "thread");
   assert.equal(review.candidates[0].value, "M42×4-6g");
   assert.equal(review.candidates[0].evidence[0].reference, reference);
+  assert.equal(review.candidates[0].evidence[0].attachmentId, "attachment-001");
+  assert.equal(review.candidates[0].evidence[0].attachmentSha256, sha);
   assert.deepEqual(review.reasonCodes, ["same_field_scope_not_proven"]);
   assert.equal(review.state, "open");
   assert.equal(review.affectsQuote, true);
   assert.equal(review.blocksQuote, true);
   assert.equal(review.currentDecision, null);
   assert.deepEqual(review.decisionHistory, []);
+  assert.equal(mapped.inquiry.activeDrawingAnalysisRevision.version, 2);
+  assert.equal(mapped.inquiry.activeDrawingAnalysisRevision.inheritedCount, 1);
+  assert.equal(mapped.inquiry.activeDrawingAnalysisRevision.reanalysisPending, true);
+  assert.equal(
+    mapped.inquiry.drawingAnalyses[0].analysisRevisionId,
+    "analysis-revision-002",
+  );
   assert.deepEqual(
     review.candidates[0].evidence[0].normalizedBoundingBox,
     [0.7, 0.4, 0.1, 0.03],
   );
+});
+
+test("trial adapter requests drawing reanalysis with revision CAS and an idempotency key", async () => {
+  const { createTrialConsoleGateway } = await loadApiClient();
+  const calls = [];
+  const gateway = createTrialConsoleGateway({
+    baseUrl: "https://factory.example/",
+    fetch: async (input, init) => {
+      calls.push({ input: String(input), init });
+      return new Response(JSON.stringify(emptyBackendSnapshot), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  await gateway.requestDrawingReanalysis("owner-token", {
+    commandId: "drawing-reanalysis-command-001",
+    messageId: "message/001",
+    expectedAnalysisRevisionId: "analysis-revision-002",
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].input,
+    "https://factory.example/api/v1/trial/drawing-messages/message%2F001/reanalysis",
+  );
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer owner-token");
+  assert.equal(
+    calls[0].init.headers["Idempotency-Key"],
+    "drawing-reanalysis-command-001",
+  );
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    expected_analysis_revision_id: "analysis-revision-002",
+  });
+});
+
+test("trial adapter fetches an authenticated immutable drawing evidence image", async () => {
+  const { createTrialConsoleGateway } = await loadApiClient();
+  const calls = [];
+  const gateway = createTrialConsoleGateway({
+    baseUrl: "https://factory.example/",
+    fetch: async (input, init) => {
+      calls.push({ input: String(input), init });
+      return new Response(new Uint8Array([137, 80, 78, 71]), {
+        status: 200,
+        headers: { "Content-Type": "image/png" },
+      });
+    },
+  });
+
+  const image = await gateway.fetchDrawingEvidenceImage("owner-token", {
+    messageId: "message/001",
+    analysisRevisionId: "revision:002",
+    evidenceReference: "drawing:abc:page:1:bbox:0.1,0.2,0.3,0.4",
+    mode: "crop",
+  });
+
+  assert.equal(image.size, 4);
+  assert.equal(calls.length, 1);
+  const url = new URL(calls[0].input);
+  assert.equal(
+    `${url.origin}${url.pathname}`,
+    "https://factory.example/api/v1/trial/drawing-messages/message%2F001/revisions/revision%3A002/evidence-image",
+  );
+  assert.equal(
+    url.searchParams.get("evidence_ref"),
+    "drawing:abc:page:1:bbox:0.1,0.2,0.3,0.4",
+  );
+  assert.equal(url.searchParams.get("mode"), "crop");
+  assert.equal(calls[0].init.headers.Authorization, "Bearer owner-token");
+  assert.equal(calls[0].init.headers.Accept, "image/png");
+});
+
+test("trial adapter loads one immutable drawing revision on demand", async () => {
+  const { createTrialConsoleGateway } = await loadApiClient();
+  const calls = [];
+  const revision = {
+    id: "analysis-revision-001",
+    message_id: "message-001",
+    version: 1,
+    recorded_at: "2026-07-19T09:00:00+08:00",
+    source_task_id: "drawing-task-001",
+    source_report_id: "drawing-report-001",
+    supersedes_revision_id: null,
+    provenance: {
+      analyzer: "package-analysis-v1",
+      model: "vision-v1",
+      prompt: "prompt-v1",
+      verifier: "verifier-v1",
+      policy: "policy-v1",
+    },
+    attachment_count: 1,
+    fact_count: 0,
+    review_item_count: 0,
+    inherited_count: 0,
+    invalidated_count: 0,
+    open_review_count: 0,
+    reanalysis_pending: false,
+    is_active: false,
+  };
+  const gateway = createTrialConsoleGateway({
+    baseUrl: "https://factory.example/",
+    fetch: async (input, init) => {
+      calls.push({ input: String(input), init });
+      return new Response(JSON.stringify({
+        revision,
+        analyses: [{
+          message_id: "message-001",
+          analysis_revision_id: revision.id,
+          attachment_id: "attachment-001",
+          attachment_sha256: "a".repeat(64),
+          disposition: "analyzed",
+          facts: [],
+          review_items: [],
+          blocker_codes: [],
+          warnings: [],
+          parser_version: "fixture-v1",
+          pages_processed: 1,
+          requires_owner_review: false,
+          schema_version: 3,
+        }],
+        decisions: [],
+        carry_forwards: [],
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  const detail = await gateway.loadDrawingAnalysisRevision("owner-token", {
+    messageId: "message/001",
+    analysisRevisionId: revision.id,
+  });
+
+  assert.equal(detail.revision.id, revision.id);
+  assert.equal(detail.revision.version, 1);
+  assert.equal(detail.analyses[0].analysisRevisionId, revision.id);
+  assert.equal(
+    calls[0].input,
+    "https://factory.example/api/v1/trial/drawing-messages/message%2F001/revisions/analysis-revision-001",
+  );
+  assert.equal(calls[0].init.headers.Authorization, "Bearer owner-token");
 });
 
 test("trial adapter maps append-only drawing review decisions and sends decision commands idempotently", async () => {
@@ -145,6 +327,8 @@ test("trial adapter maps append-only drawing review decisions and sends decision
     decided_by: "owner-001",
     decided_at: "2026-07-19T10:00:00+08:00",
     supersedes_decision_id: null,
+    analysis_revision_id: "analysis-revision-002",
+    inherited_from_decision_id: "decision-before-reanalysis",
   };
   const snapshot = {
     ...emptyBackendSnapshot,
@@ -158,8 +342,11 @@ test("trial adapter maps append-only drawing review decisions and sends decision
       missing_fields: [],
       messages: [],
       candidates: [],
+      active_drawing_analysis_revision: null,
+      drawing_analysis_revision_history: [],
       drawing_analyses: [{
         message_id: "message-001",
+        analysis_revision_id: "analysis-revision-002",
         attachment_id: "attachment-001",
         attachment_sha256: "d".repeat(64),
         disposition: "review_required",
@@ -205,6 +392,8 @@ test("trial adapter maps append-only drawing review decisions and sends decision
     decidedBy: "owner-001",
     decidedAt: "2026-07-19T10:00:00+08:00",
     supersedesDecisionId: null,
+    analysisRevisionId: "analysis-revision-002",
+    inheritedFromDecisionId: "decision-before-reanalysis",
   });
 
   const calls = [];
@@ -246,6 +435,7 @@ test("trial adapter maps append-only drawing review decisions and sends decision
       commandId: `drawing-decision-command-00${index + 2}`,
       messageId: "message-001",
       reviewItemId: "review-001",
+      expectedAnalysisRevisionId: "analysis-revision-002",
       note: "老板复核",
       ...command.input,
     });
@@ -262,6 +452,7 @@ test("trial adapter maps append-only drawing review decisions and sends decision
     assert.equal(call.init.headers["Idempotency-Key"], `drawing-decision-command-00${index + 2}`);
     assert.deepEqual(JSON.parse(call.init.body), {
       message_id: "message-001",
+      expected_analysis_revision_id: "analysis-revision-002",
       note: "老板复核",
       ...commands[index].body,
     });

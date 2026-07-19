@@ -27,6 +27,103 @@ class DrawingReviewState(StrEnum):
     UNABLE_TO_DETERMINE = "unable_to_determine"
 
 
+class DrawingReviewCarryForwardDisposition(StrEnum):
+    """Whether one immutable owner decision is safe on the next revision."""
+
+    INHERIT = "inherit"
+    INVALIDATE = "invalidate"
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingReviewCarryForwardPlan:
+    """Pure carry-forward result; persistence identity and time stay with callers."""
+
+    source_decision: DrawingReviewDecision
+    disposition: DrawingReviewCarryForwardDisposition
+    reason_code: str
+    target_review_item: DrawingReviewItemSnapshot | None = None
+    candidate_id: str | None = None
+    resolved_value: str | None = None
+
+
+def plan_drawing_review_carry_forward(
+    source_decisions: Sequence[DrawingReviewDecision],
+    target_review_items: Sequence[DrawingReviewItemSnapshot],
+) -> tuple[DrawingReviewCarryForwardPlan, ...]:
+    """Carry only an exact item/candidate/canonical-value match to the next revision.
+
+    Manual values, ignores and unable-to-determine decisions express judgment about
+    the old analysis, so a new analysis always asks the owner to confirm them again.
+    """
+
+    target_by_id: dict[str, DrawingReviewItemSnapshot] = {}
+    for item in target_review_items:
+        if item.id in target_by_id:
+            raise ValueError("drawing review identity must be unique on the revision")
+        target_by_id[item.id] = item
+
+    plans: list[DrawingReviewCarryForwardPlan] = []
+    inheritable_actions = {
+        DrawingReviewDecisionAction.CHOOSE,
+        DrawingReviewDecisionAction.ASSIGN_SCOPE,
+    }
+    for decision in source_decisions:
+        target = target_by_id.get(decision.review_item_id)
+        if target is None:
+            plans.append(
+                DrawingReviewCarryForwardPlan(
+                    source_decision=decision,
+                    disposition=DrawingReviewCarryForwardDisposition.INVALIDATE,
+                    reason_code="review_item_changed",
+                )
+            )
+            continue
+        if decision.action not in inheritable_actions:
+            plans.append(
+                DrawingReviewCarryForwardPlan(
+                    source_decision=decision,
+                    disposition=DrawingReviewCarryForwardDisposition.INVALIDATE,
+                    reason_code="action_requires_reconfirmation",
+                    target_review_item=target,
+                )
+            )
+            continue
+        candidate = next(
+            (
+                item
+                for item in target.candidates
+                if item.id == decision.candidate_id
+            ),
+            None,
+        )
+        if (
+            candidate is None
+            or decision.resolved_value is None
+            or _canonical_value(candidate.value)
+            != _canonical_value(decision.resolved_value)
+        ):
+            plans.append(
+                DrawingReviewCarryForwardPlan(
+                    source_decision=decision,
+                    disposition=DrawingReviewCarryForwardDisposition.INVALIDATE,
+                    reason_code="candidate_changed",
+                    target_review_item=target,
+                )
+            )
+            continue
+        plans.append(
+            DrawingReviewCarryForwardPlan(
+                source_decision=decision,
+                disposition=DrawingReviewCarryForwardDisposition.INHERIT,
+                reason_code="exact_review_item_candidate_and_value",
+                target_review_item=target,
+                candidate_id=candidate.id,
+                resolved_value=candidate.value,
+            )
+        )
+    return tuple(plans)
+
+
 _QUOTE_AFFECTING_FIELDS = frozenset(
     {
         "material",
@@ -161,6 +258,8 @@ def drawing_quote_basis_matches(
     return (
         gate.snapshot.conversation_id == basis.conversation_id
         and gate.snapshot.active_message_id == basis.active_drawing_message_id
+        and gate.snapshot.active_analysis_revision_id
+        == basis.active_analysis_revision_id
         and gate.attachment_fingerprint == basis.attachment_fingerprint
         and gate.fact_digest == basis.fact_digest
         and gate.decision_ids == basis.decision_ids
@@ -219,8 +318,10 @@ def drawing_review_items(
             continue
         items.append(_analysis_blocker_review(analysis, code))
         represented_codes.add(code)
-    if analysis.disposition != "analyzed" and not any(
-        _affects_quote(item) for item in items
+    if (
+        analysis.disposition != "analyzed"
+        and not any(_affects_quote(item) for item in items)
+        and (analysis.disposition != "review_required" or not items)
     ):
         items.append(
             _analysis_blocker_review(
@@ -287,7 +388,10 @@ def drawing_analysis_requires_owner_review(
     matching = tuple(
         item for item in effective_reviews if item.review_item_id in review_ids
     )
-    if any(item.state is not DrawingReviewState.RESOLVED for item in matching):
+    if any(
+        item.affects_quote and item.state is not DrawingReviewState.RESOLVED
+        for item in matching
+    ):
         return True
     if not review_items:
         return analysis.requires_owner_review

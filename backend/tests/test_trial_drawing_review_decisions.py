@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -15,6 +16,8 @@ from factory_rfq.trial.contracts import (
     DrawingReviewDecisionInput,
     DrawingReviewItemSnapshot,
     DrawingReviewType,
+    OwnerTaskKind,
+    OwnerTaskStatus,
     ReceiveCustomerMessage,
 )
 from factory_rfq.trial.memory import InMemoryTrialEventStore
@@ -182,6 +185,133 @@ class TrialDrawingReviewDecisionTests(unittest.TestCase):
                     action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
                 )
             )
+
+    def test_unable_quote_review_opens_one_idempotent_manual_quote_task(
+        self,
+    ) -> None:
+        command = self._command(
+            command_id="decision-command-unable-manual-quote",
+            action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+        )
+
+        decision = self.workspace.decide_drawing_review(command)
+        repeated = self.workspace.decide_drawing_review(
+            replace(command, decided_at=NOW + timedelta(seconds=1))
+        )
+
+        self.assertEqual(repeated, decision)
+        tasks = self.workspace.list_owner_tasks()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0].kind, OwnerTaskKind.HUMAN_HANDOFF)
+        self.assertEqual(tasks[0].status, OwnerTaskStatus.OPEN)
+        self.assertEqual(
+            tasks[0].response_id,
+            f"drawing-review-decision:{decision.id}",
+        )
+        self.assertEqual(
+            tasks[0].reason_code,
+            "drawing_review_unable_requires_manual_quote",
+        )
+        task_events = tuple(
+            json.loads(event.payload_json)
+            for event in self.store.read_all()
+            if event.kind == "owner_task_opened"
+        )
+        self.assertEqual(len(task_events), 1)
+        self.assertEqual(
+            task_events[0]["reason_code"],
+            "drawing_review_unable_requires_manual_quote",
+        )
+
+    def test_repeated_unable_rebinds_manual_quote_task_to_latest_decision(
+        self,
+    ) -> None:
+        first = self.workspace.decide_drawing_review(
+            self._command(
+                command_id="decision-command-unable-first",
+                action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+            )
+        )
+
+        second = self.workspace.decide_drawing_review(
+            replace(
+                self._command(
+                    command_id="decision-command-unable-second",
+                    action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+                ),
+                decided_at=NOW + timedelta(seconds=1),
+            )
+        )
+
+        tasks = self.workspace.list_owner_tasks()
+        self.assertEqual(len(tasks), 2)
+        latest, superseded = tasks
+        self.assertEqual(latest.status, OwnerTaskStatus.OPEN)
+        self.assertEqual(
+            latest.response_id,
+            f"drawing-review-decision:{second.id}",
+        )
+        self.assertEqual(superseded.status, OwnerTaskStatus.RESOLVED)
+        self.assertEqual(
+            superseded.response_id,
+            f"drawing-review-decision:{first.id}",
+        )
+
+    def test_resolving_an_unable_review_completes_its_manual_quote_task(self) -> None:
+        self.workspace.decide_drawing_review(
+            self._command(
+                command_id="decision-command-unable-before-manual-value",
+                action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+            )
+        )
+
+        self.workspace.decide_drawing_review(
+            self._command(
+                command_id="decision-command-resolve-after-unable",
+                action=DrawingReviewDecisionAction.MANUAL_VALUE,
+                manual_value="M10x1.5-6H",
+            )
+        )
+
+        tasks = self.workspace.list_owner_tasks()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0].status, OwnerTaskStatus.RESOLVED)
+
+    def test_unable_nonquote_review_does_not_open_a_manual_quote_task(self) -> None:
+        note = replace(
+            self.review,
+            id="review-technical-note-001",
+            affected_field="technical_note",
+            candidates=(),
+        )
+        analysis = replace(
+            self.analysis,
+            blocker_codes=(),
+            review_items=(note,),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-nonquote-unable",
+                customer_ref="customer-001",
+                redacted_text="The note is difficult to read.",
+                received_at=NOW,
+                attachments=(self.attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+
+        self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="decision-command-nonquote-unable",
+                message_id=receipt.message_id,
+                review_item_id=note.id,
+                action=DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
+                decided_by="owner-001",
+                decided_at=NOW,
+            )
+        )
+
+        self.assertEqual(self.workspace.list_owner_tasks(), ())
 
     def test_action_contract_rejects_ambiguous_payloads(self) -> None:
         with self.assertRaises(ValueError):

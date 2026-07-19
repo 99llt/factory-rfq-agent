@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { drawingFactLabel, readableDrawingValue } from "../drawing-readable";
 import type { UsageGateway } from "../usage/usage-contracts";
 import { OwnerUsagePanel } from "./owner-usage";
@@ -8,6 +8,8 @@ import type {
   AgentRun,
   CandidateRequirement,
   DrawingAnalysis,
+  DrawingAnalysisRevisionDetail,
+  DrawingAnalysisRevisionSummary,
   DrawingDisposition,
   DrawingReviewDecision,
   DrawingReviewDecisionInput,
@@ -20,6 +22,7 @@ import type {
   ReplayComparison,
   RequirementField,
   StoredDrawingAnalysis,
+  StoredDrawingReviewEvidence,
   StoredDrawingReviewItem,
   TrialConsoleGateway,
   TrialInquiry,
@@ -104,24 +107,21 @@ function DrawingIssueSection({ tone, title, codes }: { tone: "danger" | "warning
   </div>;
 }
 
-type DrawingUploadStatus = "selected" | "uploading" | "analyzing" | "ready" | "error";
+type DrawingUploadStatus = "selected" | "uploading" | "ready" | "error";
 
 interface DrawingUploadItem {
   key: string;
-  analysisCommandId: string;
   file: File;
   status: DrawingUploadStatus;
   attachment: UploadedAttachment | null;
-  analysis: DrawingAnalysis | null;
   error: string | null;
 }
 
 const drawingStatusText = (status: DrawingUploadStatus) => ({
   selected: "等待上传",
   uploading: "校验并上传中",
-  analyzing: "图纸分析中",
-  ready: "分析完成",
-  error: "处理失败",
+  ready: "已安全归档",
+  error: "上传失败",
 })[status];
 const drawingDispositionTone = (value: DrawingDisposition) => value === "analyzed" ? "success" : value === "review_required" ? "warning" : "danger";
 const fileKey = (file: File) => `${file.name}:${file.size}:${file.lastModified}:${file.type}`;
@@ -139,12 +139,45 @@ interface RunEvaluationInput {
 
 type DrawingReviewDecisionDraft = Omit<
   DrawingReviewDecisionInput,
-  "commandId" | "messageId" | "reviewItemId"
+  "commandId" | "messageId" | "reviewItemId" | "expectedAnalysisRevisionId"
 >;
 type DecideDrawingReview = (
   item: StoredDrawingReviewItem,
   decision: DrawingReviewDecisionDraft,
 ) => void;
+type LoadDrawingEvidence = (
+  messageId: string,
+  analysisRevisionId: string,
+  evidenceReference: string,
+  mode: "crop" | "page",
+) => Promise<Blob>;
+
+export function createDrawingEvidenceBlobCache(loadEvidence: LoadDrawingEvidence) {
+  const requests = new Map<string, Promise<Blob>>();
+  const load: LoadDrawingEvidence = (...input) => {
+    const key = JSON.stringify(input);
+    const cached = requests.get(key);
+    if (cached) return cached;
+    const request = loadEvidence(...input);
+    requests.set(key, request);
+    void request.catch(() => {
+      if (requests.get(key) === request) requests.delete(key);
+    });
+    return request;
+  };
+  return {
+    load,
+    clear() {
+      requests.clear();
+    },
+  };
+}
+
+type LoadDrawingRevision = (
+  messageId: string,
+  analysisRevisionId: string,
+) => Promise<DrawingAnalysisRevisionDetail>;
+const ignoreHistoricalDrawingDecision: DecideDrawingReview = () => undefined;
 
 export function createDrawingReviewSubmissionCoordinator(makeCommandId: () => string = id) {
   const reservations = new Map<string, { signature: string; commandId: string }>();
@@ -358,7 +391,7 @@ function Login({ gateway, ready }: { gateway: TrialConsoleGateway; ready: (sessi
 </div>;
 }
 
-function DrawingAnalysisView({ analysis }: { analysis: DrawingAnalysis }) {
+export function DrawingAnalysisView({ analysis }: { analysis: DrawingAnalysis }) {
   return <div className="tc-drawing-result">
 <div className="tc-drawing-result-head">
 <Badge tone={drawingDispositionTone(analysis.disposition)}>{DRAWING_DISPOSITIONS[analysis.disposition]}</Badge>
@@ -380,23 +413,24 @@ function DrawingAnalysisView({ analysis }: { analysis: DrawingAnalysis }) {
 </div>;
 }
 
-function DrawingReviewItemsView({ items, busy, decide }: { items: StoredDrawingAnalysis["reviewItems"]; busy: boolean; decide: DecideDrawingReview }) {
+function DrawingReviewItemsView({ analysis, busy, decide, loadEvidence, readOnly = false }: { analysis: StoredDrawingAnalysis; busy: boolean; decide: DecideDrawingReview; loadEvidence: LoadDrawingEvidence; readOnly?: boolean }) {
+  const items = analysis.reviewItems;
   if (items.length === 0) return null;
   const blocking = items.filter(drawingReviewBlocksQuoteNow);
   const nonBlockingQuoteReviews = items.filter((item) => item.affectsQuote && !drawingReviewBlocksQuoteNow(item));
   const secondary = items.filter((item) => !item.affectsQuote);
   return <section className="tc-drawing-review-items">
 <header><strong>图纸待复核</strong>{blocking.length > 0 ? <Badge tone="danger">报价前必须处理 · {blocking.length} 项</Badge> : <Badge tone="success">没有未处理的报价门禁</Badge>}</header>
-<DrawingReviewGroups items={blocking} busy={busy} decide={decide} foldGroups />
-<DrawingReviewGroups items={nonBlockingQuoteReviews} busy={busy} decide={decide} foldGroups />
+<DrawingReviewGroups analysis={analysis} items={blocking} busy={busy} decide={decide} loadEvidence={loadEvidence} readOnly={readOnly} foldGroups />
+<DrawingReviewGroups analysis={analysis} items={nonBlockingQuoteReviews} busy={busy} decide={decide} loadEvidence={loadEvidence} readOnly={readOnly} foldGroups />
 {secondary.length > 0 && <details className="tc-drawing-review-secondary">
 <summary><span><strong>其他识别记录 · {secondary.length} 项</strong><small>不影响当前报价，按需展开核对</small></span><Badge>低优先级</Badge></summary>
-<div><DrawingReviewGroups items={secondary} busy={busy} decide={decide} foldGroups /></div>
+<div><DrawingReviewGroups analysis={analysis} items={secondary} busy={busy} decide={decide} loadEvidence={loadEvidence} readOnly={readOnly} foldGroups /></div>
 </details>}
 </section>;
 }
 
-function DrawingReviewGroups({ items, busy, decide, foldGroups }: { items: StoredDrawingReviewItem[]; busy: boolean; decide: DecideDrawingReview; foldGroups: boolean }) {
+function DrawingReviewGroups({ analysis, items, busy, decide, loadEvidence, readOnly, foldGroups }: { analysis: StoredDrawingAnalysis; items: StoredDrawingReviewItem[]; busy: boolean; decide: DecideDrawingReview; loadEvidence: LoadDrawingEvidence; readOnly: boolean; foldGroups: boolean }) {
   const groups = new Map<string, StoredDrawingReviewItem[]>();
   for (const item of items) {
     const key = `${item.state}\u001f${item.reviewType}\u001f${item.affectedField ?? "drawing"}\u001f${item.code}`;
@@ -407,7 +441,7 @@ function DrawingReviewGroups({ items, busy, decide, foldGroups }: { items: Store
     const occurrenceCount = group.reduce((total, item) => total + (item.occurrenceCount ?? 1), 0);
     const fieldLabel = first.affectedField ? drawingFactLabel(first.affectedField) : "图纸要求";
     const shouldFold = foldGroups && first.state !== "resolved" && first.reviewType !== "conflict" && occurrenceCount > 1;
-    const cards = group.map((item) => <DrawingReviewItemCard item={item} busy={busy} decide={decide} key={`${item.id}:${item.currentDecision?.id ?? "open"}:${item.candidates.map((candidate) => candidate.id).join(",")}`} />);
+    const cards = group.map((item) => <DrawingReviewItemCard analysis={analysis} item={item} busy={busy} decide={decide} loadEvidence={loadEvidence} readOnly={readOnly} key={`${item.id}:${item.currentDecision?.id ?? "open"}:${item.candidates.map((candidate) => candidate.id).join(",")}`} />);
     return shouldFold ? <details className="tc-drawing-review-group" key={`${first.state}:${first.reviewType}:${first.affectedField}:${first.code}`}>
 <summary><span><strong>{fieldLabel} · {occurrenceCount} 项待确认</strong><small>{DRAWING_ISSUE_LABELS[first.code] ?? "识别结果需要核对"}</small></span><Badge tone="warning">展开查看</Badge></summary>
 <div>{cards}</div>
@@ -415,7 +449,56 @@ function DrawingReviewGroups({ items, busy, decide, foldGroups }: { items: Store
   })}</>;
 }
 
-function DrawingReviewItemCard({ item, busy, decide }: { item: StoredDrawingReviewItem; busy: boolean; decide: DecideDrawingReview }) {
+function DrawingEvidenceImage({ analysis, evidence, loadEvidence }: { analysis: StoredDrawingAnalysis; evidence: StoredDrawingReviewEvidence; loadEvidence: LoadDrawingEvidence }) {
+  const [mode, setMode] = useState<"crop" | "page">(evidence.normalizedBoundingBox ? "crop" : "page");
+  const [result, setResult] = useState<{ key: string; source: string | null; failed: boolean } | null>(null);
+  const requestKey = `${analysis.analysisRevisionId ?? "missing"}\u001f${analysis.messageId}\u001f${evidence.reference}\u001f${mode}`;
+  useEffect(() => {
+    if (analysis.analysisRevisionId === null) return;
+    let cancelled = false;
+    let objectUrl: string | null = null;
+    void loadEvidence(
+      analysis.messageId,
+      analysis.analysisRevisionId,
+      evidence.reference,
+      mode,
+    ).then((blob) => {
+      objectUrl = URL.createObjectURL(blob);
+      if (cancelled) URL.revokeObjectURL(objectUrl);
+      else setResult({ key: requestKey, source: objectUrl, failed: false });
+    }).catch(() => {
+      if (!cancelled) setResult({ key: requestKey, source: null, failed: true });
+    });
+    return () => {
+      cancelled = true;
+      if (objectUrl !== null) URL.revokeObjectURL(objectUrl);
+    };
+  }, [analysis.analysisRevisionId, analysis.messageId, evidence.reference, loadEvidence, mode, requestKey]);
+  const current = result?.key === requestKey ? result : null;
+  return <figure className="tc-drawing-evidence-image">
+{current?.source ? <>
+{/* eslint-disable-next-line @next/next/no-img-element */}
+<img src={current.source} alt={`第 ${evidence.page} 页原图证据`} />
+</> : <div>{analysis.analysisRevisionId === null || current?.failed ? "原图证据暂时无法显示，请按文字和页码核对。" : "正在加载原图证据…"}</div>}
+{evidence.normalizedBoundingBox && <button type="button" onClick={() => setMode((current) => current === "crop" ? "page" : "crop")}>{mode === "crop" ? "查看整页上下文" : "返回标注区域"}</button>}
+</figure>;
+}
+
+function DrawingCandidateEvidence({ analysis, evidence, loadEvidence }: { analysis: StoredDrawingAnalysis; evidence: StoredDrawingReviewEvidence[]; loadEvidence: LoadDrawingEvidence }) {
+  const [open, setOpen] = useState(false);
+  return <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+<summary>查看图纸证据</summary>
+{open && evidence.map((item, evidenceIndex) => <blockquote key={item.reference}>
+{evidenceIndex === 0 && <DrawingEvidenceImage analysis={analysis} evidence={item} loadEvidence={loadEvidence} />}
+<span>第 {item.page} 页{item.line ? ` · 第 ${item.line} 行` : ""}</span>
+<p>{item.excerpt}</p>
+{item.normalizedBoundingBox && <small>图纸区域：{formatBoundingBox(item.normalizedBoundingBox)}</small>}
+<code>{item.reference}</code>
+</blockquote>)}
+</details>;
+}
+
+function DrawingReviewItemCard({ analysis, item, busy, decide, loadEvidence, readOnly }: { analysis: StoredDrawingAnalysis; item: StoredDrawingReviewItem; busy: boolean; decide: DecideDrawingReview; loadEvidence: LoadDrawingEvidence; readOnly: boolean }) {
   const [manualValue, setManualValue] = useState("");
   const [subjectRef, setSubjectRef] = useState("");
   const [scopeCandidateId, setScopeCandidateId] = useState(item.candidates[0]?.id ?? "");
@@ -430,13 +513,8 @@ function DrawingReviewItemCard({ item, busy, decide }: { item: StoredDrawingRevi
   const candidates = item.candidates.length > 0 ? <div className="tc-drawing-review-candidates">{item.candidates.map((candidate) => <div key={candidate.id}>
 <b>{item.affectedField ? readableDrawingValue(item.affectedField, candidate.value) : candidate.value}</b>
 <small>{candidate.confidence === null ? "置信度未知" : `置信度 ${Math.round(candidate.confidence * 100)}%`}</small>
-<button type="button" disabled={busy} onClick={() => submit("choose", { candidateId: candidate.id })}>{item.state === "resolved" ? "改为此值" : "确认此值"}</button>
-{candidate.evidence.length > 0 && <details><summary>查看证据</summary>{candidate.evidence.map((evidence) => <blockquote key={evidence.reference}>
-<span>第 {evidence.page} 页{evidence.line ? ` · 第 ${evidence.line} 行` : ""}</span>
-<p>{evidence.excerpt}</p>
-{evidence.normalizedBoundingBox && <small>图纸区域：{formatBoundingBox(evidence.normalizedBoundingBox)}</small>}
-<code>{evidence.reference}</code>
-</blockquote>)}</details>}
+{!readOnly && <button type="button" disabled={busy} onClick={() => submit("choose", { candidateId: candidate.id })}>{item.state === "resolved" ? "改为此值" : "确认此值"}</button>}
+{candidate.evidence.length > 0 && <DrawingCandidateEvidence analysis={analysis} evidence={candidate.evidence} loadEvidence={loadEvidence} />}
 </div>)}</div> : null;
   return <article className={`tc-drawing-review-item tc-${item.reviewType === "conflict" || blocksQuoteNow ? "danger" : "warning"} tc-review-${item.state}`}>
 <header>
@@ -444,9 +522,9 @@ function DrawingReviewItemCard({ item, busy, decide }: { item: StoredDrawingRevi
 <Badge tone={stateTone}>{stateLabel}</Badge>
 </header>
 {item.reasonCodes.length > 0 && <ul className="tc-drawing-review-reasons">{item.reasonCodes.map((reason) => <li key={reason}>{drawingReasonLabel(reason)}</li>)}</ul>}
-{currentSummary && <div className="tc-drawing-review-decision"><strong>{currentSummary}</strong>{item.currentDecision?.subjectRef && <small>所属特征：{item.currentDecision.subjectRef}</small>}</div>}
+{currentSummary && <div className="tc-drawing-review-decision"><strong>{currentSummary}</strong>{item.currentDecision?.inheritedFromDecisionId && <small>本项由上次分析安全沿用，无需重复确认</small>}{item.currentDecision?.subjectRef && <small>所属特征：{item.currentDecision.subjectRef}</small>}</div>}
 {candidates ? item.candidates.length > 4 ? <details className="tc-drawing-review-candidate-fold"><summary>{item.candidates.length} 个候选，展开查看</summary>{candidates}</details> : candidates : <p>系统保留了该复核原因，但没有生成可安全采用的候选值。</p>}
-<details className="tc-drawing-review-actions"><summary>{item.state === "resolved" ? "修改处理结果" : "其他处理"}</summary>
+{!readOnly && <details className="tc-drawing-review-actions"><summary>{item.state === "resolved" ? "修改处理结果" : "其他处理"}</summary>
 <label>处理备注（可选）<textarea rows={2} value={note} onChange={(event) => setNote(event.target.value)} /></label>
 <div className="tc-drawing-review-action-buttons"><button type="button" disabled={busy} onClick={() => submit("ignore")}>忽略误报</button><button type="button" disabled={busy} onClick={() => submit("unable_to_determine")}>暂时无法判断</button></div>
 <label>手动填写<input value={manualValue} onChange={(event) => setManualValue(event.target.value)} placeholder="输入图纸上的正确值" /></label>
@@ -456,7 +534,7 @@ function DrawingReviewItemCard({ item, busy, decide }: { item: StoredDrawingRevi
 <label>特征标识<input value={subjectRef} onChange={(event) => setSubjectRef(event.target.value)} placeholder="例如：右上角 M6 螺纹孔" /></label>
 <button type="button" disabled={busy || !scopeCandidateId || !subjectRef.trim()} onClick={() => submit("assign_scope", { candidateId: scopeCandidateId, subjectRef: subjectRef.trim() })}>确认候选及所属特征</button>
 </details>}
-</details>
+</details>}
 {item.decisionHistory.length > 0 && <details className="tc-drawing-review-history"><summary>处理历史（{item.decisionHistory.length}）</summary><ol>{item.decisionHistory.map((decision) => <li key={decision.id}><strong>{drawingDecisionSummary(decision, item.affectedField)}</strong><small>{drawingDecisionActionLabel(decision.action)}{decision.subjectRef ? ` · 所属特征：${decision.subjectRef}` : ""} · {decision.decidedAt} · {decision.decidedBy}{decision.note ? ` · ${decision.note}` : ""}</small></li>)}</ol></details>}
 </article>;
 }
@@ -480,7 +558,7 @@ function drawingDecisionActionLabel(action: DrawingReviewDecisionAction): string
   }[action];
 }
 
-function StoredDrawingAnalysisView({ analysis, busy, decide }: { analysis: StoredDrawingAnalysis; busy: boolean; decide: DecideDrawingReview }) {
+function StoredDrawingAnalysisView({ analysis, busy, decide, loadEvidence, readOnly = false }: { analysis: StoredDrawingAnalysis; busy: boolean; decide: DecideDrawingReview; loadEvidence: LoadDrawingEvidence; readOnly?: boolean }) {
   return <article className="tc-drawing-item">
 <header>
 <div><strong>附件 {analysis.attachmentId}</strong><small>消息 {analysis.messageId} · SHA-256 {analysis.attachmentSha256}</small></div>
@@ -499,7 +577,7 @@ function StoredDrawingAnalysisView({ analysis, busy, decide }: { analysis: Store
 <code>{fact.evidenceReference}</code>
 </details>
 </article>)}</div> : <p className="tc-drawing-empty">没有提取出可安全展示的加工要求。</p>}
-<DrawingReviewItemsView items={analysis.reviewItems} busy={busy} decide={decide} />
+<DrawingReviewItemsView analysis={analysis} busy={busy} decide={decide} loadEvidence={loadEvidence} readOnly={readOnly} />
 {analysis.blockerCodes.length > 0 && <DrawingIssueSection tone="danger" title="需要复核" codes={analysis.blockerCodes} />}
 {analysis.warnings.length > 0 && <DrawingIssueSection tone="warning" title="处理提示" codes={analysis.warnings} />}
 </div>
@@ -510,13 +588,12 @@ function formatBoundingBox(value: [number, number, number, number]): string {
   return value.map((coordinate) => coordinate.toFixed(3)).join(", ");
 }
 
-function Conversation({ inquiry, worker, busy, send, uploadAttachment, analyzeDrawing, evaluate }: {
+function Conversation({ inquiry, worker, busy, send, uploadAttachment, evaluate }: {
   inquiry: TrialInquiry | null;
   worker: TrialSnapshot["workerState"];
   busy: boolean;
   send: (body: string, attachmentIds: string[], commandId: string) => Promise<boolean>;
   uploadAttachment: (file: File) => Promise<UploadedAttachment>;
-  analyzeDrawing: (attachmentId: string, commandId: string) => Promise<DrawingAnalysis>;
   evaluate: (runId: string, verdict: EvaluationVerdict) => void;
 }) {
   const [draft, setDraft] = useState("");
@@ -534,13 +611,13 @@ function Conversation({ inquiry, worker, busy, send, uploadAttachment, analyzeDr
       const key = fileKey(file);
       if (known.has(key)) return [];
       known.add(key);
-      return [{ key, analysisCommandId: id(), file, status: "selected" as const, attachment: null, analysis: null, error: null }];
+      return [{ key, file, status: "selected" as const, attachment: null, error: null }];
     });
     const available = Math.max(0, MAX_DRAWINGS_PER_MESSAGE - drawings.length);
     setDrawingSelectionError(added.length > available ? `每条询盘最多处理 ${MAX_DRAWINGS_PER_MESSAGE} 份附件，请分次发送。` : "");
     setDrawings([...drawings, ...added.slice(0, available)]);
   };
-  const processDrawings = async () => {
+  const archiveDrawings = async () => {
     const pending = drawings.filter((item) => item.status === "selected" || item.status === "error");
     if (!pending.length) return;
     setDrawingBusy(true);
@@ -552,15 +629,12 @@ function Conversation({ inquiry, worker, busy, send, uploadAttachment, analyzeDr
           attachment = await uploadAttachment(item.file);
           updateDrawing(item.key, { attachment });
         }
-        updateDrawing(item.key, { status: "analyzing", error: null });
-        const analysis = await analyzeDrawing(attachment.id, item.analysisCommandId);
-        updateDrawing(item.key, { status: "ready", attachment, analysis, error: null });
+        updateDrawing(item.key, { status: "ready", attachment, error: null });
       } catch (error) {
         updateDrawing(item.key, {
           status: "error",
           attachment,
-          analysis: null,
-          error: `图纸上传或分析失败：${error instanceof Error ? error.message : "未知错误"}`,
+          error: `图纸上传失败：${error instanceof Error ? error.message : "未知错误"}`,
         });
       }
     }
@@ -588,10 +662,10 @@ function Conversation({ inquiry, worker, busy, send, uploadAttachment, analyzeDr
 <button type="button" disabled={drawingBusy} onClick={() => setDrawings((current) => current.filter((candidate) => candidate.key !== item.key))}>移除</button></div>
 </header>
 {item.error && <p className="tc-drawing-error" role="alert">{item.error}</p>}
-{item.analysis && <DrawingAnalysisView analysis={item.analysis} />}
 </article>)}</div>}
-<button type="button" disabled={drawingBusy || busy || !drawings.some((item) => item.status === "selected" || item.status === "error")} onClick={() => { void processDrawings(); }}>{drawingBusy ? "正在逐个上传并分析…" : "上传并分析图纸"}</button>
-{drawings.length > 0 && !drawingsReady && <small className="tc-drawing-hint">请先完成全部图纸的上传与分析，失败项可重试或移除。</small>}
+<button type="button" disabled={drawingBusy || busy || !drawings.some((item) => item.status === "selected" || item.status === "error")} onClick={() => { void archiveDrawings(); }}>{drawingBusy ? "正在逐个上传归档…" : "上传图纸并归档"}</button>
+{drawings.length > 0 && !drawingsReady && <small className="tc-drawing-hint">请先完成全部图纸上传，失败项可重试或移除；正式视觉解析会在发送后由后台 Worker 异步执行。</small>}
+{drawings.length > 0 && drawingsReady && <small className="tc-drawing-hint">图纸已归档；发送询盘后将由后台 Worker 异步解析，无需在此等待识别结果。</small>}
 <button disabled={busy || drawingBusy || !draft.trim() || !drawingsReady}>发送到真实处理链路{attachmentIds.length ? `（附 ${attachmentIds.length} 份图纸）` : ""}</button>
 </form>
 </Panel>
@@ -616,7 +690,57 @@ function DrawingReviewResolutionBanner({ inquiry, tasks, openManualQuote }: { in
   return <div className="tc-note"><strong>自动报价已停止。</strong> {canEnterManualQuote ? <>如果老板能够依据经验定价，可以直接转入人工报价，后续仍需报价审批。<button type="button" onClick={openManualQuote}>转到人工报价</button></> : <>请先补齐其余正式要求；资料齐全后可由老板人工报价。</>}</div>;
 }
 
-function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; openManualQuote: () => void }) {
+function DrawingAnalysisRevisionStatus({
+  active,
+  history,
+  busy,
+  requestReanalysis,
+  loadRevision,
+  loadEvidence,
+}: {
+  active: DrawingAnalysisRevisionSummary | null;
+  history: DrawingAnalysisRevisionSummary[];
+  busy: boolean;
+  requestReanalysis: (revision: DrawingAnalysisRevisionSummary) => void;
+  loadRevision: LoadDrawingRevision;
+  loadEvidence: LoadDrawingEvidence;
+}) {
+  const [detail, setDetail] = useState<DrawingAnalysisRevisionDetail | null>(null);
+  const [loadingRevisionId, setLoadingRevisionId] = useState<string | null>(null);
+  const [historyError, setHistoryError] = useState("");
+  const historyRequestRef = useRef(0);
+  if (active === null) return null;
+  const openRevision = (revision: DrawingAnalysisRevisionSummary) => {
+    const requestId = ++historyRequestRef.current;
+    setLoadingRevisionId(revision.id);
+    setHistoryError("");
+    void loadRevision(revision.messageId, revision.id).then((loaded) => {
+      if (historyRequestRef.current === requestId) setDetail(loaded);
+    }).catch(() => {
+      if (historyRequestRef.current === requestId) setHistoryError("该历史版本暂时无法加载，请稍后重试。");
+    }).finally(() => {
+      if (historyRequestRef.current === requestId) setLoadingRevisionId(null);
+    });
+  };
+  return <section className="tc-drawing-revision-status">
+<header>
+<div><strong>第 {active.version} 次分析</strong><small>{formatActivityTime(active.recordedAt)} · {active.provenance.model}</small></div>
+<div><Badge tone="success">自动沿用 {active.inheritedCount} 项</Badge><Badge tone={active.openReviewCount > 0 ? "danger" : "success"}>需重新确认 {active.openReviewCount} 项</Badge>{active.invalidatedCount > 0 && <Badge tone="warning">旧裁决失效 {active.invalidatedCount} 项</Badge>}<button type="button" className="tc-drawing-reanalysis" disabled={busy || active.reanalysisPending} onClick={() => requestReanalysis(active)}>{active.reanalysisPending ? "正在重新解析" : "重新解析图纸"}</button></div>
+</header>
+{history.length > 1 && <details><summary>分析历史（{history.length}）</summary><ol>{history.map((revision) => <li key={revision.id}>
+<strong>第 {revision.version} 次{revision.isActive ? " · 当前" : ""}</strong>
+<small>{formatActivityTime(revision.recordedAt)} · {revision.provenance.model} · {revision.attachmentCount} 份附件 · {revision.factCount} 项信息 · {revision.reviewItemCount} 项复核</small>
+<button type="button" disabled={loadingRevisionId !== null} onClick={() => openRevision(revision)}>{loadingRevisionId === revision.id ? "正在加载" : "只读查看此版"}</button>
+</li>)}</ol></details>}
+{historyError && <p className="tc-drawing-history-error">{historyError}</p>}
+{detail && <section className="tc-drawing-history-detail">
+<header><div><strong>第 {detail.revision.version} 次分析 · 只读回放</strong><small>{detail.revision.provenance.model} · 报告 {detail.revision.sourceReportId ?? "无报告编号"}</small></div><button type="button" onClick={() => { historyRequestRef.current += 1; setDetail(null); setLoadingRevisionId(null); }}>关闭回放</button></header>
+<div className="tc-drawing-list">{detail.analyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.analysisRevisionId}:${analysis.attachmentId}`} analysis={analysis} busy decide={ignoreHistoricalDrawingDecision} loadEvidence={loadEvidence} readOnly />)}</div>
+</section>}
+</section>;
+}
+
+function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void }) {
   return <div className="tc-stack">
 <div className="tc-stats">
 <div>询单<strong>{inquiry?.id ?? "未创建"}</strong>
@@ -643,8 +767,9 @@ function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, 
 </blockquote>)}</details>{c.status !== "confirmed" && <button disabled={busy} onClick={() => confirm(c)}>{c.status === "conflict" ? "确认此值为最终值" : "确认当前候选值"}</button>}</> : <p>将按该字段的小型澄清 Skill 引导客户。</p>}</article> })}</div>
 </Panel>
 <Panel title="图纸识别记录" detail="图纸结果随询单持久化；刷新页面后仍可按附件哈希和证据引用追溯。" aside={<Badge tone="warning">结果需老板复核</Badge>}>
+  <DrawingAnalysisRevisionStatus active={inquiry?.activeDrawingAnalysisRevision ?? null} history={inquiry?.drawingAnalysisRevisionHistory ?? []} busy={busy} requestReanalysis={requestDrawingReanalysis} loadRevision={loadDrawingRevision} loadEvidence={loadDrawingEvidence} />
   <DrawingReviewResolutionBanner inquiry={inquiry} tasks={ownerTasks} openManualQuote={openManualQuote} />
-  {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} />)}</div>}
+  {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.analysisRevisionId ?? "legacy"}:${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} loadEvidence={loadDrawingEvidence} />)}</div>}
 </Panel>
 <Panel title="冲突与版本" detail="客户修改说法时保留全部原值，不静默覆盖。">{!inquiry?.candidates.some((c) => c.status === "conflict") && <Empty title="当前没有待确认冲突" detail="发现数量、材料或交期前后矛盾时会在这里要求确认。" />}</Panel>
 </div>;
@@ -781,6 +906,25 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       isWriteInFlight: () => workspaceWritesRef.current.inFlight,
     });
   }, [gateway, session]);
+  const fetchDrawingEvidence = useCallback<LoadDrawingEvidence>((messageId, analysisRevisionId, evidenceReference, mode) => {
+    if (session === null) return Promise.reject(new Error("老板登录已失效。"));
+    return gateway.fetchDrawingEvidenceImage(session.accessToken, {
+      messageId,
+      analysisRevisionId,
+      evidenceReference,
+      mode,
+    });
+  }, [gateway, session]);
+  const drawingEvidenceCache = useMemo(() => createDrawingEvidenceBlobCache(fetchDrawingEvidence), [fetchDrawingEvidence]);
+  useEffect(() => () => drawingEvidenceCache.clear(), [drawingEvidenceCache]);
+  const loadDrawingEvidence = drawingEvidenceCache.load;
+  const loadDrawingRevision = useCallback<LoadDrawingRevision>((messageId, analysisRevisionId) => {
+    if (session === null) return Promise.reject(new Error("老板登录已失效。"));
+    return gateway.loadDrawingAnalysisRevision(session.accessToken, {
+      messageId,
+      analysisRevisionId,
+    });
+  }, [gateway, session]);
   if (!session) return <Login gateway={gateway} ready={setSession} />;
   const exec = async (work: () => Promise<TrialSnapshot>, message: string) => { const operationId = workspaceWritesRef.current.begin(); let ownsUi = false; setBusy(true); setError(""); try { const snapshot = await work(); ownsUi = workspaceWritesRef.current.finish(operationId); if (ownsUi) { setData(snapshot); setNotice(message); } return true; } catch (e) { ownsUi = workspaceWritesRef.current.finish(operationId); if (ownsUi) setError(e instanceof Error ? e.message : "操作失败"); return false; } finally { if (ownsUi) setBusy(false); } };
   const selectInquiry = (conversationId: string | null) => {
@@ -792,17 +936,30 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
   const evalRun = (runId: string, x: RunEvaluationInput) => { void exec(() => gateway.evaluateResponse(session.accessToken, { commandId: id(), runId, ...x }), "评价已保存"); };
   const ownerCommand = (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => { const q = requireInquiry(); const base = { commandId: id(), inquiryId: q.id, expectedVersion: q.version }; const work = kind === "quote" ? () => gateway.submitManualQuote(session.accessToken, { ...base, amount: input.amount!, currency: "CNY", validDays: input.validDays!, note: input.note ?? "" }) : kind === "review" ? () => gateway.approveQuote(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }) : kind === "accept" ? () => gateway.confirmCustomerAcceptance(session.accessToken, { ...base, taskId: input.taskId! }) : () => gateway.approveProduction(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }); void exec(work, "老板操作已记录"); };
   const decideDrawingReview = (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => {
-    const pendingKey = `${analysis.messageId}:${item.id}`;
+    const analysisRevisionId = analysis.analysisRevisionId;
+    if (analysisRevisionId === null) {
+      setError("图纸分析版本缺失，请刷新页面后重试。");
+      return;
+    }
+    const pendingKey = `${analysisRevisionId}:${analysis.messageId}:${item.id}`;
     const submission = drawingDecisionSubmissionsRef.current.begin(pendingKey, decision);
     if (submission === null) return;
     void exec(() => gateway.decideDrawingReview(session.accessToken, {
       commandId: submission.commandId,
       messageId: analysis.messageId,
       reviewItemId: item.id,
+      expectedAnalysisRevisionId: analysisRevisionId,
       ...submission.decision,
     }), "图纸复核决定已记录").then((succeeded) => {
       drawingDecisionSubmissionsRef.current.finish(pendingKey, submission.commandId, succeeded);
     });
+  };
+  const requestDrawingReanalysis = (revision: DrawingAnalysisRevisionSummary) => {
+    void exec(() => gateway.requestDrawingReanalysis(session.accessToken, {
+      commandId: id(),
+      messageId: revision.messageId,
+      expectedAnalysisRevisionId: revision.id,
+    }), "图纸重新解析任务已提交");
   };
   let content;
   if (view === "conversation") {
@@ -811,12 +968,11 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       worker={data.workerState}
       busy={busy}
       uploadAttachment={(file) => gateway.uploadAttachment(session.accessToken, { file, customerRef: "trial-customer" })}
-      analyzeDrawing={(attachmentId, commandId) => gateway.analyzeDrawing(session.accessToken, { commandId, attachmentId, customerRef: "trial-customer" })}
       send={(body, attachmentIds, commandId) => exec(() => gateway.sendCustomerMessage(session.accessToken, { commandId, conversationId: current?.conversationId ?? null, body, attachmentIds }), "客户消息和图纸已进入处理链路")}
       evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })}
     />;
   } else if (view === "inquiry") {
-    content = <InquiryView inquiry={current} ownerTasks={data.ownerTasks} busy={busy} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} confirm={(candidate) => {
+    content = <InquiryView inquiry={current} ownerTasks={data.ownerTasks} busy={busy} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} requestDrawingReanalysis={requestDrawingReanalysis} loadDrawingEvidence={loadDrawingEvidence} loadDrawingRevision={loadDrawingRevision} confirm={(candidate) => {
       const inquiry = requireInquiry();
       void exec(() => gateway.confirmCandidate(session.accessToken, {
         commandId: id(),
@@ -997,6 +1153,26 @@ const CSS = String.raw`
 .tc-drawing-picker{padding:12px;border:1.5px dashed #a8c4b7;border-radius:10px;background:#f5faf7}
 .tc-drawing-picker input{width:100%;padding:8px;border:1px solid var(--line);border-radius:7px;background:#fff}
 .tc-drawing-picker small,.tc-drawing-hint{color:var(--muted);font-size:11px;line-height:1.6}
+.tc-drawing-revision-status{margin:14px 14px 0;padding:11px 12px;border:1px solid var(--g-line);border-radius:9px;background:var(--g-soft)}
+.tc-drawing-revision-status>header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.tc-drawing-revision-status>header strong,.tc-drawing-revision-status>header small{display:block}
+.tc-drawing-revision-status>header small{margin-top:3px;color:var(--muted);font-size:11px}
+.tc-drawing-revision-status>header>div:last-child{display:flex;flex-wrap:wrap;gap:6px}
+.tc-drawing-reanalysis{padding:3px 9px;border:1px solid var(--g);border-radius:999px;color:var(--g);background:#fff;font-size:11px;font-weight:700}
+.tc-drawing-reanalysis:hover:not(:disabled){color:#fff;background:var(--g)}
+.tc-drawing-revision-status>details{margin-top:9px;padding-top:8px;border-top:1px dashed var(--g-line);color:var(--muted);font-size:11px}
+.tc-drawing-revision-status>details summary{cursor:pointer;font-weight:700}
+.tc-drawing-revision-status ol{margin:8px 0 0;padding-left:20px}
+.tc-drawing-revision-status li+li{margin-top:6px}
+.tc-drawing-revision-status li strong,.tc-drawing-revision-status li small{display:block}
+.tc-drawing-revision-status li small{color:var(--faint)}
+.tc-drawing-revision-status li button{margin-top:4px;padding:3px 8px;border:1px solid var(--g-line);border-radius:6px;color:var(--g);background:#fff;font-size:10.5px}
+.tc-drawing-history-error{margin:8px 0 0;color:#ae382d;font-size:11px}
+.tc-drawing-history-detail{margin-top:10px;padding-top:10px;border-top:1px solid var(--g-line)}
+.tc-drawing-history-detail>header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.tc-drawing-history-detail>header strong,.tc-drawing-history-detail>header small{display:block}
+.tc-drawing-history-detail>header button{padding:4px 8px;border:1px solid var(--line-strong);border-radius:6px;color:var(--muted);background:#fff;font-size:10.5px}
+.tc-drawing-history-detail>.tc-drawing-list{margin-top:9px;display:grid;gap:8px}
 .tc-panel>.tc-drawing-list{padding:14px}
 .tc-drawing-list{display:grid;gap:10px}
 .tc-drawing-item{padding:12px;border:1px solid var(--line);border-radius:10px;background:#fbfdfc}
@@ -1065,6 +1241,10 @@ const CSS = String.raw`
 .tc-drawing-review-candidates blockquote{margin:7px 0 0;padding:8px;border-left:3px solid #7eb09e;background:#f4f8f6}
 .tc-drawing-review-candidates blockquote span,.tc-drawing-review-candidates blockquote small,.tc-drawing-review-candidates blockquote code{display:block;color:var(--muted);font-size:10px;overflow-wrap:anywhere}
 .tc-drawing-review-candidates blockquote p{margin:4px 0;font-size:11px}
+.tc-drawing-evidence-image{margin:0 0 8px;padding:7px;border:1px solid var(--line);border-radius:7px;background:#fff}
+.tc-drawing-evidence-image img{display:block;width:100%;max-height:320px;object-fit:contain;border-radius:5px;background:#f1f4f2}
+.tc-drawing-evidence-image>div{display:grid;min-height:88px;place-items:center;color:var(--muted);background:#f5f7f6}
+.tc-drawing-evidence-image button{margin-top:6px!important;padding:4px 8px!important;color:var(--g)!important;background:#fff!important}
 .tc-drawing-review-actions,.tc-drawing-review-history{margin-top:10px;padding-top:8px;border-top:1px dashed var(--line-strong);color:var(--muted);font-size:11.5px}
 .tc-drawing-review-actions>summary,.tc-drawing-review-history>summary,.tc-drawing-review-scope>summary{cursor:pointer;font-weight:700}
 .tc-drawing-review-actions>label,.tc-drawing-review-scope>label{margin-top:9px;display:grid;gap:5px}

@@ -51,6 +51,7 @@ from factory_rfq.domain.model import (
     Actor,
     ActorRole,
     Applied,
+    ArchivedAttachmentRef,
     InquiryStatus,
     InquiryView,
     OperatingMode,
@@ -67,6 +68,7 @@ from factory_rfq.drawing import (
 )
 from factory_rfq.drawing.analysis_module import (
     DrawingAnalysisModule,
+    DrawingAnalysisReport,
     DrawingAnalysisTaskNotFound,
     DrawingTaskStatus,
 )
@@ -75,9 +77,14 @@ from factory_rfq.trial.contracts import (
     CandidateRequirementInput,
     CompleteAgentRun,
     ConfirmCandidate,
+    CustomerMessage,
+    DrawingAnalysisRevision,
+    DrawingAnalysisRevisionDraft,
+    DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
+    DrawingReviewCarryForwardEvaluation,
     DrawingReviewDecision,
     DrawingReviewDecisionAction,
     DrawingReviewItemSnapshot,
@@ -88,6 +95,8 @@ from factory_rfq.trial.contracts import (
     OwnerTaskStatus,
     ReplayInput,
     ReplayOutput,
+    SettleDrawingReanalysis,
+    SettleInitialDrawingAnalysis,
     TrialAgentAction,
     WorkTrigger,
 )
@@ -112,10 +121,13 @@ from factory_rfq.trial.drawing_review_policy import (
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.workspace import (
     TrialConcurrencyError,
+    TrialDrawingAnalysisRevisionStale,
+    TrialDrawingInputStale,
     TrialIdempotencyConflict,
     TrialQuoteBasisMissing,
     TrialQuoteBasisStale,
     TrialWorkspace,
+    TrialWorkSuperseded,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -152,9 +164,13 @@ class TrialCommandRejected(TrialFlowError):
 @dataclass(frozen=True, slots=True)
 class ActiveDrawingPackage:
     message_id: str | None
+    analysis_revision_id: str | None
     analyses: tuple[DrawingAnalysisSnapshot, ...]
     decisions: tuple[DrawingReviewDecision, ...]
     pending: bool = False
+    revision_history: tuple[DrawingAnalysisRevision, ...] = ()
+    carry_forwards: tuple[DrawingReviewCarryForwardEvaluation, ...] = ()
+    reanalysis_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +307,7 @@ class TrialWorker:
         inbound_policy: InboundMessagePolicy | None = None,
         drawing_understanding: DrawingUnderstanding | None = None,
         drawing_analysis: DrawingAnalysisModule | None = None,
+        drawing_inline_versions: DrawingAnalysisRevisionVersions | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -302,6 +319,16 @@ class TrialWorker:
         self._worker_id = worker_id
         self._inbound_policy = inbound_policy or InboundMessagePolicy()
         self._drawing_understanding = drawing_understanding
+        self._drawing_inline_versions = (
+            drawing_inline_versions
+            or DrawingAnalysisRevisionVersions(
+                analyzer="inline-drawing-understanding-v1",
+                model="deterministic-no-model",
+                prompt="not-applicable-inline-analysis",
+                verifier="drawing-snapshot-contract-v3",
+                policy="drawing-review-policy-v1",
+            )
+        )
         self._settle_failures: dict[str, int] = {}
         self._drawing_analysis = drawing_analysis
         self._last_heartbeat_at: datetime | None = None
@@ -318,6 +345,7 @@ class TrialWorker:
             )
             self._last_heartbeat_at = heartbeat_at
         self._settle_pending_drawing_analyses()
+        self._settle_pending_drawing_reanalyses()
         work = self._workspace.claim_next(worker_id=self._worker_id, claimed_at=self._clock())
         if work is None:
             return None
@@ -361,6 +389,7 @@ class TrialWorker:
             )
             if drawing_processing:
                 drawing_analyses: tuple[DrawingAnalysisContext, ...] = ()
+                consumed_analysis_revision_id: str | None = None
                 self._record_worker_node(
                     run.id,
                     "drawing_analysis_running_in_parallel",
@@ -371,11 +400,15 @@ class TrialWorker:
                     evidence_refs=(f"message:{work.message_id}",),
                 )
             else:
-                drawing_analyses = self._analyze_drawings(
+                (
+                    drawing_analyses,
+                    consumed_analysis_revision_id,
+                ) = self._analyze_drawings(
                     conversation_id=work.conversation_id,
                     message_id=work.message_id,
                     inquiry=inquiry,
                     run_id=run.id,
+                    analysis_revision_id=work.analysis_revision_id,
                 )
             frozen_source_ids = tuple(
                 dict.fromkeys(
@@ -400,6 +433,9 @@ class TrialWorker:
                 source_message_id=(frozen_source_ids[0] if frozen_source_ids else None),
                 decision_ids=frozen_decision_ids,
                 frozen_at=self._clock(),
+                analysis_revision_id=(
+                    work.analysis_revision_id or consumed_analysis_revision_id
+                ),
             )
             self._record_worker_node(
                 run.id,
@@ -412,6 +448,10 @@ class TrialWorker:
                     (
                         "decision_count",
                         str(len(frozen_input.decision_ids)),
+                    ),
+                    (
+                        "analysis_revision_id",
+                        frozen_input.analysis_revision_id or "none",
                     ),
                 ),
                 evidence_refs=tuple(
@@ -476,7 +516,19 @@ class TrialWorker:
             error_code = (
                 f"inquiry_{error.code}"
                 if isinstance(error, TrialCommandRejected)
-                else "unexpected_agent_error"
+                else (
+                    "drawing_input_stale"
+                    if isinstance(error, TrialDrawingInputStale)
+                    else (
+                        "drawing_analysis_revision_stale"
+                        if isinstance(error, TrialDrawingAnalysisRevisionStale)
+                        else (
+                            "work_superseded"
+                            if isinstance(error, TrialWorkSuperseded)
+                            else "unexpected_agent_error"
+                        )
+                    )
+                )
             )
             self._workspace.record_node(
                 NodeObservation(
@@ -505,70 +557,66 @@ class TrialWorker:
         if self._drawing_analysis is None:
             return
         for message, task_id in self._workspace.pending_drawing_messages():
-            try:
-                receipt = self._drawing_analysis.get_receipt(task_id)
-            except DrawingAnalysisTaskNotFound:
-                receipt = None
-            except Exception:
-                LOGGER.warning(
-                    "Drawing analysis receipt lookup failed for task %s.",
-                    task_id,
-                    exc_info=True,
-                )
-                self._note_settle_failure(message.id, "receipt_lookup_failed")
-                continue
-            if receipt is not None and receipt.status in {
-                DrawingTaskStatus.QUEUED,
-                DrawingTaskStatus.RUNNING,
-            }:
+            if self._workspace.cancel_initial_drawing_analysis_if_stale(
+                message_id=message.id,
+                source_task_id=task_id,
+                cancelled_at=self._clock(),
+            ):
                 self._settle_failures.pop(message.id, None)
                 continue
-            if receipt is not None and receipt.status is DrawingTaskStatus.SUCCEEDED:
-                try:
-                    report = self._drawing_analysis.get_report(task_id)
-                    snapshots = drawing_analysis_snapshots(
-                        report,
-                        message.attachments,
-                        allow_rebind=receipt.reused,
-                    )
-                except Exception:
-                    LOGGER.warning(
-                        "Drawing analysis snapshot build failed for task %s message %s.",
-                        task_id,
-                        message.id,
-                        exc_info=True,
-                    )
-                    if self._note_settle_failure(message.id, "snapshot_build_failed") < (
-                        _SETTLE_MAX_FAILURES
-                    ):
-                        continue
-                    snapshots = ()
-                else:
-                    self._settle_failures.pop(message.id, None)
-            else:
-                # FAILED or vanished task: continue with a safe failed snapshot per
-                # attachment so the follow-up Agent run can explain the failure.
-                snapshots = ()
-            if not snapshots:
-                snapshots = tuple(
-                    DrawingAnalysisSnapshot(
-                        attachment_id=attachment.id,
-                        attachment_sha256=attachment.sha256,
-                        disposition="failed",
-                        facts=(),
-                        blocker_codes=("drawing_analysis_failed",),
-                        parser_version="none",
-                        warnings=(),
-                        pages_processed=0,
-                    )
-                    for attachment in message.attachments
-                )
+            result = self._drawing_task_result(
+                message=message,
+                task_id=task_id,
+                failure_key=message.id,
+            )
+            if result is None:
+                continue
+            snapshots, report = result
             try:
                 self._workspace.settle_drawing_analyses(
-                    message_id=message.id,
-                    analyses=snapshots,
-                    recorded_at=self._clock(),
+                    SettleInitialDrawingAnalysis(
+                        command_id=(
+                            f"settle-initial-drawing-analysis:{message.id}:{task_id}"
+                        ),
+                        message_id=message.id,
+                        revision=DrawingAnalysisRevisionDraft(
+                            analyses=snapshots,
+                            versions=(
+                                DrawingAnalysisRevisionVersions(
+                                    analyzer=report.versions.analyzer,
+                                    model=report.versions.model,
+                                    prompt=report.versions.prompt,
+                                    verifier=report.versions.verifier,
+                                    policy=report.versions.policy,
+                                )
+                                if report is not None
+                                else DrawingAnalysisRevisionVersions(
+                                    analyzer="drawing-analysis-module-v1",
+                                    model="analysis-not-completed",
+                                    prompt="analysis-not-completed",
+                                    verifier="drawing-failure-gate-v1",
+                                    policy="drawing-failure-policy-v1",
+                                )
+                            ),
+                            source_task_id=task_id,
+                            source_report_id=(
+                                report.report_id if report is not None else None
+                            ),
+                            recorded_at=(
+                                report.completed_at
+                                if report is not None
+                                else self._clock()
+                            ),
+                        ),
+                    )
                 )
+            except TrialDrawingAnalysisRevisionStale:
+                self._workspace.cancel_initial_drawing_analysis_if_stale(
+                    message_id=message.id,
+                    source_task_id=task_id,
+                    cancelled_at=self._clock(),
+                )
+                self._settle_failures.pop(message.id, None)
             except (KeyError, ValueError, TrialIdempotencyConflict):
                 LOGGER.warning(
                     "Drawing snapshots could not be settled for message %s.",
@@ -576,6 +624,152 @@ class TrialWorker:
                     exc_info=True,
                 )
                 self._note_settle_failure(message.id, "snapshot_record_incomplete")
+
+    def _settle_pending_drawing_reanalyses(self) -> None:
+        if self._drawing_analysis is None:
+            return
+        for message, request in self._workspace.pending_drawing_reanalyses():
+            if self._workspace.cancel_drawing_reanalysis_if_stale(
+                request_id=request.id,
+                cancelled_at=self._clock(),
+            ):
+                self._settle_failures.pop(f"reanalysis:{request.id}", None)
+                continue
+            result = self._drawing_task_result(
+                message=message,
+                task_id=request.source_task_id,
+                failure_key=f"reanalysis:{request.id}",
+            )
+            if result is None:
+                continue
+            snapshots, report = result
+            try:
+                self._workspace.settle_drawing_reanalysis(
+                    SettleDrawingReanalysis(
+                        command_id=(
+                            f"settle-drawing-reanalysis:{request.id}:"
+                            f"{request.source_task_id}"
+                        ),
+                        message_id=message.id,
+                        source_task_id=request.source_task_id,
+                        source_report_id=(
+                            report.report_id
+                            if report is not None
+                            else f"failed-task:{request.source_task_id}"
+                        ),
+                        expected_active_revision_id=request.base_revision_id,
+                        analyses=snapshots,
+                        versions=(
+                            DrawingAnalysisRevisionVersions(
+                                analyzer=report.versions.analyzer,
+                                model=report.versions.model,
+                                prompt=report.versions.prompt,
+                                verifier=report.versions.verifier,
+                                policy=report.versions.policy,
+                            )
+                            if report is not None
+                            else DrawingAnalysisRevisionVersions(
+                                analyzer="drawing-analysis-module-v1",
+                                model="analysis-not-completed",
+                                prompt="analysis-not-completed",
+                                verifier="drawing-failure-gate-v1",
+                                policy="drawing-failure-policy-v1",
+                            )
+                        ),
+                        recorded_at=(
+                            report.completed_at if report is not None else self._clock()
+                        ),
+                    )
+                )
+            except TrialDrawingAnalysisRevisionStale:
+                self._workspace.cancel_drawing_reanalysis_if_stale(
+                    request_id=request.id,
+                    cancelled_at=self._clock(),
+                )
+                self._settle_failures.pop(f"reanalysis:{request.id}", None)
+            except (
+                KeyError,
+                ValueError,
+                TrialIdempotencyConflict,
+            ):
+                LOGGER.warning(
+                    "Drawing reanalysis could not be settled for message %s.",
+                    message.id,
+                    exc_info=True,
+                )
+                self._note_settle_failure(
+                    f"reanalysis:{request.id}",
+                    "snapshot_record_incomplete",
+                )
+
+    def _drawing_task_result(
+        self,
+        *,
+        message: CustomerMessage,
+        task_id: str,
+        failure_key: str,
+    ) -> tuple[tuple[DrawingAnalysisSnapshot, ...], DrawingAnalysisReport | None] | None:
+        if self._drawing_analysis is None:
+            return None
+        report: DrawingAnalysisReport | None = None
+        try:
+            receipt = self._drawing_analysis.get_receipt(task_id)
+        except DrawingAnalysisTaskNotFound:
+            receipt = None
+        except Exception:
+            LOGGER.warning(
+                "Drawing analysis receipt lookup failed for task %s.",
+                task_id,
+                exc_info=True,
+            )
+            self._note_settle_failure(failure_key, "receipt_lookup_failed")
+            return None
+        if receipt is not None and receipt.status in {
+            DrawingTaskStatus.QUEUED,
+            DrawingTaskStatus.RUNNING,
+        }:
+            self._settle_failures.pop(failure_key, None)
+            return None
+        snapshots: tuple[DrawingAnalysisSnapshot, ...] = ()
+        if receipt is not None and receipt.status is DrawingTaskStatus.SUCCEEDED:
+            try:
+                report = self._drawing_analysis.get_report(task_id)
+                snapshots = drawing_analysis_snapshots(
+                    report,
+                    message.attachments,
+                    allow_rebind=receipt.reused,
+                )
+            except Exception:
+                LOGGER.warning(
+                    "Drawing analysis snapshot build failed for task %s message %s.",
+                    task_id,
+                    message.id,
+                    exc_info=True,
+                )
+                if self._note_settle_failure(
+                    failure_key,
+                    "snapshot_build_failed",
+                ) < _SETTLE_MAX_FAILURES:
+                    return None
+                report = None
+                snapshots = ()
+            else:
+                self._settle_failures.pop(failure_key, None)
+        if not snapshots:
+            snapshots = tuple(
+                DrawingAnalysisSnapshot(
+                    attachment_id=attachment.id,
+                    attachment_sha256=attachment.sha256,
+                    disposition="failed",
+                    facts=(),
+                    blocker_codes=("drawing_analysis_failed",),
+                    parser_version="none",
+                    warnings=(),
+                    pages_processed=0,
+                )
+                for attachment in message.attachments
+            )
+        return snapshots, report
 
     def _note_settle_failure(self, message_id: str, reason: str) -> int:
         failures = self._settle_failures.get(message_id, 0) + 1
@@ -690,7 +884,8 @@ class TrialWorker:
         message_id: str,
         inquiry: InquiryView,
         run_id: str,
-    ) -> tuple[DrawingAnalysisContext, ...]:
+        analysis_revision_id: str | None = None,
+    ) -> tuple[tuple[DrawingAnalysisContext, ...], str | None]:
         conversation = self._workspace.view_conversation(conversation_id)
         message = next(item for item in conversation.messages if item.id == message_id)
         if not message.attachments:
@@ -699,13 +894,12 @@ class TrialWorker:
                 current_message_id=message_id,
                 run_id=run_id,
             )
-        frozen = {
-            item.attachment_id: item
-            for item in self._workspace.drawing_analyses_for_message(message_id)
-        }
-        review_decisions = self._workspace.drawing_review_decisions_for_message(
-            message_id
+        package = self._workspace.drawing_package_snapshot(
+            message_id,
+            analysis_revision_id=analysis_revision_id,
         )
+        frozen = {item.attachment_id: item for item in package.analyses}
+        review_decisions = package.decisions
         contexts: list[DrawingAnalysisContext] = []
         for attachment in message.attachments:
             result: DrawingAnalysisResult | None = None
@@ -742,68 +936,123 @@ class TrialWorker:
                 snapshot = self._workspace.record_drawing_analysis(
                     message_id=message_id,
                     analysis=_drawing_snapshot(context, result),
+                    versions=self._drawing_inline_versions,
                     recorded_at=self._clock(),
                 )
             if context.source_message_id is None:
                 context = replace(context, source_message_id=message_id)
             contexts.append(context)
-            snapshot_review_items = drawing_review_items(snapshot)
-            drawing_evidence_refs = tuple(
-                dict.fromkeys(
-                    (
-                        *(fact.evidence_ref for fact in context.facts),
-                        *(
-                            ref
-                            for item in snapshot_review_items
-                            for ref in item.evidence_refs
-                        ),
-                    )
-                )
+            self._record_drawing_analysis_observation(
+                run_id,
+                name=(
+                    "drawing_analysis_completed"
+                    if package.analysis_revision_id is not None
+                    else "drawing_analysis_attempt_completed"
+                ),
+                attachment=attachment,
+                snapshot=snapshot,
+                context=context,
+                analysis_revision_id=package.analysis_revision_id,
             )
+        consumed_revision_id = package.analysis_revision_id
+        if consumed_revision_id is None and contexts:
+            completed_package = self._workspace.drawing_package_snapshot(message_id)
+            if completed_package.pending or completed_package.analysis_revision_id is None:
+                raise TrialConcurrencyError(
+                    "completed drawing analyses have no stable analysis revision"
+                )
+            snapshots = {
+                item.attachment_id: item for item in completed_package.analyses
+            }
+            if set(snapshots) != {item.id for item in message.attachments}:
+                raise TrialConcurrencyError(
+                    "completed drawing revision does not cover every attachment"
+                )
+            contexts = [
+                _drawing_context_from_snapshot(
+                    snapshots[attachment.id],
+                    message_id=message_id,
+                    decisions=completed_package.decisions,
+                )
+                for attachment in message.attachments
+            ]
+            consumed_revision_id = completed_package.analysis_revision_id
+            for attachment, context in zip(message.attachments, contexts, strict=True):
+                self._record_drawing_analysis_observation(
+                    run_id,
+                    name="drawing_analysis_completed",
+                    attachment=attachment,
+                    snapshot=snapshots[attachment.id],
+                    context=context,
+                    analysis_revision_id=consumed_revision_id,
+                )
             self._record_worker_node(
                 run_id,
-                "drawing_analysis_completed",
+                "drawing_context_revision_bound",
                 output_summary=(
-                    ("attachment_id", attachment.id),
-                    ("disposition", context.disposition),
-                    ("fact_count", str(len(context.facts))),
-                    (
-                        "fact_kinds",
-                        ",".join(fact.kind for fact in context.facts) or "none",
-                    ),
-                    ("review_item_count", str(len(snapshot_review_items))),
-                    (
-                        "review_item_codes",
-                        ",".join(
-                            dict.fromkeys(item.code for item in snapshot_review_items)
-                        )
-                        or "none",
-                    ),
-                    ("blocker_count", str(len(context.blocker_codes))),
-                    (
-                        "blocker_codes",
-                        ",".join(context.blocker_codes) or "none",
-                    ),
-                    (
-                        "review_required",
-                        str(context.requires_owner_review).lower(),
-                    ),
-                    ("parser_version", context.parser_version),
-                    *tuple(
-                        (
-                            f"fact_{index}",
-                            f"{fact.kind}:confidence={fact.confidence:.2f}:"
-                            f"review={str(fact.requires_owner_confirmation).lower()}",
-                        )
-                        for index, fact in enumerate(context.facts[:20], start=1)
-                    ),
+                    ("analysis_revision_id", consumed_revision_id),
+                    ("analysis_count", str(len(contexts))),
+                    ("decision_count", str(len(completed_package.decisions))),
                 ),
-                evidence_refs=(
-                    drawing_evidence_refs
-                    or (f"attachment:{attachment.id}:sha256:{attachment.sha256}",)
-                ),
+                evidence_refs=(f"message:{message_id}",),
             )
-        return tuple(contexts)
+        return tuple(contexts), consumed_revision_id
+
+    def _record_drawing_analysis_observation(
+        self,
+        run_id: str,
+        *,
+        name: str,
+        attachment: ArchivedAttachmentRef,
+        snapshot: DrawingAnalysisSnapshot,
+        context: DrawingAnalysisContext,
+        analysis_revision_id: str | None,
+    ) -> None:
+        review_items = drawing_review_items(snapshot)
+        evidence_refs = tuple(
+            dict.fromkeys(
+                (
+                    *(fact.evidence_ref for fact in context.facts),
+                    *(ref for item in review_items for ref in item.evidence_refs),
+                )
+            )
+        )
+        self._record_worker_node(
+            run_id,
+            name,
+            output_summary=(
+                ("attachment_id", attachment.id),
+                ("analysis_revision_id", analysis_revision_id or "none"),
+                ("disposition", context.disposition),
+                ("fact_count", str(len(context.facts))),
+                (
+                    "fact_kinds",
+                    ",".join(fact.kind for fact in context.facts) or "none",
+                ),
+                ("review_item_count", str(len(review_items))),
+                (
+                    "review_item_codes",
+                    ",".join(dict.fromkeys(item.code for item in review_items))
+                    or "none",
+                ),
+                ("blocker_count", str(len(context.blocker_codes))),
+                ("blocker_codes", ",".join(context.blocker_codes) or "none"),
+                ("review_required", str(context.requires_owner_review).lower()),
+                ("parser_version", context.parser_version),
+                *tuple(
+                    (
+                        f"fact_{index}",
+                        f"{fact.kind}:confidence={fact.confidence:.2f}:"
+                        f"review={str(fact.requires_owner_confirmation).lower()}",
+                    )
+                    for index, fact in enumerate(context.facts[:20], start=1)
+                ),
+            ),
+            evidence_refs=(
+                evidence_refs
+                or (f"attachment:{attachment.id}:sha256:{attachment.sha256}",)
+            ),
+        )
 
     def _reuse_latest_drawing_context(
         self,
@@ -811,10 +1060,10 @@ class TrialWorker:
         conversation: TrialConversationView,
         current_message_id: str,
         run_id: str,
-    ) -> tuple[DrawingAnalysisContext, ...]:
-        package = active_drawing_package(self._workspace, conversation)
+    ) -> tuple[tuple[DrawingAnalysisContext, ...], str | None]:
+        package = active_drawing_package(self._workspace, conversation.id)
         if package.message_id is None or package.message_id == current_message_id:
-            return ()
+            return (), None
         if package.pending:
             self._record_worker_node(
                 run_id,
@@ -822,7 +1071,7 @@ class TrialWorker:
                 output_summary=(("source_message_id", package.message_id),),
                 evidence_refs=(f"message:{package.message_id}",),
             )
-            return ()
+            return (), None
         contexts = tuple(
             _drawing_context_from_snapshot(
                 snapshot,
@@ -847,7 +1096,7 @@ class TrialWorker:
                 )
             ),
         )
-        return contexts
+        return contexts, package.analysis_revision_id
 
 
 class TrialOwnerOperations:
@@ -982,6 +1231,12 @@ class TrialOwnerOperations:
                     raise TrialIdempotencyConflict(
                         "manual quote command id was reused with different content"
                     )
+                self._workspace.resolve_drawing_review_manual_quote_tasks(
+                    conversation_id=conversation_id,
+                    decision_ids=existing_basis.decision_ids,
+                    command_id=f"{command_id}:resolve-drawing-manual-quote-tasks",
+                    resolved_at=self._clock(),
+                )
                 return inquiry
         selected_values = _resolved_drawing_requirement_values(
             effective_reviews,
@@ -1067,7 +1322,7 @@ class TrialOwnerOperations:
             raise TrialFlowError(
                 "drawing changed while preparing the quote; requote required"
             ) from error
-        return _applied(
+        submitted = _applied(
             self._inquiries.execute(
                 SubmitQuoteDraft(
                     inquiry_id=inquiry.id,
@@ -1078,6 +1333,13 @@ class TrialOwnerOperations:
                 expected_version=drafted.version,
             )
         )
+        self._workspace.resolve_drawing_review_manual_quote_tasks(
+            conversation_id=conversation_id,
+            decision_ids=quote_gate.decision_ids,
+            command_id=f"{command_id}:resolve-drawing-manual-quote-tasks",
+            resolved_at=self._clock(),
+        )
+        return submitted
 
     def approve_quote(
         self,
@@ -1911,34 +2173,38 @@ def _confirmed_requirement_set(
 
 def active_drawing_package(
     workspace: TrialWorkspace,
-    conversation: TrialConversationView,
+    conversation_id: str,
 ) -> ActiveDrawingPackage:
     """Select the latest attachment message as the only active drawing revision."""
 
-    for message in reversed(conversation.messages):
-        if not message.attachments:
-            continue
-        analyses = workspace.drawing_analyses_for_message(message.id)
-        pending = len(analyses) != len(message.attachments)
-        decisions = (
-            workspace.drawing_review_decisions_for_message(message.id)
-            if analyses
-            else ()
-        )
+    snapshot = workspace.active_drawing_package_snapshot(
+        conversation_id,
+        include_history=True,
+    )
+    if snapshot is not None:
         return ActiveDrawingPackage(
-            message_id=message.id,
-            analyses=analyses,
-            decisions=decisions,
-            pending=pending,
+            message_id=snapshot.message_id,
+            analysis_revision_id=snapshot.analysis_revision_id,
+            analyses=snapshot.analyses,
+            decisions=snapshot.decisions,
+            pending=snapshot.pending,
+            revision_history=snapshot.revision_history,
+            carry_forwards=snapshot.carry_forwards,
+            reanalysis_pending=snapshot.pending_reanalysis is not None,
         )
-    return ActiveDrawingPackage(message_id=None, analyses=(), decisions=())
+    return ActiveDrawingPackage(
+        message_id=None,
+        analysis_revision_id=None,
+        analyses=(),
+        decisions=(),
+    )
 
 
 def effective_drawing_reviews_for_conversation(
     workspace: TrialWorkspace,
     conversation: TrialConversationView,
 ) -> tuple[EffectiveDrawingReview, ...]:
-    package = active_drawing_package(workspace, conversation)
+    package = active_drawing_package(workspace, conversation.id)
     if package.message_id is None or package.pending:
         return ()
     return resolve_drawing_reviews(

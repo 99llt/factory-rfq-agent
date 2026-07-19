@@ -13,6 +13,7 @@ import type {
   NodeObservation,
   OwnerSession,
   OwnerTask,
+  QuoteEstimate,
   ReplayComparison,
   RequirementEvidence,
   RequirementField,
@@ -195,6 +196,26 @@ interface BackendStoredDrawingReviewItem {
   decision_history?: BackendDrawingReviewDecision[];
 }
 
+interface BackendQuoteCostLine {
+  key: string;
+  label: string;
+  amount_per_piece_cny: number | null;
+  amount_total_cny: number | null;
+  source: "knowledge" | "estimated" | "owner" | "missing";
+  note: string | null;
+}
+
+interface BackendQuoteEstimate {
+  currency: "CNY";
+  quantity: number | null;
+  lines: BackendQuoteCostLine[];
+  suggested_min_cny: number | null;
+  suggested_max_cny: number | null;
+  margin_note: string | null;
+  missing_inputs: string[];
+  status: "draft" | "ready" | "blocked";
+}
+
 interface BackendStoredDrawingAnalysis {
   message_id: string;
   analysis_revision_id?: string | null;
@@ -209,6 +230,7 @@ interface BackendStoredDrawingAnalysis {
   pages_processed?: number;
   requires_owner_review?: boolean;
   schema_version?: number;
+  quote_estimate?: BackendQuoteEstimate | null;
 }
 
 interface BackendOwnerTask {
@@ -508,6 +530,26 @@ function mapDrawingAnalysisRevisionSummary(
   };
 }
 
+function mapQuoteEstimate(value: BackendQuoteEstimate): QuoteEstimate {
+  return {
+    currency: value.currency,
+    quantity: value.quantity,
+    lines: value.lines.map((line) => ({
+      key: line.key,
+      label: line.label,
+      amountPerPieceCny: line.amount_per_piece_cny,
+      amountTotalCny: line.amount_total_cny,
+      source: line.source,
+      note: line.note,
+    })),
+    suggestedMinCny: value.suggested_min_cny,
+    suggestedMaxCny: value.suggested_max_cny,
+    marginNote: value.margin_note,
+    missingInputs: value.missing_inputs,
+    status: value.status,
+  };
+}
+
 function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDrawingAnalysis {
   return {
     messageId: value.message_id,
@@ -573,6 +615,7 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
       || value.facts.some((fact) => fact.requires_owner_confirmation)
     ),
     schemaVersion: value.schema_version ?? 1,
+    quoteEstimate: value.quote_estimate ? mapQuoteEstimate(value.quote_estimate) : null,
   };
 }
 

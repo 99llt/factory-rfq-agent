@@ -332,6 +332,26 @@ export interface StoredDrawingReviewItem {
   decisionHistory: DrawingReviewDecision[];
 }
 
+export interface QuoteCostLine {
+  key: string;
+  label: string;
+  amountPerPieceCny: number | null;
+  amountTotalCny: number | null;
+  source: "knowledge" | "estimated" | "owner" | "missing";
+  note: string | null;
+}
+
+export interface QuoteEstimate {
+  currency: "CNY";
+  quantity: number | null;
+  lines: QuoteCostLine[];
+  suggestedMinCny: number | null;
+  suggestedMaxCny: number | null;
+  marginNote: string | null;
+  missingInputs: string[];
+  status: "draft" | "ready" | "blocked";
+}
+
 export interface StoredDrawingAnalysis {
   messageId: string;
   analysisRevisionId: string | null;
@@ -346,6 +366,7 @@ export interface StoredDrawingAnalysis {
   pagesProcessed: number;
   requiresOwnerReview: boolean;
   schemaVersion: number;
+  quoteEstimate?: QuoteEstimate | null;
 }
 
 export interface TrialConsoleGateway {

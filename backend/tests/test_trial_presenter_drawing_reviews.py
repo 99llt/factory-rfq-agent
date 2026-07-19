@@ -5,7 +5,13 @@ from datetime import UTC, datetime, timedelta
 from itertools import count
 
 from factory_rfq.api.trial_presenter import TrialPresenter
-from factory_rfq.domain.model import ArchivedAttachmentRef
+from factory_rfq.domain.model import (
+    ArchivedAttachmentRef,
+    InquiryStatus,
+    InquiryView,
+    OperatingMode,
+    RequirementSet,
+)
 from factory_rfq.trial.contracts import (
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
@@ -30,7 +36,152 @@ class NoInquiries:
         raise AssertionError(f"unexpected inquiry lookup: {inquiry_id}")
 
 
+class FixedInquiries:
+    def __init__(self, inquiry: InquiryView) -> None:
+        self._inquiry = inquiry
+
+    def get(self, inquiry_id: str) -> InquiryView:
+        if inquiry_id != self._inquiry.id:
+            raise AssertionError(f"unexpected inquiry lookup: {inquiry_id}")
+        return self._inquiry
+
+
 class TrialPresenterDrawingReviewTests(unittest.TestCase):
+    def test_drawing_presenter_exposes_a_blocked_quote_estimate_without_prices(self) -> None:
+        workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: "generated-id",
+        )
+        attachment = ArchivedAttachmentRef(
+            id="attachment-quote-estimate",
+            filename="drawing.pdf",
+            media_type="application/pdf",
+            size_bytes=100,
+            sha256=SHA,
+            storage_key="accepted/attachment-quote-estimate",
+        )
+        receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-quote-estimate",
+                customer_ref="customer-001",
+                redacted_text="Please quote 100 pieces.",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(
+                    DrawingAnalysisSnapshot(
+                        attachment_id=attachment.id,
+                        attachment_sha256=attachment.sha256,
+                        disposition="analyzed",
+                        facts=(),
+                        blocker_codes=(),
+                        parser_version="fixture-v3",
+                    ),
+                ),
+            )
+        )
+        workspace.link_inquiry(receipt.conversation_id, "inquiry-quote-estimate")
+        inquiry = InquiryView(
+            id="inquiry-quote-estimate",
+            customer_ref="customer-001",
+            source_ref="trial",
+            initial_message="Please quote 100 pieces.",
+            status=InquiryStatus.RECEIVED,
+            version=1,
+            created_at=NOW,
+            updated_at=NOW,
+            attachments=(attachment,),
+            requirements=RequirementSet(
+                material="6061-T6",
+                quantity=100,
+                process="CNC 车削",
+                tolerance="±0.05 mm",
+                surface_treatment="阳极氧化",
+            ),
+            missing_fields=(),
+            risk_assessment=None,
+            quote_draft=None,
+            quote_history=(),
+            formal_quote=None,
+            formal_quote_version=None,
+            sent_quote_version=None,
+            sent_quote_delivery_ref=None,
+            customer_acceptance=None,
+            production_release=None,
+            production_release_revocations=(),
+            reviews=(),
+            audit_events=(),
+            operating_mode=OperatingMode.SIMULATION,
+        )
+
+        payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=FixedInquiries(inquiry),
+            clock=lambda: NOW,
+        ).snapshot()
+
+        presented_inquiry = payload["inquiry"]
+        assert isinstance(presented_inquiry, dict)
+        estimate = presented_inquiry["drawing_analyses"][0]["quote_estimate"]
+        self.assertEqual(
+            set(estimate),
+            {
+                "currency",
+                "quantity",
+                "lines",
+                "suggested_min_cny",
+                "suggested_max_cny",
+                "margin_note",
+                "missing_inputs",
+                "status",
+            },
+        )
+        self.assertEqual(estimate["currency"], "CNY")
+        self.assertEqual(estimate["quantity"], 100)
+        self.assertEqual(estimate["status"], "blocked")
+        self.assertIsNone(estimate["suggested_min_cny"])
+        self.assertIsNone(estimate["suggested_max_cny"])
+        self.assertIsNone(estimate["margin_note"])
+        self.assertEqual(
+            [line["key"] for line in estimate["lines"]],
+            [
+                "material",
+                "machine_turning",
+                "setup",
+                "surface_treatment",
+                "inspection",
+            ],
+        )
+        self.assertTrue(
+            all(
+                line["source"] == "missing"
+                and line["amount_per_piece_cny"] is None
+                and line["amount_total_cny"] is None
+                and set(line)
+                == {
+                    "key",
+                    "label",
+                    "amount_per_piece_cny",
+                    "amount_total_cny",
+                    "source",
+                    "note",
+                }
+                for line in estimate["lines"]
+            )
+        )
+        self.assertEqual(
+            estimate["missing_inputs"],
+            [
+                "毛坯重量",
+                "材料审核单价",
+                "机时费率确认",
+                "预计加工工时",
+                "调机费规则",
+                "氧化外发价",
+                "检验费规则",
+                "毛利率与税费口径",
+            ],
+        )
+
     def test_unable_quote_review_presents_the_existing_manual_quote_entry(self) -> None:
         ids = count(1)
         workspace = TrialWorkspace(
@@ -287,11 +438,12 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
             )
         )
 
-        payload = TrialPresenter(
+        presenter = TrialPresenter(
             workspace=workspace,
             inquiries=NoInquiries(),
             clock=lambda: NOW + timedelta(minutes=1),
-        ).snapshot()
+        )
+        payload = presenter.snapshot()
 
         inquiry = payload["inquiry"]
         assert isinstance(inquiry, dict)
@@ -310,6 +462,11 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
         self.assertNotIn("facts", history[-1])
         self.assertNotIn("review_items", history[-1])
         self.assertEqual(len(inquiry["drawing_analyses"]), 1)
+        historical = presenter.drawing_revision(
+            message_id=receipt.message_id,
+            revision_id=first_revision.id,
+        )
+        self.assertIsNone(historical["analyses"][0]["quote_estimate"])
 
     def test_owner_snapshot_exposes_review_candidates_and_bounded_evidence(self) -> None:
         workspace = TrialWorkspace(

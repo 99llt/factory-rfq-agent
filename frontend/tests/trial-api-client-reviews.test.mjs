@@ -163,10 +163,85 @@ test("trial adapter maps drawing review items without losing candidate evidence"
     mapped.inquiry.drawingAnalyses[0].analysisRevisionId,
     "analysis-revision-002",
   );
+  assert.equal(mapped.inquiry.drawingAnalyses[0].quoteEstimate, null);
   assert.deepEqual(
     review.candidates[0].evidence[0].normalizedBoundingBox,
     [0.7, 0.4, 0.1, 0.03],
   );
+});
+
+test("trial adapter maps the drawing quote estimate without changing money units", async () => {
+  const { mapTrialSnapshot } = await loadApiClient();
+  const sha = "d".repeat(64);
+  const payload = {
+    ...emptyBackendSnapshot,
+    inquiry: {
+      id: "inquiry-quote-001",
+      conversation_id: "conversation-quote-001",
+      source_channel: "internal_trial",
+      customer_label: "测试客户",
+      version: 1,
+      clarification_attempts: 0,
+      missing_fields: [],
+      messages: [],
+      candidates: [],
+      drawing_analyses: [{
+        message_id: "message-quote-001",
+        analysis_revision_id: "analysis-revision-quote-001",
+        attachment_id: "attachment-quote-001",
+        attachment_sha256: sha,
+        disposition: "analyzed",
+        facts: [],
+        review_items: [],
+        blocker_codes: [],
+        warnings: [],
+        parser_version: "fixture-v3",
+        pages_processed: 1,
+        requires_owner_review: false,
+        schema_version: 3,
+        quote_estimate: {
+          currency: "CNY",
+          quantity: 100,
+          lines: [{
+            key: "material",
+            label: "材料费（约 0.38 kg × ¥42/kg）",
+            amount_per_piece_cny: 15.96,
+            amount_total_cny: null,
+            source: "knowledge",
+            note: null,
+          }],
+          suggested_min_cny: 32.5,
+          suggested_max_cny: 38,
+          margin_note: "已含毛利 20-30% · 未含税",
+          missing_inputs: ["氧化外发价"],
+          status: "draft",
+        },
+      }],
+      active_drawing_analysis_revision: null,
+      drawing_analysis_revision_history: [],
+    },
+    selected_conversation_id: "conversation-quote-001",
+  };
+
+  const mapped = mapTrialSnapshot(payload);
+
+  assert.deepEqual(mapped.inquiry.drawingAnalyses[0].quoteEstimate, {
+    currency: "CNY",
+    quantity: 100,
+    lines: [{
+      key: "material",
+      label: "材料费（约 0.38 kg × ¥42/kg）",
+      amountPerPieceCny: 15.96,
+      amountTotalCny: null,
+      source: "knowledge",
+      note: null,
+    }],
+    suggestedMinCny: 32.5,
+    suggestedMaxCny: 38,
+    marginNote: "已含毛利 20-30% · 未含税",
+    missingInputs: ["氧化外发价"],
+    status: "draft",
+  });
 });
 
 test("trial adapter requests drawing reanalysis with revision CAS and an idempotency key", async () => {

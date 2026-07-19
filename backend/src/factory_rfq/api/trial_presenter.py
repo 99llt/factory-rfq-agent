@@ -12,8 +12,9 @@ from datetime import UTC, datetime, timedelta
 from math import ceil
 from typing import Protocol
 
+from factory_rfq.api.drawing_quote_presenter import present_drawing_quote_estimate
 from factory_rfq.application.inquiry_module import InquiryNotFound
-from factory_rfq.domain.model import InquiryStatus, InquiryView
+from factory_rfq.domain.model import InquiryStatus, InquiryView, RequirementSet
 from factory_rfq.trial.contracts import (
     AgentNode,
     AgentRun,
@@ -195,6 +196,8 @@ class TrialPresenter:
                 analysis_revision_id=revision.id,
                 analyses=package.analyses,
                 decisions=package.decisions,
+                requirements=None,
+                include_quote_estimate=False,
             ),
             "decisions": [
                 _present_drawing_review_decision(decision)
@@ -364,6 +367,8 @@ class TrialPresenter:
                 analysis_revision_id=active_package.analysis_revision_id,
                 analyses=active_package.analyses,
                 decisions=active_package.decisions,
+                requirements=(inquiry.requirements if inquiry is not None else None),
+                include_quote_estimate=True,
             )
             if active_package.message_id is not None
             and active_package.analysis_revision_id is not None
@@ -417,6 +422,8 @@ class TrialPresenter:
         analysis_revision_id: str,
         analyses: tuple[DrawingAnalysisSnapshot, ...],
         decisions: tuple[DrawingReviewDecision, ...],
+        requirements: RequirementSet | None,
+        include_quote_estimate: bool,
     ) -> list[dict[str, object]]:
         """Present one revision's analyses without consulting mutable active state."""
 
@@ -535,6 +542,20 @@ class TrialPresenter:
                         reviews_for_analysis,
                     ),
                     "schema_version": analysis.schema_version,
+                    "quote_estimate": (
+                        present_drawing_quote_estimate(
+                            requirements=requirements,
+                            quote_blocked=(
+                                bool(analysis.blocker_codes)
+                                or any(
+                                    review.blocks_quote
+                                    for review in reviews_for_analysis
+                                )
+                            ),
+                        )
+                        if include_quote_estimate
+                        else None
+                    ),
                 }
             )
         return presented

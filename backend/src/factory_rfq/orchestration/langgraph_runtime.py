@@ -30,6 +30,7 @@ from .contracts import (
 )
 
 __all__ = [
+    "GraphFaultInjector",
     "InquiryShadowRequest",
     "LangGraphShadowExecution",
     "ShadowExecutionStatus",
@@ -38,6 +39,12 @@ __all__ = [
 
 class ManufacturingAnalysisApplication(Protocol):
     def analyze(self, case: InquiryCaseSnapshot) -> ManufacturingAnalysisSnapshot: ...
+
+
+class GraphFaultInjector(Protocol):
+    """Test seam for proving checkpoint recovery at a named graph node."""
+
+    def before_node(self, node_name: str, request: InquiryShadowRequest) -> None: ...
 
 
 class InquiryGraphState(TypedDict, total=False):
@@ -51,6 +58,12 @@ class InquiryGraphState(TypedDict, total=False):
     case_fingerprint: str
     analysis_revision_id: str
     drawing_status: str
+    text_context_fingerprint: str
+    text_field_count: int
+    drawing_context_fingerprint: str
+    drawing_fact_count: int
+    drawing_decision_count: int
+    joined_input_fingerprint: str
     manufacturing_analysis_id: str
     manufacturing_quote_status: str
     manufacturing_signature: str
@@ -83,7 +96,16 @@ class _ExecutionContext:
 class LangGraphShadowExecution:
     """Run a second, observable graph without exposing business command ports."""
 
-    graph_version = "inquiry-shadow-g1-v1"
+    graph_version = "inquiry-shadow-g2-v1"
+    completed_node_names = (
+        "load_bounded_context",
+        "text_context",
+        "drawing_context",
+        "manufacturing_analysis",
+        "conversation_agent",
+        "compare_primary",
+        "finalize_shadow",
+    )
 
     def __init__(
         self,
@@ -91,9 +113,11 @@ class LangGraphShadowExecution:
         checkpointer: BaseCheckpointSaver[Any],
         manufacturing: ManufacturingAnalysisApplication,
         agent: ConversationApplication,
+        fault_injector: GraphFaultInjector | None = None,
     ) -> None:
         self._manufacturing = manufacturing
         self._agent = agent
+        self._fault_injector = fault_injector
         self._contexts: dict[str, _ExecutionContext] = {}
         self._lock = RLock()
         builder: StateGraph[
@@ -103,12 +127,19 @@ class LangGraphShadowExecution:
             InquiryGraphState,
         ] = StateGraph(InquiryGraphState)
         builder.add_node("load_bounded_context", self._load_bounded_context)
+        builder.add_node("text_context", self._load_text_context)
+        builder.add_node("drawing_context", self._load_drawing_context)
         builder.add_node("manufacturing_analysis", self._run_manufacturing)
         builder.add_node("conversation_agent", self._run_conversation)
         builder.add_node("compare_primary", self._compare_primary)
         builder.add_node("finalize_shadow", self._finalize)
         builder.add_edge(START, "load_bounded_context")
-        builder.add_edge("load_bounded_context", "manufacturing_analysis")
+        builder.add_edge("load_bounded_context", "text_context")
+        builder.add_edge("load_bounded_context", "drawing_context")
+        builder.add_edge(
+            ["text_context", "drawing_context"],
+            "manufacturing_analysis",
+        )
         builder.add_edge("manufacturing_analysis", "conversation_agent")
         builder.add_edge("conversation_agent", "compare_primary")
         builder.add_edge("compare_primary", "finalize_shadow")
@@ -141,7 +172,19 @@ class LangGraphShadowExecution:
         }
         config = self._config(request.graph_run_id)
         try:
-            output = cast(InquiryGraphState, self._graph.invoke(initial, config=config))
+            previous = self._graph.get_state(config)
+            previous_state = cast(InquiryGraphState, dict(previous.values))
+            if previous_state.get("status") == ShadowExecutionStatus.COMPLETED.value:
+                if previous_state.get("case_fingerprint") != initial["case_fingerprint"]:
+                    raise ValueError("completed shadow input fingerprint changed")
+                return self._result(previous_state)
+            graph_input: InquiryGraphState | None = (
+                None if previous.next else initial
+            )
+            output = cast(
+                InquiryGraphState,
+                self._graph.invoke(graph_input, config=config),
+            )
             return self._result(output)
         finally:
             with self._lock:
@@ -180,6 +223,14 @@ class LangGraphShadowExecution:
 
     def _run_manufacturing(self, state: InquiryGraphState) -> InquiryGraphState:
         context = self._context(state)
+        joined_input_fingerprint = sha256(
+            (
+                state["case_fingerprint"]
+                + state["text_context_fingerprint"]
+                + state["drawing_context_fingerprint"]
+                + str(state["inquiry_version"])
+            ).encode()
+        ).hexdigest()
         snapshot = self._manufacturing.analyze(context.request.case_snapshot)
         if snapshot.case_fingerprint != state["case_fingerprint"]:
             raise ValueError("manufacturing analysis used a different case")
@@ -188,6 +239,56 @@ class LangGraphShadowExecution:
             "manufacturing_analysis_id": snapshot.id,
             "manufacturing_quote_status": snapshot.quote_status.value,
             "manufacturing_signature": _manufacturing_signature(snapshot),
+            "joined_input_fingerprint": joined_input_fingerprint,
+        }
+
+    def _load_text_context(self, state: InquiryGraphState) -> InquiryGraphState:
+        context = self._context(state)
+        self._inject("text_context", context.request)
+        case = context.request.case_snapshot
+        fingerprint = sha256(
+            (
+                state["case_fingerprint"]
+                + case.latest_message_id
+                + str(state["inquiry_version"])
+            ).encode()
+        ).hexdigest()
+        return {
+            "text_context_fingerprint": fingerprint,
+            "text_field_count": sum(
+                field.source.value in {"customer", "owner"}
+                for field in case.fields
+            ),
+        }
+
+    def _load_drawing_context(self, state: InquiryGraphState) -> InquiryGraphState:
+        context = self._context(state)
+        self._inject("drawing_context", context.request)
+        request = context.request
+        case = request.case_snapshot
+        if (
+            not request.drawing_processing
+            and request.analysis_revision_id != case.analysis_revision_id
+        ):
+            raise ValueError("drawing analysis revision changed")
+        revision = (
+            "processing"
+            if request.drawing_processing
+            else request.analysis_revision_id or "absent"
+        )
+        content = "\x1f".join(
+            (
+                revision,
+                *case.decision_ids,
+                *(attachment.sha256 for attachment in case.attachments),
+            )
+        )
+        return {
+            "drawing_context_fingerprint": sha256(content.encode()).hexdigest(),
+            "drawing_fact_count": sum(
+                len(analysis.facts) for analysis in case.drawing_analyses
+            ),
+            "drawing_decision_count": len(case.decision_ids),
         }
 
     def _run_conversation(self, state: InquiryGraphState) -> InquiryGraphState:
@@ -209,6 +310,10 @@ class LangGraphShadowExecution:
             "shadow_model_calls": outcome.model_call_count,
             "shadow_input_tokens": outcome.token_usage.input_tokens,
         }
+
+    def _inject(self, node_name: str, request: InquiryShadowRequest) -> None:
+        if self._fault_injector is not None:
+            self._fault_injector.before_node(node_name, request)
 
     def _compare_primary(self, state: InquiryGraphState) -> InquiryGraphState:
         return {
@@ -260,6 +365,7 @@ class LangGraphShadowExecution:
             primary_input_tokens=state["primary_input_tokens"],
             shadow_input_tokens=state["shadow_input_tokens"],
             reason_codes=mismatches,
+            completed_nodes=LangGraphShadowExecution.completed_node_names,
         )
 
 

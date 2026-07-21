@@ -94,6 +94,7 @@ class InquiryShadowResult:
     primary_input_tokens: int
     shadow_input_tokens: int
     reason_codes: tuple[str, ...] = ()
+    completed_nodes: tuple[str, ...] = ()
 
 
 class InquiryShadowExecution(Protocol):

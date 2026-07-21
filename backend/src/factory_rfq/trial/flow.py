@@ -743,6 +743,21 @@ class TrialWorker:
                 input_tokens=result.shadow_input_tokens,
             )
         )
+        for node_name in result.completed_nodes:
+            self._workspace.record_node(
+                NodeObservation(
+                    run_id=run_id,
+                    name=f"langgraph_shadow_{node_name}",
+                    status=NodeStatus.SUCCEEDED,
+                    duration_ms=0,
+                    input_summary=(
+                        ("case_fingerprint", case_snapshot.input_fingerprint),
+                    ),
+                    output_summary=(("checkpointed", "true"),),
+                    evidence_refs=(f"message:{message_id}",),
+                    observed_at=self._clock(),
+                )
+            )
 
     def _settle_pending_drawing_analyses(self) -> None:
         """Freeze finished drawing analyses and queue one idempotent follow-up run."""

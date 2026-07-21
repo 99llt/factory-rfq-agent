@@ -223,6 +223,14 @@ class WorkItem:
 
 
 @dataclass(frozen=True, slots=True)
+class ProcessedTrialWork:
+    work_item_id: str
+    run_id: str
+    status: str
+    response_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class WorkerHeartbeat:
     worker_id: str
     observed_at: datetime

@@ -39,7 +39,7 @@ class LocalBgeSmallZhEmbedder:
     def _load_model(self) -> Any:
         if self._model is None:
             try:
-                from sentence_transformers import (  # type: ignore[import-not-found]
+                from sentence_transformers import (  # type: ignore[import-not-found,unused-ignore]
                     SentenceTransformer,
                 )
             except ImportError as error:  # pragma: no cover - deployment dependency
@@ -146,7 +146,7 @@ class DeepSeekKnowledgeAnswerer:
 
 def _deepseek_client(api_key: str, base_url: str):  # type: ignore[no-untyped-def]
     try:
-        from openai import OpenAI  # type: ignore[import-not-found]
+        from openai import OpenAI  # type: ignore[import-not-found,unused-ignore]
     except ImportError as error:  # pragma: no cover - deployment dependency
         raise RuntimeError(
             "DeepSeek integration requires the knowledge dependency group."

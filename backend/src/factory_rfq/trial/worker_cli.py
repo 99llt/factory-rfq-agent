@@ -23,7 +23,7 @@ def main() -> None:
     runtime = build_runtime()
     try:
         while True:
-            processed = runtime.trial_worker.run_once()
+            processed = runtime.trial_orchestrator.run_once()
             if args.once:
                 return
             if processed is None:

@@ -100,6 +100,13 @@ from factory_rfq.knowledge import (
     UniversalDocumentParser,
 )
 from factory_rfq.manufacturing import ManufacturingAnalysisModule
+from factory_rfq.orchestration import (
+    CurrentOrchestratorAdapter,
+    InquiryOrchestrator,
+    OrchestratorMode,
+    OrchestratorUnavailableError,
+    select_orchestrator,
+)
 from factory_rfq.persistence import (
     SqlAlchemyAttachmentRegistry,
     SqlAlchemyDrawingAnalysisRepository,
@@ -208,6 +215,7 @@ class AppSettings:
     model_usage_path: str = "./data/model-usage.jsonl"
     trial_code_version: str = "development"
     trial_worker_id: str = ""
+    trial_orchestrator_mode: OrchestratorMode = OrchestratorMode.CUSTOM
     risk_policy: str = "manual-only"
     trial_auto_confirm_requirements: bool = False
     cors_origins: tuple[str, ...] = (
@@ -320,6 +328,9 @@ class AppSettings:
             ),
             trial_code_version=values.get("FACTORY_TRIAL_CODE_VERSION", "development"),
             trial_worker_id=values.get("FACTORY_TRIAL_WORKER_ID", ""),
+            trial_orchestrator_mode=_parse_orchestrator_mode(
+                values.get("FACTORY_TRIAL_ORCHESTRATOR_MODE", "custom")
+            ),
             risk_policy=values.get("FACTORY_RISK_POLICY", "manual-only"),
             trial_auto_confirm_requirements=_parse_bool(
                 values.get("FACTORY_TRIAL_AUTO_CONFIRM_REQUIREMENTS", "false")
@@ -578,6 +589,7 @@ class Runtime:
     trial_workspace: TrialWorkspace
     trial_owner_operations: TrialOwnerOperations
     trial_worker: TrialWorker
+    trial_orchestrator: InquiryOrchestrator
     trial_replay_runner: ConversationReplayRunner
     authenticator: ActorAuthenticator
     owner_sessions: OwnerSessionManager | None
@@ -865,6 +877,17 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         ),
         manufacturing_analysis=ManufacturingAnalysisModule(clock=clock),
     )
+    current_orchestrator = CurrentOrchestratorAdapter(trial_worker)
+    try:
+        trial_orchestrator = select_orchestrator(
+            mode=resolved.trial_orchestrator_mode,
+            current=current_orchestrator,
+        )
+    except OrchestratorUnavailableError as error:
+        raise ConfigurationError(
+            "FACTORY_TRIAL_ORCHESTRATOR_MODE requested an unavailable runtime: "
+            f"{resolved.trial_orchestrator_mode.value}"
+        ) from error
     trial_replay_runner = ConversationReplayRunner(
         agent=conversation_agent,
         clock=clock,
@@ -932,6 +955,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         trial_workspace=trial_workspace,
         trial_owner_operations=trial_owner_operations,
         trial_worker=trial_worker,
+        trial_orchestrator=trial_orchestrator,
         trial_replay_runner=trial_replay_runner,
         authenticator=authenticator,
         owner_sessions=owner_sessions,
@@ -951,6 +975,16 @@ def _build_risk_policy(settings: AppSettings) -> ManualOnlyRiskPolicy | Conserva
     if settings.risk_policy == "conservative":
         return ConservativeRiskPolicy()
     return ManualOnlyRiskPolicy()
+
+
+def _parse_orchestrator_mode(value: str) -> OrchestratorMode:
+    try:
+        return OrchestratorMode(value.strip().lower())
+    except ValueError as error:
+        allowed = ", ".join(item.value for item in OrchestratorMode)
+        raise ConfigurationError(
+            "FACTORY_TRIAL_ORCHESTRATOR_MODE must be one of: " + allowed
+        ) from error
 
 
 def _build_file_archive(settings: AppSettings) -> FileArchive | None:

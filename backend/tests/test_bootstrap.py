@@ -16,10 +16,68 @@ from factory_rfq.bootstrap import AppSettings, ConfigurationError, build_runtime
 from factory_rfq.domain.commands import AssessRisk, ConfirmRequirements, ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, RequirementSet
 from factory_rfq.drawing.vision import DrawingVisionApiProfile
+from factory_rfq.orchestration import CurrentOrchestratorAdapter, OrchestratorMode
 from factory_rfq.persistence import Base
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_orchestrator_mode_is_loaded_from_environment(self) -> None:
+        settings = AppSettings.from_mapping(
+            {"FACTORY_TRIAL_ORCHESTRATOR_MODE": "shadow"}
+        )
+
+        self.assertIs(settings.trial_orchestrator_mode, OrchestratorMode.SHADOW)
+
+    def test_unknown_orchestrator_mode_is_rejected(self) -> None:
+        with self.assertRaisesRegex(
+            ConfigurationError,
+            "FACTORY_TRIAL_ORCHESTRATOR_MODE",
+        ):
+            AppSettings.from_mapping(
+                {"FACTORY_TRIAL_ORCHESTRATOR_MODE": "automatic"}
+            )
+
+    def test_default_runtime_exposes_the_current_orchestrator_adapter(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "orchestrator-runtime.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+                local_archive_path=str(Path(directory) / "attachments"),
+            )
+
+            runtime = build_runtime(settings)
+            try:
+                self.assertIs(
+                    runtime.settings.trial_orchestrator_mode,
+                    OrchestratorMode.CUSTOM,
+                )
+                self.assertIsInstance(
+                    runtime.trial_orchestrator,
+                    CurrentOrchestratorAdapter,
+                )
+                self.assertIs(runtime.trial_orchestrator.worker, runtime.trial_worker)
+            finally:
+                runtime.close()
+
+    def test_runtime_rejects_an_unconfigured_orchestrator_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "unavailable-orchestrator.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+                local_archive_path=str(Path(directory) / "attachments"),
+                trial_orchestrator_mode=OrchestratorMode.SHADOW,
+            )
+
+            with self.assertRaisesRegex(
+                ConfigurationError,
+                "unavailable runtime: shadow",
+            ):
+                build_runtime(settings)
+
     def test_drawing_vision_api_profile_is_loaded_from_environment(self) -> None:
         settings = AppSettings.from_mapping(
             {"FACTORY_DRAWING_VISION_API_PROFILE": "kimi_k2"}

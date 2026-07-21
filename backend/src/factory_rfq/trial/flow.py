@@ -99,6 +99,7 @@ from factory_rfq.trial.contracts import (
     NodeStatus,
     OwnerTaskKind,
     OwnerTaskStatus,
+    ProcessedTrialWork,
     ReplayInput,
     ReplayOutput,
     SettleDrawingReanalysis,
@@ -260,14 +261,6 @@ class TrialWorkerVersions:
         )
         if not self.skills or any(not value.strip() for value in values):
             raise ValueError("worker versions must be non-empty")
-
-
-@dataclass(frozen=True, slots=True)
-class ProcessedTrialWork:
-    work_item_id: str
-    run_id: str
-    status: str
-    response_id: str | None
 
 
 class _WorkspaceTraceObserver(AgentTraceObserver):

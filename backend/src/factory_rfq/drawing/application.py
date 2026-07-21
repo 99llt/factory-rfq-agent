@@ -77,6 +77,10 @@ _LABEL_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str]], ...] = (
         re.compile(r"^(?:材料|材质|material)\s*[:：]?\s*(.+)$", re.IGNORECASE),
     ),
     (
+        DrawingFactKind.WEIGHT,
+        re.compile(r"^(?:重量|净重|weight)\s*[:：]?\s*(.+)$", re.IGNORECASE),
+    ),
+    (
         DrawingFactKind.DECLARED_UNIT,
         re.compile(
             r"^(?:\d+\s*[.)、]\s*)?(?:单位|units?)\s*[:：]?\s*(.+)$",
@@ -139,6 +143,10 @@ _LABEL_ONLY_PATTERNS: tuple[tuple[DrawingFactKind, re.Pattern[str]], ...] = (
     (
         DrawingFactKind.MATERIAL,
         re.compile(r"^(?:材料|材质|material)\s*[:：]?$", re.IGNORECASE),
+    ),
+    (
+        DrawingFactKind.WEIGHT,
+        re.compile(r"^(?:重量|净重|weight)\s*[:：]?$", re.IGNORECASE),
     ),
     (
         DrawingFactKind.DECLARED_UNIT,
@@ -735,6 +743,7 @@ def _conflict_codes(facts: Sequence[DrawingFact]) -> tuple[str, ...]:
             kind=fact.kind,
             value=fact.value,
             anchors=(anchor,),
+            subject_ref=fact.subject_ref,
             source_ref="deterministic",
         )
         observations_by_id.setdefault(
@@ -745,6 +754,8 @@ def _conflict_codes(facts: Sequence[DrawingFact]) -> tuple[str, ...]:
                 value=fact.value,
                 confidence=fact.confidence,
                 anchors=(anchor,),
+                subject_ref=fact.subject_ref,
+                subject_hint=fact.subject_hint,
             ),
         )
     coordination = coordinate_facts(tuple(observations_by_id.values()))

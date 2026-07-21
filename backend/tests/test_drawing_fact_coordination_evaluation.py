@@ -17,7 +17,7 @@ CASES = (
     / "data"
     / "drawing-evaluation"
     / "fact-coordination"
-    / "v1"
+    / "v2"
     / "cases.jsonl"
 )
 

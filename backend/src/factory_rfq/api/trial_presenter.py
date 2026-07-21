@@ -7,14 +7,22 @@ data so HTTP and future channel adapters share one contract.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
+from hashlib import sha256
 from math import ceil
 from typing import Protocol
 
 from factory_rfq.api.drawing_quote_presenter import present_drawing_quote_estimate
 from factory_rfq.application.inquiry_module import InquiryNotFound
 from factory_rfq.domain.model import InquiryStatus, InquiryView, RequirementSet
+from factory_rfq.drawing.part_summary import PartSummaryCard, build_part_summary
+from factory_rfq.drawing.part_summary_ai import (
+    PartSummaryComposer,
+    PartSummarySuggestions,
+)
+from factory_rfq.manufacturing import ManufacturingAnalysisSnapshot
 from factory_rfq.trial.contracts import (
     AgentNode,
     AgentRun,
@@ -53,6 +61,8 @@ _NODE_LABELS = {
     "drawing_context_reused": "复用老板已确认的图纸要求",
     "drawing_context_pending": "等待当前图纸包完成分析",
     "drawing_context_frozen": "冻结本次图纸与老板裁决输入",
+    "inquiry_case_snapshot_frozen": "冻结统一询盘状态",
+    "manufacturing_analysis_completed": "生成制造分析结论",
     "conversation_context_assembled": "组装会话上下文",
     "customer_message_received": "接收客户消息",
     "input_risk_evaluated": "输入风险检查",
@@ -84,6 +94,12 @@ _NODE_BUSINESS_SUMMARIES = {
     "drawing_context_frozen": (
         "记录本次 Agent 实际读取的图纸版本和裁决编号，历史重放不会读取未来决策。"
     ),
+    "inquiry_case_snapshot_frozen": (
+        "把最新客户补充、有效图纸版本和老板裁决合成同一份带指纹的输入。"
+    ),
+    "manufacturing_analysis_completed": (
+        "把图纸事实压缩为工艺、成本驱动、风险、缺失项和报价准备状态。"
+    ),
     "conversation_context_assembled": "汇总最近四轮消息、候选历史和澄清次数供本次判断。",
     "customer_message_received": "客户原话已进入受控试运行链路并完成幂等接收。",
     "input_risk_evaluated": "检查辱骂、刷屏、提示词注入和议价风险。",
@@ -114,6 +130,7 @@ class TrialPresenter:
         inquiries: InquiryReader,
         clock: Callable[[], datetime] | None = None,
         worker_stale_after: timedelta = timedelta(seconds=45),
+        part_summary_composer: PartSummaryComposer | None = None,
     ) -> None:
         if worker_stale_after <= timedelta(0):
             raise ValueError("worker_stale_after must be positive")
@@ -121,6 +138,10 @@ class TrialPresenter:
         self._inquiries = inquiries
         self._clock = clock or (lambda: datetime.now(UTC))
         self._worker_stale_after = worker_stale_after
+        self._part_summary_composer = part_summary_composer
+        self._part_summary_suggestions_cache: dict[
+            str, PartSummarySuggestions | None
+        ] = {}
 
     def snapshot(self, *, conversation_id: str | None = None) -> dict[str, object]:
         conversations = self._workspace.list_conversations()
@@ -413,7 +434,42 @@ class TrialPresenter:
                 drawing_revision_history[-1] if drawing_revision_history else None
             ),
             "drawing_analysis_revision_history": drawing_revision_history,
+            "manufacturing_analysis": _present_manufacturing_analysis(
+                self._workspace.latest_manufacturing_analysis(conversation.id)
+            ),
         }
+
+    def _present_part_summary(
+        self,
+        analysis: DrawingAnalysisSnapshot,
+    ) -> dict[str, object]:
+        card = build_part_summary(analysis.facts)
+        suggestions = self._part_summary_suggestions(analysis)
+        suggestion_lines = {
+            "blank": suggestions.estimated_blank if suggestions else None,
+            "process_route": suggestions.process_route if suggestions else None,
+            "features": suggestions.complex_features if suggestions else None,
+        }
+        return _present_part_summary_card(card, suggestion_lines)
+
+    def _part_summary_suggestions(
+        self,
+        analysis: DrawingAnalysisSnapshot,
+    ) -> PartSummarySuggestions | None:
+        composer = self._part_summary_composer
+        if composer is None or not analysis.facts:
+            return None
+        cache_key = sha256(
+            json.dumps(
+                sorted((fact.kind, fact.value) for fact in analysis.facts),
+                ensure_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()
+        if cache_key not in self._part_summary_suggestions_cache:
+            self._part_summary_suggestions_cache[cache_key] = composer.compose(
+                facts=analysis.facts
+            )
+        return self._part_summary_suggestions_cache[cache_key]
 
     def _present_drawing_analyses(
         self,
@@ -452,11 +508,16 @@ class TrialPresenter:
                         "code": item.code,
                         "severity": item.severity,
                         "affected_field": item.affected_field,
+                        "relation": item.relation,
+                        "resolution_mode": item.resolution_mode,
                         "candidates": [
                             {
                                 "id": candidate.id,
                                 "value": candidate.value,
                                 "confidence": candidate.confidence,
+                                "subject_ref": candidate.subject_ref,
+                                "subject_label": candidate.subject_label,
+                                "subject_status": candidate.subject_status,
                                 "evidence": [
                                     {
                                         "attachment_id": evidence.attachment_id,
@@ -503,6 +564,7 @@ class TrialPresenter:
                     "attachment_id": analysis.attachment_id,
                     "attachment_sha256": analysis.attachment_sha256,
                     "disposition": analysis.disposition,
+                    "part_summary": self._present_part_summary(analysis),
                     "facts": [
                         {
                             "kind": fact.kind,
@@ -512,6 +574,8 @@ class TrialPresenter:
                             "requires_owner_confirmation": (
                                 fact.requires_owner_confirmation
                             ),
+                            "subject_ref": fact.subject_ref,
+                            "subject_label": fact.subject_label,
                             "evidence": (
                                 {
                                     "attachment_id": fact.evidence.attachment_id,
@@ -931,6 +995,86 @@ def _acceptance_task_follows_quote(
     return message is not None and message.received_at > presented_at
 
 
+def _present_part_summary_card(
+    card: PartSummaryCard,
+    suggestion_lines: dict[str, str | None],
+) -> dict[str, object]:
+    sections: list[dict[str, object]] = []
+    for section in card.sections:
+        lines: tuple[str, ...] = section.lines
+        if section.suggested:
+            suggestion = suggestion_lines.get(section.key)
+            lines = (suggestion,) if suggestion else ("待人工评估",)
+        sections.append(
+            {
+                "key": section.key,
+                "title": section.title,
+                "lines": list(lines),
+                "suggested": section.suggested,
+                "evidence_refs": list(section.evidence_refs),
+            }
+        )
+    return {
+        "part_name": card.part_name,
+        "drawing_number": card.drawing_number,
+        "revision": card.revision,
+        "sections": sections,
+    }
+
+
+def _present_manufacturing_analysis(
+    snapshot: ManufacturingAnalysisSnapshot | None,
+) -> dict[str, object] | None:
+    if snapshot is None:
+        return None
+    return {
+        "id": snapshot.id,
+        "case_fingerprint": snapshot.case_fingerprint,
+        "module_version": snapshot.module_version,
+        "knowledge_version": snapshot.knowledge_version,
+        "created_at": snapshot.created_at,
+        "core_conclusions": list(snapshot.core_conclusions),
+        "process_route": [
+            {
+                "key": item.key,
+                "label": item.label,
+                "basis": item.basis,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in snapshot.process_route
+        ],
+        "cost_drivers": [
+            {
+                "key": item.key,
+                "label": item.label,
+                "reason": item.reason,
+                "impact": item.impact,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in snapshot.cost_drivers
+        ],
+        "risks": [
+            {
+                "key": item.key,
+                "title": item.title,
+                "why_important": item.why_important,
+                "impact": item.impact,
+                "handling": item.handling,
+                "severity": item.severity,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in snapshot.risks
+        ],
+        "missing_inputs": list(snapshot.missing_inputs),
+        "customer_questions": list(snapshot.customer_questions),
+        "internal_reviews": list(snapshot.internal_reviews),
+        "auto_handled": list(snapshot.auto_handled),
+        "quote_status": snapshot.quote_status.value,
+        "recommended_reply": snapshot.recommended_reply,
+        "evidence_refs": list(snapshot.evidence_refs),
+    }
+
+
 def _present_drawing_review_decision(
     decision: DrawingReviewDecision,
 ) -> dict[str, object]:
@@ -941,6 +1085,15 @@ def _present_drawing_review_decision(
         "candidate_id": decision.candidate_id,
         "resolved_value": decision.resolved_value,
         "subject_ref": decision.subject_ref,
+        "accepted_candidates": [
+            {
+                "candidate_id": assignment.candidate_id,
+                "subject_ref": assignment.subject_ref,
+                "subject_label": assignment.subject_label,
+                "candidate_value": assignment.candidate_value,
+            }
+            for assignment in decision.accepted_candidates
+        ],
         "note": decision.note,
         "decided_by": decision.decided_by,
         "decided_at": decision.decided_at,

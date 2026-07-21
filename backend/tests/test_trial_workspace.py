@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
+from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
@@ -37,8 +38,10 @@ from factory_rfq.trial.contracts import (
     SettleInitialDrawingAnalysis,
     StoredTrialEvent,
     TrialAgentAction,
+    WorkStatus,
     WorkTrigger,
 )
+from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
 from factory_rfq.trial.jsonl import JsonlTrialEventStore, TrialEventLogCorrupted
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import (
@@ -94,9 +97,12 @@ class DrawingBasisValidationRaceStore(InMemoryTrialEventStore):
 
 
 class TrialWorkspaceTests(unittest.TestCase):
-    def make_workspace(self) -> TrialWorkspace:
+    def make_workspace(
+        self,
+        event_store: InMemoryTrialEventStore | None = None,
+    ) -> TrialWorkspace:
         return TrialWorkspace(
-            event_store=InMemoryTrialEventStore(),
+            event_store=event_store or InMemoryTrialEventStore(),
             id_factory=SequenceIds(),
         )
 
@@ -117,6 +123,35 @@ class TrialWorkspaceTests(unittest.TestCase):
                 received_at=at,
                 safety=safety,
             )
+        )
+
+    def test_manufacturing_analysis_is_append_only_and_reloads(self) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        receipt = self.receive(
+            workspace,
+            source_message_id="source-manufacturing-analysis",
+            text="请报价100件。",
+        )
+        case = build_inquiry_case_snapshot(
+            conversation=workspace.view_conversation(receipt.conversation_id),
+            drawing_package=None,
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+        analysis = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        recorded = workspace.record_manufacturing_analysis(analysis)
+        duplicate = workspace.record_manufacturing_analysis(analysis)
+        reloaded = self.make_workspace(store)
+
+        self.assertEqual(recorded, analysis)
+        self.assertEqual(duplicate.id, analysis.id)
+        self.assertEqual(
+            reloaded.latest_manufacturing_analysis(receipt.conversation_id),
+            analysis,
         )
 
     def test_public_channel_to_worker_interface_preserves_only_recent_four_turns(self) -> None:
@@ -1872,6 +1907,50 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
             analyses=(snapshot,),
         )
         self.assertEqual(duplicate.id, followup.id)
+
+    def test_new_text_message_rebinds_a_pending_drawing_followup(self) -> None:
+        workspace = self.make_workspace()
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(
+            workspace,
+            attachment,
+            source_message_id="source-pending-rebind",
+        )
+        text_work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        assert text_work is not None
+        followup = self.settle_initial(
+            workspace,
+            message_id=receipt.message_id,
+            analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id=attachment.id,
+                    attachment_sha256=attachment.sha256,
+                    disposition="analyzed",
+                    facts=(),
+                    blocker_codes=(),
+                    parser_version="fixture-v1",
+                ),
+            ),
+        )
+
+        latest = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-text-rebind",
+                customer_ref="customer-A",
+                redacted_text="数量1000件，交期15天。",
+                received_at=NOW + timedelta(minutes=1),
+            )
+        )
+
+        old_followup = next(
+            item
+            for item in workspace.work_items_for_message(receipt.message_id)
+            if item.id == followup.id
+        )
+        self.assertEqual(old_followup.status, WorkStatus.CANCELLED)
+        rebound = workspace.work_items_for_message(latest.message_id)[0]
+        self.assertEqual(rebound.trigger, WorkTrigger.DRAWING_ANALYSIS_COMPLETED)
+        self.assertEqual(rebound.analysis_revision_id, followup.analysis_revision_id)
 
     def test_pending_drawing_text_work_preserves_fifo_with_later_messages(self) -> None:
         workspace = self.make_workspace()

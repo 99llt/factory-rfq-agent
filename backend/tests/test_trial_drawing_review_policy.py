@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.application import TrialCommandService
 from factory_rfq.trial.contracts import (
+    AcceptedDrawingReviewCandidate,
     CandidateRequirement,
     ConversationStatus,
     ConversationView,
     DrawingAnalysisSnapshot,
     DrawingFactSnapshot,
+    DrawingQuoteSnapshot,
     DrawingReviewCandidateSnapshot,
     DrawingReviewDecision,
     DrawingReviewDecisionAction,
@@ -20,9 +23,13 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
 )
 from factory_rfq.trial.drawing_review_policy import (
+    DrawingQuoteGate,
     DrawingReviewCarryForwardDisposition,
     DrawingReviewState,
+    drawing_review_accepts_candidates,
     drawing_review_items,
+    drawing_review_resolution_mode,
+    evaluate_drawing_quote_snapshot,
     plan_drawing_review_carry_forward,
     resolve_drawing_reviews,
 )
@@ -51,6 +58,254 @@ class _RecordingOwnerOperations:
 
 
 class TrialDrawingReviewPolicyTests(unittest.TestCase):
+    def test_bulk_accept_uses_an_explicit_multi_instance_field_allowlist(self) -> None:
+        base = DrawingReviewItemSnapshot(
+            id="review-multiple",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot("candidate-a", "A", 0.8),
+                DrawingReviewCandidateSnapshot("candidate-b", "B", 0.8),
+            ),
+            relation="scope_uncertain",
+        )
+        for field in (
+            "thread",
+            "dimensional_tolerance",
+            "geometric_tolerance",
+            "surface_treatment",
+        ):
+            item = replace(base, affected_field=field)
+            self.assertTrue(drawing_review_accepts_candidates(item), field)
+            self.assertEqual(drawing_review_resolution_mode(item), "accept_candidates")
+        for field in ("general_tolerance", "material", "surface_roughness"):
+            item = replace(base, affected_field=field)
+            self.assertFalse(drawing_review_accepts_candidates(item), field)
+            self.assertEqual(drawing_review_resolution_mode(item), "choose_one")
+
+    def test_bulk_carry_forward_requires_exact_ids_values_and_allowed_target(
+        self,
+    ) -> None:
+        target = DrawingReviewItemSnapshot(
+            id="review-thread-multiple",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot("candidate-m6", "M6×1-6H", 0.8),
+                DrawingReviewCandidateSnapshot("candidate-m8", "M8×1,25-6H", 0.8),
+            ),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        source = DrawingReviewDecision(
+            id="decision-bulk",
+            command_id="command-bulk",
+            message_id="message-001",
+            review_item_id=target.id,
+            action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+            decided_by="owner-001",
+            decided_at=NOW,
+            accepted_candidates=(
+                AcceptedDrawingReviewCandidate(
+                    "candidate-m6",
+                    "feature:left",
+                    candidate_value="M6x1-6H",
+                ),
+                AcceptedDrawingReviewCandidate(
+                    "candidate-m8",
+                    "feature:right",
+                    candidate_value="M8x1.25-6H",
+                ),
+            ),
+        )
+
+        exact = plan_drawing_review_carry_forward((source,), (target,))[0]
+        changed_value = plan_drawing_review_carry_forward(
+            (source,),
+            (
+                replace(
+                    target,
+                    candidates=(
+                        target.candidates[0],
+                        replace(target.candidates[1], value="M10x1.5-6H"),
+                    ),
+                ),
+            ),
+        )[0]
+        changed_id = plan_drawing_review_carry_forward(
+            (source,),
+            (
+                replace(
+                    target,
+                    candidates=(
+                        replace(target.candidates[0], id="candidate-m6-new"),
+                        target.candidates[1],
+                    ),
+                ),
+            ),
+        )[0]
+        forbidden = plan_drawing_review_carry_forward(
+            (source,),
+            (replace(target, affected_field="general_tolerance"),),
+        )[0]
+        legacy_without_values = plan_drawing_review_carry_forward(
+            (
+                replace(
+                    source,
+                    accepted_candidates=tuple(
+                        replace(item, candidate_value=None)
+                        for item in source.accepted_candidates
+                    ),
+                ),
+            ),
+            (target,),
+        )[0]
+
+        self.assertEqual(exact.disposition, DrawingReviewCarryForwardDisposition.INHERIT)
+        for plan in (changed_value, changed_id, forbidden, legacy_without_values):
+            self.assertEqual(
+                plan.disposition,
+                DrawingReviewCarryForwardDisposition.INVALIDATE,
+            )
+
+    def test_verified_fact_digest_keeps_each_confirmed_subject_identity(self) -> None:
+        def gate(
+            *,
+            right_subject_ref: str | None,
+            right_subject_label: str,
+            include_right: bool = True,
+        ) -> DrawingQuoteGate:
+            facts = (
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M6x1-6H",
+                    confidence=0.98,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:10",
+                    requires_owner_confirmation=False,
+                    subject_ref="feature:left-hole",
+                    subject_label="left hole",
+                ),
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M6x1-6H",
+                    confidence=0.97,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:20",
+                    requires_owner_confirmation=False,
+                    subject_ref=right_subject_ref,
+                    subject_label=right_subject_label,
+                ),
+            )
+            analysis = DrawingAnalysisSnapshot(
+                attachment_id="attachment-001",
+                attachment_sha256=SHA,
+                disposition="analyzed",
+                facts=facts if include_right else facts[:1],
+                blocker_codes=(),
+                parser_version="fixture-v1",
+            )
+            return evaluate_drawing_quote_snapshot(
+                DrawingQuoteSnapshot(
+                    conversation_id="conversation-001",
+                    workspace_revision=1,
+                    active_message_id="message-001",
+                    active_analysis_revision_id="revision-001",
+                    attachment_sha256s=(SHA,),
+                    analyses=(analysis,),
+                    decisions=(),
+                )
+            )
+
+        baseline = gate(
+            right_subject_ref="feature:right-hole",
+            right_subject_label="right hole",
+        )
+        changed_subject = gate(
+            right_subject_ref="feature:bottom-hole",
+            right_subject_label="right hole",
+        )
+        hint_only = gate(
+            right_subject_ref=None,
+            right_subject_label="right hole",
+        )
+        changed_hint = gate(
+            right_subject_ref=None,
+            right_subject_label="bottom hole",
+        )
+
+        self.assertNotEqual(baseline.fact_digest, changed_subject.fact_digest)
+        self.assertNotEqual(baseline.fact_digest, gate(
+            right_subject_ref="feature:right-hole",
+            right_subject_label="right hole",
+            include_right=False,
+        ).fact_digest)
+        self.assertEqual(hint_only.fact_digest, changed_hint.fact_digest)
+
+    def test_quote_fact_digest_covers_every_accepted_candidate_subject(self) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-thread-multiple",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="blocker",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot("candidate-m6", "M6×1-6H", 0.8),
+                DrawingReviewCandidateSnapshot("candidate-m8", "M8×1.25-6H", 0.8),
+            ),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        analysis = self._analysis(review)
+        first = DrawingReviewDecision(
+            id="decision-accept-candidates",
+            command_id="command-accept-candidates",
+            message_id="message-001",
+            review_item_id=review.id,
+            action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+            decided_by="owner-001",
+            decided_at=NOW,
+            accepted_candidates=(
+                AcceptedDrawingReviewCandidate("candidate-m6", "feature:left"),
+                AcceptedDrawingReviewCandidate("candidate-m8", "feature:right"),
+            ),
+            analysis_revision_id="revision-001",
+        )
+        changed_subject = DrawingReviewDecision(
+            id=first.id,
+            command_id=first.command_id,
+            message_id=first.message_id,
+            review_item_id=first.review_item_id,
+            action=first.action,
+            decided_by=first.decided_by,
+            decided_at=first.decided_at,
+            accepted_candidates=(
+                AcceptedDrawingReviewCandidate("candidate-m6", "feature:left"),
+                AcceptedDrawingReviewCandidate("candidate-m8", "feature:bottom"),
+            ),
+            analysis_revision_id=first.analysis_revision_id,
+        )
+
+        def gate(decision: DrawingReviewDecision) -> DrawingQuoteGate:
+            return evaluate_drawing_quote_snapshot(
+                DrawingQuoteSnapshot(
+                    conversation_id="conversation-001",
+                    workspace_revision=1,
+                    active_message_id="message-001",
+                    active_analysis_revision_id="revision-001",
+                    attachment_sha256s=(SHA,),
+                    analyses=(analysis,),
+                    decisions=(decision,),
+                )
+            )
+
+        first_gate = gate(first)
+        changed_gate = gate(changed_subject)
+        self.assertEqual(first_gate.manual_blocker_ids, ())
+        self.assertNotEqual(first_gate.fact_digest, changed_gate.fact_digest)
+
     def test_carry_forward_policy_requires_the_exact_candidate_identity_and_value(
         self,
     ) -> None:
@@ -249,6 +504,103 @@ class TrialDrawingReviewPolicyTests(unittest.TestCase):
             (decision,),
         )
         self.assertFalse(resolved[0].blocks_quote)
+
+    def test_uncertain_facts_merge_into_one_part_review_item(self) -> None:
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-001",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M5×0.8-6H",
+                    confidence=0.61,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:10",
+                    requires_owner_confirmation=True,
+                    subject_ref="part:plate",
+                    subject_label="安装板",
+                ),
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M3×0.5-6H",
+                    confidence=0.58,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:11",
+                    requires_owner_confirmation=True,
+                    subject_ref="part:plate",
+                    subject_label="安装板",
+                ),
+                DrawingFactSnapshot(
+                    kind="dimensional_tolerance",
+                    value="5±0.02 mm",
+                    confidence=0.55,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:12",
+                    requires_owner_confirmation=True,
+                    subject_ref="part:plate",
+                    subject_label="安装板",
+                ),
+            ),
+            blocker_codes=(),
+            parser_version="vision-v4",
+            review_items=(),
+            schema_version=2,
+        )
+
+        reviews = drawing_review_items(analysis)
+
+        self.assertEqual(len(reviews), 2)
+        thread_review = next(
+            item for item in reviews if item.affected_field == "thread"
+        )
+        self.assertEqual(thread_review.resolution_mode, "accept_candidates")
+        self.assertTrue(drawing_review_accepts_candidates(thread_review))
+        self.assertEqual(len(thread_review.candidates), 2)
+        self.assertEqual(
+            {candidate.subject_label for candidate in thread_review.candidates},
+            {"安装板"},
+        )
+        effective = resolve_drawing_reviews((("message-001", analysis),), ())
+        self.assertTrue(all(item.blocks_quote for item in effective))
+
+    def test_facts_from_different_parts_keep_separate_review_items(self) -> None:
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-001",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M5×0.8-6H",
+                    confidence=0.61,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:10",
+                    requires_owner_confirmation=True,
+                    subject_ref="part:plate",
+                    subject_label="安装板",
+                ),
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M3×0.5-6H",
+                    confidence=0.58,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:11",
+                    requires_owner_confirmation=True,
+                    subject_ref="part:shaft",
+                    subject_label="传动轴",
+                ),
+            ),
+            blocker_codes=(),
+            parser_version="vision-v4",
+            review_items=(),
+            schema_version=2,
+        )
+
+        reviews = drawing_review_items(analysis)
+
+        self.assertEqual(len(reviews), 2)
+        self.assertTrue(
+            all(
+                drawing_review_resolution_mode(item) == "confirm_candidate"
+                for item in reviews
+            )
+        )
 
     def test_analysis_failure_without_facts_cannot_bypass_quote_gate(self) -> None:
         analysis = DrawingAnalysisSnapshot(

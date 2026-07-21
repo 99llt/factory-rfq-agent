@@ -3,6 +3,7 @@ from __future__ import annotations
 import unittest
 
 from factory_rfq.drawing.fact_coordination import (
+    FACT_COORDINATION_POLICY_VERSION,
     FactAnchor,
     FactCoordinationContractError,
     FactDisposition,
@@ -15,11 +16,92 @@ from factory_rfq.drawing.model import DrawingFactKind
 
 
 class DrawingFactCoordinationTests(unittest.TestCase):
+    def test_policy_v2_keeps_equal_unscoped_occurrences_distinct(self) -> None:
+        result = coordinate_facts(
+            (
+                _observation(
+                    "thread-left",
+                    DrawingFactKind.THREAD,
+                    "M6x1-6H",
+                    normalized_bbox=(0.05, 0.10, 0.15, 0.05),
+                ),
+                _observation(
+                    "thread-right",
+                    DrawingFactKind.THREAD,
+                    "M6×1-6h",
+                    normalized_bbox=(0.75, 0.80, 0.15, 0.05),
+                ),
+            )
+        )
+
+        self.assertEqual(
+            result.relationships[0].relation,
+            FactRelation.SCOPE_UNCERTAIN,
+        )
+        self.assertEqual(
+            result.relationships[0].reason_code,
+            "canonical_value_scope_not_proven",
+        )
+        self.assertEqual(result.issues[0].code, "drawing_fact_scope_uncertain")
+        self.assertEqual(
+            result.issues[0].candidate_values,
+            ("M6x1-6H", "M6×1-6h"),
+        )
+        self.assertEqual(len(result.issues[0].candidates), 2)
+        self.assertEqual(
+            {candidate.observation_ids for candidate in result.issues[0].candidates},
+            {("thread-left",), ("thread-right",)},
+        )
+        self.assertEqual(
+            len({candidate.id for candidate in result.issues[0].candidates}),
+            2,
+        )
+        self.assertEqual(
+            FACT_COORDINATION_POLICY_VERSION,
+            "machining-fact-coordination-v2",
+        )
+
+    def test_equal_readable_hints_do_not_confirm_the_same_subject(self) -> None:
+        result = coordinate_facts(
+            (
+                _observation(
+                    "thread-left",
+                    DrawingFactKind.THREAD,
+                    "M6x1-6H",
+                    normalized_bbox=(0.05, 0.10, 0.15, 0.05),
+                    subject_hint="侧孔",
+                ),
+                _observation(
+                    "thread-right",
+                    DrawingFactKind.THREAD,
+                    "M6x1-6H",
+                    normalized_bbox=(0.75, 0.80, 0.15, 0.05),
+                    subject_hint="侧孔",
+                ),
+            )
+        )
+
+        self.assertEqual(
+            result.relationships[0].relation,
+            FactRelation.SCOPE_UNCERTAIN,
+        )
+        self.assertEqual(len(result.issues[0].candidates), 2)
+
     def test_equivalent_thread_spellings_are_same(self) -> None:
         result = coordinate_facts(
             (
-                _observation("pdf", DrawingFactKind.THREAD, "M42×4(P1)-6g"),
-                _observation("vision", DrawingFactKind.THREAD, "M42x4(P1)-6G"),
+                _observation(
+                    "pdf",
+                    DrawingFactKind.THREAD,
+                    "M42×4(P1)-6g",
+                    subject_ref="feature:main-thread",
+                ),
+                _observation(
+                    "vision",
+                    DrawingFactKind.THREAD,
+                    "M42x4(P1)-6G",
+                    subject_ref="feature:main-thread",
+                ),
             )
         )
 
@@ -85,6 +167,36 @@ class DrawingFactCoordinationTests(unittest.TestCase):
         self.assertEqual(result.relationships[0].relation, FactRelation.TRUE_CONFLICT)
         self.assertEqual(result.issues[0].code, "drawing_fact_conflict")
 
+    def test_same_thread_subject_with_subset_annotation_is_not_a_true_conflict(
+        self,
+    ) -> None:
+        result = coordinate_facts(
+            (
+                _observation(
+                    "thread-short",
+                    DrawingFactKind.THREAD,
+                    "M2.5-6H",
+                    subject_ref="feature:cover-holes",
+                ),
+                _observation(
+                    "thread-detail",
+                    DrawingFactKind.THREAD,
+                    "2xM2.5-6H / 0.25x45deg",
+                    subject_ref="feature:cover-holes",
+                ),
+            )
+        )
+
+        self.assertEqual(
+            result.relationships[0].relation,
+            FactRelation.SCOPE_UNCERTAIN,
+        )
+        self.assertEqual(
+            result.relationships[0].reason_code,
+            "thread_values_overlap_without_equivalence",
+        )
+        self.assertEqual(result.issues[0].code, "drawing_fact_scope_uncertain")
+
     def test_approved_surface_process_pair_is_complementary(self) -> None:
         result = coordinate_facts(
             (
@@ -119,11 +231,13 @@ class DrawingFactCoordinationTests(unittest.TestCase):
                             f"surface-left-{index}",
                             DrawingFactKind.SURFACE_TREATMENT,
                             left,
+                            subject_ref="surface:all",
                         ),
                         _observation(
                             f"surface-right-{index}",
                             DrawingFactKind.SURFACE_TREATMENT,
                             right,
+                            subject_ref="surface:all",
                         ),
                     )
                 )
@@ -233,10 +347,16 @@ class DrawingFactCoordinationTests(unittest.TestCase):
                 f"thread-{index:03}",
                 DrawingFactKind.THREAD,
                 f"M{index + 1}×1-6H",
+                subject_ref="feature:42" if index == 41 else None,
             )
             for index in range(80)
         ) + (
-            _observation("vision-match", DrawingFactKind.THREAD, "M42x1-6h"),
+            _observation(
+                "vision-match",
+                DrawingFactKind.THREAD,
+                "M42x1-6h",
+                subject_ref="feature:42",
+            ),
         )
 
         result = coordinate_facts(observations)
@@ -254,6 +374,7 @@ class DrawingFactCoordinationTests(unittest.TestCase):
                 DrawingFactKind.THREAD,
                 "M6x1-6H" if index < 3 else f"M{index + 101}x1-6H",
                 attachment_id=f"drawing-{index % 3}",
+                subject_ref="feature:shared" if index < 3 else None,
             )
             for index in range(100)
         )
@@ -471,7 +592,7 @@ class DrawingFactCoordinationTests(unittest.TestCase):
 
         self.assertEqual(result.relationships[0].relation, FactRelation.SCOPE_UNCERTAIN)
 
-    def test_strongly_overlapping_bboxes_can_prove_a_true_conflict(self) -> None:
+    def test_strongly_overlapping_bboxes_are_only_a_subject_hint(self) -> None:
         result = coordinate_facts(
             (
                 _observation(
@@ -489,7 +610,11 @@ class DrawingFactCoordinationTests(unittest.TestCase):
             )
         )
 
-        self.assertEqual(result.relationships[0].relation, FactRelation.TRUE_CONFLICT)
+        self.assertEqual(
+            result.relationships[0].relation,
+            FactRelation.SCOPE_UNCERTAIN,
+        )
+        self.assertIsNone(result.relationships[0].subject_ref)
 
     def test_large_bbox_containing_small_bbox_does_not_prove_same_subject(self) -> None:
         result = coordinate_facts(
@@ -597,6 +722,7 @@ def _observation(
     value: str,
     *,
     subject_ref: str | None = None,
+    subject_hint: str | None = None,
     attachment_id: str = "attachment-001",
     normalized_bbox: tuple[float, float, float, float] | None = None,
 ) -> FactObservation:
@@ -615,6 +741,7 @@ def _observation(
             ),
         ),
         subject_ref=subject_ref,
+        subject_hint=subject_hint,
     )
 
 

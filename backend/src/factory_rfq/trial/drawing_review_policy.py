@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 
+from factory_rfq.drawing.fact_coordination import canonical_fact_value
+from factory_rfq.drawing.model import DrawingFactKind
+
 from .contracts import (
+    AcceptedDrawingReviewCandidate,
     DrawingAnalysisSnapshot,
     DrawingFactSnapshot,
     DrawingQuoteBasis,
@@ -44,6 +48,7 @@ class DrawingReviewCarryForwardPlan:
     target_review_item: DrawingReviewItemSnapshot | None = None
     candidate_id: str | None = None
     resolved_value: str | None = None
+    accepted_candidates: tuple[AcceptedDrawingReviewCandidate, ...] = ()
 
 
 def plan_drawing_review_carry_forward(
@@ -64,6 +69,7 @@ def plan_drawing_review_carry_forward(
 
     plans: list[DrawingReviewCarryForwardPlan] = []
     inheritable_actions = {
+        DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
         DrawingReviewDecisionAction.CHOOSE,
         DrawingReviewDecisionAction.ASSIGN_SCOPE,
     }
@@ -85,6 +91,52 @@ def plan_drawing_review_carry_forward(
                     disposition=DrawingReviewCarryForwardDisposition.INVALIDATE,
                     reason_code="action_requires_reconfirmation",
                     target_review_item=target,
+                )
+            )
+            continue
+        if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
+            target_candidates = {item.id: item for item in target.candidates}
+            accepted_by_id = {
+                item.candidate_id: item for item in decision.accepted_candidates
+            }
+            exact_bulk_match = (
+                drawing_review_accepts_candidates(target)
+                and set(accepted_by_id) == set(target_candidates)
+                and all(
+                    assignment.candidate_value is not None
+                    and _bulk_candidate_values_match(
+                        target.affected_field,
+                        assignment.candidate_value,
+                        target_candidates[candidate_id].value,
+                    )
+                    for candidate_id, assignment in accepted_by_id.items()
+                )
+            )
+            if not exact_bulk_match:
+                plans.append(
+                    DrawingReviewCarryForwardPlan(
+                        source_decision=decision,
+                        disposition=DrawingReviewCarryForwardDisposition.INVALIDATE,
+                        reason_code="accepted_candidates_changed",
+                        target_review_item=target,
+                    )
+                )
+                continue
+            plans.append(
+                DrawingReviewCarryForwardPlan(
+                    source_decision=decision,
+                    disposition=DrawingReviewCarryForwardDisposition.INHERIT,
+                    reason_code="exact_review_item_candidates_and_values",
+                    target_review_item=target,
+                    accepted_candidates=tuple(
+                        AcceptedDrawingReviewCandidate(
+                            candidate_id=candidate_id,
+                            subject_ref=accepted_by_id[candidate_id].subject_ref,
+                            subject_label=accepted_by_id[candidate_id].subject_label,
+                            candidate_value=target_candidates[candidate_id].value,
+                        )
+                        for candidate_id in sorted(target_candidates)
+                    ),
                 )
             )
             continue
@@ -217,6 +269,7 @@ def evaluate_drawing_quote_snapshot(
                     analysis.attachment_sha256,
                     fact.kind,
                     _canonical_value(fact.value),
+                    fact.subject_ref or "",
                     fact.evidence_ref,
                 )
             )
@@ -225,6 +278,25 @@ def evaluate_drawing_quote_snapshot(
         if not effective_review.affects_quote or decision is None:
             continue
         quote_decisions.append(decision)
+        if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
+            candidates = {
+                item.id: item for item in effective_review.review_item.candidates
+            }
+            for assignment in decision.accepted_candidates:
+                candidate = candidates.get(assignment.candidate_id)
+                fact_rows.append(
+                    (
+                        "decision_candidate",
+                        effective_review.review_item_id,
+                        effective_review.review_item.affected_field or "unknown",
+                        decision.action.value,
+                        _canonical_value(candidate.value if candidate is not None else ""),
+                        assignment.subject_ref or "",
+                        assignment.candidate_id,
+                        decision.id,
+                    )
+                )
+            continue
         fact_rows.append(
             (
                 "decision",
@@ -302,6 +374,15 @@ def drawing_review_items(
                         value=fact.value,
                         confidence=fact.confidence,
                         evidence=((fact.evidence,) if fact.evidence is not None else ()),
+                        subject_ref=fact.subject_ref,
+                        subject_label=fact.subject_label,
+                        subject_status=(
+                            "confirmed"
+                            if fact.subject_ref is not None
+                            else "hint"
+                            if fact.subject_label is not None
+                            else "unknown"
+                        ),
                     ),
                 ),
                 evidence_refs=(fact.evidence_ref,),
@@ -329,7 +410,106 @@ def drawing_review_items(
                 f"drawing_disposition_{analysis.disposition}",
             )
         )
-    return tuple(items)
+    return tuple(_merge_part_scoped_items(analysis, items))
+
+
+def _merge_part_scoped_items(
+    analysis: DrawingAnalysisSnapshot,
+    items: list[DrawingReviewItemSnapshot],
+) -> list[DrawingReviewItemSnapshot]:
+    """Collapse single-fact confirmations into one accept-all item per part+field.
+
+    Uncertain single-candidate items for quote-affecting bulk fields (thread,
+    tolerances, surface treatment) describe one part as a whole; the owner
+    reviews them together. True conflicts, blockers and multi-candidate items
+    keep their individual review items.
+    """
+
+    groups: dict[tuple[str, str], list[DrawingReviewItemSnapshot]] = {}
+    for item in items:
+        key = _part_group_key(item)
+        if key is not None:
+            groups.setdefault(key, []).append(item)
+    if not any(len(members) > 1 for members in groups.values()):
+        return items
+    merged_by_member_id: dict[str, DrawingReviewItemSnapshot] = {}
+    for (field, subject_ref), members in groups.items():
+        if len(members) < 2:
+            continue
+        merged_item = _merged_part_item(analysis, field, subject_ref, members)
+        for member in members:
+            merged_by_member_id[member.id] = merged_item
+    result: list[DrawingReviewItemSnapshot] = []
+    emitted: set[str] = set()
+    for item in items:
+        selected_merged = merged_by_member_id.get(item.id)
+        if selected_merged is None:
+            result.append(item)
+        elif selected_merged.id not in emitted:
+            emitted.add(selected_merged.id)
+            result.append(selected_merged)
+    return result
+
+
+def _part_group_key(item: DrawingReviewItemSnapshot) -> tuple[str, str] | None:
+    if item.affected_field not in _BULK_ACCEPT_FIELDS:
+        return None
+    if item.review_type is not DrawingReviewType.UNCERTAIN or item.severity != "warning":
+        return None
+    relation = item.relation or (
+        "true_conflict"
+        if item.code == "drawing_fact_conflict"
+        else "scope_uncertain"
+        if item.code == "drawing_fact_scope_uncertain"
+        else None
+    )
+    if relation == "true_conflict":
+        return None
+    if len(item.candidates) != 1:
+        return None
+    if drawing_review_resolution_mode(item) != "confirm_candidate":
+        return None
+    candidate = item.candidates[0]
+    return (item.affected_field or "", candidate.subject_ref or "")
+
+
+def _merged_part_item(
+    analysis: DrawingAnalysisSnapshot,
+    field: str,
+    subject_ref: str,
+    members: Sequence[DrawingReviewItemSnapshot],
+) -> DrawingReviewItemSnapshot:
+    candidates = sorted(
+        (member.candidates[0] for member in members),
+        key=lambda candidate: (_canonical_value(candidate.value), candidate.id),
+    )
+    return DrawingReviewItemSnapshot(
+        id=_legacy_id(
+            "drawing-review-item-grouped",
+            analysis.attachment_sha256,
+            field,
+            subject_ref,
+            *(candidate.id for candidate in candidates),
+        ),
+        review_type=DrawingReviewType.UNCERTAIN,
+        code="drawing_fact_part_group_uncertain",
+        severity="warning",
+        affected_field=field,
+        candidates=tuple(candidates),
+        evidence_refs=tuple(
+            dict.fromkeys(ref for member in members for ref in member.evidence_refs)
+        ),
+        reason_codes=tuple(
+            dict.fromkeys(
+                (
+                    "grouped_part_review",
+                    *(code for member in members for code in member.reason_codes),
+                )
+            )
+        ),
+        relation="scope_uncertain",
+        resolution_mode="accept_candidates",
+    )
 
 
 def resolve_drawing_reviews(
@@ -434,6 +614,80 @@ def drawing_field_affects_quote(
     return (
         severity.casefold() == "blocker"
         or affected_field in _QUOTE_AFFECTING_FIELDS
+    )
+
+
+_BULK_ACCEPT_FIELDS = frozenset(
+    {
+        "thread",
+        "dimensional_tolerance",
+        "geometric_tolerance",
+        "surface_treatment",
+    }
+)
+
+
+def drawing_review_resolution_mode(item: DrawingReviewItemSnapshot) -> str:
+    if item.resolution_mode is not None:
+        return item.resolution_mode
+    relation = item.relation or (
+        "true_conflict"
+        if item.code == "drawing_fact_conflict"
+        else "scope_uncertain"
+        if item.code == "drawing_fact_scope_uncertain"
+        else None
+    )
+    if (
+        relation == "scope_uncertain"
+        and len(item.candidates) > 1
+        and item.affected_field in _BULK_ACCEPT_FIELDS
+    ):
+        return "accept_candidates"
+    if len(item.candidates) > 1:
+        return "choose_one"
+    if len(item.candidates) == 1:
+        return "confirm_candidate"
+    return "manual_only"
+
+
+def drawing_review_accepts_candidates(item: DrawingReviewItemSnapshot) -> bool:
+    relation = item.relation or (
+        "true_conflict"
+        if item.code == "drawing_fact_conflict"
+        else "scope_uncertain"
+        if item.code == "drawing_fact_scope_uncertain"
+        else None
+    )
+    return (
+        relation == "scope_uncertain"
+        and drawing_review_resolution_mode(item) == "accept_candidates"
+        and len(item.candidates) > 1
+        and item.affected_field in _BULK_ACCEPT_FIELDS
+    )
+
+
+def _canonical_bulk_candidate_value(
+    affected_field: str | None,
+    value: str,
+) -> str | None:
+    try:
+        kind = DrawingFactKind(affected_field or "")
+    except ValueError:
+        return None
+    return canonical_fact_value(kind, value)
+
+
+def _bulk_candidate_values_match(
+    affected_field: str | None,
+    left: str,
+    right: str,
+) -> bool:
+    canonical_left = _canonical_bulk_candidate_value(affected_field, left)
+    canonical_right = _canonical_bulk_candidate_value(affected_field, right)
+    return (
+        canonical_left is not None
+        and canonical_right is not None
+        and canonical_left == canonical_right
     )
 
 

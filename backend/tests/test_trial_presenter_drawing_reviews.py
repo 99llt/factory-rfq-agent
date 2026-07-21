@@ -12,10 +12,12 @@ from factory_rfq.domain.model import (
     OperatingMode,
     RequirementSet,
 )
+from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.trial.contracts import (
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
+    DrawingFactSnapshot,
     DrawingReviewCandidateSnapshot,
     DrawingReviewDecisionAction,
     DrawingReviewDecisionInput,
@@ -24,6 +26,7 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     SettleDrawingReanalysis,
 )
+from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
 
@@ -47,6 +50,45 @@ class FixedInquiries:
 
 
 class TrialPresenterDrawingReviewTests(unittest.TestCase):
+    def test_owner_snapshot_exposes_the_persisted_manufacturing_analysis(self) -> None:
+        workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: "generated-id",
+        )
+        receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-manufacturing-presenter",
+                customer_ref="customer-001",
+                redacted_text="请报价100件。",
+                received_at=NOW,
+            )
+        )
+        case = build_inquiry_case_snapshot(
+            conversation=workspace.view_conversation(receipt.conversation_id),
+            drawing_package=None,
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+        analysis = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+        workspace.record_manufacturing_analysis(analysis)
+
+        payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=NoInquiries(),
+            clock=lambda: NOW,
+        ).snapshot()
+
+        inquiry = payload["inquiry"]
+        assert isinstance(inquiry, dict)
+        presented = inquiry["manufacturing_analysis"]
+        assert isinstance(presented, dict)
+        self.assertEqual(presented["id"], analysis.id)
+        self.assertEqual(presented["quote_status"], "formal_blocked")
+        self.assertEqual(len(presented["cost_drivers"]), 3)
+        self.assertIn("recommended_reply", presented)
+
     def test_drawing_presenter_exposes_a_blocked_quote_estimate_without_prices(self) -> None:
         workspace = TrialWorkspace(
             event_store=InMemoryTrialEventStore(),
@@ -513,7 +555,18 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
             attachment_id=attachment.id,
             attachment_sha256=attachment.sha256,
             disposition="review_required",
-            facts=(),
+            facts=(
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M6x1-6H",
+                    confidence=0.99,
+                    evidence_ref=evidence_ref,
+                    requires_owner_confirmation=False,
+                    evidence=evidence,
+                    subject_ref="feature:left-hole",
+                    subject_label="left hole",
+                ),
+            ),
             blocker_codes=(),
             parser_version="fixture-v2",
             review_items=(review,),
@@ -539,6 +592,8 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
         assert isinstance(inquiry, dict)
         stored = inquiry["drawing_analyses"][0]
         self.assertEqual(stored["schema_version"], 3)
+        self.assertEqual(stored["facts"][0]["subject_ref"], "feature:left-hole")
+        self.assertEqual(stored["facts"][0]["subject_label"], "left hole")
         self.assertEqual(stored["review_items"][0]["id"], review.id)
         self.assertEqual(
             stored["review_items"][0]["candidates"][0]["value"],

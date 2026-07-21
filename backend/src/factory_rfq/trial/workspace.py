@@ -12,7 +12,13 @@ from typing import cast
 from uuid import uuid4
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
+from factory_rfq.manufacturing.contracts import (
+    ManufacturingAnalysisSnapshot,
+    manufacturing_analysis_from_payload,
+    manufacturing_analysis_payload,
+)
 from factory_rfq.trial.contracts import (
+    AcceptedDrawingReviewCandidate,
     AgentNode,
     AgentResponse,
     AgentRun,
@@ -82,6 +88,7 @@ from factory_rfq.trial.drawing_review_policy import (
     DrawingReviewState,
     drawing_field_affects_quote,
     drawing_quote_basis_matches,
+    drawing_review_accepts_candidates,
     drawing_review_items,
     evaluate_drawing_quote_snapshot,
     plan_drawing_review_carry_forward,
@@ -237,6 +244,12 @@ class _State:
     drawing_quote_basis_validation_id_by_command: dict[str, str] = field(
         default_factory=dict
     )
+    manufacturing_analyses: dict[str, ManufacturingAnalysisSnapshot] = field(
+        default_factory=dict
+    )
+    manufacturing_analysis_ids_by_conversation: dict[str, list[str]] = field(
+        default_factory=dict
+    )
 
     def snapshot(self) -> _State:
         """Container-level copy; values are frozen contracts safe to share."""
@@ -328,6 +341,11 @@ class _State:
             drawing_quote_basis_validation_id_by_command=dict(
                 self.drawing_quote_basis_validation_id_by_command
             ),
+            manufacturing_analyses=dict(self.manufacturing_analyses),
+            manufacturing_analysis_ids_by_conversation={
+                key: list(value)
+                for key, value in self.manufacturing_analysis_ids_by_conversation.items()
+            },
         )
 
 
@@ -557,6 +575,7 @@ class TrialWorkspace:
                                     cancelled_at=command.received_at,
                                 )
                             )
+                pending_fusion_revision_ids: list[str] = []
                 for work in state.work_items.values():
                     if (
                         work.conversation_id == conversation.id
@@ -570,7 +589,14 @@ class TrialWorkspace:
                                 {"work_item_id": work.id},
                             )
                         )
+                        if work.analysis_revision_id is not None:
+                            pending_fusion_revision_ids.append(work.analysis_revision_id)
                 work_item_id = self._new_id()
+                fusion_revision_id = (
+                    pending_fusion_revision_ids[-1]
+                    if pending_fusion_revision_ids and not command.attachments
+                    else None
+                )
                 events.append(
                     _event(
                         "work_queued",
@@ -579,7 +605,12 @@ class TrialWorkspace:
                             "id": work_item_id,
                             "conversation_id": conversation.id,
                             "message_id": message_id,
-                            "trigger": WorkTrigger.CUSTOMER_MESSAGE.value,
+                            "trigger": (
+                                WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value
+                                if fusion_revision_id is not None
+                                else WorkTrigger.CUSTOMER_MESSAGE.value
+                            ),
+                            "analysis_revision_id": fusion_revision_id,
                         },
                     )
                 )
@@ -929,6 +960,11 @@ class TrialWorkspace:
                 supersedes_revision_id=None,
             )
             work_item_id = self._new_id()
+            target_message_id = _latest_fusion_message_id(
+                state,
+                conversation,
+                message.id,
+            )
             events = (
                 _drawing_analysis_revision_event(revision),
                 _event(
@@ -937,7 +973,7 @@ class TrialWorkspace:
                     {
                         "id": work_item_id,
                         "conversation_id": message.conversation_id,
-                        "message_id": message.id,
+                        "message_id": target_message_id,
                         "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
                         "analysis_revision_id": revision.id,
                     },
@@ -947,7 +983,7 @@ class TrialWorkspace:
                 return WorkItem(
                     id=work_item_id,
                     conversation_id=message.conversation_id,
-                    message_id=message.id,
+                    message_id=target_message_id,
                     status=WorkStatus.PENDING,
                     created_at=command.revision.recorded_at,
                     trigger=WorkTrigger.DRAWING_ANALYSIS_COMPLETED,
@@ -1299,8 +1335,7 @@ class TrialWorkspace:
                     {"work_item_id": work.id},
                 )
                 for work in state.work_items.values()
-                if work.message_id == message.id
-                and work.analysis_revision_id is not None
+                if work.analysis_revision_id == current.id
                 and work.status is WorkStatus.PENDING
             )
             superseded_manual_quote_task_events = tuple(
@@ -1314,6 +1349,12 @@ class TrialWorkspace:
                     current,
                 )
             )
+            conversation = state.conversations[message.conversation_id]
+            target_message_id = _latest_fusion_message_id(
+                state,
+                conversation,
+                message.id,
+            )
             events = (
                 _drawing_analysis_revision_event(revision),
                 *carry_forward_events,
@@ -1325,7 +1366,7 @@ class TrialWorkspace:
                     {
                         "id": work_item_id,
                         "conversation_id": message.conversation_id,
-                        "message_id": message.id,
+                        "message_id": target_message_id,
                         "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
                         "analysis_revision_id": revision.id,
                     },
@@ -1335,7 +1376,7 @@ class TrialWorkspace:
                 return WorkItem(
                     id=work_item_id,
                     conversation_id=message.conversation_id,
-                    message_id=message.id,
+                    message_id=target_message_id,
                     status=WorkStatus.PENDING,
                     created_at=command.recorded_at,
                     trigger=WorkTrigger.DRAWING_ANALYSIS_COMPLETED,
@@ -1409,6 +1450,14 @@ class TrialWorkspace:
             )
             if command.candidate_id is not None and candidate is None:
                 raise ValueError("drawing review candidate does not belong to the item")
+            accepted_candidates = (
+                _normalize_accepted_drawing_review_candidates(
+                    review_item,
+                    command.accepted_candidates,
+                )
+                if command.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES
+                else ()
+            )
             resolved_value = (
                 command.manual_value
                 if command.action is DrawingReviewDecisionAction.MANUAL_VALUE
@@ -1430,6 +1479,7 @@ class TrialWorkspace:
                 candidate_id=command.candidate_id,
                 resolved_value=resolved_value,
                 subject_ref=command.subject_ref,
+                accepted_candidates=accepted_candidates,
                 note=command.note,
                 supersedes_decision_id=(history[-1] if history else None),
                 analysis_revision_id=active_revision.id,
@@ -1487,6 +1537,14 @@ class TrialWorkspace:
                 review_item=review_item,
                 decision=decision,
             ):
+                conversation = state.conversations[
+                    state.messages[command.message_id].conversation_id
+                ]
+                target_message_id = _latest_fusion_message_id(
+                    state,
+                    conversation,
+                    command.message_id,
+                )
                 events.append(
                     _event(
                         "work_queued",
@@ -1496,7 +1554,7 @@ class TrialWorkspace:
                             "conversation_id": state.messages[
                                 command.message_id
                             ].conversation_id,
-                            "message_id": command.message_id,
+                            "message_id": target_message_id,
                             "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
                             "analysis_revision_id": active_revision.id,
                         },
@@ -1741,6 +1799,15 @@ class TrialWorkspace:
         state = self._load()
         self._run(state, run_id)
         return state.frozen_drawing_input_by_run.get(run_id)
+
+    def require_work_current(self, work_item_id: str) -> None:
+        """Reject obsolete drawing fusion work before an external model call."""
+
+        state = self._load()
+        work = self._work_item(state, work_item_id)
+        if work.status not in {WorkStatus.PENDING, WorkStatus.CLAIMED}:
+            raise ValueError("only pending or claimed work can be checked for freshness")
+        _require_work_not_superseded(state, work)
 
     def drawing_quote_gate(self, conversation_id: str) -> DrawingQuoteGate:
         """Read the active package, reviews, and quote facts from one state revision."""
@@ -2010,9 +2077,19 @@ class TrialWorkspace:
             _require_work_not_superseded(state, work)
             _require_current_frozen_drawing_input(state, run.id)
             if work.analysis_revision_id is not None:
+                frozen = _frozen_drawing_input(
+                    state,
+                    run.id,
+                    expected_conversation_id=run.conversation_id,
+                )
+                drawing_message_id = (
+                    frozen[0]
+                    if frozen is not None and frozen[0] is not None
+                    else work.message_id
+                )
                 active_revision = _active_drawing_analysis_revision(
                     state,
-                    work.message_id,
+                    drawing_message_id,
                 )
                 if (
                     active_revision is None
@@ -2289,6 +2366,58 @@ class TrialWorkspace:
             recent_turns=turns[-4:],
             requirements=self._requirements(state, conversation.id),
             guided_fields=tuple(sorted(conversation.guided_fields)),
+        )
+
+    def record_manufacturing_analysis(
+        self,
+        analysis: ManufacturingAnalysisSnapshot,
+    ) -> ManufacturingAnalysisSnapshot:
+        """Append one versioned manufacturing brief; identical inputs are idempotent."""
+
+        for _ in range(20):
+            state = self._load()
+            self._conversation(state, analysis.conversation_id)
+            existing = state.manufacturing_analyses.get(analysis.id)
+            if existing is not None:
+                if manufacturing_analysis_payload(existing) == (
+                    manufacturing_analysis_payload(analysis)
+                ):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "manufacturing analysis id was reused with different content"
+                )
+            event = _event(
+                "manufacturing_analysis_recorded",
+                analysis.created_at,
+                manufacturing_analysis_payload(analysis),
+            )
+            if self._commit(state, (event,)):
+                return analysis
+        raise TrialConcurrencyError(
+            "Could not record manufacturing analysis after 20 retries."
+        )
+
+    def latest_manufacturing_analysis(
+        self,
+        conversation_id: str,
+    ) -> ManufacturingAnalysisSnapshot | None:
+        state = self._load()
+        self._conversation(state, conversation_id)
+        ids = state.manufacturing_analysis_ids_by_conversation.get(conversation_id, ())
+        return state.manufacturing_analyses[ids[-1]] if ids else None
+
+    def manufacturing_analysis_history(
+        self,
+        conversation_id: str,
+    ) -> tuple[ManufacturingAnalysisSnapshot, ...]:
+        state = self._load()
+        self._conversation(state, conversation_id)
+        return tuple(
+            state.manufacturing_analyses[item]
+            for item in state.manufacturing_analysis_ids_by_conversation.get(
+                conversation_id,
+                (),
+            )
         )
 
     def replay(
@@ -2772,6 +2901,7 @@ class TrialWorkspace:
                 candidate_id=_optional_text(payload, "candidate_id"),
                 resolved_value=_optional_text(payload, "resolved_value"),
                 subject_ref=_optional_text(payload, "subject_ref"),
+                accepted_candidates=_accepted_drawing_review_candidates(payload),
                 note=_text_allow_empty(payload, "note"),
                 supersedes_decision_id=_optional_text(
                     payload,
@@ -2793,6 +2923,28 @@ class TrialWorkspace:
                 review_item_id=decision.review_item_id,
                 revision_id=analysis_revision_id,
             )
+            if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
+                normalized_assignments = _normalize_accepted_drawing_review_candidates(
+                    review_item,
+                    decision.accepted_candidates,
+                )
+                replay_assignments = tuple(
+                    replace(
+                        assignment,
+                        candidate_value=normalized.candidate_value,
+                    )
+                    if assignment.candidate_value is None
+                    else assignment
+                    for assignment, normalized in zip(
+                        decision.accepted_candidates,
+                        normalized_assignments,
+                        strict=True,
+                    )
+                )
+                if replay_assignments != normalized_assignments:
+                    raise ValueError(
+                        "drawing review accepted candidates are not normalized"
+                    )
             if decision.candidate_id is not None:
                 candidate = next(
                     (
@@ -2991,6 +3143,26 @@ class TrialWorkspace:
             state.drawing_quote_basis_validation_id_by_command[
                 validation.command_id
             ] = validation.id
+        elif event.kind == "manufacturing_analysis_recorded":
+            manufacturing_analysis = manufacturing_analysis_from_payload(
+                dict(payload),
+                created_at=event.occurred_at,
+            )
+            if manufacturing_analysis.conversation_id not in state.conversations:
+                raise ValueError(
+                    "manufacturing analysis references an unknown conversation"
+                )
+            existing = state.manufacturing_analyses.get(manufacturing_analysis.id)
+            if existing is not None and existing != manufacturing_analysis:
+                raise ValueError("manufacturing analysis identity is not immutable")
+            if existing is None:
+                state.manufacturing_analyses[
+                    manufacturing_analysis.id
+                ] = manufacturing_analysis
+                state.manufacturing_analysis_ids_by_conversation.setdefault(
+                    manufacturing_analysis.conversation_id,
+                    [],
+                ).append(manufacturing_analysis.id)
         elif event.kind == "conversation_closed":
             conversation = state.conversations[_text(payload, "conversation_id")]
             conversation.status = ConversationStatus.CLOSED
@@ -3027,7 +3199,7 @@ class TrialWorkspace:
                     ] = work.id
                     if revision.version == 1:
                         state.drawing_followup_work_id_by_message[
-                            work.message_id
+                            revision.message_id
                         ] = work.id
             else:
                 state.work_id_by_message[work.message_id] = work.id
@@ -3717,6 +3889,23 @@ def _active_drawing_message_id(
     )
 
 
+def _latest_fusion_message_id(
+    state: _State,
+    conversation: _Conversation,
+    drawing_message_id: str,
+) -> str:
+    drawing_index = conversation.message_ids.index(drawing_message_id)
+    return next(
+        (
+            message_id
+            for message_id in reversed(conversation.message_ids[drawing_index + 1 :])
+            if state.messages[message_id].accepted_for_processing
+            and not state.messages[message_id].attachments
+        ),
+        drawing_message_id,
+    )
+
+
 def _drawing_attachment_fingerprint(
     attachments: tuple[ArchivedAttachmentRef, ...],
 ) -> tuple[str, ...]:
@@ -4194,6 +4383,14 @@ def _same_drawing_review_decision(
         if command.action is DrawingReviewDecisionAction.MANUAL_VALUE
         else (candidate.value if candidate is not None else None)
     )
+    accepted_candidates = (
+        _normalize_accepted_drawing_review_candidates(
+            review_item,
+            command.accepted_candidates,
+        )
+        if command.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES
+        else ()
+    )
     return (
         decision.command_id == command.command_id
         and decision.message_id == command.message_id
@@ -4203,11 +4400,75 @@ def _same_drawing_review_decision(
         and decision.candidate_id == command.candidate_id
         and decision.resolved_value == resolved_value
         and decision.subject_ref == command.subject_ref
+        and decision.accepted_candidates == accepted_candidates
         and decision.note == command.note
         and (
             command.expected_analysis_revision_id is None
             or decision.analysis_revision_id == command.expected_analysis_revision_id
         )
+    )
+
+
+def _normalize_accepted_drawing_review_candidates(
+    review_item: DrawingReviewItemSnapshot,
+    assignments: tuple[AcceptedDrawingReviewCandidate, ...],
+) -> tuple[AcceptedDrawingReviewCandidate, ...]:
+    if not drawing_review_accepts_candidates(review_item):
+        raise ValueError(
+            "drawing review candidates can only be accepted for multi-instance scope uncertainty"
+        )
+    candidates = {item.id: item for item in review_item.candidates}
+    assignment_by_id = {item.candidate_id: item for item in assignments}
+    if set(assignment_by_id) != set(candidates):
+        raise ValueError("accepted candidates must cover every candidate on the review item")
+    normalized: list[AcceptedDrawingReviewCandidate] = []
+    for candidate_id in sorted(candidates):
+        assignment = assignment_by_id[candidate_id]
+        candidate = candidates[candidate_id]
+        subject_ref = (
+            assignment.subject_ref
+            or (
+                candidate.subject_ref
+                if candidate.subject_status == "confirmed"
+                else None
+            )
+            or _stable_drawing_review_subject_ref(review_item.id, candidate_id)
+        )
+        normalized.append(
+            AcceptedDrawingReviewCandidate(
+                candidate_id=candidate_id,
+                subject_ref=subject_ref,
+                subject_label=assignment.subject_label or candidate.subject_label,
+                candidate_value=candidate.value,
+            )
+        )
+    subject_refs = tuple(item.subject_ref for item in normalized)
+    if len(set(subject_refs)) != len(subject_refs):
+        raise ValueError("accepted candidates must identify different subjects")
+    return tuple(normalized)
+
+
+def _stable_drawing_review_subject_ref(
+    review_item_id: str,
+    candidate_id: str,
+) -> str:
+    digest = sha256(f"{review_item_id}\0{candidate_id}".encode()).hexdigest()
+    return f"drawing-review-subject:{digest[:40]}"
+
+
+def _accepted_drawing_review_candidates(
+    payload: dict[str, object],
+) -> tuple[AcceptedDrawingReviewCandidate, ...]:
+    if "accepted_candidates" not in payload:  # backward-compatible JSONL replay
+        return ()
+    return tuple(
+        AcceptedDrawingReviewCandidate(
+            candidate_id=_text(item, "candidate_id"),
+            subject_ref=_optional_text(item, "subject_ref"),
+            subject_label=_optional_text(item, "subject_label"),
+            candidate_value=_optional_text(item, "candidate_value"),
+        )
+        for item in _object_list(payload, "accepted_candidates")
     )
 
 
@@ -4246,6 +4507,12 @@ def _drawing_review_carry_forward_events(
                 candidate_id=plan.candidate_id,
                 resolved_value=plan.resolved_value,
                 subject_ref=source_decision.subject_ref,
+                accepted_candidates=(
+                    plan.accepted_candidates
+                    if source_decision.action
+                    is DrawingReviewDecisionAction.ACCEPT_CANDIDATES
+                    else source_decision.accepted_candidates
+                ),
                 note=source_decision.note,
                 supersedes_decision_id=None,
                 analysis_revision_id=target_revision.id,
@@ -4424,6 +4691,15 @@ def _drawing_review_decision_event(
             "candidate_id": decision.candidate_id,
             "resolved_value": decision.resolved_value,
             "subject_ref": decision.subject_ref,
+            "accepted_candidates": [
+                {
+                    "candidate_id": item.candidate_id,
+                    "subject_ref": item.subject_ref,
+                    "subject_label": item.subject_label,
+                    "candidate_value": item.candidate_value,
+                }
+                for item in decision.accepted_candidates
+            ],
             "note": decision.note,
             "supersedes_decision_id": decision.supersedes_decision_id,
             "analysis_revision_id": decision.analysis_revision_id,
@@ -4516,6 +4792,8 @@ def _drawing_analysis_event(
                     "confidence": str(fact.confidence),
                     "evidence_ref": fact.evidence_ref,
                     "requires_owner_confirmation": fact.requires_owner_confirmation,
+                    "subject_ref": fact.subject_ref,
+                    "subject_label": fact.subject_label,
                     "evidence": (
                         {
                             "attachment_id": fact.evidence.attachment_id,
@@ -4557,6 +4835,9 @@ def _drawing_analysis_event(
                                 _drawing_evidence_payload(evidence)
                                 for evidence in candidate.evidence
                             ],
+                            "subject_ref": candidate.subject_ref,
+                            "subject_label": candidate.subject_label,
+                            "subject_status": candidate.subject_status,
                         }
                         for candidate in item.candidates
                     ],
@@ -4564,6 +4845,8 @@ def _drawing_analysis_event(
                     "page": item.page,
                     "occurrence_count": item.occurrence_count,
                     "reason_codes": list(item.reason_codes),
+                    "relation": item.relation,
+                    "resolution_mode": item.resolution_mode,
                 }
                 for item in analysis.review_items
             ],
@@ -4757,6 +5040,8 @@ def _drawing_analysis(payload: dict[str, object]) -> DrawingAnalysisSnapshot:
                 attachment_id=attachment_id,
                 attachment_sha256=attachment_sha256,
             ),
+            subject_ref=_optional_text(item, "subject_ref"),
+            subject_label=_optional_text(item, "subject_label"),
         )
         for item in _object_list(payload, "facts")
     )
@@ -4846,6 +5131,13 @@ def _drawing_review_item(
                 )
                 for evidence in _object_list(item, "evidence")
             ),
+            subject_ref=_optional_text(item, "subject_ref"),
+            subject_label=_optional_text(item, "subject_label"),
+            subject_status=(
+                _text(item, "subject_status")
+                if "subject_status" in item
+                else "unknown"
+            ),
         )
         for item in _object_list(payload, "candidates")
     )
@@ -4872,6 +5164,8 @@ def _drawing_review_item(
             if "reason_codes" in payload
             else ()
         ),
+        relation=_optional_text(payload, "relation"),
+        resolution_mode=_optional_text(payload, "resolution_mode"),
     )
 
 

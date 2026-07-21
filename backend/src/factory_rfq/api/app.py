@@ -57,6 +57,9 @@ from factory_rfq.drawing.evidence_images import (
     DrawingEvidenceImageUnavailable,
     PdfiumDrawingEvidenceImageRenderer,
 )
+from factory_rfq.drawing.part_summary_ai import (
+    PartSummaryComposer,
+)
 from factory_rfq.files import (
     ArchiveSizeLimitExceeded,
     ArchiveStatus,
@@ -95,6 +98,8 @@ from factory_rfq.trial.application import (
     TrialReplayRequiresEvaluation,
 )
 from factory_rfq.trial.contracts import (
+    MAX_ACCEPTED_DRAWING_REVIEW_CANDIDATES,
+    AcceptedDrawingReviewCandidate,
     DrawingReviewDecisionAction,
     EvaluationVerdict,
     ReplayRunner,
@@ -283,6 +288,14 @@ class TrialInquiryMutationPayload(BaseModel):
     expected_version: int = Field(ge=1)
 
 
+class TrialAcceptedDrawingReviewCandidatePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidate_id: str = Field(min_length=1, max_length=500)
+    subject_ref: str | None = Field(default=None, min_length=1, max_length=200)
+    subject_label: str | None = Field(default=None, min_length=1, max_length=200)
+
+
 class TrialDrawingReviewDecisionPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -292,6 +305,10 @@ class TrialDrawingReviewDecisionPayload(BaseModel):
     candidate_id: str | None = Field(default=None, min_length=1)
     manual_value: str | None = Field(default=None, min_length=1, max_length=500)
     subject_ref: str | None = Field(default=None, min_length=1, max_length=200)
+    accepted_candidates: list[TrialAcceptedDrawingReviewCandidatePayload] = Field(
+        default_factory=list,
+        max_length=MAX_ACCEPTED_DRAWING_REVIEW_CANDIDATES,
+    )
     note: str = Field(default="", max_length=4000)
 
 
@@ -355,6 +372,7 @@ def create_app(
     trial_owner_actor_id: str | None = None,
     cors_origins: tuple[str, ...] | None = None,
     readiness: Callable[[], bool] | None = None,
+    part_summary_composer: PartSummaryComposer | None = None,
 ) -> FastAPI:
     owned_runtime: Runtime | None = None
     inquiry_module: InquiryApplication
@@ -444,6 +462,7 @@ def create_app(
             workspace=trial_space,
             inquiries=inquiry_module,
             clock=trial_clock,
+            part_summary_composer=part_summary_composer,
         )
         if trial_space is not None
         else None
@@ -908,6 +927,14 @@ def create_app(
                 candidate_id=payload.candidate_id,
                 manual_value=payload.manual_value,
                 subject_ref=payload.subject_ref,
+                accepted_candidates=tuple(
+                    AcceptedDrawingReviewCandidate(
+                        candidate_id=item.candidate_id,
+                        subject_ref=item.subject_ref,
+                        subject_label=item.subject_label,
+                    )
+                    for item in payload.accepted_candidates
+                ),
                 note=payload.note,
             )
         except KeyError as error:

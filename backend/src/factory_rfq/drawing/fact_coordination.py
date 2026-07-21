@@ -17,7 +17,7 @@ from itertools import combinations
 
 from .model import DrawingFactKind
 
-FACT_COORDINATION_POLICY_VERSION = "machining-fact-coordination-v1"
+FACT_COORDINATION_POLICY_VERSION = "machining-fact-coordination-v2"
 _MAX_OBSERVATIONS = 4_096
 _MAX_VALUE_LENGTH = 500
 _MAX_EXACT_PAIRWISE_COMPARISONS = 20_000
@@ -79,6 +79,7 @@ class FactObservation:
     confidence: float
     anchors: tuple[FactAnchor, ...]
     subject_ref: str | None = None
+    subject_hint: str | None = None
 
     def __post_init__(self) -> None:
         if not self.id.strip() or not self.value.strip() or not self.anchors:
@@ -99,6 +100,8 @@ class FactObservation:
             )
         if self.subject_ref is not None and not self.subject_ref.strip():
             raise FactCoordinationContractError("fact subject refs cannot be empty")
+        if self.subject_hint is not None and not self.subject_hint.strip():
+            raise FactCoordinationContractError("fact subject hints cannot be empty")
 
     @property
     def attachment_id(self) -> str:
@@ -111,6 +114,7 @@ class CoordinatedFact:
     kind: DrawingFactKind
     canonical_value: str
     subject_ref: str | None
+    subject_hint: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +128,19 @@ class FactRelationship:
 
 
 @dataclass(frozen=True, slots=True)
+class FactCoordinationCandidate:
+    """One physical occurrence, with cross-source aliases kept in the same group."""
+
+    id: str
+    kind: DrawingFactKind
+    value: str
+    observation_ids: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    subject_ref: str | None = None
+    subject_hint: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FactCoordinationIssue:
     id: str
     code: str
@@ -131,6 +148,7 @@ class FactCoordinationIssue:
     relation: FactRelation
     observation_ids: tuple[str, ...]
     candidate_values: tuple[str, ...]
+    candidates: tuple[FactCoordinationCandidate, ...]
     evidence_refs: tuple[str, ...]
     reason_code: str
     subject_ref: str | None = None
@@ -209,6 +227,7 @@ def coordinate_facts(
             kind=item.kind,
             canonical_value=canonical[item.id],
             subject_ref=item.subject_ref,
+            subject_hint=item.subject_hint,
         )
         for item in ordered
     )
@@ -429,13 +448,15 @@ def _issue_record(
         subject_ref or "unknown-scope",
         *observation_ids,
     )
+    candidates = _coordination_candidates(observations, canonical)
     return FactCoordinationIssue(
         id=issue_identity,
         code=code,
         affected_field=observations[0].kind,
         relation=relation,
         observation_ids=observation_ids,
-        candidate_values=_canonical_candidate_values(observations, canonical),
+        candidate_values=tuple(item.value for item in candidates),
+        candidates=candidates,
         evidence_refs=tuple(
             sorted(
                 {
@@ -450,20 +471,77 @@ def _issue_record(
     )
 
 
-def _canonical_candidate_values(
+def _coordination_candidates(
     observations: tuple[FactObservation, ...],
     canonical: dict[str, str],
-) -> tuple[str, ...]:
-    aliases: dict[str, list[str]] = {}
+) -> tuple[FactCoordinationCandidate, ...]:
+    parents = {item.id: item.id for item in observations}
+
+    def root(observation_id: str) -> str:
+        current = observation_id
+        while parents[current] != current:
+            parents[current] = parents[parents[current]]
+            current = parents[current]
+        return current
+
+    def union(left_id: str, right_id: str) -> None:
+        left_root = root(left_id)
+        right_root = root(right_id)
+        if left_root == right_root:
+            return
+        first, second = sorted((left_root, right_root))
+        parents[second] = first
+
+    for left, right in combinations(observations, 2):
+        if canonical[left.id] != canonical[right.id]:
+            continue
+        if _resolve_scope(left.kind, left, right).relation in {
+            _ScopeRelation.SAME,
+            _ScopeRelation.HINT_SAME,
+        }:
+            union(left.id, right.id)
+
+    groups: dict[str, list[FactObservation]] = {}
     for observation in observations:
-        aliases.setdefault(canonical[observation.id], []).append(observation.value.strip())
-    return tuple(
-        min(
-            aliases[canonical_value],
-            key=lambda value: (unicodedata.normalize("NFKC", value).casefold(), value),
+        groups.setdefault(root(observation.id), []).append(observation)
+
+    candidates: list[FactCoordinationCandidate] = []
+    for group in groups.values():
+        ordered = tuple(sorted(group, key=lambda item: item.id))
+        canonical_value = canonical[ordered[0].id]
+        value = min(
+            (item.value.strip() for item in ordered),
+            key=lambda item: (unicodedata.normalize("NFKC", item).casefold(), item),
         )
-        for canonical_value in sorted(aliases)
-    )
+        subject_refs = {item.subject_ref for item in ordered if item.subject_ref is not None}
+        subject_ref = next(iter(subject_refs)) if len(subject_refs) == 1 else None
+        subject_hints = {
+            item.subject_hint for item in ordered if item.subject_hint is not None
+        }
+        subject_hint = next(iter(subject_hints)) if len(subject_hints) == 1 else None
+        evidence_refs = tuple(
+            sorted({anchor.reference for item in ordered for anchor in item.anchors})
+        )
+        observation_ids = tuple(item.id for item in ordered)
+        candidates.append(
+            FactCoordinationCandidate(
+                id=_stable_id(
+                    "fact-coordination-candidate",
+                    FACT_COORDINATION_POLICY_VERSION,
+                    ordered[0].kind.value,
+                    canonical_value,
+                    subject_ref or "unknown-scope",
+                    *observation_ids,
+                ),
+                kind=ordered[0].kind,
+                value=value,
+                observation_ids=observation_ids,
+                evidence_refs=evidence_refs,
+                subject_ref=subject_ref,
+                subject_hint=subject_hint,
+            )
+        )
+    return tuple(sorted(candidates, key=lambda item: item.observation_ids))
 
 
 def _stronger_disposition(
@@ -547,13 +625,40 @@ def _bulk_unscoped_bucket(
     for value, pending_group in pending_groups.items():
         canonical_groups[value] = tuple(pending_group)
 
+    canonical_scope_members: set[str] = set()
     for canonical_group in canonical_groups.values():
         if len(canonical_group) < 2:
             continue
-        group_ids = {item.id for item in canonical_group}
-        for observation in canonical_group:
-            same_ids[observation.id].update(group_ids - {observation.id})
-            reason_codes[observation.id].add("canonical_values_equal")
+        for left, right in combinations(canonical_group, 2):
+            pair = (left.id, right.id) if left.id < right.id else (right.id, left.id)
+            if pair in spatial_subjects:
+                same_ids[left.id].add(right.id)
+                same_ids[right.id].add(left.id)
+                reason_codes[left.id].add("canonical_values_equal")
+                reason_codes[right.id].add("canonical_values_equal")
+                continue
+            dispositions[left.id] = _stronger_disposition(
+                dispositions[left.id],
+                FactDisposition.SCOPE_UNCERTAIN,
+            )
+            dispositions[right.id] = _stronger_disposition(
+                dispositions[right.id],
+                FactDisposition.SCOPE_UNCERTAIN,
+            )
+            reason_codes[left.id].add("canonical_value_scope_not_proven")
+            reason_codes[right.id].add("canonical_value_scope_not_proven")
+            canonical_scope_members.update((left.id, right.id))
+    if canonical_scope_members:
+        issue_groups.setdefault(
+            (
+                "drawing_fact_scope_uncertain",
+                observations[0].kind,
+                FactRelation.SCOPE_UNCERTAIN,
+                "canonical_value_scope_not_proven",
+                None,
+            ),
+            set(),
+        ).update(canonical_scope_members)
 
     kind = observations[0].kind
     groups = tuple(
@@ -637,38 +742,9 @@ def _coordinate_unscoped_differences(
         for observation in right_group:
             incompatible_counts[observation.id] += len(left_group)
 
-    spatial_conflict_counts = {item.id: 0 for item in observations}
-    for (left_id, right_id), subject_ref in sorted(spatial_subjects.items()):
-        if canonical[left_id] == canonical[right_id]:
-            continue
-        if (
-            kind is DrawingFactKind.SURFACE_TREATMENT
-            and _surface_pair_is_approved(
-                surface_processes[left_id],
-                surface_processes[right_id],
-            )
-        ):
-            continue
-        spatial_conflict_counts[left_id] += 1
-        spatial_conflict_counts[right_id] += 1
-        dispositions[left_id] = FactDisposition.CONFLICT
-        dispositions[right_id] = FactDisposition.CONFLICT
-        reason_codes[left_id].add("same_subject_values_are_incompatible")
-        reason_codes[right_id].add("same_subject_values_are_incompatible")
-        issue_groups.setdefault(
-            (
-                "drawing_fact_conflict",
-                kind,
-                FactRelation.TRUE_CONFLICT,
-                "same_subject_values_are_incompatible",
-                subject_ref,
-            ),
-            set(),
-        ).update((left_id, right_id))
-
     scope_members: set[str] = set()
     for observation in observations:
-        if incompatible_counts[observation.id] > spatial_conflict_counts[observation.id]:
+        if incompatible_counts[observation.id] > 0:
             dispositions[observation.id] = _stronger_disposition(
                 dispositions[observation.id],
                 FactDisposition.SCOPE_UNCERTAIN,
@@ -697,19 +773,15 @@ def _unscoped_relation(
     spatial_subject_ref: str | None,
 ) -> tuple[FactRelation, str, str | None]:
     if left_value == right_value:
-        return FactRelation.SAME, "canonical_values_equal", spatial_subject_ref
+        if spatial_subject_ref is not None:
+            return FactRelation.SAME, "canonical_values_equal", None
+        return FactRelation.SCOPE_UNCERTAIN, "canonical_value_scope_not_proven", None
     if kind in _MULTI_VALUE_KINDS:
         return FactRelation.COMPLEMENTARY, "field_allows_multiple_values", None
     if kind is DrawingFactKind.SURFACE_TREATMENT and _surface_pair_is_approved(
         left_processes, right_processes
     ):
         return FactRelation.COMPLEMENTARY, "approved_process_compatibility", None
-    if spatial_subject_ref is not None:
-        return (
-            FactRelation.TRUE_CONFLICT,
-            "same_subject_values_are_incompatible",
-            spatial_subject_ref,
-        )
     return FactRelation.SCOPE_UNCERTAIN, "same_field_scope_not_proven", None
 
 
@@ -787,6 +859,7 @@ _APPROVED_COMPLEMENTARY_PROCESSES = frozenset(
 
 class _ScopeRelation(StrEnum):
     SAME = "same"
+    HINT_SAME = "hint_same"
     DIFFERENT = "different"
     UNKNOWN = "unknown"
 
@@ -810,16 +883,28 @@ def _relationship(
     if scope.relation is _ScopeRelation.DIFFERENT:
         return FactRelation.DIFFERENT_SUBJECT, "subjects_clearly_differ", None
     if left_value == right_value:
-        if (
-            scope.relation is _ScopeRelation.UNKNOWN
-            and (left.subject_ref is None) != (right.subject_ref is None)
-        ):
+        if scope.relation in {_ScopeRelation.SAME, _ScopeRelation.HINT_SAME}:
             return (
-                FactRelation.SCOPE_UNCERTAIN,
-                "canonical_value_scope_not_proven",
-                None,
+                FactRelation.SAME,
+                "canonical_values_equal",
+                scope.subject_ref if scope.relation is _ScopeRelation.SAME else None,
             )
-        return FactRelation.SAME, "canonical_values_equal", scope.subject_ref
+        return (
+            FactRelation.SCOPE_UNCERTAIN,
+            "canonical_value_scope_not_proven",
+            None,
+        )
+    if (
+        left.kind is DrawingFactKind.THREAD
+        and _thread_designations(left_value).intersection(
+            _thread_designations(right_value)
+        )
+    ):
+        return (
+            FactRelation.SCOPE_UNCERTAIN,
+            "thread_values_overlap_without_equivalence",
+            scope.subject_ref,
+        )
     if left.kind in _MULTI_VALUE_KINDS:
         return FactRelation.COMPLEMENTARY, "field_allows_multiple_values", None
     if left.kind is DrawingFactKind.SURFACE_TREATMENT and _surface_pair_is_approved(
@@ -860,20 +945,10 @@ def _resolve_scope(
         & {item.reference for item in right.anchors}
     )
     if common_refs:
-        return _ScopeResolution(
-            _ScopeRelation.SAME,
-            _stable_id("fact-subject", *common_refs),
-        )
+        return _ScopeResolution(_ScopeRelation.HINT_SAME)
     spatial = _spatial_scope(left.anchors, right.anchors)
     if spatial is _ScopeRelation.SAME:
-        subject_ref = left.subject_ref or right.subject_ref or _stable_id(
-            "fact-subject",
-            *sorted(
-                _anchor_token(anchor)
-                for anchor in (*left.anchors, *right.anchors)
-            ),
-        )
-        return _ScopeResolution(_ScopeRelation.SAME, subject_ref)
+        return _ScopeResolution(_ScopeRelation.HINT_SAME)
     if spatial is _ScopeRelation.DIFFERENT:
         return _ScopeResolution(_ScopeRelation.DIFFERENT)
     return _ScopeResolution(_ScopeRelation.UNKNOWN)
@@ -941,6 +1016,12 @@ def _bbox_is_conservative_match(
     )
 
 
+def canonical_fact_value(kind: DrawingFactKind, value: str) -> str:
+    """Return the coordinator's sole field-aware value identity."""
+
+    return _canonical_value(kind, value)
+
+
 def _canonical_value(kind: DrawingFactKind, value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).strip().casefold()
     normalized = normalized.translate(str.maketrans("–—−", "---"))
@@ -968,6 +1049,26 @@ def _canonical_value(kind: DrawingFactKind, value: str) -> str:
     elif kind is DrawingFactKind.GENERAL_TOLERANCE:
         normalized = re.sub(r"\s+", "", normalized).rstrip(".。")
     return normalized
+
+
+_THREAD_DESIGNATION_PATTERN = re.compile(
+    r"m\d+(?:\.\d+)?(?:[x\u00d7*]\d+(?:\.\d+)?(?:\([^)]*\))?)?-\d+[a-z]",
+    re.IGNORECASE,
+)
+
+
+def _thread_designations(canonical_value: str) -> frozenset[str]:
+    """Return thread callouts embedded in a longer annotation.
+
+    A visual source may return only ``M2.5-6H`` while PDF text keeps the
+    quantity and chamfer suffix.  Their overlap is evidence of a partial or
+    complementary reading, not evidence that one value contradicts the other.
+    """
+
+    return frozenset(
+        match.group(0).replace("*", "×").casefold()
+        for match in _THREAD_DESIGNATION_PATTERN.finditer(canonical_value)
+    )
 
 
 def _canonical_surface_treatment(value: str) -> str:

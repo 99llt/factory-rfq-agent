@@ -12,6 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisCandidate,
     DrawingAnalysisIssue,
     DrawingAnalysisReport,
     DrawingAnalysisTask,
@@ -409,6 +410,8 @@ def _report_payload(report: DrawingAnalysisReport) -> dict[str, Any]:
                 "confidence": fact.confidence,
                 "technical_status": fact.technical_status.value,
                 "evidence": [_evidence_payload(item) for item in fact.evidence],
+                "subject_ref": fact.subject_ref,
+                "subject_hint": fact.subject_hint,
             }
             for fact in report.facts
         ],
@@ -426,6 +429,17 @@ def _report_payload(report: DrawingAnalysisReport) -> dict[str, Any]:
                 "page": issue.page,
                 "occurrence_count": issue.occurrence_count,
                 "reason_codes": list(issue.reason_codes),
+                "candidates": [
+                    {
+                        "id": candidate.id,
+                        "value": candidate.value,
+                        "observation_ids": list(candidate.observation_ids),
+                        "evidence_refs": list(candidate.evidence_refs),
+                        "subject_ref": candidate.subject_ref,
+                        "subject_hint": candidate.subject_hint,
+                    }
+                    for candidate in issue.candidates
+                ],
             }
             for issue in report.issues
         ],
@@ -462,6 +476,8 @@ def _report(record: DrawingAnalysisReportRecord) -> DrawingAnalysisReport:
                 confidence=float(item["confidence"]),
                 technical_status=DrawingTechnicalStatus(str(item["technical_status"])),
                 evidence=tuple(_evidence(evidence) for evidence in item["evidence"]),
+                subject_ref=_optional_text(item.get("subject_ref")),
+                subject_hint=_optional_text(item.get("subject_hint")),
             )
             for item in value["facts"]
         ),
@@ -487,6 +503,24 @@ def _report(record: DrawingAnalysisReportRecord) -> DrawingAnalysisReport:
                 reason_codes=tuple(
                     str(reason_code)
                     for reason_code in item.get("reason_codes", [])
+                ),
+                candidates=tuple(
+                    DrawingAnalysisCandidate(
+                        id=str(candidate["id"]),
+                        value=str(candidate["value"]),
+                        observation_ids=tuple(
+                            str(observation_id)
+                            for observation_id in candidate.get(
+                                "observation_ids", []
+                            )
+                        ),
+                        evidence_refs=tuple(
+                            str(ref) for ref in candidate.get("evidence_refs", [])
+                        ),
+                        subject_ref=_optional_text(candidate.get("subject_ref")),
+                        subject_hint=_optional_text(candidate.get("subject_hint")),
+                    )
+                    for candidate in item.get("candidates", [])
                 ),
             )
             for item in value["issues"]

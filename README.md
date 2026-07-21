@@ -19,7 +19,9 @@
 - 独立客户 Demo 通过 Demo API、询盘 Worker 和图纸 Worker 接真实 Agent 链路，不使用前端演示数据；文字链路已通过只读 Tool 接入已发布材料、材料价、机台、工艺、质量和 RAG，成本、产能、交期 Provider 缺失时会明确转人工，绝不补造数据。
 - 类型化 Planner、工艺/质量/交期/报价准备/回复五类 Skill、统一 Tool Policy Gate、逐步 Verifier，以及带 Skill/Tool/模型 Token 硬预算的受控 Agent Loop；一次询盘可让至多三个不同 Skill 分别读取工厂证据，未经验证的 Evidence 不进入日志，每一步都可回放，不在黑盒中运行。
 
-当前生产配置固定使用 `ManualOnlyRiskPolicy`：在录入并由工厂批准真实能力、成本、产能和质量规则前，系统只做资料收集与人工辅助，不向客户自动给出正式价格或交期。业务资料收集见 [业务资料收集清单](docs/business-data-collection-checklist.md)。
+风险分流策略通过 `FACTORY_RISK_POLICY` 配置：`manual-only`（默认）在录入并由工厂批准真实能力、成本、产能和质量规则前只做资料收集与人工辅助，不向客户自动给出正式价格或交期；`conservative` 启用内置保守规则，材料、数量齐全且未触发高精度/急交期/非标准工艺的询单判为低风险，其余仍转人工。业务资料收集见 [业务资料收集清单](docs/business-data-collection-checklist.md)。
+
+试运行链路还有两个面向演示的行为开关：`FACTORY_TRIAL_AUTO_CONFIRM_REQUIREMENTS=true` 时，信息齐全且无冲突的常规询单在 Agent 运行结束后自动确认候选要求（冲突、未知值和报价审核仍必须人工）；图纸复核项按“零件+字段”归组，同一零件的螺纹、尺寸公差、形位公差或表面处理合并为一个复核项一次确认，真冲突与阻断项保持逐条处理。
 
 ## 目录
 
@@ -69,6 +71,8 @@ factory-rfq-knowledge-worker
 ```
 
 可用的五类台账导入示例在 [docs/templates/knowledge](docs/templates/knowledge)，完整设计见 [知识资料系统规格](docs/specs/knowledge-document-system.md)，行业格式依据见 [机加工资料格式调研](docs/research/machining-document-formats.md)。
+
+`data/seed-knowledge/` 提供一套可直接演示的机加工厂主数据（材料、材料价、设备、工艺能力、质量边界五类台账加一份只进 RAG 的报价商务规则），通过 `python scripts/seed-master-data.py` 走正式“提交→处理→审核→发布”管道注入：结构化行发布进五类台账，文本切块进 RAG，与界面手动上传审核的数据完全同构。重复运行按文件哈希和业务键跳过，不会生成重复记录。
 
 ## 本地运行
 

@@ -8,8 +8,10 @@ from itertools import count
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.contracts import (
+    AcceptedDrawingReviewCandidate,
     DrawingAnalysisSnapshot,
     DrawingEvidenceSnapshot,
+    DrawingFactSnapshot,
     DrawingReviewCandidateSnapshot,
     DrawingReviewDecision,
     DrawingReviewDecisionAction,
@@ -170,6 +172,211 @@ class TrialDrawingReviewDecisionTests(unittest.TestCase):
                 )
             )
 
+    def test_accept_candidates_is_append_only_replayable_and_fills_stable_subjects(
+        self,
+    ) -> None:
+        command = self._command(
+            command_id="decision-command-accept-all",
+            action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+            accepted_candidates=(
+                AcceptedDrawingReviewCandidate(candidate_id=self.first_candidate.id),
+                AcceptedDrawingReviewCandidate(
+                    candidate_id=self.second_candidate.id,
+                    subject_ref="feature:right-hole",
+                    subject_label="右侧螺纹孔",
+                ),
+            ),
+        )
+
+        decision = self.workspace.decide_drawing_review(command)
+        repeated = self.workspace.decide_drawing_review(
+            replace(command, decided_at=NOW + timedelta(seconds=1))
+        )
+
+        self.assertEqual(repeated, decision)
+        self.assertEqual(
+            tuple(item.candidate_id for item in decision.accepted_candidates),
+            (self.first_candidate.id, self.second_candidate.id),
+        )
+        self.assertEqual(
+            tuple(item.candidate_value for item in decision.accepted_candidates),
+            (self.first_candidate.value, self.second_candidate.value),
+        )
+        generated_subject_ref = decision.accepted_candidates[0].subject_ref
+        self.assertIsNotNone(generated_subject_ref)
+        self.assertTrue(
+            generated_subject_ref is not None
+            and generated_subject_ref.startswith("drawing-review-subject:")
+        )
+        self.assertEqual(
+            decision.accepted_candidates[1].subject_ref,
+            "feature:right-hole",
+        )
+        self.assertEqual(
+            TrialWorkspace(event_store=self.store).drawing_review_decisions(
+                self.review.id
+            ),
+            (decision,),
+        )
+
+        legacy_events = []
+        for event in self.store.read_all():
+            if event.kind != "drawing_review_decided":
+                legacy_events.append(event)
+                continue
+            payload = json.loads(event.payload_json)
+            for assignment in payload["accepted_candidates"]:
+                assignment.pop("candidate_value", None)
+            legacy_events.append(
+                replace(
+                    event,
+                    payload_json=json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
+                )
+            )
+        legacy_store = InMemoryTrialEventStore()
+        legacy_store.append(tuple(legacy_events))
+        legacy = TrialWorkspace(event_store=legacy_store).drawing_review_decisions(
+            self.review.id
+        )[0]
+        self.assertEqual(
+            tuple(item.candidate_value for item in legacy.accepted_candidates),
+            (None, None),
+        )
+
+    def test_accept_candidates_requires_full_multi_instance_scope(self) -> None:
+        with self.assertRaisesRegex(ValueError, "cover every candidate"):
+            self.workspace.decide_drawing_review(
+                self._command(
+                    command_id="decision-command-partial-accept",
+                    action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+                    accepted_candidates=(
+                        AcceptedDrawingReviewCandidate(
+                            candidate_id=self.first_candidate.id
+                        ),
+                        AcceptedDrawingReviewCandidate(candidate_id="foreign-candidate"),
+                    ),
+                )
+            )
+
+        invalid_reviews = (
+            replace(
+                self.review,
+                id="review-true-conflict",
+                code="drawing_fact_conflict",
+                relation="true_conflict",
+                resolution_mode="choose_one",
+            ),
+            replace(
+                self.review,
+                id="review-global-material",
+                affected_field="material",
+                relation="scope_uncertain",
+                resolution_mode="choose_one",
+            ),
+        )
+        for index, review in enumerate(invalid_reviews, start=1):
+            analysis = replace(self.analysis, review_items=(review,))
+            receipt = self.workspace.receive_customer_message(
+                ReceiveCustomerMessage(
+                    source_message_id=f"source-invalid-accept-{index}",
+                    customer_ref="customer-001",
+                    redacted_text="Resolve this review.",
+                    received_at=NOW,
+                    attachments=(self.attachment,),
+                    drawing_analyses=(analysis,),
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "multi-instance scope uncertainty"):
+                self.workspace.decide_drawing_review(
+                    DrawingReviewDecisionInput(
+                        command_id=f"decision-command-invalid-accept-{index}",
+                        message_id=receipt.message_id,
+                        review_item_id=review.id,
+                        action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+                        accepted_candidates=(
+                            AcceptedDrawingReviewCandidate(
+                                candidate_id=self.first_candidate.id
+                            ),
+                            AcceptedDrawingReviewCandidate(
+                                candidate_id=self.second_candidate.id
+                            ),
+                        ),
+                        decided_by="owner-001",
+                        decided_at=NOW,
+                    )
+                )
+
+    def test_review_resolution_and_candidate_subject_metadata_survive_replay(self) -> None:
+        candidate = replace(
+            self.first_candidate,
+            subject_ref="feature:left-hole",
+            subject_label="左侧螺纹孔",
+            subject_status="hint",
+        )
+        review = replace(
+            self.review,
+            id="review-thread-metadata",
+            candidates=(candidate, self.second_candidate),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        analysis = replace(self.analysis, review_items=(review,))
+
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-review-metadata",
+                customer_ref="customer-001",
+                redacted_text="请按图报价",
+                received_at=NOW,
+                attachments=(self.attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+
+        replayed = TrialWorkspace(event_store=self.store).drawing_analyses_for_message(
+            receipt.message_id
+        )[0].review_items[0]
+        self.assertEqual(replayed.relation, "scope_uncertain")
+        self.assertEqual(replayed.resolution_mode, "accept_candidates")
+        self.assertEqual(replayed.candidates[0].subject_ref, "feature:left-hole")
+        self.assertEqual(replayed.candidates[0].subject_label, "左侧螺纹孔")
+        self.assertEqual(replayed.candidates[0].subject_status, "hint")
+
+    def test_verified_fact_subject_metadata_survives_replay(self) -> None:
+        evidence = self.first_candidate.evidence[0]
+        fact = DrawingFactSnapshot(
+            kind="thread",
+            value="M6x1-6H",
+            confidence=0.98,
+            evidence_ref=evidence.ref,
+            requires_owner_confirmation=False,
+            evidence=evidence,
+            subject_ref="feature:left-hole",
+            subject_label="left hole",
+        )
+        analysis = replace(self.analysis, facts=(fact,))
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-fact-subject-metadata",
+                customer_ref="customer-001",
+                redacted_text="Quote both thread occurrences.",
+                received_at=NOW,
+                attachments=(self.attachment,),
+                drawing_analyses=(analysis,),
+            )
+        )
+
+        replayed = TrialWorkspace(event_store=self.store).drawing_analyses_for_message(
+            receipt.message_id
+        )[0].facts[0]
+        self.assertEqual(replayed.subject_ref, "feature:left-hole")
+        self.assertEqual(replayed.subject_label, "left hole")
+
     def test_command_id_cannot_be_reused_for_different_content(self) -> None:
         self.workspace.decide_drawing_review(
             self._command(
@@ -314,6 +521,24 @@ class TrialDrawingReviewDecisionTests(unittest.TestCase):
         self.assertEqual(self.workspace.list_owner_tasks(), ())
 
     def test_action_contract_rejects_ambiguous_payloads(self) -> None:
+        accepted_21 = tuple(
+            AcceptedDrawingReviewCandidate(f"candidate-{index}")
+            for index in range(21)
+        )
+        command = self._command(
+            command_id="decision-command-21-candidates",
+            action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+            accepted_candidates=accepted_21,
+        )
+        self.assertEqual(len(command.accepted_candidates), 21)
+        with self.assertRaisesRegex(ValueError, "exceed"):
+            replace(
+                command,
+                accepted_candidates=tuple(
+                    AcceptedDrawingReviewCandidate(f"candidate-{index}")
+                    for index in range(4_097)
+                ),
+            )
         with self.assertRaises(ValueError):
             self._command(
                 command_id="decision-command-ambiguous",
@@ -388,6 +613,7 @@ class TrialDrawingReviewDecisionTests(unittest.TestCase):
         candidate_id: str | None = None,
         manual_value: str | None = None,
         subject_ref: str | None = None,
+        accepted_candidates: tuple[AcceptedDrawingReviewCandidate, ...] = (),
     ) -> DrawingReviewDecisionInput:
         return DrawingReviewDecisionInput(
             command_id=command_id,
@@ -397,6 +623,7 @@ class TrialDrawingReviewDecisionTests(unittest.TestCase):
             candidate_id=candidate_id,
             manual_value=manual_value,
             subject_ref=subject_ref,
+            accepted_candidates=accepted_candidates,
             decided_by="owner-001",
             decided_at=NOW,
         )

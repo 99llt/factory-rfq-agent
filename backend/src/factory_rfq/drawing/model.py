@@ -22,6 +22,7 @@ class DrawingFactKind(StrEnum):
     REVISION = "revision"
     PART_NAME = "part_name"
     MATERIAL = "material"
+    WEIGHT = "weight"
     DECLARED_UNIT = "declared_unit"
     GENERAL_TOLERANCE = "general_tolerance"
     DIMENSIONAL_TOLERANCE = "dimensional_tolerance"
@@ -137,12 +138,18 @@ class DrawingFact:
     confidence: float
     evidence: DrawingEvidence
     requires_owner_confirmation: bool = True
+    subject_ref: str | None = None
+    subject_hint: str | None = None
 
     def __post_init__(self) -> None:
         if not self.value.strip():
             raise ValueError("Drawing facts must not be empty.")
         if not 0 <= self.confidence <= 1:
             raise ValueError("Drawing fact confidence must be between zero and one.")
+        if self.subject_ref is not None and not self.subject_ref.strip():
+            raise ValueError("Drawing fact subject refs cannot be empty.")
+        if self.subject_hint is not None and not self.subject_hint.strip():
+            raise ValueError("Drawing fact subject hints cannot be empty.")
 
 
 @dataclass(frozen=True, slots=True)

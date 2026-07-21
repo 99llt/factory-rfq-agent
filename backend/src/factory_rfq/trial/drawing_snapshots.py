@@ -35,7 +35,10 @@ from .contracts import (
     DrawingReviewItemSnapshot,
     DrawingReviewType,
 )
-from .drawing_review_policy import drawing_field_affects_quote
+from .drawing_review_policy import (
+    drawing_field_affects_quote,
+    drawing_review_resolution_mode,
+)
 
 _EVIDENCE_REF_SHA = re.compile(r"drawing:([0-9a-f]{64})\b")
 _AUTO_ACCEPT_MIN_CONFIDENCE = 0.9
@@ -45,6 +48,17 @@ _AUTO_ACCEPT_MIN_CONFIDENCE = 0.9
 class _ReviewFact:
     fact: PackageDrawingFact
     evidence: tuple[DrawingEvidenceSnapshot, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewCandidateGroup:
+    id: str | None
+    value: str
+    matched: tuple[_ReviewFact, ...]
+    evidence_refs: tuple[str, ...] = ()
+    subject_ref: str | None = None
+    subject_label: str | None = None
+    subject_status: str = "unknown"
 
 
 def drawing_analysis_snapshots(
@@ -102,9 +116,7 @@ def drawing_analysis_snapshots(
     for attachment_result in rebound.attachments:
         attachment = attachments_by_id[attachment_result.attachment_id]
         facts: list[DrawingFactSnapshot] = []
-        review_items = (
-            list(package_review_items) if attachment.id == primary_id else []
-        )
+        review_items = list(package_review_items) if attachment.id == primary_id else []
         review_facts = review_facts_by_attachment[attachment_result.attachment_id]
         for fact in rebound.facts:
             matching_evidence = tuple(
@@ -116,9 +128,8 @@ def drawing_analysis_snapshots(
                 continue
             if fact.technical_status is not DrawingTechnicalStatus.VERIFIED:
                 continue
-            if (
-                fact.confidence < _AUTO_ACCEPT_MIN_CONFIDENCE
-                and drawing_field_affects_quote(fact.kind.value)
+            if fact.confidence < _AUTO_ACCEPT_MIN_CONFIDENCE and drawing_field_affects_quote(
+                fact.kind.value
             ):
                 review_items.append(
                     _review_item_from_fact(
@@ -138,6 +149,8 @@ def drawing_analysis_snapshots(
                     evidence_ref=evidence.ref,
                     requires_owner_confirmation=False,
                     evidence=_evidence_snapshot(evidence),
+                    subject_ref=fact.subject_ref,
+                    subject_label=fact.subject_hint,
                 )
             )
         attachment_issues = tuple(
@@ -198,8 +211,7 @@ def drawing_analysis_snapshots(
                 dict.fromkeys(
                     (
                         *blocker_codes,
-                        "drawing_technical_status_"
-                        f"{attachment_result.technical_status.value}",
+                        f"drawing_technical_status_{attachment_result.technical_status.value}",
                     )
                 )
             )
@@ -227,10 +239,7 @@ def drawing_analysis_snapshots(
 
 
 def _issue_requires_owner_review(issue: DrawingAnalysisIssue) -> bool:
-    return (
-        issue.severity is DrawingIssueSeverity.BLOCKER
-        or issue.affected_field is not None
-    )
+    return issue.severity is DrawingIssueSeverity.BLOCKER or issue.affected_field is not None
 
 
 def _review_item_from_issue(
@@ -251,9 +260,7 @@ def _review_item_from_issue(
             if ref in known_review_refs or ref.startswith(current_prefix)
         )
     )
-    candidate_value_keys = {
-        _canonical_review_value(value) for value in issue.candidate_values
-    }
+    candidate_value_keys = {_canonical_review_value(value) for value in issue.candidate_values}
     matching = {
         review_fact
         for review_fact in review_facts
@@ -262,52 +269,122 @@ def _review_item_from_issue(
             and review_fact.fact.kind is issue.affected_field
             and (
                 not issue.candidate_values
-                or _canonical_review_value(review_fact.fact.value)
-                in candidate_value_keys
+                or _canonical_review_value(review_fact.fact.value) in candidate_value_keys
             )
         )
-        or bool(
-            issue_refs
-            and {item.ref for item in review_fact.evidence}.intersection(issue_refs)
-        )
+        or bool(issue_refs and {item.ref for item in review_fact.evidence}.intersection(issue_refs))
     }
     candidate_values = _unique_review_values(
         issue.candidate_values
         or tuple(item.fact.value for item in review_facts if item in matching)
     )
-    candidates: list[DrawingReviewCandidateSnapshot] = []
-    for value in candidate_values:
-        matched = tuple(
-            review_fact
-            for review_fact in review_facts
-            if review_fact in matching
-            and (
-                _canonical_review_value(review_fact.fact.value)
-                == _canonical_review_value(value)
-                or len(candidate_values) == 1
+    candidate_groups: list[_ReviewCandidateGroup] = []
+    if issue.candidates:
+        for candidate in issue.candidates:
+            candidate_refs = set(candidate.evidence_refs)
+            candidate_matches = tuple(
+                review_fact
+                for review_fact in review_facts
+                if (
+                    candidate_refs.intersection(evidence.ref for evidence in review_fact.evidence)
+                    or (
+                        not candidate_refs
+                        and _canonical_review_value(review_fact.fact.value)
+                        == _canonical_review_value(candidate.value)
+                    )
+                )
             )
+            matching.update(candidate_matches)
+            candidate_groups.append(
+                _ReviewCandidateGroup(
+                    id=candidate.id,
+                    value=candidate.value,
+                    matched=candidate_matches,
+                    evidence_refs=candidate.evidence_refs,
+                    subject_ref=candidate.subject_ref,
+                    subject_label=candidate.subject_hint,
+                    subject_status=(
+                        "confirmed"
+                        if candidate.subject_ref is not None
+                        else "hint"
+                        if candidate.subject_hint is not None
+                        else "unknown"
+                    ),
+                )
+            )
+    elif issue.code == "drawing_fact_scope_uncertain" and matching:
+        ordered_matches = sorted(
+            matching,
+            key=lambda item: (
+                _canonical_review_value(item.fact.value),
+                tuple(evidence.ref for evidence in item.evidence),
+            ),
         )
-        evidence = tuple(
-            dict.fromkeys(
-                item for review_fact in matched for item in review_fact.evidence
+        candidate_groups.extend(
+            _ReviewCandidateGroup(
+                id=None,
+                value=review_fact.fact.value,
+                matched=(review_fact,),
+            )
+            for review_fact in ordered_matches
+        )
+        represented_values = {_canonical_review_value(item.fact.value) for item in ordered_matches}
+        candidate_groups.extend(
+            _ReviewCandidateGroup(id=None, value=value, matched=())
+            for value in candidate_values
+            if _canonical_review_value(value) not in represented_values
+        )
+    else:
+        candidate_groups.extend(
+            _ReviewCandidateGroup(
+                id=None,
+                value=value,
+                matched=tuple(
+                    review_fact
+                    for review_fact in review_facts
+                    if review_fact in matching
+                    and (
+                        _canonical_review_value(review_fact.fact.value)
+                        == _canonical_review_value(value)
+                        or len(candidate_values) == 1
+                    )
+                ),
+            )
+            for value in candidate_values
+        )
+    candidates: list[DrawingReviewCandidateSnapshot] = []
+    for group in candidate_groups:
+        evidence_by_ref = {
+            item.ref: item for review_fact in group.matched for item in review_fact.evidence
+        }
+        evidence = (
+            tuple(evidence_by_ref[ref] for ref in group.evidence_refs if ref in evidence_by_ref)
+            if group.evidence_refs
+            else tuple(
+                dict.fromkeys(
+                    item for review_fact in group.matched for item in review_fact.evidence
+                )
             )
         )
         refs = tuple(item.ref for item in evidence)
-        candidate_id = _stable_id(
+        candidate_id = group.id or _stable_id(
             "drawing-review-candidate",
             identity_anchor,
-            issue.affected_field.value if issue.affected_field is not None else "unknown",
-            _canonical_review_value(value),
+            (issue.affected_field.value if issue.affected_field is not None else "unknown"),
+            _canonical_review_value(group.value),
             *sorted(refs),
         )
         candidates.append(
             DrawingReviewCandidateSnapshot(
                 id=candidate_id,
-                value=value,
+                value=group.value,
                 confidence=(
-                    max(item.fact.confidence for item in matched) if matched else None
+                    max(item.fact.confidence for item in group.matched) if group.matched else None
                 ),
                 evidence=evidence,
+                subject_ref=group.subject_ref,
+                subject_label=group.subject_label,
+                subject_status=group.subject_status,
             )
         )
     candidate_evidence_refs = tuple(
@@ -325,33 +402,41 @@ def _review_item_from_issue(
             )
         )
     )
-    affected_field = (
-        issue.affected_field.value if issue.affected_field is not None else None
-    )
+    affected_field = issue.affected_field.value if issue.affected_field is not None else None
     review_type = DrawingReviewType(issue.technical_status.value)
-    return (
-        DrawingReviewItemSnapshot(
-            id=_stable_id(
-                "drawing-review-item",
-                identity_anchor,
-                issue.code,
-                review_type.value,
-                affected_field or "unknown",
-                *sorted(candidate.id for candidate in candidates),
-                *sorted(evidence_refs),
-                str(issue.page or 0),
-                str(issue.occurrence_count or 0),
-            ),
-            review_type=review_type,
-            code=issue.code,
-            severity=issue.severity.value,
-            affected_field=affected_field,
-            candidates=tuple(candidates),
-            evidence_refs=evidence_refs,
-            page=issue.page,
-            occurrence_count=issue.occurrence_count,
-            reason_codes=issue.reason_codes,
+    relation = (
+        "true_conflict"
+        if issue.code == "drawing_fact_conflict"
+        else "scope_uncertain"
+        if issue.code == "drawing_fact_scope_uncertain"
+        else None
+    )
+    item = DrawingReviewItemSnapshot(
+        id=_stable_id(
+            "drawing-review-item",
+            identity_anchor,
+            issue.code,
+            review_type.value,
+            affected_field or "unknown",
+            *sorted(candidate.id for candidate in candidates),
+            *sorted(evidence_refs),
+            str(issue.page or 0),
+            str(issue.occurrence_count or 0),
         ),
+        review_type=review_type,
+        code=issue.code,
+        severity=issue.severity.value,
+        affected_field=affected_field,
+        candidates=tuple(candidates),
+        evidence_refs=evidence_refs,
+        page=issue.page,
+        occurrence_count=issue.occurrence_count,
+        reason_codes=issue.reason_codes,
+        relation=relation,
+    )
+    item = replace(item, resolution_mode=drawing_review_resolution_mode(item))
+    return (
+        item,
         matching,
     )
 
@@ -368,11 +453,7 @@ def _review_item_from_fact(
         if low_confidence
         else DrawingReviewType(fact.technical_status.value)
     )
-    code = (
-        "drawing_fact_low_confidence"
-        if low_confidence
-        else "drawing_fact_requires_review"
-    )
+    code = "drawing_fact_low_confidence" if low_confidence else "drawing_fact_requires_review"
     candidate_id = _stable_id(
         "drawing-review-candidate",
         attachment_sha256,
@@ -403,12 +484,22 @@ def _review_item_from_fact(
             else DrawingIssueSeverity.WARNING.value
         ),
         affected_field=fact.kind.value,
+        resolution_mode="confirm_candidate",
         candidates=(
             DrawingReviewCandidateSnapshot(
                 id=candidate_id,
                 value=fact.value,
                 confidence=fact.confidence,
                 evidence=evidence,
+                subject_ref=fact.subject_ref,
+                subject_label=fact.subject_hint,
+                subject_status=(
+                    "confirmed"
+                    if fact.subject_ref is not None
+                    else "hint"
+                    if fact.subject_hint is not None
+                    else "unknown"
+                ),
             ),
         ),
         evidence_refs=tuple(item.ref for item in evidence),
@@ -494,9 +585,7 @@ def _rebind_report(
         )
         if current is None:
             current = next((item for item in attachments if item.id not in used), None)
-        if current is None or (
-            sha is not None and current.sha256 != sha
-        ):
+        if current is None or (sha is not None and current.sha256 != sha):
             raise ValueError("drawing report attachments do not match this upload.")
         binding[result.attachment_id] = current
         used.add(current.id)

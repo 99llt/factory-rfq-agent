@@ -49,7 +49,7 @@ from factory_rfq.agent.tools.inquiry_context import InquiryViewContextTool
 from factory_rfq.application.durable_inquiry_module import DurableInquiryModule
 from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.model import Actor
-from factory_rfq.domain.risk import ManualOnlyRiskPolicy
+from factory_rfq.domain.risk import ConservativeRiskPolicy, ManualOnlyRiskPolicy
 from factory_rfq.drawing import (
     DrawingFactKind,
     DrawingUnderstandingApplication,
@@ -99,6 +99,7 @@ from factory_rfq.knowledge import (
     ReferenceDataModule,
     UniversalDocumentParser,
 )
+from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.persistence import (
     SqlAlchemyAttachmentRegistry,
     SqlAlchemyDrawingAnalysisRepository,
@@ -207,6 +208,8 @@ class AppSettings:
     model_usage_path: str = "./data/model-usage.jsonl"
     trial_code_version: str = "development"
     trial_worker_id: str = ""
+    risk_policy: str = "manual-only"
+    trial_auto_confirm_requirements: bool = False
     cors_origins: tuple[str, ...] = (
         "http://127.0.0.1:3000",
         "http://localhost:3000",
@@ -317,6 +320,10 @@ class AppSettings:
             ),
             trial_code_version=values.get("FACTORY_TRIAL_CODE_VERSION", "development"),
             trial_worker_id=values.get("FACTORY_TRIAL_WORKER_ID", ""),
+            risk_policy=values.get("FACTORY_RISK_POLICY", "manual-only"),
+            trial_auto_confirm_requirements=_parse_bool(
+                values.get("FACTORY_TRIAL_AUTO_CONFIRM_REQUIREMENTS", "false")
+            ),
             cors_origins=tuple(
                 origin.strip()
                 for origin in values.get(
@@ -380,6 +387,8 @@ class AppSettings:
             raise ConfigurationError("FACTORY_TRIAL_EVENT_PATH must not be empty.")
         if not self.trial_code_version.strip():
             raise ConfigurationError("FACTORY_TRIAL_CODE_VERSION must not be empty.")
+        if self.risk_policy not in {"manual-only", "conservative"}:
+            raise ConfigurationError("FACTORY_RISK_POLICY must be 'manual-only' or 'conservative'.")
         if self.environment.lower() == "production":
             if drawing_vision_url.scheme != "https":
                 raise ConfigurationError(
@@ -653,7 +662,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         owner_actor_id=resolved.owner_actor_id,
         quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
         remember_command_results=False,
-        risk_policy=ManualOnlyRiskPolicy(),
+        risk_policy=_build_risk_policy(resolved),
     )
     inquiries = DurableInquiryModule(
         core=core,
@@ -818,6 +827,13 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         clock=clock,
     )
     inbound_policy = InboundMessagePolicy()
+    trial_owner_operations = TrialOwnerOperations(
+        workspace=trial_workspace,
+        inquiries=inquiries,
+        clock=clock,
+        owner_actor_id=resolved.owner_actor_id,
+        quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
+    )
     trial_worker = TrialWorker(
         workspace=trial_workspace,
         inquiries=inquiries,
@@ -836,18 +852,18 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 f"{verifier.verifier_version}+{planning_loop.loop_version}"
             ),
             code=resolved.trial_code_version,
+            knowledge="published-factory-knowledge-v1",
         ),
         worker_id=resolved.trial_worker_id.strip() or f"trial-worker-pid-{os.getpid()}",
         inbound_policy=inbound_policy,
         drawing_understanding=drawing_understanding,
         drawing_analysis=drawing_analysis,
-    )
-    trial_owner_operations = TrialOwnerOperations(
-        workspace=trial_workspace,
-        inquiries=inquiries,
-        clock=clock,
-        owner_actor_id=resolved.owner_actor_id,
-        quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
+        routine_auto_confirmer=(
+            trial_owner_operations.auto_confirm_ready_candidates
+            if resolved.trial_auto_confirm_requirements
+            else None
+        ),
+        manufacturing_analysis=ManufacturingAnalysisModule(clock=clock),
     )
     trial_replay_runner = ConversationReplayRunner(
         agent=conversation_agent,
@@ -929,6 +945,12 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         knowledge_search=knowledge_search,
         model_usage=model_usage,
     )
+
+
+def _build_risk_policy(settings: AppSettings) -> ManualOnlyRiskPolicy | ConservativeRiskPolicy:
+    if settings.risk_policy == "conservative":
+        return ConservativeRiskPolicy()
+    return ManualOnlyRiskPolicy()
 
 
 def _build_file_archive(settings: AppSettings) -> FileArchive | None:

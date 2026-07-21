@@ -17,6 +17,7 @@ from typing import Protocol
 from factory_rfq.domain.model import ArchivedAttachmentRef
 
 MAX_ATTACHMENTS_PER_MESSAGE = 5
+MAX_ACCEPTED_DRAWING_REVIEW_CANDIDATES = 4_096
 
 
 class MessageSafety(StrEnum):
@@ -106,6 +107,7 @@ class DrawingReviewType(StrEnum):
 
 class DrawingReviewDecisionAction(StrEnum):
     CHOOSE = "choose"
+    ACCEPT_CANDIDATES = "accept_candidates"
     IGNORE = "ignore"
     MANUAL_VALUE = "manual_value"
     ASSIGN_SCOPE = "assign_scope"
@@ -713,6 +715,8 @@ class DrawingFactSnapshot:
     evidence_ref: str
     requires_owner_confirmation: bool = True
     evidence: DrawingEvidenceSnapshot | None = None
+    subject_ref: str | None = None
+    subject_label: str | None = None
 
     def __post_init__(self) -> None:
         _required("drawing fact kind", self.kind)
@@ -722,6 +726,14 @@ class DrawingFactSnapshot:
             raise ValueError("drawing fact confidence must be between zero and one")
         if self.evidence is not None and self.evidence.ref != self.evidence_ref:
             raise ValueError("drawing fact evidence snapshot must match its evidence ref")
+        if self.subject_ref is not None:
+            _required("drawing fact subject ref", self.subject_ref)
+            if len(self.subject_ref) > 200:
+                raise ValueError("drawing fact subject ref is too long")
+        if self.subject_label is not None:
+            _required("drawing fact subject label", self.subject_label)
+            if len(self.subject_label) > 200:
+                raise ValueError("drawing fact subject label is too long")
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,6 +744,9 @@ class DrawingReviewCandidateSnapshot:
     value: str
     confidence: float | None
     evidence: tuple[DrawingEvidenceSnapshot, ...] = ()
+    subject_ref: str | None = None
+    subject_label: str | None = None
+    subject_status: str = "unknown"
 
     def __post_init__(self) -> None:
         _required("drawing review candidate id", self.id)
@@ -742,6 +757,37 @@ class DrawingReviewCandidateSnapshot:
             )
         if len({item.ref for item in self.evidence}) != len(self.evidence):
             raise ValueError("drawing review candidate evidence must be unique")
+        if self.subject_ref is not None:
+            _required("drawing review candidate subject ref", self.subject_ref)
+        if self.subject_label is not None:
+            _required("drawing review candidate subject label", self.subject_label)
+        if self.subject_status not in {"unknown", "hint", "confirmed"}:
+            raise ValueError("drawing review candidate subject status is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedDrawingReviewCandidate:
+    candidate_id: str
+    subject_ref: str | None = None
+    subject_label: str | None = None
+    candidate_value: str | None = None
+
+    def __post_init__(self) -> None:
+        _required("accepted drawing review candidate id", self.candidate_id)
+        if len(self.candidate_id) > 500:
+            raise ValueError("accepted drawing review candidate id is too long")
+        if self.subject_ref is not None:
+            _required("accepted drawing review subject ref", self.subject_ref)
+            if len(self.subject_ref) > 200:
+                raise ValueError("accepted drawing review subject ref is too long")
+        if self.subject_label is not None:
+            _required("accepted drawing review subject label", self.subject_label)
+            if len(self.subject_label) > 200:
+                raise ValueError("accepted drawing review subject label is too long")
+        if self.candidate_value is not None:
+            _required("accepted drawing review candidate value", self.candidate_value)
+            if len(self.candidate_value) > 500:
+                raise ValueError("accepted drawing review candidate value is too long")
 
 
 @dataclass(frozen=True, slots=True)
@@ -758,6 +804,8 @@ class DrawingReviewItemSnapshot:
     page: int | None = None
     occurrence_count: int | None = None
     reason_codes: tuple[str, ...] = ()
+    relation: str | None = None
+    resolution_mode: str | None = None
 
     def __post_init__(self) -> None:
         _required("drawing review item id", self.id)
@@ -777,6 +825,16 @@ class DrawingReviewItemSnapshot:
             raise ValueError("drawing review reason codes must not be empty")
         if len(set(self.reason_codes)) != len(self.reason_codes):
             raise ValueError("drawing review reason codes must be unique")
+        if self.relation is not None:
+            _required("drawing review relation", self.relation)
+        if self.resolution_mode not in {
+            None,
+            "choose_one",
+            "accept_candidates",
+            "confirm_candidate",
+            "manual_only",
+        }:
+            raise ValueError("drawing review resolution mode is invalid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,6 +848,7 @@ class DrawingReviewDecisionInput:
     candidate_id: str | None = None
     manual_value: str | None = None
     subject_ref: str | None = None
+    accepted_candidates: tuple[AcceptedDrawingReviewCandidate, ...] = ()
     note: str = ""
     expected_analysis_revision_id: str | None = None
 
@@ -809,6 +868,7 @@ class DrawingReviewDecisionInput:
             candidate_id=self.candidate_id,
             manual_value=self.manual_value,
             subject_ref=self.subject_ref,
+            accepted_candidates=self.accepted_candidates,
             note=self.note,
         )
 
@@ -825,6 +885,7 @@ class DrawingReviewDecision:
     candidate_id: str | None = None
     resolved_value: str | None = None
     subject_ref: str | None = None
+    accepted_candidates: tuple[AcceptedDrawingReviewCandidate, ...] = ()
     note: str = ""
     supersedes_decision_id: str | None = None
     analysis_revision_id: str | None = None
@@ -863,6 +924,7 @@ class DrawingReviewDecision:
                 else None
             ),
             subject_ref=self.subject_ref,
+            accepted_candidates=self.accepted_candidates,
             note=self.note,
         )
         if self.action in {
@@ -871,6 +933,7 @@ class DrawingReviewDecision:
         } and self.resolved_value is None:
             raise ValueError("chosen drawing review decisions require a resolved value")
         if self.action in {
+            DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
             DrawingReviewDecisionAction.IGNORE,
             DrawingReviewDecisionAction.UNABLE_TO_DETERMINE,
         } and self.resolved_value is not None:
@@ -1378,6 +1441,7 @@ def _validate_drawing_review_decision_fields(
     candidate_id: str | None,
     manual_value: str | None,
     subject_ref: str | None,
+    accepted_candidates: tuple[AcceptedDrawingReviewCandidate, ...],
     note: str,
 ) -> None:
     for name, value in (
@@ -1393,14 +1457,46 @@ def _validate_drawing_review_decision_fields(
         raise ValueError("drawing review manual value is too long")
     if subject_ref is not None and len(subject_ref) > 200:
         raise ValueError("drawing review subject ref is too long")
+    if len(accepted_candidates) > MAX_ACCEPTED_DRAWING_REVIEW_CANDIDATES:
+        raise ValueError("drawing review accepted candidates exceed the limit")
+    accepted_ids = tuple(item.candidate_id for item in accepted_candidates)
+    if len(set(accepted_ids)) != len(accepted_ids):
+        raise ValueError("drawing review accepted candidates must be unique")
     if action is DrawingReviewDecisionAction.CHOOSE:
-        valid = candidate_id is not None and manual_value is None and subject_ref is None
+        valid = (
+            candidate_id is not None
+            and manual_value is None
+            and subject_ref is None
+            and not accepted_candidates
+        )
+    elif action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
+        valid = (
+            candidate_id is None
+            and manual_value is None
+            and subject_ref is None
+            and len(accepted_candidates) >= 2
+        )
     elif action is DrawingReviewDecisionAction.MANUAL_VALUE:
-        valid = candidate_id is None and manual_value is not None and subject_ref is None
+        valid = (
+            candidate_id is None
+            and manual_value is not None
+            and subject_ref is None
+            and not accepted_candidates
+        )
     elif action is DrawingReviewDecisionAction.ASSIGN_SCOPE:
-        valid = candidate_id is not None and manual_value is None and subject_ref is not None
+        valid = (
+            candidate_id is not None
+            and manual_value is None
+            and subject_ref is not None
+            and not accepted_candidates
+        )
     else:
-        valid = candidate_id is None and manual_value is None and subject_ref is None
+        valid = (
+            candidate_id is None
+            and manual_value is None
+            and subject_ref is None
+            and not accepted_candidates
+        )
     if not valid:
         raise ValueError(f"drawing review {action.value} fields are ambiguous")
 

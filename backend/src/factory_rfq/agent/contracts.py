@@ -481,6 +481,7 @@ class DrawingFactCandidate:
     evidence_ref: str
     requires_owner_confirmation: bool = True
     subject_ref: str | None = None
+    subject_label: str | None = None
 
     def __post_init__(self) -> None:
         if not self.kind.strip() or not self.value.strip() or not self.evidence_ref.strip():
@@ -489,6 +490,8 @@ class DrawingFactCandidate:
             raise ValueError("Drawing fact confidence must be between zero and one.")
         if self.subject_ref is not None and not self.subject_ref.strip():
             raise ValueError("Drawing fact subject reference must not be empty.")
+        if self.subject_label is not None and not self.subject_label.strip():
+            raise ValueError("Drawing fact subject label must not be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -544,6 +547,22 @@ class DrawingCustomerResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class ManufacturingAnalysisContext:
+    """Bounded business conclusions; full drawing facts stay outside chat context."""
+
+    analysis_id: str
+    quote_status: str
+    core_conclusions: tuple[str, ...]
+    process_route: tuple[str, ...]
+    cost_drivers: tuple[str, ...]
+    risks: tuple[str, ...]
+    missing_inputs: tuple[str, ...]
+    customer_questions: tuple[str, ...]
+    internal_reviews: tuple[str, ...]
+    recommended_reply: str
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationTurn:
     """One untrusted customer turn presented at the Conversation Agent seam."""
 
@@ -560,6 +579,7 @@ class ConversationTurn:
     negotiation_details: NegotiationDetails = NegotiationDetails()
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = ()
     drawing_processing: bool = False
+    manufacturing_analysis: ManufacturingAnalysisContext | None = None
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -595,6 +615,7 @@ class ConversationModelRequest:
     max_output_tokens: int | None = None
     drawing_facts: tuple[DrawingFactCandidate, ...] = ()
     drawing_fact_overflow_count: int = 0
+    manufacturing_analysis: ManufacturingAnalysisContext | None = None
 
     def __post_init__(self) -> None:
         if self.format_repair and self.thinking:

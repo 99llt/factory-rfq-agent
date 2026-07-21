@@ -209,12 +209,50 @@ class PackageDrawingFact:
     confidence: float
     technical_status: DrawingTechnicalStatus
     evidence: tuple[DrawingEvidence, ...]
+    subject_ref: str | None = None
+    subject_hint: str | None = None
 
     def __post_init__(self) -> None:
         if not self.value.strip() or not self.evidence:
             raise ValueError("Package drawing facts require value and evidence.")
         if not 0 <= self.confidence <= 1:
             raise ValueError("Package drawing fact confidence must be between zero and one.")
+        if self.subject_ref is not None and not self.subject_ref.strip():
+            raise ValueError("Package drawing fact subject refs cannot be empty.")
+        if self.subject_hint is not None and not self.subject_hint.strip():
+            raise ValueError("Package drawing fact subject hints cannot be empty.")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingAnalysisCandidate:
+    """One reviewable physical occurrence and the observations supporting it."""
+
+    id: str
+    value: str
+    observation_ids: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    subject_ref: str | None = None
+    subject_hint: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.id.strip() or not self.value.strip():
+            raise ValueError("Drawing analysis candidates require id and value.")
+        if not self.observation_ids or any(
+            not item.strip() for item in self.observation_ids
+        ):
+            raise ValueError(
+                "Drawing analysis candidates require observation identities."
+            )
+        if len(set(self.observation_ids)) != len(self.observation_ids):
+            raise ValueError("Drawing analysis observation identities must be unique.")
+        if any(not item.strip() for item in self.evidence_refs):
+            raise ValueError("Drawing analysis evidence refs must not be empty.")
+        if len(set(self.evidence_refs)) != len(self.evidence_refs):
+            raise ValueError("Drawing analysis evidence refs must be unique.")
+        if self.subject_ref is not None and not self.subject_ref.strip():
+            raise ValueError("Drawing analysis candidate subject refs cannot be empty.")
+        if self.subject_hint is not None and not self.subject_hint.strip():
+            raise ValueError("Drawing analysis candidate subject hints cannot be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +267,7 @@ class DrawingAnalysisIssue:
     page: int | None = None
     occurrence_count: int | None = None
     reason_codes: tuple[str, ...] = ()
+    candidates: tuple[DrawingAnalysisCandidate, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.code.strip():
@@ -241,6 +280,9 @@ class DrawingAnalysisIssue:
             raise ValueError("Drawing analysis issue reason codes must not be empty.")
         if len(set(self.reason_codes)) != len(self.reason_codes):
             raise ValueError("Drawing analysis issue reason codes must be unique.")
+        candidate_ids = tuple(item.id for item in self.candidates)
+        if len(set(candidate_ids)) != len(candidate_ids):
+            raise ValueError("Drawing analysis issue candidate ids must be unique.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,6 +756,8 @@ class LegacyDrawingPackageProcessor:
                         else DrawingTechnicalStatus.VERIFIED
                     ),
                     evidence=(fact.evidence,),
+                    subject_ref=fact.subject_ref,
+                    subject_hint=fact.subject_hint,
                 )
                 for fact in result.facts
             )
@@ -731,7 +775,7 @@ class LegacyDrawingPackageProcessor:
                 )
             )
         coordinated_facts, coordination_issues, replaced_codes = (
-            _coordinate_legacy_facts(tuple(raw_facts))
+            coordinate_package_facts(tuple(raw_facts))
         )
         facts = list(coordinated_facts)
         issues.extend(coordination_issues)
@@ -789,13 +833,15 @@ class LegacyDrawingPackageProcessor:
         )
 
 
-def _coordinate_legacy_facts(
+def coordinate_package_facts(
     facts: tuple[PackageDrawingFact, ...],
 ) -> tuple[
     tuple[PackageDrawingFact, ...],
     tuple[DrawingAnalysisIssue, ...],
     frozenset[str],
 ]:
+    """Coordinate one complete package fact set into replayable review issues."""
+
     if not facts:
         return facts, (), frozenset()
     observation_by_id: dict[str, FactObservation] = {}
@@ -815,6 +861,7 @@ def _coordinate_legacy_facts(
             kind=fact.kind,
             value=fact.value,
             anchors=anchors,
+            subject_ref=fact.subject_ref,
             source_ref="legacy-package",
         )
         fact_observation_ids.append(observation_id)
@@ -826,6 +873,8 @@ def _coordinate_legacy_facts(
                 value=fact.value,
                 confidence=fact.confidence,
                 anchors=anchors,
+                subject_ref=fact.subject_ref,
+                subject_hint=fact.subject_hint,
             ),
         )
     observations = tuple(observation_by_id.values())
@@ -861,6 +910,17 @@ def _coordinate_legacy_facts(
             evidence_refs=issue.evidence_refs,
             occurrence_count=len(issue.observation_ids),
             reason_codes=(issue.reason_code,),
+            candidates=tuple(
+                DrawingAnalysisCandidate(
+                    id=candidate.id,
+                    value=candidate.value,
+                    observation_ids=candidate.observation_ids,
+                    evidence_refs=candidate.evidence_refs,
+                    subject_ref=candidate.subject_ref,
+                    subject_hint=candidate.subject_hint,
+                )
+                for candidate in issue.candidates
+            ),
         )
         for issue in coordination.issues
     )

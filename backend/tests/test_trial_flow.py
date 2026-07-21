@@ -49,9 +49,9 @@ from factory_rfq.drawing.analysis_module import (
     DrawingTechnicalStatus,
     PackageDrawingFact,
 )
-from factory_rfq.trial.contracts import ConversationTurn as TrialConversationTurn
-from factory_rfq.trial.contracts import ConversationView as TrialConversationView
+from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.trial.contracts import (
+    AcceptedDrawingReviewCandidate,
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingFactSnapshot,
@@ -69,7 +69,10 @@ from factory_rfq.trial.contracts import (
     SettleDrawingReanalysis,
     TrialAgentAction,
     WorkStatus,
+    WorkTrigger,
 )
+from factory_rfq.trial.contracts import ConversationTurn as TrialConversationTurn
+from factory_rfq.trial.contracts import ConversationView as TrialConversationView
 from factory_rfq.trial.flow import (
     _SETTLE_MAX_FAILURES,
     ConversationReplayRunner,
@@ -294,6 +297,7 @@ class TrialFlowTests(unittest.TestCase):
                 "work_claimed",
                 "authoritative_inquiry_linked",
                 "drawing_context_frozen",
+                "inquiry_case_snapshot_frozen",
                 "conversation_context_assembled",
                 "model_completed",
                 "test_channel_response_committed",
@@ -303,6 +307,57 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(run.total_output_tokens, 30)
         self.assertNotIn("13800138000", repr(agent.turns[0]))
         self.assertIn("[PHONE]", agent.turns[0].message_text)
+
+    def test_routine_run_auto_confirms_conflict_free_candidates(self) -> None:
+        first = self.receive("source-001", "资料齐全")
+        fields = (
+            ("part_name_or_use", "定位块"),
+            ("material", "6061铝合金"),
+            ("quantity", "100"),
+            ("tolerance", "±0.05mm"),
+            ("surface_treatment", "本色阳极氧化"),
+            ("requested_delivery_date", "2026-08-01"),
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "candidates": fields,
+                    "questions": (),
+                    "draft": None,
+                    "reasons": ("requirements_complete",),
+                    "send_policy": SendPolicyDisposition.SUPPRESSED,
+                },
+            ]
+        )
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-001",
+            routine_auto_confirmer=operations.auto_confirm_ready_candidates,
+        )
+        worker.run_once()
+        conversation = self.workspace.view_conversation(first.conversation_id)
+        self.assertTrue(
+            all(
+                requirement.current_value_confirmed
+                for requirement in conversation.requirements
+                if requirement.current_value is not None
+            )
+        )
+        assert conversation.inquiry_id is not None
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        self.assertEqual(inquiry.status, InquiryStatus.READY_FOR_ASSESSMENT)
 
     def test_owner_confirmation_and_two_reviews_complete_without_a_real_release(self) -> None:
         first = self.receive("source-001", "资料齐全")
@@ -1906,6 +1961,7 @@ class TrialFlowTests(unittest.TestCase):
                     confidence=0.99,
                     evidence_ref=f"drawing:{sha}:page:1:line:11",
                     requires_owner_confirmation=False,
+                    subject_label="left hole",
                 ),
             ),
             blocker_codes=("drawing_fact_scope_uncertain",),
@@ -1936,6 +1992,77 @@ class TrialFlowTests(unittest.TestCase):
             {
                 ("M6×1-6H", "feature:right-top-hole"),
                 ("M8×1.25-6H", None),
+            },
+        )
+        self.assertEqual(
+            {fact.subject_label for fact in context.facts if fact.subject_label},
+            {"left hole"},
+        )
+
+    def test_accept_candidates_expands_every_subject_into_an_effective_fact(self) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-thread-multiple",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="blocker",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-thread-m6",
+                    value="M6×1-6H",
+                    confidence=0.78,
+                ),
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-thread-m8",
+                    value="M8×1.25-6H",
+                    confidence=0.81,
+                ),
+            ),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id="attachment-thread-multiple",
+            attachment_sha256="e" * 64,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_scope_uncertain:thread",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+        decision = DrawingReviewDecision(
+            id="decision-thread-multiple",
+            command_id="command-thread-multiple",
+            message_id="message-thread-multiple",
+            review_item_id=review.id,
+            action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+            decided_by="owner-001",
+            decided_at=NOW,
+            accepted_candidates=(
+                AcceptedDrawingReviewCandidate(
+                    candidate_id="candidate-thread-m6",
+                    subject_ref="feature:left-hole",
+                ),
+                AcceptedDrawingReviewCandidate(
+                    candidate_id="candidate-thread-m8",
+                    subject_ref="feature:right-hole",
+                ),
+            ),
+        )
+
+        context = _drawing_context_from_snapshot(
+            snapshot,
+            message_id="message-thread-multiple",
+            decisions=(decision,),
+        )
+
+        self.assertFalse(context.requires_owner_review)
+        self.assertEqual(context.blocker_codes, ())
+        self.assertEqual(
+            {(fact.value, fact.subject_ref) for fact in context.facts},
+            {
+                ("M6×1-6H", "feature:left-hole"),
+                ("M8×1.25-6H", "feature:right-hole"),
             },
         )
 
@@ -2130,6 +2257,7 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             clock=self.clock,
             versions=self.versions,
             worker_id="worker-async-drawing",
+            manufacturing_analysis=ManufacturingAnalysisModule(clock=self.clock),
         )
 
     def test_queued_analysis_replies_to_text_then_runs_a_drawing_followup(self) -> None:
@@ -2204,6 +2332,89 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         frozen = self.workspace.frozen_drawing_input_for_run(processed.run_id)
         assert frozen is not None
         self.assertEqual(frozen.analysis_revision_id, revision.id)
+
+    def test_late_drawing_result_fuses_with_the_latest_customer_message(self) -> None:
+        agent = ScriptedConversationAgent(
+            [
+                {"draft": "图纸正在分析中，请稍等。"},
+                {
+                    "draft": "图纸仍在分析中。",
+                    "candidates": (
+                        ("quantity", "1000"),
+                        ("requested_delivery_date", "15天左右"),
+                    ),
+                },
+                {
+                    "draft": "图纸分析完成，已结合您补充的信息继续评估。",
+                    "include_drawing_candidates": True,
+                },
+            ]
+        )
+        queued = StaticDrawingAnalysisModule(_drawing_receipt(DrawingTaskStatus.QUEUED))
+        worker = self.make_worker(queued, agent)
+
+        self.assertEqual(worker.run_once().status, "completed")  # type: ignore[union-attr]
+        latest = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-async-followup",
+                customer_ref="trial-customer",
+                redacted_text="数量1000件，交期15天左右。",
+                received_at=self.clock(),
+            )
+        )
+        self.assertEqual(worker.run_once().status, "completed")  # type: ignore[union-attr]
+
+        succeeded = StaticDrawingAnalysisModule(
+            _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
+            report=_drawing_report(self.attachment),
+        )
+        fused = self.make_worker(succeeded, agent).run_once()
+
+        self.assertIsNotNone(fused)
+        assert fused is not None
+        self.assertEqual(fused.status, "completed")
+        self.assertEqual(len(agent.turns), 3)
+        self.assertEqual(agent.turns[-1].message_id, latest.message_id)
+        self.assertFalse(agent.turns[-1].drawing_processing)
+        self.assertEqual(agent.turns[-1].drawing_analyses[0].facts[0].value, "6061-T6")
+        self.assertEqual(
+            {candidate.field.value: candidate.value for candidate in agent.turns[-1].candidates},
+            {"quantity": "1000", "requested_delivery_date": "15天左右"},
+        )
+        frozen = self.workspace.frozen_drawing_input_for_run(fused.run_id)
+        assert frozen is not None
+        self.assertEqual(frozen.source_message_id, self.receipt_message.message_id)
+        self.assertIsNotNone(frozen.analysis_revision_id)
+        fused_work = next(
+            item
+            for item in self.workspace.work_items_for_message(latest.message_id)
+            if item.id == fused.work_item_id
+        )
+        self.assertEqual(fused_work.trigger, WorkTrigger.DRAWING_ANALYSIS_COMPLETED)
+        fused_run = next(
+            view for view in self.workspace.list_run_views() if view.run.id == fused.run_id
+        )
+        case_node = next(
+            node for node in fused_run.nodes if node.name == "inquiry_case_snapshot_frozen"
+        )
+        case_summary = dict(case_node.output_summary)
+        self.assertEqual(case_summary["latest_message_id"], latest.message_id)
+        self.assertEqual(len(case_summary["input_fingerprint"]), 64)
+        self.assertNotEqual(case_summary["analysis_revision_id"], "none")
+        manufacturing = self.workspace.latest_manufacturing_analysis(
+            latest.conversation_id
+        )
+        assert manufacturing is not None
+        manufacturing_context = agent.turns[-1].manufacturing_analysis
+        assert manufacturing_context is not None
+        self.assertEqual(
+            manufacturing_context.analysis_id,
+            manufacturing.id,
+        )
+        self.assertEqual(
+            manufacturing_context.quote_status,
+            manufacturing.quote_status.value,
+        )
 
     def test_worker_settles_a_registered_reanalysis_task_as_version_two(self) -> None:
         agent = ScriptedConversationAgent(

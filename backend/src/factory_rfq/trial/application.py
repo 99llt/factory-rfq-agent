@@ -18,6 +18,7 @@ from factory_rfq.drawing.analysis_module import (
 )
 from factory_rfq.files import AttachmentRegistry
 from factory_rfq.trial.contracts import (
+    AcceptedDrawingReviewCandidate,
     ConversationView,
     CustomerMessage,
     DrawingAnalysisRevisionDraft,
@@ -315,6 +316,7 @@ class TrialCommandService:
         candidate_id: str | None,
         manual_value: str | None,
         subject_ref: str | None,
+        accepted_candidates: tuple[AcceptedDrawingReviewCandidate, ...],
         note: str,
     ) -> str:
         conversation = next(
@@ -336,6 +338,7 @@ class TrialCommandService:
                 candidate_id=candidate_id,
                 manual_value=manual_value,
                 subject_ref=subject_ref,
+                accepted_candidates=accepted_candidates,
                 note=note,
                 decided_by=actor.id,
                 decided_at=self._clock(),

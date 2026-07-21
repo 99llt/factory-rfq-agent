@@ -19,6 +19,7 @@ from factory_rfq.agent.contracts import (
     CustomerIntent,
     DrawingAnalysisContext,
     DrawingFactCandidate,
+    ManufacturingAnalysisContext,
     ModelMode,
     ModelOutputTruncatedError,
     ModelTokenUsage,
@@ -2384,6 +2385,18 @@ class ConversationAgentTests(unittest.TestCase):
                         subject_ref="feature:main-thread",
                     ),
                 ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-001",
+                    quote_status="preliminary_ready",
+                    core_conclusions=("6061铝合金车削件",),
+                    process_route=("CNC车削", "螺纹加工"),
+                    cost_drivers=("特殊螺纹：需要量规",),
+                    risks=("阳极后螺纹变紧：确认预留量",),
+                    missing_inputs=("STEP模型",),
+                    customer_questions=("请提供STEP模型。",),
+                    internal_reviews=("确认M42特殊螺纹",),
+                    recommended_reply="图纸分析已完成，请提供STEP模型。",
+                ),
             )
         )
 
@@ -2420,6 +2433,15 @@ class ConversationAgentTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("drawing_requirements_overflow_count", user_payload)
+        self.assertEqual(
+            user_payload["manufacturing_analysis"]["quote_status"],
+            "preliminary_ready",
+        )
+        self.assertEqual(
+            user_payload["manufacturing_analysis"]["customer_questions"],
+            ["请提供STEP模型。"],
+        )
+        self.assertIn("不要重复询问已经自动处理的信息", system_prompt)
 
     def test_deepseek_adapter_marks_bounded_drawing_context_as_non_exhaustive(
         self,

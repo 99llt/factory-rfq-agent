@@ -61,6 +61,57 @@ export interface TrialInquiry {
   drawingAnalyses: StoredDrawingAnalysis[];
   activeDrawingAnalysisRevision: DrawingAnalysisRevisionSummary | null;
   drawingAnalysisRevisionHistory: DrawingAnalysisRevisionSummary[];
+  manufacturingAnalysis: ManufacturingAnalysis | null;
+}
+
+export type ManufacturingQuoteStatus =
+  | "preliminary_ready"
+  | "formal_blocked"
+  | "formal_ready"
+  | "manual_required";
+
+export interface ManufacturingProcessStep {
+  key: string;
+  label: string;
+  basis: string;
+  evidenceRefs: string[];
+}
+
+export interface ManufacturingCostDriver {
+  key: string;
+  label: string;
+  reason: string;
+  impact: string;
+  evidenceRefs: string[];
+}
+
+export interface ManufacturingRisk {
+  key: string;
+  title: string;
+  whyImportant: string;
+  impact: string;
+  handling: string;
+  severity: string;
+  evidenceRefs: string[];
+}
+
+export interface ManufacturingAnalysis {
+  id: string;
+  caseFingerprint: string;
+  moduleVersion: string;
+  knowledgeVersion: string;
+  createdAt: string;
+  coreConclusions: string[];
+  processRoute: ManufacturingProcessStep[];
+  costDrivers: ManufacturingCostDriver[];
+  risks: ManufacturingRisk[];
+  missingInputs: string[];
+  customerQuestions: string[];
+  internalReviews: string[];
+  autoHandled: string[];
+  quoteStatus: ManufacturingQuoteStatus;
+  recommendedReply: string;
+  evidenceRefs: string[];
 }
 
 export interface DrawingAnalysisRevisionProvenance {
@@ -275,11 +326,21 @@ export interface StoredDrawingReviewCandidate {
   id: string;
   value: string;
   confidence: number | null;
+  subjectRef: string | null;
+  subjectLabel: string | null;
+  subjectStatus: "unknown" | "hint" | "confirmed";
   evidence: StoredDrawingReviewEvidence[];
 }
 
+export type DrawingReviewResolutionMode =
+  | "choose_one"
+  | "accept_candidates"
+  | "confirm_candidate"
+  | "manual_only";
+
 export type DrawingReviewDecisionAction =
   | "choose"
+  | "accept_candidates"
   | "ignore"
   | "manual_value"
   | "assign_scope"
@@ -287,12 +348,19 @@ export type DrawingReviewDecisionAction =
 
 export type DrawingReviewState = "open" | "resolved" | "unable_to_determine";
 
+export interface DrawingReviewAcceptedCandidate {
+  candidateId: string;
+  subjectRef?: string | null;
+  subjectLabel?: string | null;
+}
+
 export interface DrawingReviewDecision {
   id: string;
   commandId: string;
   action: DrawingReviewDecisionAction;
   candidateId: string | null;
   resolvedValue: string | null;
+  acceptedCandidates: DrawingReviewAcceptedCandidate[];
   subjectRef: string | null;
   note: string;
   decidedBy: string;
@@ -309,6 +377,7 @@ export interface DrawingReviewDecisionInput {
   expectedAnalysisRevisionId: string;
   action: DrawingReviewDecisionAction;
   candidateId?: string | null;
+  acceptedCandidates?: DrawingReviewAcceptedCandidate[];
   manualValue?: string | null;
   subjectRef?: string | null;
   note?: string;
@@ -320,6 +389,8 @@ export interface StoredDrawingReviewItem {
   code: string;
   severity: string;
   affectedField: string | null;
+  relation: string | null;
+  resolutionMode: DrawingReviewResolutionMode | null;
   candidates: StoredDrawingReviewCandidate[];
   evidenceRefs: string[];
   page: number | null;
@@ -352,12 +423,28 @@ export interface QuoteEstimate {
   status: "draft" | "ready" | "blocked";
 }
 
+export interface PartSummarySection {
+  key: string;
+  title: string;
+  lines: string[];
+  suggested: boolean;
+  evidenceRefs: string[];
+}
+
+export interface PartSummary {
+  partName: string | null;
+  drawingNumber: string | null;
+  revision: string | null;
+  sections: PartSummarySection[];
+}
+
 export interface StoredDrawingAnalysis {
   messageId: string;
   analysisRevisionId: string | null;
   attachmentId: string;
   attachmentSha256: string;
   disposition: DrawingDisposition;
+  partSummary?: PartSummary | null;
   facts: StoredDrawingFact[];
   reviewItems: StoredDrawingReviewItem[];
   blockerCodes: string[];

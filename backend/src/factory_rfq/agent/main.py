@@ -604,14 +604,30 @@ class ConversationAgent:
                 )
             )
         if drawing_review_required:
-            action = ConversationAction.HANDOFF
+            manufacturing = turn.manufacturing_analysis
+            action = (
+                ConversationAction.ASK_INFORMATION
+                if manufacturing is not None and manufacturing.customer_questions
+                else ConversationAction.HANDOFF
+            )
             disposition = SendPolicyDisposition.AUTO_SEND
-            draft_response = self._drawing_handoff_response(
-                request, decision, turn.drawing_analyses
-            ).text
+            draft_response = (
+                manufacturing.recommended_reply
+                if manufacturing is not None
+                else self._drawing_handoff_response(
+                    request,
+                    decision,
+                    turn.drawing_analyses,
+                ).text
+            )
             reason_codes = (
                 *reason_codes,
                 "drawing_requires_owner_review",
+                *(
+                    ("manufacturing_analysis_applied",)
+                    if manufacturing is not None
+                    else ()
+                ),
                 *tuple(
                     f"drawing:{code}"
                     for analysis in turn.drawing_analyses
@@ -1396,6 +1412,7 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
         thinking=False,
         drawing_facts=drawing_facts,
         drawing_fact_overflow_count=drawing_fact_overflow_count,
+        manufacturing_analysis=turn.manufacturing_analysis,
     )
 
 

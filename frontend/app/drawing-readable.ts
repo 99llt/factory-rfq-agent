@@ -3,6 +3,7 @@ const DRAWING_FACT_LABELS: Record<string, string> = {
   revision: "版本",
   part_name: "零件名称",
   material: "材料",
+  weight: "重量",
   declared_unit: "单位",
   general_tolerance: "一般公差",
   dimensional_tolerance: "尺寸公差",

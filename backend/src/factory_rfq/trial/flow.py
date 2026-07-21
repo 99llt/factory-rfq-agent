@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -30,6 +31,7 @@ from factory_rfq.agent.contracts import (
     ConversationTurn,
     DrawingAnalysisContext,
     DrawingFactCandidate,
+    ManufacturingAnalysisContext,
     RequirementField,
     SendPolicyDisposition,
 )
@@ -71,6 +73,10 @@ from factory_rfq.drawing.analysis_module import (
     DrawingAnalysisReport,
     DrawingAnalysisTaskNotFound,
     DrawingTaskStatus,
+)
+from factory_rfq.manufacturing import (
+    ManufacturingAnalysisModule,
+    ManufacturingAnalysisSnapshot,
 )
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
@@ -119,6 +125,7 @@ from factory_rfq.trial.drawing_review_policy import (
     resolve_drawing_reviews,
 )
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
+from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
 from factory_rfq.trial.workspace import (
     TrialConcurrencyError,
     TrialDrawingAnalysisRevisionStale,
@@ -240,9 +247,17 @@ class TrialWorkerVersions:
     skills: tuple[str, ...]
     rules: str
     code: str
+    knowledge: str = "knowledge-unversioned"
 
     def __post_init__(self) -> None:
-        values = (self.model, self.prompt, self.rules, self.code, *self.skills)
+        values = (
+            self.model,
+            self.prompt,
+            self.rules,
+            self.code,
+            self.knowledge,
+            *self.skills,
+        )
         if not self.skills or any(not value.strip() for value in values):
             raise ValueError("worker versions must be non-empty")
 
@@ -308,6 +323,8 @@ class TrialWorker:
         drawing_understanding: DrawingUnderstanding | None = None,
         drawing_analysis: DrawingAnalysisModule | None = None,
         drawing_inline_versions: DrawingAnalysisRevisionVersions | None = None,
+        routine_auto_confirmer: Callable[..., int] | None = None,
+        manufacturing_analysis: ManufacturingAnalysisModule | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -319,6 +336,7 @@ class TrialWorker:
         self._worker_id = worker_id
         self._inbound_policy = inbound_policy or InboundMessagePolicy()
         self._drawing_understanding = drawing_understanding
+        self._routine_auto_confirmer = routine_auto_confirmer
         self._drawing_inline_versions = (
             drawing_inline_versions
             or DrawingAnalysisRevisionVersions(
@@ -331,6 +349,7 @@ class TrialWorker:
         )
         self._settle_failures: dict[str, int] = {}
         self._drawing_analysis = drawing_analysis
+        self._manufacturing_analysis = manufacturing_analysis
         self._last_heartbeat_at: datetime | None = None
 
     def run_once(self) -> ProcessedTrialWork | None:
@@ -370,6 +389,7 @@ class TrialWorker:
             evidence_refs=(f"message:{work.message_id}",),
         )
         try:
+            self._workspace.require_work_current(work.id)
             inquiry = self._ensure_inquiry(work.conversation_id, work.message_id)
             self._record_worker_node(
                 run.id,
@@ -470,6 +490,68 @@ class TrialWorker:
                     )
                 ),
             )
+            case_snapshot = build_inquiry_case_snapshot(
+                conversation=self._workspace.view_conversation(work.conversation_id),
+                drawing_package=self._workspace.active_drawing_package_snapshot(
+                    work.conversation_id,
+                    include_history=True,
+                ),
+                model_version=self._versions.model,
+                rule_version=self._versions.rules,
+                knowledge_version=self._versions.knowledge,
+                captured_at=self._clock(),
+                through_message_id=work.message_id,
+            )
+            self._record_worker_node(
+                run.id,
+                "inquiry_case_snapshot_frozen",
+                output_summary=(
+                    ("latest_message_id", case_snapshot.latest_message_id),
+                    (
+                        "analysis_revision_id",
+                        case_snapshot.analysis_revision_id or "none",
+                    ),
+                    ("field_observation_count", str(len(case_snapshot.fields))),
+                    ("input_fingerprint", case_snapshot.input_fingerprint),
+                ),
+                evidence_refs=tuple(
+                    dict.fromkeys(
+                        (
+                            f"message:{case_snapshot.latest_message_id}",
+                            *(ref for field in case_snapshot.fields for ref in field.evidence_refs),
+                        )
+                    )
+                ),
+            )
+            manufacturing_context: ManufacturingAnalysisContext | None = None
+            if self._manufacturing_analysis is not None:
+                manufacturing_snapshot = self._manufacturing_analysis.analyze(
+                    case_snapshot
+                )
+                self._workspace.record_manufacturing_analysis(manufacturing_snapshot)
+                manufacturing_context = _manufacturing_context(manufacturing_snapshot)
+                self._record_worker_node(
+                    run.id,
+                    "manufacturing_analysis_completed",
+                    output_summary=(
+                        ("analysis_id", manufacturing_snapshot.id),
+                        ("quote_status", manufacturing_snapshot.quote_status.value),
+                        (
+                            "process_step_count",
+                            str(len(manufacturing_snapshot.process_route)),
+                        ),
+                        (
+                            "cost_driver_count",
+                            str(len(manufacturing_snapshot.cost_drivers)),
+                        ),
+                        ("risk_count", str(len(manufacturing_snapshot.risks))),
+                        (
+                            "missing_input_count",
+                            str(len(manufacturing_snapshot.missing_inputs)),
+                        ),
+                    ),
+                    evidence_refs=manufacturing_snapshot.evidence_refs,
+                )
             turn = self._turn_for(
                 work.conversation_id,
                 work.message_id,
@@ -478,6 +560,7 @@ class TrialWorker:
                 inquiry.version,
                 drawing_analyses=drawing_analyses,
                 drawing_processing=drawing_processing,
+                manufacturing_analysis=manufacturing_context,
             )
             self._record_worker_node(
                 run.id,
@@ -489,6 +572,7 @@ class TrialWorker:
                 ),
                 evidence_refs=(f"message:{work.message_id}",),
             )
+            self._workspace.require_work_current(work.id)
             outcome = self._agent.handle(
                 turn,
                 observer=_WorkspaceTraceObserver(
@@ -497,15 +581,22 @@ class TrialWorker:
                     clock=self._clock,
                 ),
             )
-            response = self._workspace.complete_agent_run(
-                _completion_from_outcome(
-                    outcome,
-                    run_id=run.id,
-                    message_id=work.message_id,
-                    completed_at=self._clock(),
-                    existing=self._workspace.context_for_agent(work.conversation_id).requirements,
-                )
+            completion = _completion_from_outcome(
+                outcome,
+                run_id=run.id,
+                message_id=work.message_id,
+                completed_at=self._clock(),
+                existing=self._workspace.context_for_agent(work.conversation_id).requirements,
             )
+            response = self._workspace.complete_agent_run(completion)
+            if (
+                self._routine_auto_confirmer is not None
+                and completion.action is TrialAgentAction.READY_FOR_MANUAL_QUOTE
+            ):
+                self._routine_auto_confirmer(
+                    conversation_id=work.conversation_id,
+                    command_id_prefix=f"auto-confirm:{run.id}",
+                )
             return ProcessedTrialWork(
                 work_item_id=work.id,
                 run_id=run.id,
@@ -856,6 +947,7 @@ class TrialWorker:
         *,
         drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
         drawing_processing: bool = False,
+        manufacturing_analysis: ManufacturingAnalysisContext | None = None,
     ) -> ConversationTurn:
         context = self._workspace.context_for_agent(conversation_id)
         negotiation_attempts = sum(
@@ -875,6 +967,7 @@ class TrialWorker:
             inbound_policy=self._inbound_policy,
             drawing_analyses=drawing_analyses,
             drawing_processing=drawing_processing,
+            manufacturing_analysis=manufacturing_analysis,
         )
 
     def _analyze_drawings(
@@ -893,6 +986,7 @@ class TrialWorker:
                 conversation=conversation,
                 current_message_id=message_id,
                 run_id=run_id,
+                expected_analysis_revision_id=analysis_revision_id,
             )
         package = self._workspace.drawing_package_snapshot(
             message_id,
@@ -1060,6 +1154,7 @@ class TrialWorker:
         conversation: TrialConversationView,
         current_message_id: str,
         run_id: str,
+        expected_analysis_revision_id: str | None = None,
     ) -> tuple[tuple[DrawingAnalysisContext, ...], str | None]:
         package = active_drawing_package(self._workspace, conversation.id)
         if package.message_id is None or package.message_id == current_message_id:
@@ -1072,6 +1167,13 @@ class TrialWorker:
                 evidence_refs=(f"message:{package.message_id}",),
             )
             return (), None
+        if (
+            expected_analysis_revision_id is not None
+            and package.analysis_revision_id != expected_analysis_revision_id
+        ):
+            raise TrialDrawingAnalysisRevisionStale(
+                "drawing fusion work references an inactive analysis revision"
+            )
         contexts = tuple(
             _drawing_context_from_snapshot(
                 snapshot,
@@ -1185,6 +1287,35 @@ class TrialOwnerOperations:
             )
         )
         return applied
+
+    def auto_confirm_ready_candidates(
+        self,
+        *,
+        conversation_id: str,
+        command_id_prefix: str,
+    ) -> int:
+        """Confirm every conflict-free current candidate without owner clicks.
+
+        Used for routine inquiries whose intake is complete and unambiguous;
+        conflicts and unknown values still require explicit owner confirmation.
+        """
+        conversation = self._workspace.view_conversation(conversation_id)
+        confirmed = 0
+        for requirement in conversation.requirements:
+            if requirement.current_value is None or requirement.current_value_confirmed:
+                continue
+            if requirement.has_conflict:
+                continue
+            inquiry = self._linked_inquiry(conversation_id)
+            self.confirm_candidate(
+                conversation_id=conversation_id,
+                field=requirement.field,
+                value=requirement.current_value,
+                expected_version=inquiry.version,
+                command_id=f"{command_id_prefix}:{requirement.field}",
+            )
+            confirmed += 1
+        return confirmed
 
     def submit_manual_quote(
         self,
@@ -1677,6 +1808,7 @@ def _assemble_conversation_turn(
     inbound_policy: InboundMessagePolicy,
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
     drawing_processing: bool = False,
+    manufacturing_analysis: ManufacturingAnalysisContext | None = None,
 ) -> ConversationTurn:
     """Build identical Agent context for live processing and dry-run replay."""
 
@@ -1752,6 +1884,28 @@ def _assemble_conversation_turn(
         price_negotiation_attempts=price_negotiation_attempts,
         drawing_analyses=drawing_analyses,
         drawing_processing=drawing_processing,
+        manufacturing_analysis=manufacturing_analysis,
+    )
+
+
+def _manufacturing_context(
+    snapshot: ManufacturingAnalysisSnapshot,
+) -> ManufacturingAnalysisContext:
+    return ManufacturingAnalysisContext(
+        analysis_id=snapshot.id,
+        quote_status=snapshot.quote_status.value,
+        core_conclusions=snapshot.core_conclusions,
+        process_route=tuple(step.label for step in snapshot.process_route),
+        cost_drivers=tuple(
+            f"{driver.label}：{driver.reason}" for driver in snapshot.cost_drivers
+        ),
+        risks=tuple(
+            f"{risk.title}：{risk.handling}" for risk in snapshot.risks
+        ),
+        missing_inputs=snapshot.missing_inputs,
+        customer_questions=snapshot.customer_questions,
+        internal_reviews=snapshot.internal_reviews,
+        recommended_reply=snapshot.recommended_reply,
     )
 
 
@@ -1792,6 +1946,8 @@ def _drawing_context(
                 confidence=fact.confidence,
                 evidence_ref=fact.evidence.ref,
                 requires_owner_confirmation=fact.requires_owner_confirmation,
+                subject_ref=fact.subject_ref,
+                subject_label=fact.subject_hint,
             )
             for fact in result.facts
         ),
@@ -1858,6 +2014,8 @@ def _drawing_fact_snapshot(
         evidence_ref=fact.evidence_ref,
         requires_owner_confirmation=fact.requires_owner_confirmation,
         evidence=snapshot,
+        subject_ref=fact.subject_ref,
+        subject_label=fact.subject_label,
     )
 
 
@@ -1891,6 +2049,39 @@ def _drawing_context_from_snapshot(
             continue
         decision = effective.current_decision
         resolved_review_items.append(review_item)
+        if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
+            try:
+                kind = DrawingFactKind(review_item.affected_field or "")
+            except ValueError:
+                requirement_field = None
+            else:
+                requirement_field = _DRAWING_REQUIREMENT_FIELDS.get(kind)
+            candidates = {item.id: item for item in review_item.candidates}
+            for assignment in decision.accepted_candidates:
+                candidate = candidates.get(assignment.candidate_id)
+                if candidate is None or assignment.subject_ref is None:
+                    continue
+                owner_facts.append(
+                    DrawingFactCandidate(
+                        kind=review_item.affected_field or "unknown",
+                        value=candidate.value,
+                        requirement_field=requirement_field,
+                        confidence=(
+                            candidate.confidence
+                            if candidate.confidence is not None
+                            else 1.0
+                        ),
+                        evidence_ref=(
+                            candidate.evidence[0].ref
+                            if candidate.evidence
+                            else f"drawing-review-decision:{decision.id}:{candidate.id}"
+                        ),
+                        requires_owner_confirmation=False,
+                        subject_ref=assignment.subject_ref,
+                        subject_label=assignment.subject_label,
+                    )
+                )
+            continue
         if decision.action not in {
             DrawingReviewDecisionAction.CHOOSE,
             DrawingReviewDecisionAction.MANUAL_VALUE,
@@ -1932,6 +2123,11 @@ def _drawing_context_from_snapshot(
                 ),
                 requires_owner_confirmation=False,
                 subject_ref=decision.subject_ref,
+                subject_label=(
+                    selected_candidate.subject_label
+                    if selected_candidate is not None
+                    else None
+                ),
             )
         )
     facts: list[DrawingFactCandidate] = []
@@ -1954,6 +2150,8 @@ def _drawing_context_from_snapshot(
                 confidence=fact.confidence,
                 evidence_ref=fact.evidence_ref,
                 requires_owner_confirmation=fact.requires_owner_confirmation,
+                subject_ref=fact.subject_ref,
+                subject_label=fact.subject_label,
             )
         )
     facts.extend(owner_facts)

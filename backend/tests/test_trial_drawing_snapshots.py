@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.drawing.analysis_module import (
+    DrawingAnalysisCandidate,
     DrawingAnalysisIssue,
     DrawingAnalysisReport,
     DrawingAnalysisVersions,
@@ -99,6 +100,52 @@ def report(attachment_id: str, *, confidence: float = 0.98) -> DrawingAnalysisRe
 
 
 class DrawingSnapshotRebindingTests(unittest.TestCase):
+    def test_verified_facts_keep_confirmed_subjects_without_promoting_hints(
+        self,
+    ) -> None:
+        source = report("attachment-current")
+        first_evidence = replace(
+            source.facts[0].evidence[0],
+            text="M6x1-6H",
+            line=10,
+        )
+        second_evidence = replace(
+            first_evidence,
+            line=20,
+            normalized_bbox=(0.8, 0.8, 0.05, 0.02),
+        )
+        facts = (
+            PackageDrawingFact(
+                kind=DrawingFactKind.THREAD,
+                value="M6x1-6H",
+                confidence=0.98,
+                technical_status=DrawingTechnicalStatus.VERIFIED,
+                evidence=(first_evidence,),
+                subject_ref="feature:left-hole",
+                subject_hint="left hole",
+            ),
+            PackageDrawingFact(
+                kind=DrawingFactKind.THREAD,
+                value="M6x1-6H",
+                confidence=0.97,
+                technical_status=DrawingTechnicalStatus.VERIFIED,
+                evidence=(second_evidence,),
+                subject_hint="right hole",
+            ),
+        )
+
+        snapshots = drawing_analysis_snapshots(
+            replace(source, facts=facts),
+            (attachment("attachment-current"),),
+        )
+
+        self.assertEqual(len(snapshots[0].facts), 2)
+        left, right = snapshots[0].facts
+        self.assertEqual(left.subject_ref, "feature:left-hole")
+        self.assertEqual(left.subject_label, "left hole")
+        self.assertIsNone(right.subject_ref)
+        self.assertEqual(right.subject_label, "right hole")
+
     def test_identical_upload_keeps_attachment_ids(self) -> None:
         snapshots = drawing_analysis_snapshots(
             report("attachment-current"),
@@ -321,9 +368,152 @@ class DrawingSnapshotRebindingTests(unittest.TestCase):
             review.evidence_refs,
             (primary_evidence.ref, supplementary_evidence.ref),
         )
+        self.assertEqual(review.relation, "scope_uncertain")
+        self.assertEqual(review.resolution_mode, "choose_one")
         self.assertEqual(supplementary.review_items, ())
         self.assertEqual(tuple(fact.kind for fact in primary.facts), ("part_name",))
         self.assertEqual(tuple(fact.kind for fact in supplementary.facts), ("revision",))
+
+    def test_scope_uncertain_keeps_same_value_as_distinct_occurrences(self) -> None:
+        source = report("attachment-current")
+        first_evidence = replace(
+            source.facts[0].evidence[0],
+            text="M6x1-6H",
+            line=10,
+        )
+        second_evidence = replace(
+            first_evidence,
+            line=20,
+            normalized_bbox=(0.8, 0.8, 0.05, 0.02),
+        )
+        facts = (
+            PackageDrawingFact(
+                kind=DrawingFactKind.THREAD,
+                value="M6x1-6H",
+                confidence=0.92,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                evidence=(first_evidence,),
+            ),
+            PackageDrawingFact(
+                kind=DrawingFactKind.THREAD,
+                value="M6x1-6H",
+                confidence=0.90,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                evidence=(second_evidence,),
+            ),
+        )
+        issue = DrawingAnalysisIssue(
+            code="drawing_fact_scope_uncertain",
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            severity=DrawingIssueSeverity.BLOCKER,
+            affected_field=DrawingFactKind.THREAD,
+            attachment_id="attachment-current",
+            candidate_values=("M6x1-6H",),
+            evidence_refs=(first_evidence.ref, second_evidence.ref),
+            occurrence_count=2,
+            reason_codes=("subject_scope_not_confirmed",),
+            candidates=(
+                DrawingAnalysisCandidate(
+                    id="occurrence-left",
+                    value="M6x1-6H",
+                    observation_ids=("observation-left",),
+                    evidence_refs=(first_evidence.ref,),
+                    subject_hint="left hole",
+                ),
+                DrawingAnalysisCandidate(
+                    id="occurrence-right",
+                    value="M6x1-6H",
+                    observation_ids=("observation-right",),
+                    evidence_refs=(second_evidence.ref,),
+                ),
+            ),
+        )
+
+        snapshots = drawing_analysis_snapshots(
+            replace(
+                source,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                facts=facts,
+                issues=(issue,),
+                attachments=(
+                    replace(
+                        source.attachments[0],
+                        technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    ),
+                ),
+            ),
+            (attachment("attachment-current"),),
+        )
+
+        review = snapshots[0].review_items[0]
+        self.assertEqual(len(review.candidates), 2)
+        self.assertEqual(
+            tuple(candidate.value for candidate in review.candidates),
+            ("M6x1-6H", "M6x1-6H"),
+        )
+        self.assertEqual(
+            tuple(candidate.id for candidate in review.candidates),
+            ("occurrence-left", "occurrence-right"),
+        )
+        self.assertEqual(
+            {candidate.evidence[0].line for candidate in review.candidates},
+            {10, 20},
+        )
+        self.assertEqual(review.resolution_mode, "accept_candidates")
+        self.assertEqual(review.candidates[0].subject_label, "left hole")
+        self.assertEqual(review.candidates[0].subject_status, "hint")
+
+    def test_scope_uncertain_merges_alias_evidence_within_one_occurrence(self) -> None:
+        source = report("attachment-current")
+        vision_evidence = replace(
+            source.facts[0].evidence[0],
+            text="M6x1-6H",
+            line=10,
+        )
+        ocr_evidence = replace(
+            vision_evidence,
+            kind=DrawingEvidenceKind.OCR_TEXT,
+            normalized_bbox=None,
+        )
+        fact = PackageDrawingFact(
+            kind=DrawingFactKind.THREAD,
+            value="M6x1-6H",
+            confidence=0.92,
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            evidence=(vision_evidence, ocr_evidence),
+        )
+        issue = DrawingAnalysisIssue(
+            code="drawing_fact_scope_uncertain",
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            severity=DrawingIssueSeverity.BLOCKER,
+            affected_field=DrawingFactKind.THREAD,
+            attachment_id="attachment-current",
+            candidate_values=("M6x1-6H",),
+            evidence_refs=(vision_evidence.ref, ocr_evidence.ref),
+            occurrence_count=1,
+            candidates=(
+                DrawingAnalysisCandidate(
+                    id="occurrence-thread",
+                    value="M6x1-6H",
+                    observation_ids=("vision-observation", "ocr-observation"),
+                    evidence_refs=(vision_evidence.ref, ocr_evidence.ref),
+                    subject_ref="feature:left-hole",
+                    subject_hint="left hole",
+                ),
+            ),
+        )
+
+        snapshots = drawing_analysis_snapshots(
+            replace(source, facts=(fact,), issues=(issue,)),
+            (attachment("attachment-current"),),
+        )
+
+        review = snapshots[0].review_items[0]
+        self.assertEqual(len(review.candidates), 1)
+        self.assertEqual(len(review.candidates[0].evidence), 2)
+        self.assertEqual(review.candidates[0].id, "occurrence-thread")
+        self.assertEqual(review.candidates[0].subject_ref, "feature:left-hole")
+        self.assertEqual(review.candidates[0].subject_status, "confirmed")
 
     def test_review_item_id_is_independent_of_candidate_order(self) -> None:
         source = report("attachment-current")

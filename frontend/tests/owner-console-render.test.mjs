@@ -262,6 +262,194 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
   assert.match(html, /高级：指定候选所属特征/);
 });
 
+test("scope uncertain 多候选按非互斥事实展示并提供一次性全部保留动作", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const sha = "7".repeat(64);
+  const values = ["M42×4(P1)-6g", "2×M2.5-6H", "M43×0.5-6H"];
+  const candidates = values.map((value, index) => ({
+    id: `candidate-thread-${index + 1}`,
+    value,
+    confidence: 0.86 - index * 0.05,
+    subjectRef: index === 0 ? "thread-feature:page-1:right" : null,
+    subjectLabel: index === 0 ? "右侧螺纹孔" : null,
+    subjectStatus: index === 0 ? "hint" : "unknown",
+    evidence: [{
+      reference: `drawing:${sha}:page:1:line:${index + 8}`,
+      attachmentId: "attachment-thread-scope",
+      attachmentSha256: sha,
+      page: 1,
+      line: index + 8,
+      kind: "vision_region",
+      excerpt: value,
+      normalizedBoundingBox: [0.1 + index * 0.2, 0.3, 0.15, 0.05],
+    }],
+  }));
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-thread-scope",
+    reviewType: "uncertain",
+    code: "drawing_fact_scope_uncertain",
+    severity: "blocker",
+    affectedField: "thread",
+    relation: "scope_uncertain",
+    resolutionMode: "accept_candidates",
+    candidates,
+    evidenceRefs: candidates.flatMap((candidate) => candidate.evidence.map((evidence) => evidence.reference)),
+    page: 1,
+    occurrenceCount: 3,
+    reasonCodes: ["same_field_scope_not_proven"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /不是三选一/);
+  assert.match(html, /确认这 3 项都要保留/);
+  assert.match(html, /右侧螺纹孔 · AI 位置提示/);
+  assert.match(html, /位置待确认/);
+  for (const token of ["M42", "M2.5", "M43"]) assert.match(html, new RegExp(token.replace(".", "\\.")));
+  assert.match(html, /查看图纸证据/);
+  assert.doesNotMatch(html, /确认此值|采用 AI 建议|AI 建议/);
+  const source = await readFile(new URL("../app/owner/trial-console.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /submit\("manual_value"[\s\S]{0,240}candidates\.map[\s\S]{0,160}\.join\(/);
+});
+
+test("老板后台优先展示持久化制造分析而不是前端硬编码工艺猜测", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  snapshot.inquiry.manufacturingAnalysis = {
+    id: "manufacturing-001",
+    caseFingerprint: "f".repeat(64),
+    moduleVersion: "manufacturing-analysis-rules-v1",
+    knowledgeVersion: "knowledge-v1",
+    createdAt: "2026-07-22T10:00:00+08:00",
+    coreConclusions: ["该零件按6061铝合金车削件评估。"],
+    processRoute: [{ key: "cnc_turning", label: "CNC车削", basis: "大直径螺纹", evidenceRefs: [] }],
+    costDrivers: [{ key: "machine_time", label: "车铣机时", reason: "主要加工工时", impact: "high", evidenceRefs: [] }],
+    risks: [{ key: "thread", title: "阳极后螺纹配合可能变紧", whyImportant: "膜厚改变牙型", impact: "报价与质量", handling: "确认预留量和量规", severity: "high", evidenceRefs: [] }],
+    missingInputs: ["STEP模型"],
+    customerQuestions: ["请提供与图纸一致的STEP模型。"],
+    internalReviews: ["确认特殊螺纹定义"],
+    autoHandled: ["材料：6061-T6"],
+    quoteStatus: "preliminary_ready",
+    recommendedReply: "图纸分析已完成，请提供与图纸一致的STEP模型。",
+    evidenceRefs: [],
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /可初步核价，正式报价仍有条件未齐/);
+  assert.match(html, /建议工艺路线/);
+  assert.match(html, /主要成本驱动/);
+  assert.match(html, /阳极后螺纹配合可能变紧/);
+  assert.match(html, /推荐客户回复/);
+  assert.doesNotMatch(html, /CNC 车削为主（AI 推断）/);
+});
+
+test("true conflict 多候选仍要求排他选择", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-thread-conflict",
+    reviewType: "conflict",
+    code: "drawing_fact_conflict",
+    severity: "blocker",
+    affectedField: "thread",
+    relation: "true_conflict",
+    resolutionMode: "choose_one",
+    candidates: [{
+      id: "candidate-thread-m42",
+      value: "M42×4-6g",
+      confidence: 0.82,
+      subjectRef: "thread-feature:same-hole",
+      subjectLabel: "同一螺纹孔",
+      subjectStatus: "confirmed",
+      evidence: [],
+    }, {
+      id: "candidate-thread-m43",
+      value: "M43×0.5-6H",
+      confidence: 0.74,
+      subjectRef: "thread-feature:same-hole",
+      subjectLabel: "同一螺纹孔",
+      subjectStatus: "confirmed",
+      evidence: [],
+    }],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: 2,
+    reasonCodes: ["same_subject_values_are_incompatible"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /以哪个为准/);
+  assert.match(html, /确认此值/);
+  assert.doesNotMatch(html, /不是三选一|全部保留/);
+});
+
+test("legacy scope uncertain 的全局单值字段不会显示批量保留", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-material-scope",
+    reviewType: "uncertain",
+    code: "drawing_fact_scope_uncertain",
+    severity: "blocker",
+    affectedField: "material",
+    candidates: [{
+      id: "candidate-material-6061",
+      value: "6061-T6",
+      confidence: 0.82,
+      evidence: [],
+    }, {
+      id: "candidate-material-7075",
+      value: "7075-T6",
+      confidence: 0.76,
+      evidence: [],
+    }],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: 2,
+    reasonCodes: ["same_field_scope_not_proven"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.doesNotMatch(html, /不是三选一|确认这 2 项都要保留/);
+  assert.match(html, /确认此值/);
+});
+
 test("相同不可变图纸证据只读取一次，清空会话缓存后才重新读取", async () => {
   const { createDrawingEvidenceBlobCache } = await loadOwnerModule();
   const blobs = [new Blob(["first"]), new Blob(["second"])];
@@ -606,7 +794,7 @@ test("老板已裁决的图纸项显示当前结果和追加式历史，同时�
 
 test("图纸裁决提交在忙碌时拒绝重复，并在失败重试时复用同一幂等命令号", async () => {
   const { createDrawingReviewSubmissionCoordinator } = await loadOwnerModule();
-  const commandIds = ["command-001", "command-002"];
+  const commandIds = ["command-001", "command-002", "command-003"];
   const coordinator = createDrawingReviewSubmissionCoordinator(() => commandIds.shift());
   const decision = {
     action: "choose",
@@ -627,6 +815,72 @@ test("图纸裁决提交在忙碌时拒绝重复，并在失败重试时复用�
   coordinator.finish("message-001:review-001", retry.commandId, true);
   const nextDecision = coordinator.begin("message-001:review-001", decision);
   assert.equal(nextDecision.commandId, "command-002");
+
+  coordinator.finish("message-001:review-001", nextDecision.commandId, true);
+  const acceptCandidates = coordinator.begin("message-001:review-001", {
+    action: "accept_candidates",
+    acceptedCandidates: [{
+      candidateId: " candidate-001 ",
+      subjectRef: " thread-feature:1 ",
+      subjectLabel: " 右上螺纹孔 ",
+    }, {
+      candidateId: "candidate-002",
+    }],
+    note: " 都要保留 ",
+  });
+  assert.equal(acceptCandidates.commandId, "command-003");
+  assert.deepEqual(acceptCandidates.decision.acceptedCandidates, [{
+    candidateId: "candidate-001",
+    subjectRef: "thread-feature:1",
+    subjectLabel: "右上螺纹孔",
+  }, {
+    candidateId: "candidate-002",
+    subjectRef: null,
+    subjectLabel: null,
+  }]);
+});
+
+test("批量裁决只把老板确认的位置引用提交为权威 subject ref", async () => {
+  const { acceptedCandidatesForDrawingReview, createDrawingReviewSubmissionCoordinator } = await loadOwnerModule();
+  const acceptedCandidates = acceptedCandidatesForDrawingReview({
+    candidates: [{
+      id: "candidate-confirmed",
+      subjectRef: "thread-feature:confirmed",
+      subjectLabel: "右侧螺纹孔",
+      subjectStatus: "confirmed",
+    }, {
+      id: "candidate-hint",
+      subjectRef: "vision-hint:page-1:left",
+      subjectLabel: "疑似左侧螺纹孔",
+      subjectStatus: "hint",
+    }, {
+      id: "candidate-unknown",
+      subjectRef: "vision-hint:page-1:center",
+      subjectLabel: null,
+      subjectStatus: "unknown",
+    }],
+  });
+  assert.deepEqual(acceptedCandidates, [{
+    candidateId: "candidate-confirmed",
+    subjectRef: "thread-feature:confirmed",
+    subjectLabel: "右侧螺纹孔",
+  }, {
+    candidateId: "candidate-hint",
+    subjectRef: null,
+    subjectLabel: "疑似左侧螺纹孔",
+  }, {
+    candidateId: "candidate-unknown",
+    subjectRef: null,
+    subjectLabel: null,
+  }]);
+
+  const coordinator = createDrawingReviewSubmissionCoordinator(() => "command-secure-subjects");
+  const submission = coordinator.begin("message-001:review-scope", {
+    action: "accept_candidates",
+    acceptedCandidates,
+    note: "全部保留",
+  });
+  assert.deepEqual(submission.decision.acceptedCandidates, acceptedCandidates);
 });
 
 test("裁决开始前发出的旧刷新结果不能覆盖裁决后的工作区", async () => {

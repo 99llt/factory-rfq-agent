@@ -172,6 +172,8 @@ def _request_payload(
         "price_negotiation、quote_rejection、unrelated、abuse。最多生成三个问题，不输出思维过程。"
         "drawing_requirements 只包含已验证或老板确认的精简图纸事实；应将螺纹、形位公差、"
         "粗糙度、热处理和检验要求用于工艺、质量及报价准备判断，不得把它们改写为未定义字段。"
+        "manufacturing_analysis 是服务端已验证的制造分析摘要；优先使用其中的缺失项和客户问题，"
+        "不要重复询问已经自动处理的信息，也不要把 internal_reviews 当作客户必须回答的问题。"
     )
     if request.drawing_fact_overflow_count > 0:
         system_prompt += (
@@ -230,6 +232,20 @@ def _request_payload(
         user_payload["drawing_requirements_overflow_count"] = (
             request.drawing_fact_overflow_count
         )
+    if request.manufacturing_analysis is not None:
+        analysis = request.manufacturing_analysis
+        user_payload["manufacturing_analysis"] = {
+            "analysis_id": analysis.analysis_id,
+            "quote_status": analysis.quote_status,
+            "core_conclusions": list(analysis.core_conclusions),
+            "process_route": list(analysis.process_route),
+            "cost_drivers": list(analysis.cost_drivers),
+            "risks": list(analysis.risks),
+            "missing_inputs": list(analysis.missing_inputs),
+            "customer_questions": list(analysis.customer_questions),
+            "internal_reviews": list(analysis.internal_reviews),
+            "recommended_reply": analysis.recommended_reply,
+        }
     return {
         "model": model_id,
         "messages": [

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.contracts import (
+    AcceptedDrawingReviewCandidate,
     AgentRunSpec,
     CompleteAgentRun,
     DrawingAnalysisRevisionDraft,
@@ -1038,6 +1039,67 @@ class TrialDrawingReanalysisTests(unittest.TestCase):
         self.assertEqual(len(carry), 1)
         self.assertEqual(carry[0].status, DrawingReviewCarryForwardStatus.INHERITED)
         self.assertEqual(carry[0].target_decision_id, inherited.id)
+
+    def test_exact_bulk_accept_is_carried_to_the_new_revision(self) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-thread-bulk",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot("candidate-m6", "M6x1-6H", 0.82),
+                DrawingReviewCandidateSnapshot("candidate-m8", "M8x1.25-6H", 0.81),
+            ),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        receipt = self._receive_with_review(
+            source_message_id="source-bulk-carry",
+            review=review,
+        )
+        first_revision = self.workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0]
+        original = self.workspace.decide_drawing_review(
+            DrawingReviewDecisionInput(
+                command_id="accept-bulk-v1",
+                message_id=receipt.message_id,
+                review_item_id=review.id,
+                action=DrawingReviewDecisionAction.ACCEPT_CANDIDATES,
+                accepted_candidates=(
+                    AcceptedDrawingReviewCandidate("candidate-m6", "feature:left"),
+                    AcceptedDrawingReviewCandidate("candidate-m8", "feature:right"),
+                ),
+                decided_by="owner-001",
+                decided_at=NOW,
+                expected_analysis_revision_id=first_revision.id,
+            )
+        )
+        self.assertEqual(
+            tuple(item.candidate_value for item in original.accepted_candidates),
+            ("M6x1-6H", "M8x1.25-6H"),
+        )
+
+        self._settle(
+            message_id=receipt.message_id,
+            expected_revision_id=first_revision.id,
+            review_items=(review,),
+            command_id="settle-bulk-carry",
+        )
+
+        second_revision = self.workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[-1]
+        inherited = self.workspace.drawing_review_decisions_for_message(
+            receipt.message_id
+        )
+        self.assertEqual(len(inherited), 1)
+        self.assertEqual(inherited[0].inherited_from_decision_id, original.id)
+        carry = self.workspace.drawing_review_carry_forwards_for_revision(
+            second_revision.id
+        )
+        self.assertEqual(carry[0].status, DrawingReviewCarryForwardStatus.INHERITED)
 
     def test_changed_candidate_invalidates_the_prior_decision(self) -> None:
         first_review = self._material_review(value="6061-T6")

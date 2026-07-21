@@ -57,6 +57,24 @@ test("trial adapter maps drawing review items without losing candidate evidence"
       missing_fields: [],
       messages: [],
       candidates: [],
+      manufacturing_analysis: {
+        id: "manufacturing-001",
+        case_fingerprint: "f".repeat(64),
+        module_version: "manufacturing-analysis-rules-v1",
+        knowledge_version: "knowledge-v1",
+        created_at: "2026-07-19T10:02:00+08:00",
+        core_conclusions: ["6061铝合金车削件。"],
+        process_route: [{ key: "cnc_turning", label: "CNC车削", basis: "回转轮廓", evidence_refs: [reference] }],
+        cost_drivers: [{ key: "machine_time", label: "车削机时", reason: "回转轮廓", impact: "high", evidence_refs: [reference] }],
+        risks: [{ key: "thread", title: "螺纹风险", why_important: "影响配合", impact: "质量", handling: "量规检测", severity: "high", evidence_refs: [reference] }],
+        missing_inputs: ["STEP模型"],
+        customer_questions: ["请提供STEP模型。"],
+        internal_reviews: ["确认特殊螺纹"],
+        auto_handled: ["材料：6061-T6"],
+        quote_status: "preliminary_ready",
+        recommended_reply: "图纸分析已完成，请提供STEP模型。",
+        evidence_refs: [reference],
+      },
       active_drawing_analysis_revision: {
         id: "analysis-revision-002",
         message_id: "message-001",
@@ -95,10 +113,15 @@ test("trial adapter maps drawing review items without losing candidate evidence"
           code: "drawing_fact_requires_review",
           severity: "warning",
           affected_field: "thread",
+          relation: "scope_uncertain",
+          resolution_mode: "accept_candidates",
           candidates: [{
             id: "candidate-001",
             value: "M42×4-6g",
             confidence: 0.74,
+            subject_ref: "thread-feature:page-1:8",
+            subject_label: "右上螺纹孔",
+            subject_status: "hint",
             evidence: [{
               reference,
               attachment_id: "attachment-001",
@@ -109,6 +132,11 @@ test("trial adapter maps drawing review items without losing candidate evidence"
               excerpt: "M42×4-6g",
               normalized_bbox: [0.7, 0.4, 0.1, 0.03],
             }],
+          }, {
+            id: "candidate-legacy",
+            value: "M43×0.5-6H",
+            confidence: 0.68,
+            evidence: [],
           }],
           evidence_refs: [reference],
           page: 1,
@@ -146,7 +174,15 @@ test("trial adapter maps drawing review items without losing candidate evidence"
   const review = mapped.inquiry.drawingAnalyses[0].reviewItems[0];
 
   assert.equal(review.affectedField, "thread");
+  assert.equal(review.relation, "scope_uncertain");
+  assert.equal(review.resolutionMode, "accept_candidates");
   assert.equal(review.candidates[0].value, "M42×4-6g");
+  assert.equal(review.candidates[0].subjectRef, "thread-feature:page-1:8");
+  assert.equal(review.candidates[0].subjectLabel, "右上螺纹孔");
+  assert.equal(review.candidates[0].subjectStatus, "hint");
+  assert.equal(review.candidates[1].subjectRef, null);
+  assert.equal(review.candidates[1].subjectLabel, null);
+  assert.equal(review.candidates[1].subjectStatus, "unknown");
   assert.equal(review.candidates[0].evidence[0].reference, reference);
   assert.equal(review.candidates[0].evidence[0].attachmentId, "attachment-001");
   assert.equal(review.candidates[0].evidence[0].attachmentSha256, sha);
@@ -164,6 +200,9 @@ test("trial adapter maps drawing review items without losing candidate evidence"
     "analysis-revision-002",
   );
   assert.equal(mapped.inquiry.drawingAnalyses[0].quoteEstimate, null);
+  assert.equal(mapped.inquiry.manufacturingAnalysis.quoteStatus, "preliminary_ready");
+  assert.equal(mapped.inquiry.manufacturingAnalysis.processRoute[0].label, "CNC车削");
+  assert.equal(mapped.inquiry.manufacturingAnalysis.risks[0].handling, "量规检测");
   assert.deepEqual(
     review.candidates[0].evidence[0].normalizedBoundingBox,
     [0.7, 0.4, 0.1, 0.03],
@@ -394,9 +433,18 @@ test("trial adapter maps append-only drawing review decisions and sends decision
   const decision = {
     id: "decision-001",
     command_id: "drawing-decision-command-001",
-    action: "choose",
-    candidate_id: "candidate-001",
-    resolved_value: "7075-T6",
+    action: "accept_candidates",
+    candidate_id: null,
+    resolved_value: null,
+    accepted_candidates: [{
+      candidate_id: "candidate-001",
+      subject_ref: "thread-feature:page-1:8",
+      subject_label: "右上螺纹孔",
+    }, {
+      candidate_id: "candidate-002",
+      subject_ref: null,
+      subject_label: null,
+    }],
     subject_ref: null,
     note: "已对照图纸确认",
     decided_by: "owner-001",
@@ -459,9 +507,18 @@ test("trial adapter maps append-only drawing review decisions and sends decision
   assert.deepEqual(mappedDecision, {
     id: "decision-001",
     commandId: "drawing-decision-command-001",
-    action: "choose",
-    candidateId: "candidate-001",
-    resolvedValue: "7075-T6",
+    action: "accept_candidates",
+    candidateId: null,
+    resolvedValue: null,
+    acceptedCandidates: [{
+      candidateId: "candidate-001",
+      subjectRef: "thread-feature:page-1:8",
+      subjectLabel: "右上螺纹孔",
+    }, {
+      candidateId: "candidate-002",
+      subjectRef: null,
+      subjectLabel: null,
+    }],
     subjectRef: null,
     note: "已对照图纸确认",
     decidedBy: "owner-001",
@@ -503,6 +560,33 @@ test("trial adapter maps append-only drawing review decisions and sends decision
     {
       input: { action: "unable_to_determine" },
       body: { action: "unable_to_determine", candidate_id: null, manual_value: null, subject_ref: null },
+    },
+    {
+      input: {
+        action: "accept_candidates",
+        acceptedCandidates: [{
+          candidateId: "candidate-001",
+          subjectRef: "thread-feature:page-1:8",
+          subjectLabel: "右上螺纹孔",
+        }, {
+          candidateId: "candidate-002",
+        }],
+      },
+      body: {
+        action: "accept_candidates",
+        candidate_id: null,
+        manual_value: null,
+        subject_ref: null,
+        accepted_candidates: [{
+          candidate_id: "candidate-001",
+          subject_ref: "thread-feature:page-1:8",
+          subject_label: "右上螺纹孔",
+        }, {
+          candidate_id: "candidate-002",
+          subject_ref: null,
+          subject_label: null,
+        }],
+      },
     },
   ];
   for (const [index, command] of commands.entries()) {

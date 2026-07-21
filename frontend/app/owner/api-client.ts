@@ -10,6 +10,7 @@ import type {
   EvidenceReference,
   InquirySourceChannel,
   InquirySummary,
+  ManufacturingAnalysis,
   NodeObservation,
   OwnerSession,
   OwnerTask,
@@ -98,6 +99,26 @@ interface BackendTrialInquiry {
   drawing_analyses?: BackendStoredDrawingAnalysis[];
   active_drawing_analysis_revision?: BackendDrawingAnalysisRevisionSummary | null;
   drawing_analysis_revision_history?: BackendDrawingAnalysisRevisionSummary[];
+  manufacturing_analysis?: BackendManufacturingAnalysis | null;
+}
+
+interface BackendManufacturingAnalysis {
+  id: string;
+  case_fingerprint: string;
+  module_version: string;
+  knowledge_version: string;
+  created_at: string;
+  core_conclusions: string[];
+  process_route: Array<{ key: string; label: string; basis: string; evidence_refs: string[] }>;
+  cost_drivers: Array<{ key: string; label: string; reason: string; impact: string; evidence_refs: string[] }>;
+  risks: Array<{ key: string; title: string; why_important: string; impact: string; handling: string; severity: string; evidence_refs: string[] }>;
+  missing_inputs: string[];
+  customer_questions: string[];
+  internal_reviews: string[];
+  auto_handled: string[];
+  quote_status: ManufacturingAnalysis["quoteStatus"];
+  recommended_reply: string;
+  evidence_refs: string[];
 }
 
 interface BackendDrawingAnalysisRevisionSummary {
@@ -160,7 +181,16 @@ interface BackendStoredDrawingReviewCandidate {
   id: string;
   value: string;
   confidence: number | null;
+  subject_ref?: string | null;
+  subject_label?: string | null;
+  subject_status?: "unknown" | "hint" | "confirmed";
   evidence: BackendStoredDrawingReviewEvidence[];
+}
+
+interface BackendDrawingReviewAcceptedCandidate {
+  candidate_id: string;
+  subject_ref?: string | null;
+  subject_label?: string | null;
 }
 
 interface BackendDrawingReviewDecision {
@@ -169,6 +199,7 @@ interface BackendDrawingReviewDecision {
   action: DrawingReviewDecisionAction;
   candidate_id: string | null;
   resolved_value: string | null;
+  accepted_candidates?: BackendDrawingReviewAcceptedCandidate[];
   subject_ref: string | null;
   note: string;
   decided_by: string;
@@ -184,6 +215,8 @@ interface BackendStoredDrawingReviewItem {
   code: string;
   severity: string;
   affected_field: string | null;
+  relation?: string | null;
+  resolution_mode?: "choose_one" | "accept_candidates" | "confirm_candidate" | "manual_only" | null;
   candidates: BackendStoredDrawingReviewCandidate[];
   evidence_refs: string[];
   page: number | null;
@@ -216,12 +249,28 @@ interface BackendQuoteEstimate {
   status: "draft" | "ready" | "blocked";
 }
 
+interface BackendPartSummarySection {
+  key: string;
+  title: string;
+  lines?: string[];
+  suggested?: boolean;
+  evidence_refs?: string[];
+}
+
+interface BackendPartSummary {
+  part_name?: string | null;
+  drawing_number?: string | null;
+  revision?: string | null;
+  sections?: BackendPartSummarySection[];
+}
+
 interface BackendStoredDrawingAnalysis {
   message_id: string;
   analysis_revision_id?: string | null;
   attachment_id: string;
   attachment_sha256: string;
   disposition: DrawingDisposition;
+  part_summary?: BackendPartSummary | null;
   facts: BackendStoredDrawingFact[];
   review_items?: BackendStoredDrawingReviewItem[];
   blocker_codes: string[];
@@ -497,6 +546,11 @@ function mapDrawingReviewDecision(value: BackendDrawingReviewDecision): DrawingR
     action: value.action,
     candidateId: value.candidate_id,
     resolvedValue: value.resolved_value,
+    acceptedCandidates: (value.accepted_candidates ?? []).map((candidate) => ({
+      candidateId: candidate.candidate_id,
+      subjectRef: candidate.subject_ref ?? null,
+      subjectLabel: candidate.subject_label ?? null,
+    })),
     subjectRef: value.subject_ref,
     note: value.note,
     decidedBy: value.decided_by,
@@ -557,6 +611,20 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
     attachmentId: value.attachment_id,
     attachmentSha256: value.attachment_sha256,
     disposition: value.disposition,
+    partSummary: value.part_summary
+      ? {
+          partName: value.part_summary.part_name ?? null,
+          drawingNumber: value.part_summary.drawing_number ?? null,
+          revision: value.part_summary.revision ?? null,
+          sections: (value.part_summary.sections ?? []).map((section) => ({
+            key: section.key,
+            title: section.title,
+            lines: section.lines ?? [],
+            suggested: section.suggested ?? false,
+            evidenceRefs: section.evidence_refs ?? [],
+          })),
+        }
+      : null,
     facts: value.facts.map((fact) => ({
       kind: fact.kind,
       value: fact.value,
@@ -577,10 +645,15 @@ function mapStoredDrawingAnalysis(value: BackendStoredDrawingAnalysis): StoredDr
       code: item.code,
       severity: item.severity,
       affectedField: item.affected_field,
+      relation: item.relation ?? null,
+      resolutionMode: item.resolution_mode ?? null,
       candidates: item.candidates.map((candidate) => ({
         id: candidate.id,
         value: candidate.value,
         confidence: candidate.confidence,
+        subjectRef: candidate.subject_ref ?? null,
+        subjectLabel: candidate.subject_label ?? null,
+        subjectStatus: candidate.subject_status ?? "unknown",
         evidence: candidate.evidence.map((evidence) => ({
           reference: evidence.reference,
           attachmentId: evidence.attachment_id ?? value.attachment_id,
@@ -648,6 +721,51 @@ function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
     drawingAnalysisRevisionHistory: (
       value.drawing_analysis_revision_history ?? []
     ).map(mapDrawingAnalysisRevisionSummary),
+    manufacturingAnalysis: value.manufacturing_analysis
+      ? mapManufacturingAnalysis(value.manufacturing_analysis)
+      : null,
+  };
+}
+
+function mapManufacturingAnalysis(
+  value: BackendManufacturingAnalysis,
+): ManufacturingAnalysis {
+  return {
+    id: value.id,
+    caseFingerprint: value.case_fingerprint,
+    moduleVersion: value.module_version,
+    knowledgeVersion: value.knowledge_version,
+    createdAt: value.created_at,
+    coreConclusions: value.core_conclusions,
+    processRoute: value.process_route.map((item) => ({
+      key: item.key,
+      label: item.label,
+      basis: item.basis,
+      evidenceRefs: item.evidence_refs,
+    })),
+    costDrivers: value.cost_drivers.map((item) => ({
+      key: item.key,
+      label: item.label,
+      reason: item.reason,
+      impact: item.impact,
+      evidenceRefs: item.evidence_refs,
+    })),
+    risks: value.risks.map((item) => ({
+      key: item.key,
+      title: item.title,
+      whyImportant: item.why_important,
+      impact: item.impact,
+      handling: item.handling,
+      severity: item.severity,
+      evidenceRefs: item.evidence_refs,
+    })),
+    missingInputs: value.missing_inputs,
+    customerQuestions: value.customer_questions,
+    internalReviews: value.internal_reviews,
+    autoHandled: value.auto_handled,
+    quoteStatus: value.quote_status,
+    recommendedReply: value.recommended_reply,
+    evidenceRefs: value.evidence_refs,
   };
 }
 
@@ -949,6 +1067,13 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
           candidate_id: input.candidateId ?? null,
           manual_value: input.manualValue ?? null,
           subject_ref: input.subjectRef ?? null,
+          ...(input.acceptedCandidates ? {
+            accepted_candidates: input.acceptedCandidates.map((candidate) => ({
+              candidate_id: candidate.candidateId,
+              subject_ref: candidate.subjectRef ?? null,
+              subject_label: candidate.subjectLabel ?? null,
+            })),
+          } : {}),
           note: input.note ?? "",
         },
       );

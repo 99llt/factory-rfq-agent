@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from factory_rfq.adapters.memory import InMemoryInquiryRepository
-from factory_rfq.api.app import create_app
+from factory_rfq.api.app import TrialDrawingReviewDecisionPayload, create_app
 from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.model import Actor, ActorRole, ArchivedAttachmentRef
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
@@ -57,6 +59,33 @@ class _EvidenceImageRenderer:
 
 
 class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
+    def test_api_bulk_accept_limit_matches_coordination_limit(self) -> None:
+        base = {
+            "message_id": "message-001",
+            "expected_analysis_revision_id": "revision-001",
+            "action": "accept_candidates",
+        }
+        accepted = TrialDrawingReviewDecisionPayload.model_validate(
+            {
+                **base,
+                "accepted_candidates": [
+                    {"candidate_id": f"candidate-{index}"} for index in range(21)
+                ],
+            }
+        )
+        self.assertEqual(len(accepted.accepted_candidates), 21)
+
+        with self.assertRaises(ValidationError):
+            TrialDrawingReviewDecisionPayload.model_validate(
+                {
+                    **base,
+                    "accepted_candidates": [
+                        {"candidate_id": f"candidate-{index}"}
+                        for index in range(4_097)
+                    ],
+                }
+            )
+
     def setUp(self) -> None:
         ids = count(1)
         self.workspace = TrialWorkspace(
@@ -371,6 +400,97 @@ class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
         self.assertEqual(
             self.workspace.drawing_analyses_for_message(self.message_id),
             (self.analysis,),
+        )
+
+    def test_owner_can_accept_all_scope_candidates_with_presented_subject_metadata(
+        self,
+    ) -> None:
+        left = replace(
+            self.candidate_6061,
+            id="candidate-thread-left",
+            value="M6×1-6H",
+            subject_ref="hint:left-hole",
+            subject_label="左侧孔",
+            subject_status="hint",
+        )
+        right = replace(
+            self.candidate_7075,
+            id="candidate-thread-right",
+            value="M8×1.25-6H",
+        )
+        review = replace(
+            self.review,
+            id="review-thread-scope",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="blocker",
+            affected_field="thread",
+            candidates=(left, right),
+            reason_codes=("same_field_scope_not_proven",),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        analysis = replace(
+            self.analysis,
+            blocker_codes=("drawing_fact_scope_uncertain:thread",),
+            review_items=(review,),
+        )
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-api-accept-candidates",
+                customer_ref="trial-customer",
+                redacted_text="两个螺纹分别在不同位置",
+                received_at=NOW,
+                attachments=(
+                    ArchivedAttachmentRef(
+                        id=analysis.attachment_id,
+                        filename="drawing.pdf",
+                        media_type="application/pdf",
+                        size_bytes=100,
+                        sha256=SHA,
+                        storage_key="accepted/attachment-001",
+                    ),
+                ),
+                drawing_analyses=(analysis,),
+            )
+        )
+        revision_id = self.workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[0].id
+
+        response = self.client.post(
+            f"/api/v1/trial/drawing-reviews/{review.id}/decisions",
+            headers={
+                "Authorization": "Bearer owner",
+                "Idempotency-Key": "api-accept-candidates",
+            },
+            json={
+                "message_id": receipt.message_id,
+                "expected_analysis_revision_id": revision_id,
+                "action": "accept_candidates",
+                "accepted_candidates": [
+                    {"candidate_id": left.id, "subject_label": "左侧孔"},
+                    {
+                        "candidate_id": right.id,
+                        "subject_ref": "feature:right-hole",
+                        "subject_label": "右侧孔",
+                    },
+                ],
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        item = response.json()["inquiry"]["drawing_analyses"][0]["review_items"][0]
+        self.assertEqual(item["relation"], "scope_uncertain")
+        self.assertEqual(item["resolution_mode"], "accept_candidates")
+        self.assertEqual(item["candidates"][0]["subject_status"], "hint")
+        decision = item["current_decision"]
+        self.assertEqual(decision["action"], "accept_candidates")
+        self.assertEqual(len(decision["accepted_candidates"]), 2)
+        self.assertTrue(decision["accepted_candidates"][0]["subject_ref"])
+        self.assertEqual(
+            {item["candidate_value"] for item in decision["accepted_candidates"]},
+            {left.value, right.value},
         )
 
     def test_endpoint_rejects_foreign_candidate_and_non_configured_owner(self) -> None:

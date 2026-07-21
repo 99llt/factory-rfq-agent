@@ -7,6 +7,7 @@ from factory_rfq.orchestration import (
     InquiryOrchestrator,
     OrchestratorMode,
     OrchestratorUnavailableError,
+    ShadowOrchestratorAdapter,
     select_orchestrator,
 )
 from factory_rfq.trial.flow import ProcessedTrialWork
@@ -43,6 +44,20 @@ class InquiryOrchestratorTests(unittest.TestCase):
         worker = _Worker(expected)
 
         result = CurrentOrchestratorAdapter(worker).run_once()
+
+        self.assertIs(result, expected)
+        self.assertEqual(worker.calls, 1)
+
+    def test_shadow_adapter_uses_the_worker_that_owns_the_shadow_execution(self) -> None:
+        expected = ProcessedTrialWork(
+            work_item_id="work-shadow",
+            run_id="run-shadow",
+            status="completed",
+            response_id="response-shadow",
+        )
+        worker = _Worker(expected)
+
+        result = ShadowOrchestratorAdapter(worker).run_once()
 
         self.assertIs(result, expected)
         self.assertEqual(worker.calls, 1)

@@ -16,7 +16,11 @@ from factory_rfq.bootstrap import AppSettings, ConfigurationError, build_runtime
 from factory_rfq.domain.commands import AssessRisk, ConfirmRequirements, ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, RequirementSet
 from factory_rfq.drawing.vision import DrawingVisionApiProfile
-from factory_rfq.orchestration import CurrentOrchestratorAdapter, OrchestratorMode
+from factory_rfq.orchestration import (
+    CurrentOrchestratorAdapter,
+    OrchestratorMode,
+    ShadowOrchestratorAdapter,
+)
 from factory_rfq.persistence import Base
 
 
@@ -61,7 +65,7 @@ class BootstrapTests(unittest.TestCase):
             finally:
                 runtime.close()
 
-    def test_runtime_rejects_an_unconfigured_orchestrator_mode(self) -> None:
+    def test_runtime_configures_shadow_without_replacing_the_primary_worker(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "unavailable-orchestrator.db"
             settings = AppSettings(
@@ -70,11 +74,35 @@ class BootstrapTests(unittest.TestCase):
                 owner_actor_id="owner-001",
                 local_archive_path=str(Path(directory) / "attachments"),
                 trial_orchestrator_mode=OrchestratorMode.SHADOW,
+                langgraph_checkpoint_url=(
+                    f"sqlite:///{(Path(directory) / 'langgraph.db').as_posix()}"
+                ),
+            )
+
+            runtime = build_runtime(settings)
+            try:
+                self.assertIsInstance(
+                    runtime.trial_orchestrator,
+                    ShadowOrchestratorAdapter,
+                )
+                self.assertIsNotNone(runtime.langgraph_checkpoints)
+            finally:
+                runtime.close()
+
+    def test_runtime_rejects_an_unconfigured_formal_langgraph_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "unavailable-orchestrator.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+                local_archive_path=str(Path(directory) / "attachments"),
+                trial_orchestrator_mode=OrchestratorMode.LANGGRAPH,
             )
 
             with self.assertRaisesRegex(
                 ConfigurationError,
-                "unavailable runtime: shadow",
+                "unavailable runtime: langgraph",
             ):
                 build_runtime(settings)
 

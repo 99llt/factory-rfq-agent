@@ -24,6 +24,16 @@ class CurrentOrchestratorAdapter:
         return self.worker.run_once()
 
 
+@dataclass(frozen=True, slots=True)
+class ShadowOrchestratorAdapter:
+    """Run the proven worker with an injected no-side-effect shadow execution."""
+
+    worker: InquiryWorkRunner
+
+    def run_once(self) -> ProcessedTrialWork | None:
+        return self.worker.run_once()
+
+
 def select_orchestrator(
     *,
     mode: OrchestratorMode,

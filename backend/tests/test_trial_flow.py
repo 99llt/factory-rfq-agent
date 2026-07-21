@@ -5,6 +5,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event, Thread
 
+from langgraph.checkpoint.memory import InMemorySaver
+
 from factory_rfq.adapters.memory import InMemoryInquiryRepository
 from factory_rfq.agent.contracts import (
     AgentNodeName,
@@ -50,6 +52,7 @@ from factory_rfq.drawing.analysis_module import (
     PackageDrawingFact,
 )
 from factory_rfq.manufacturing import ManufacturingAnalysisModule
+from factory_rfq.orchestration.langgraph_runtime import LangGraphShadowExecution
 from factory_rfq.trial.contracts import (
     AcceptedDrawingReviewCandidate,
     DrawingAnalysisRevisionVersions,
@@ -307,6 +310,47 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(run.total_output_tokens, 30)
         self.assertNotIn("13800138000", repr(agent.turns[0]))
         self.assertIn("[PHONE]", agent.turns[0].message_text)
+
+    def test_shadow_graph_cannot_duplicate_the_primary_response_or_owner_tasks(self) -> None:
+        receipt = self.receive("source-shadow", "6061-T6，100件，15天交付。")
+        scripted = {
+            "candidates": (
+                ("material", "6061-T6"),
+                ("quantity", "100件"),
+                ("requested_delivery_date", "15天"),
+            ),
+            "questions": ("请补充关键公差。",),
+            "draft": "收到，请补充关键公差。",
+        }
+        agent = ScriptedConversationAgent([scripted, scripted])
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        shadow = LangGraphShadowExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-shadow",
+            manufacturing_analysis=manufacturing,
+            shadow_execution=shadow,
+        )
+
+        result = worker.run_once()
+
+        self.assertIsNotNone(result)
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(len(conversation.responses), 1)
+        self.assertEqual(len(conversation.owner_tasks), 0)
+        run = self.workspace.view_run(conversation.responses[0].run_id)
+        shadow_node = next(
+            node for node in run.nodes if node.name == "langgraph_shadow_completed"
+        )
+        self.assertIn(("business_side_effects", "none"), shadow_node.output_summary)
 
     def test_routine_run_auto_confirms_conflict_free_candidates(self) -> None:
         first = self.receive("source-001", "资料齐全")

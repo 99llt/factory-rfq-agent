@@ -105,8 +105,11 @@ from factory_rfq.orchestration import (
     InquiryOrchestrator,
     OrchestratorMode,
     OrchestratorUnavailableError,
+    ShadowOrchestratorAdapter,
     select_orchestrator,
 )
+from factory_rfq.orchestration.checkpoints import CheckpointerHandle, open_checkpointer
+from factory_rfq.orchestration.langgraph_runtime import LangGraphShadowExecution
 from factory_rfq.persistence import (
     SqlAlchemyAttachmentRegistry,
     SqlAlchemyDrawingAnalysisRepository,
@@ -216,6 +219,7 @@ class AppSettings:
     trial_code_version: str = "development"
     trial_worker_id: str = ""
     trial_orchestrator_mode: OrchestratorMode = OrchestratorMode.CUSTOM
+    langgraph_checkpoint_url: str = "sqlite:///./data/langgraph-checkpoints.sqlite3"
     risk_policy: str = "manual-only"
     trial_auto_confirm_requirements: bool = False
     cors_origins: tuple[str, ...] = (
@@ -331,6 +335,10 @@ class AppSettings:
             trial_orchestrator_mode=_parse_orchestrator_mode(
                 values.get("FACTORY_TRIAL_ORCHESTRATOR_MODE", "custom")
             ),
+            langgraph_checkpoint_url=values.get(
+                "FACTORY_LANGGRAPH_CHECKPOINT_URL",
+                "sqlite:///./data/langgraph-checkpoints.sqlite3",
+            ),
             risk_policy=values.get("FACTORY_RISK_POLICY", "manual-only"),
             trial_auto_confirm_requirements=_parse_bool(
                 values.get("FACTORY_TRIAL_AUTO_CONFIRM_REQUIREMENTS", "false")
@@ -398,6 +406,10 @@ class AppSettings:
             raise ConfigurationError("FACTORY_TRIAL_EVENT_PATH must not be empty.")
         if not self.trial_code_version.strip():
             raise ConfigurationError("FACTORY_TRIAL_CODE_VERSION must not be empty.")
+        if not self.langgraph_checkpoint_url.strip():
+            raise ConfigurationError(
+                "FACTORY_LANGGRAPH_CHECKPOINT_URL must not be empty."
+            )
         if self.risk_policy not in {"manual-only", "conservative"}:
             raise ConfigurationError("FACTORY_RISK_POLICY must be 'manual-only' or 'conservative'.")
         if self.environment.lower() == "production":
@@ -453,6 +465,13 @@ class AppSettings:
             ]
             if not self.database_url.startswith(("postgresql://", "postgresql+psycopg://")):
                 missing.append("PostgreSQL FACTORY_DATABASE_URL")
+            if (
+                self.trial_orchestrator_mode is not OrchestratorMode.CUSTOM
+                and not self.langgraph_checkpoint_url.startswith(
+                    ("postgresql://", "postgresql+psycopg://")
+                )
+            ):
+                missing.append("PostgreSQL FACTORY_LANGGRAPH_CHECKPOINT_URL")
             if missing:
                 raise ConfigurationError(
                     "Production configuration is incomplete: " + ", ".join(missing)
@@ -602,6 +621,7 @@ class Runtime:
     knowledge_worker: KnowledgeProcessingWorker | None
     knowledge_search: KnowledgeSearchModule | None
     model_usage: TokenUsageModule
+    langgraph_checkpoints: CheckpointerHandle | None = None
 
     def readiness(self) -> bool:
         try:
@@ -640,6 +660,8 @@ class Runtime:
             return False
 
     def close(self) -> None:
+        if self.langgraph_checkpoints is not None:
+            self.langgraph_checkpoints.close()
         self.engine.dispose()
 
 
@@ -846,6 +868,23 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         owner_actor_id=resolved.owner_actor_id,
         quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
     )
+    manufacturing_analysis = ManufacturingAnalysisModule(clock=clock)
+    langgraph_checkpoints: CheckpointerHandle | None = None
+    shadow_execution: LangGraphShadowExecution | None = None
+    if resolved.trial_orchestrator_mode is OrchestratorMode.SHADOW:
+        try:
+            langgraph_checkpoints = open_checkpointer(
+                resolved.langgraph_checkpoint_url
+            )
+        except (OSError, ValueError) as error:
+            raise ConfigurationError(
+                "FACTORY_LANGGRAPH_CHECKPOINT_URL could not be initialized."
+            ) from error
+        shadow_execution = LangGraphShadowExecution(
+            checkpointer=langgraph_checkpoints.saver,
+            manufacturing=manufacturing_analysis,
+            agent=conversation_agent,
+        )
     trial_worker = TrialWorker(
         workspace=trial_workspace,
         inquiries=inquiries,
@@ -875,13 +914,20 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             if resolved.trial_auto_confirm_requirements
             else None
         ),
-        manufacturing_analysis=ManufacturingAnalysisModule(clock=clock),
+        manufacturing_analysis=manufacturing_analysis,
+        shadow_execution=shadow_execution,
     )
     current_orchestrator = CurrentOrchestratorAdapter(trial_worker)
+    shadow_orchestrator = (
+        ShadowOrchestratorAdapter(trial_worker)
+        if shadow_execution is not None
+        else None
+    )
     try:
         trial_orchestrator = select_orchestrator(
             mode=resolved.trial_orchestrator_mode,
             current=current_orchestrator,
+            shadow=shadow_orchestrator,
         )
     except OrchestratorUnavailableError as error:
         raise ConfigurationError(
@@ -968,6 +1014,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         knowledge_worker=knowledge_worker,
         knowledge_search=knowledge_search,
         model_usage=model_usage,
+        langgraph_checkpoints=langgraph_checkpoints,
     )
 
 

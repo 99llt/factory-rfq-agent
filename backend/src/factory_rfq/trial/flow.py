@@ -78,6 +78,10 @@ from factory_rfq.manufacturing import (
     ManufacturingAnalysisModule,
     ManufacturingAnalysisSnapshot,
 )
+from factory_rfq.orchestration.contracts import (
+    InquiryShadowExecution,
+    InquiryShadowRequest,
+)
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
@@ -126,7 +130,10 @@ from factory_rfq.trial.drawing_review_policy import (
     resolve_drawing_reviews,
 )
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
-from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
+from factory_rfq.trial.inquiry_case import (
+    InquiryCaseSnapshot,
+    build_inquiry_case_snapshot,
+)
 from factory_rfq.trial.workspace import (
     TrialConcurrencyError,
     TrialDrawingAnalysisRevisionStale,
@@ -318,6 +325,7 @@ class TrialWorker:
         drawing_inline_versions: DrawingAnalysisRevisionVersions | None = None,
         routine_auto_confirmer: Callable[..., int] | None = None,
         manufacturing_analysis: ManufacturingAnalysisModule | None = None,
+        shadow_execution: InquiryShadowExecution | None = None,
     ) -> None:
         if not worker_id.strip():
             raise ValueError("worker_id must not be empty")
@@ -343,6 +351,7 @@ class TrialWorker:
         self._settle_failures: dict[str, int] = {}
         self._drawing_analysis = drawing_analysis
         self._manufacturing_analysis = manufacturing_analysis
+        self._shadow_execution = shadow_execution
         self._last_heartbeat_at: datetime | None = None
 
     def run_once(self) -> ProcessedTrialWork | None:
@@ -574,6 +583,19 @@ class TrialWorker:
                     clock=self._clock,
                 ),
             )
+            self._run_shadow_execution(
+                work_id=work.id,
+                run_id=run.id,
+                conversation_id=work.conversation_id,
+                message_id=work.message_id,
+                inquiry_id=inquiry.id,
+                inquiry_version=inquiry.version,
+                case_snapshot=case_snapshot,
+                turn=turn,
+                primary_outcome=outcome,
+                analysis_revision_id=frozen_input.analysis_revision_id,
+                drawing_processing=drawing_processing,
+            )
             completion = _completion_from_outcome(
                 outcome,
                 run_id=run.id,
@@ -634,6 +656,93 @@ class TrialWorker:
                 status="failed",
                 response_id=None,
             )
+
+    def _run_shadow_execution(
+        self,
+        *,
+        work_id: str,
+        run_id: str,
+        conversation_id: str,
+        message_id: str,
+        inquiry_id: str,
+        inquiry_version: int,
+        case_snapshot: InquiryCaseSnapshot,
+        turn: ConversationTurn,
+        primary_outcome: ConversationOutcome,
+        analysis_revision_id: str | None,
+        drawing_processing: bool,
+    ) -> None:
+        """Observe a LangGraph shadow result without changing the primary run."""
+
+        if self._shadow_execution is None:
+            return
+        try:
+            result = self._shadow_execution.run(
+                InquiryShadowRequest(
+                    graph_run_id=f"langgraph-shadow:{run_id}",
+                    work_item_id=work_id,
+                    agent_run_id=run_id,
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                    inquiry_id=inquiry_id,
+                    inquiry_version=inquiry_version,
+                    case_snapshot=case_snapshot,
+                    turn=turn,
+                    primary_outcome=primary_outcome,
+                    analysis_revision_id=analysis_revision_id,
+                    drawing_processing=drawing_processing,
+                )
+            )
+        except Exception:
+            self._workspace.record_node(
+                NodeObservation(
+                    run_id=run_id,
+                    name="langgraph_shadow_failed",
+                    status=NodeStatus.FAILED,
+                    duration_ms=0,
+                    input_summary=(
+                        ("case_fingerprint", case_snapshot.input_fingerprint),
+                    ),
+                    output_summary=(("business_side_effects", "none"),),
+                    evidence_refs=(f"message:{message_id}",),
+                    observed_at=self._clock(),
+                    error_code="shadow_execution_failed",
+                )
+            )
+            return
+        self._workspace.record_node(
+            NodeObservation(
+                run_id=run_id,
+                name="langgraph_shadow_completed",
+                status=NodeStatus.SUCCEEDED,
+                duration_ms=0,
+                input_summary=(
+                    ("case_fingerprint", case_snapshot.input_fingerprint),
+                    ("inquiry_version", str(inquiry_version)),
+                ),
+                output_summary=(
+                    ("status", result.status.value),
+                    ("action_matches", str(result.action_matches).lower()),
+                    (
+                        "send_policy_matches",
+                        str(result.send_policy_matches).lower(),
+                    ),
+                    (
+                        "candidate_fields_match",
+                        str(result.candidate_fields_match).lower(),
+                    ),
+                    (
+                        "question_count_matches",
+                        str(result.requested_question_count_matches).lower(),
+                    ),
+                    ("business_side_effects", "none"),
+                    ("shadow_model_calls", str(result.shadow_model_calls)),
+                ),
+                evidence_refs=(f"message:{message_id}",),
+                observed_at=self._clock(),
+                input_tokens=result.shadow_input_tokens,
+            )
+        )
 
     def _settle_pending_drawing_analyses(self) -> None:
         """Freeze finished drawing analyses and queue one idempotent follow-up run."""

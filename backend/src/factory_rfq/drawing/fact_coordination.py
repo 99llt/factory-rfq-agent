@@ -631,7 +631,7 @@ def _bulk_unscoped_bucket(
             continue
         for left, right in combinations(canonical_group, 2):
             pair = (left.id, right.id) if left.id < right.id else (right.id, left.id)
-            if pair in spatial_subjects:
+            if pair in spatial_subjects or left.kind in _UNSCOPED_EQUAL_VALUE_MERGE_KINDS:
                 same_ids[left.id].add(right.id)
                 same_ids[right.id].add(left.id)
                 reason_codes[left.id].add("canonical_values_equal")
@@ -773,7 +773,10 @@ def _unscoped_relation(
     spatial_subject_ref: str | None,
 ) -> tuple[FactRelation, str, str | None]:
     if left_value == right_value:
-        if spatial_subject_ref is not None:
+        if (
+            spatial_subject_ref is not None
+            or kind in _UNSCOPED_EQUAL_VALUE_MERGE_KINDS
+        ):
             return FactRelation.SAME, "canonical_values_equal", None
         return FactRelation.SCOPE_UNCERTAIN, "canonical_value_scope_not_proven", None
     if kind in _MULTI_VALUE_KINDS:
@@ -849,6 +852,13 @@ _MULTI_VALUE_KINDS = frozenset(
         DrawingFactKind.CAD_EXPLICIT_PMI,
     }
 )
+_UNSCOPED_EQUAL_VALUE_MERGE_KINDS = frozenset(
+    {
+        # Repeated identical roughness marks add evidence but do not create a
+        # business choice. Different roughness values remain scope-uncertain.
+        DrawingFactKind.SURFACE_ROUGHNESS,
+    }
+)
 _APPROVED_COMPLEMENTARY_PROCESSES = frozenset(
     {
         frozenset({"sandblast", "anodize"}),
@@ -883,7 +893,13 @@ def _relationship(
     if scope.relation is _ScopeRelation.DIFFERENT:
         return FactRelation.DIFFERENT_SUBJECT, "subjects_clearly_differ", None
     if left_value == right_value:
-        if scope.relation in {_ScopeRelation.SAME, _ScopeRelation.HINT_SAME}:
+        if (
+            scope.relation in {_ScopeRelation.SAME, _ScopeRelation.HINT_SAME}
+            or (
+                scope.relation is _ScopeRelation.UNKNOWN
+                and left.kind in _UNSCOPED_EQUAL_VALUE_MERGE_KINDS
+            )
+        ):
             return (
                 FactRelation.SAME,
                 "canonical_values_equal",
@@ -1048,6 +1064,8 @@ def _canonical_value(kind: DrawingFactKind, value: str) -> str:
         normalized = re.sub(r"^(?:rev(?:ision)?|版本)\s*[:：-]?\s*", "", normalized)
     elif kind is DrawingFactKind.GENERAL_TOLERANCE:
         normalized = re.sub(r"\s+", "", normalized).rstrip(".。")
+    elif kind is DrawingFactKind.SURFACE_ROUGHNESS:
+        normalized = re.sub(r"\s+", "", normalized)
     return normalized
 
 

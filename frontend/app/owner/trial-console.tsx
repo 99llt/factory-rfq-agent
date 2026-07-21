@@ -636,42 +636,6 @@ function drawingDecisionActionLabel(action: DrawingReviewDecisionAction): string
   }[action];
 }
 
-const BRIEF_DIMENSION_FIELDS = new Set(["dimensional_tolerance", "geometric_tolerance", "unresolved_annotation"]);
-
-function dimensionDigest(analysis: StoredDrawingAnalysis): { envelope: string | null; tightest: number | null; count: number } {
-  const nominals: number[] = [];
-  let tightest: number | null = null;
-  let count = 0;
-  for (const item of analysis.reviewItems) {
-    if (!item.affectedField || !BRIEF_DIMENSION_FIELDS.has(item.affectedField)) continue;
-    count += item.occurrenceCount ?? 1;
-    for (const candidate of item.candidates) {
-      const nominal = /nominal\s+([0-9]+(?:\.[0-9]+)?)/.exec(candidate.value);
-      if (nominal) nominals.push(Number(nominal[1]));
-      const deviation = /(?:deviation|adjacent)\s+([0-9]+(?:\.[0-9]+)?)/.exec(candidate.value);
-      if (deviation) {
-        const value = Number(deviation[1]);
-        if (value > 0 && (tightest === null || value < tightest)) tightest = value;
-      }
-    }
-  }
-  const ordered = [...new Set(nominals)].sort((a, b) => b - a);
-  const envelope = ordered.length >= 2
-    ? `约 ${ordered[0]} × ${ordered[1]}`
-    : ordered.length === 1
-      ? `约 ${ordered[0]}`
-      : null;
-  return { envelope, tightest, count };
-}
-
-function machiningGradeText(tightest: number | null): string | null {
-  if (tightest === null) return null;
-  if (tightest >= 0.2) return "常规加工即可";
-  if (tightest >= 0.05) return "数控精铣级别";
-  if (tightest >= 0.02) return "精密加工";
-  return "磨削 / 慢走丝级别";
-}
-
 const MANUFACTURING_STATUS: Record<ManufacturingAnalysis["quoteStatus"], { label: string; tone: "success" | "warning" | "danger" }> = {
   preliminary_ready: { label: "可初步核价，正式报价仍有条件未齐", tone: "warning" },
   formal_blocked: { label: "信息不足，暂不能核价", tone: "danger" },
@@ -679,10 +643,24 @@ const MANUFACTURING_STATUS: Record<ManufacturingAnalysis["quoteStatus"], { label
   manual_required: { label: "关键项需人工处理", tone: "danger" },
 };
 
-function ManufacturingAnalysisView({ analysis }: { analysis: ManufacturingAnalysis }) {
+function ManufacturingAnalysisView({ analysis, busy, sendReply }: { analysis: ManufacturingAnalysis; busy: boolean; sendReply: (body: string) => Promise<boolean> }) {
   const status = MANUFACTURING_STATUS[analysis.quoteStatus];
+  const [reply, setReply] = useState(analysis.recommendedReply);
+  const [sent, setSent] = useState(false);
+  const manualWorkItems = analysis.manualWorkItems ?? [];
+  const blockers = manualWorkItems.filter((item) => item.workType === "quote_blocker" && item.state === "open");
+  useEffect(() => {
+    setReply(analysis.recommendedReply);
+    setSent(false);
+  }, [analysis.id, analysis.recommendedReply]);
+  const submitReply = () => {
+    const body = reply.trim();
+    if (!body) return;
+    void sendReply(body).then(setSent);
+  };
   return <section className="tc-part-summary tc-manufacturing-analysis" aria-label="制造分析结论">
 <header><div><strong>询盘制造分析</strong><small>系统已消化图纸和客户补充，只展示影响核价的结论</small></div><Badge tone={status.tone}>{status.label}</Badge></header>
+{blockers.length > 0 && <section className="tc-drawing-reviews" aria-label="报价阻塞"><header><strong>报价阻塞 · 优先处理</strong></header>{blockers.map((item) => <article key={item.key} className="tc-drawing-review-card"><header><strong>{item.title}</strong><Badge tone="danger">置顶</Badge></header><p>{item.detail}</p></article>)}</section>}
 <div className="tc-part-summary-grid">
 <article className="tc-part-summary-section"><header><strong>核心结论</strong></header><ol>{analysis.coreConclusions.map((item) => <li key={item}>{item}</li>)}</ol></article>
 <article className="tc-part-summary-section"><header><strong>建议工艺路线</strong></header><ol>{analysis.processRoute.map((item) => <li key={item.key}><b>{item.label}</b><small>{item.basis}</small></li>)}</ol></article>
@@ -692,65 +670,9 @@ function ManufacturingAnalysisView({ analysis }: { analysis: ManufacturingAnalys
 <div className="tc-part-summary-grid">
 <article className="tc-part-summary-section"><header><strong>向客户确认</strong></header>{analysis.customerQuestions.length > 0 ? <ol>{analysis.customerQuestions.map((item) => <li key={item}>{item}</li>)}</ol> : <p>当前没有必须追问客户的问题。</p>}</article>
 <article className="tc-part-summary-section"><header><strong>内部工程复核</strong></header>{analysis.internalReviews.length > 0 ? <ol>{analysis.internalReviews.map((item) => <li key={item}>{item}</li>)}</ol> : <p>当前没有新增工程复核项。</p>}</article>
-<article className="tc-part-summary-section"><header><strong>系统已自动处理</strong></header>{analysis.autoHandled.length > 0 ? <ol>{analysis.autoHandled.map((item) => <li key={item}>{item}</li>)}</ol> : <p>暂无可自动采用的信息。</p>}</article>
 </div>
-<blockquote className="tc-row-quote"><strong>推荐客户回复</strong><p>{analysis.recommendedReply}</p></blockquote>
-<details className="tc-tech-details"><summary>查看分析版本与证据</summary><div className="tc-tech-details-body"><small>{analysis.moduleVersion} · {analysis.knowledgeVersion}</small><code>{analysis.caseFingerprint}</code><small>证据 {analysis.evidenceRefs.length} 项</small></div></details>
-</section>;
-}
-
-function DrawingQuoteBrief({ analysis, processValue, quantityValue }: { analysis: StoredDrawingAnalysis; processValue: string | null; quantityValue?: string | null }) {
-  const factValue = (kind: string) => analysis.facts.find((fact) => fact.kind === kind)?.value ?? null;
-  const partName = factValue("part_name") ?? factValue("drawing_number");
-  const material = [factValue("material"), factValue("heat_treatment")].filter(Boolean).join(" · ") || null;
-  const materialNote = material && /6061|aluminum|铝/i.test(material)
-    ? "易加工 · 刀具损耗低 · 表面处理成熟"
-    : material ? "加工参数需按材质确认" : null;
-  const threadValues = [
-    ...analysis.facts.filter((fact) => fact.kind === "thread").map((fact) => fact.value),
-    ...analysis.reviewItems.filter((item) => item.affectedField === "thread").flatMap((item) => item.candidates.map((candidate) => candidate.value)),
-  ];
-  const processGuess = processValue ?? (threadValues.length > 0 ? "CNC 车削为主（AI 推断）" : null);
-  const digest = dimensionDigest(analysis);
-  const gdtCount = analysis.reviewItems
-    .filter((item) => item.affectedField === "geometric_tolerance")
-    .reduce((total, item) => total + (item.occurrenceCount ?? 1), 0);
-  const fitValue = analysis.reviewItems
-    .flatMap((item) => item.candidates.map((candidate) => /nominal\s+([0-9]+(?:\.[0-9]+)?\s*[hH][0-9])/.exec(candidate.value)?.[1] ?? null))
-    .find((value) => value !== null) ?? null;
-  const precisionText = [
-    gdtCount > 0 ? `形位公差 ${gdtCount} 处` : null,
-    fitValue ? `Ø${fitValue} 精密配合` : null,
-    digest.tightest !== null ? `最严 ±${digest.tightest}` : null,
-  ].filter(Boolean).join(" · ") || "常规";
-  const fineThread = threadValues.some((value) => /M\d+\s*[x×*]\s*0[,.]5/i.test(value));
-  const surfaceValue = factValue("surface_treatment")
-    ?? (analysis.reviewItems.filter((item) => item.affectedField === "surface_treatment").flatMap((item) => item.candidates.map((candidate) => candidate.value)).join(" / ") || null);
-  const surfaceNote = surfaceValue && /anodiz|氧化/i.test(surfaceValue) ? "会增厚尺寸，螺纹与配合面需遮蔽" : null;
-  const roughness = factValue("surface_roughness");
-  const raNumber = roughness ? Number(/([0-9]+(?:[.,][0-9]+)?)/.exec(roughness)?.[1]?.replace(",", ".") ?? "NaN") : Number.NaN;
-  const roughNote = Number.isNaN(raNumber) ? null : raNumber <= 0.8 ? "高要求，成本明显增加" : raNumber <= 3.2 ? "常规机加工要求" : "粗加工要求";
-  const blocking = analysis.reviewItems.filter((item) => item.blocksQuote && item.state !== "resolved");
-  const riskText = blocking.length > 0
-    ? blocking.slice(0, 3).map((item) => DRAWING_ISSUE_LABELS[item.code] ?? drawingFactLabel(item.affectedField ?? "")).join("；") + (blocking.length > 3 ? ` 等 ${blocking.length} 项` : "")
-    : "无阻断项";
-  const rows: { label: string; value: string; note: string | null; tone?: "danger" | "warning" | "ok" }[] = [
-    { label: "零件", value: partName ? readableDrawingValue("part_name", partName) : "未识别", note: null },
-    { label: "材料", value: material ? readableDrawingValue("material", material) : "未识别", note: materialNote },
-    { label: "数量", value: quantityValue ?? "待客户提供", note: quantityValue ? null : "单价随数量大幅变化，必问", tone: quantityValue ? undefined : "warning" },
-    { label: "工艺判断", value: processGuess ?? "待确认", note: threadValues.length > 0 && !processValue ? "按螺纹与槽孔特征推断，待老板确认" : null },
-    { label: "精度要点", value: precisionText, note: digest.tightest !== null ? machiningGradeText(digest.tightest) : null },
-    { label: "螺纹", value: threadValues.slice(0, 3).map((value) => readableDrawingValue("thread", value)).join(" · ") || "无", note: threadValues.length > 0 ? [fineThread ? "含细牙，易烂牙超差" : null, "氧化会影响螺纹尺寸"].filter(Boolean).join(" · ") : null },
-    { label: "表面处理", value: surfaceValue ?? "未识别", note: surfaceNote },
-    { label: "粗糙度", value: roughness ?? "未识别", note: roughNote },
-    { label: "风险", value: riskText, note: null, tone: blocking.length > 0 ? "danger" : "ok" },
-    { label: "成本构成", value: "材料费 + 机时 + 表面处理外发 + 检测", note: "待成本规则入库后自动估算" },
-  ];
-  return <section className="tc-quote-table-wrap" aria-label="报价判断表">
-<table className="tc-quote-table"><tbody>{rows.map((row) => <tr key={row.label} className={row.tone ?? ""}>
-<th>{row.label}</th>
-<td><strong>{row.value}</strong>{row.note && <small>{row.note}</small>}</td>
-</tr>)}</tbody></table>
+<section className="tc-row-quote tc-recommended-reply"><strong>推荐客户回复</strong><textarea rows={4} value={reply} onChange={(event) => { setReply(event.target.value); setSent(false); }} /><div><button type="button" disabled={busy || !reply.trim()} onClick={submitReply}>{busy ? "发送中…" : "发送给客户"}</button>{sent && <small>已发送并留痕；客户测试 Demo 可立即看到。</small>}</div></section>
+<details className="tc-tech-details"><summary>完整识别、自动处理与技术追溯</summary><div className="tc-tech-details-body">{analysis.autoHandled.length > 0 && <><strong>系统已自动处理</strong><ol>{analysis.autoHandled.map((item) => <li key={item}>{item}</li>)}</ol></>}<strong>任务分流</strong><ol>{manualWorkItems.map((item) => <li key={item.key}>{item.workType} · {item.title} · {item.state}</li>)}</ol><small>{analysis.moduleVersion} · {analysis.knowledgeVersion}</small><code>{analysis.caseFingerprint}</code><small>证据 {analysis.evidenceRefs.length} 项</small></div></details>
 </section>;
 }
 
@@ -813,7 +735,7 @@ function PartSummaryCardView({ summary }: { summary: PartSummary }) {
   </section>;
 }
 
-function StoredDrawingAnalysisView({ analysis, busy, decide, loadEvidence, readOnly = false, processValue = null, quantityValue = null, showReviewItems = true, showLegacyQuoteBrief = true }: { analysis: StoredDrawingAnalysis; busy: boolean; decide: DecideDrawingReview; loadEvidence: LoadDrawingEvidence; readOnly?: boolean; processValue?: string | null; quantityValue?: string | null; showReviewItems?: boolean | "terminal"; showLegacyQuoteBrief?: boolean }) {
+function StoredDrawingAnalysisView({ analysis, busy, decide, loadEvidence, readOnly = false, showReviewItems = true }: { analysis: StoredDrawingAnalysis; busy: boolean; decide: DecideDrawingReview; loadEvidence: LoadDrawingEvidence; readOnly?: boolean; showReviewItems?: boolean | "terminal" }) {
   const factSummary = analysis.facts.slice(0, 4).map((fact) => readableDrawingValue(fact.kind, fact.value)).join(" · ");
   const estimate = analysis.quoteEstimate ?? null;
   const reviewAnalysis = showReviewItems === "terminal"
@@ -825,7 +747,6 @@ function StoredDrawingAnalysisView({ analysis, busy, decide, loadEvidence, readO
 <Badge tone={drawingDispositionTone(analysis.disposition)}>{DRAWING_DISPOSITIONS[analysis.disposition]}</Badge>
 </header>
 {analysis.partSummary && <PartSummaryCardView summary={analysis.partSummary} />}
-{showLegacyQuoteBrief && <DrawingQuoteBrief analysis={analysis} processValue={processValue} quantityValue={quantityValue} />}
 {estimate && <QuoteEstimateCard estimate={estimate} />}
 {showReviewItems && reviewAnalysis.reviewItems.length > 0 && <DrawingReviewItemsView analysis={reviewAnalysis} busy={busy} decide={decide} loadEvidence={loadEvidence} readOnly={readOnly} />}
 {showReviewItems === true && analysis.reviewItems.length === 0 && analysis.requiresOwnerReview && <p className="tc-drawing-review">该结果只能作为候选信息，关键要求需要老板复核。</p>}
@@ -1020,8 +941,8 @@ function InquiryBriefLine({ inquiry }: { inquiry: TrialInquiry | null }) {
   const manualQuoteCount = inquiry.drawingAnalyses
     .flatMap((analysis) => analysis.reviewItems)
     .filter((item) => item.blocksQuote && item.state === "unable_to_determine").length;
-  const unconfirmedCount = inquiry.candidates.filter((candidate) => candidate.value && candidate.status !== "confirmed").length;
-  const decisionsLeft = openReviewCount + unconfirmedCount;
+  const conflictCount = inquiry.candidates.filter((candidate) => candidate.status === "conflict").length;
+  const decisionsLeft = openReviewCount + conflictCount;
   const what = part
     ? `这是一份${[material, part].filter(Boolean).join("的")}${quantity ? `，${quantity}` : ""}。`
     : "客户要什么还在整理。";
@@ -1037,12 +958,13 @@ function InquiryBriefLine({ inquiry }: { inquiry: TrialInquiry | null }) {
 
 const CANDIDATE_STATUS_LABELS: Record<string, string> = { candidate: "待确认", confirmed: "已确认", conflict: "有冲突" };
 
-function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void }) {
+function InquiryView({ inquiry, ownerTasks, runs, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote, sendOwnerReply }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; runs: AgentRun[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void; sendOwnerReply: (analysis: ManufacturingAnalysis, body: string) => Promise<boolean> }) {
   const analyses = inquiry?.drawingAnalyses ?? [];
   const unconfirmed = (inquiry?.candidates ?? []).filter((candidate) => candidate.value && candidate.status !== "confirmed");
+  const conflictingCandidates = unconfirmed.filter((candidate) => candidate.status === "conflict");
   const openReviewCount = analyses.flatMap((analysis) => analysis.reviewItems).filter((item) => item.affectsQuote && item.state === "open").length;
   const manualQuoteCount = analyses.flatMap((analysis) => analysis.reviewItems).filter((item) => item.blocksQuote && item.state === "unable_to_determine").length;
-  const decisionCount = unconfirmed.length + openReviewCount;
+  const decisionCount = conflictingCandidates.length + openReviewCount;
   const conflictCount = (inquiry?.candidates ?? []).filter((candidate) => candidate.status === "conflict").length;
   const candidateRank = (candidate?: CandidateRequirement) => !candidate || !candidate.value ? 2 : candidate.status !== "confirmed" ? 0 : 1;
   const sortedFields = [...(Object.keys(FIELDS) as RequirementField[])].sort((a, b) => {
@@ -1053,14 +975,17 @@ function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, 
   return <div className="tc-stack">
 <InquiryBriefLine inquiry={inquiry} />
 {decisionCount === 0 && inquiry && <button type="button" className="tc-goto-quote" onClick={openManualQuote}>{manualQuoteCount > 0 ? "去人工报价 →" : "信息齐了，去准备报价 →"}</button>}
-<Panel title="AI 读图结论" detail="判断表和报价草案都在这里；要拍板的复核项在下方待办区。" aside={<Badge tone="warning">结果需老板复核</Badge>} id="tc-panel-drawing">
-  {inquiry?.manufacturingAnalysis && <ManufacturingAnalysisView analysis={inquiry.manufacturingAnalysis} />}
-  <DrawingAnalysisRevisionStatus active={inquiry?.activeDrawingAnalysisRevision ?? null} history={inquiry?.drawingAnalysisRevisionHistory ?? []} busy={busy} requestReanalysis={requestDrawingReanalysis} loadRevision={loadDrawingRevision} loadEvidence={loadDrawingEvidence} />
-  {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.analysisRevisionId ?? "legacy"}:${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} loadEvidence={loadDrawingEvidence} processValue={inquiry.candidates.find((candidate) => candidate.field === "process")?.value ?? null} quantityValue={inquiry.candidates.find((candidate) => candidate.field === "quantity")?.value ?? null} showReviewItems="terminal" showLegacyQuoteBrief={!inquiry.manufacturingAnalysis} />)}</div>}
+<Panel title="询盘分析" detail="默认只展示报价结论、工艺、成本、风险和下一步；完整识别信息在折叠区。" id="tc-panel-drawing">
+  {inquiry?.manufacturingAnalysis ? <ManufacturingAnalysisView analysis={inquiry.manufacturingAnalysis} busy={busy} sendReply={(body) => sendOwnerReply(inquiry.manufacturingAnalysis!, body)} /> : <Empty title="制造分析尚未完成" detail="Worker 完成客户信息与图纸合流后，这里会出现持久化分析结果。" />}
+  <details className="tc-panel-fold"><summary><span><strong>完整图纸识别、OCR 与分析版本</strong><small>所有尺寸、哈希、模型版本、历史结果和重新识别入口</small></span></summary>
+    <DrawingAnalysisRevisionStatus active={inquiry?.activeDrawingAnalysisRevision ?? null} history={inquiry?.drawingAnalysisRevisionHistory ?? []} busy={busy} requestReanalysis={requestDrawingReanalysis} loadRevision={loadDrawingRevision} loadEvidence={loadDrawingEvidence} />
+    {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.analysisRevisionId ?? "legacy"}:${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} loadEvidence={loadDrawingEvidence} showReviewItems="terminal" />)}</div>}
+  </details>
+  <details className="tc-panel-fold"><summary><span><strong>Agent 节点日志</strong><small>{runs.length} 次运行；仅用于排查，不占用默认页面</small></span></summary><ol>{runs.map((run) => <li key={run.id}><strong>{run.actionLabel}</strong> · {run.status} · {run.durationMs} ms · {run.inputTokens + run.outputTokens} Token<details><summary>查看节点</summary><ol>{run.nodes.map((node) => <li key={node.id}>{node.nodeLabel} · {node.durationMs} ms · {node.errorCode ?? "成功"}</li>)}</ol></details></li>)}</ol></details>
 </Panel>
 {decisionCount > 0 && <Panel title={`要你拍板 · ${decisionCount} 件事`} detail="处理完就可以报价；其余信息 AI 已整理好，在上方和下方折叠区。" id="tc-panel-decisions">
 <div className="tc-decision-queue">
-{unconfirmed.map((candidate) => <article className="tc-candidate-row" key={candidate.id}>
+{conflictingCandidates.map((candidate) => <article className="tc-candidate-row" key={candidate.id}>
 <div><small>{FIELDS[candidate.field]}</small><strong>{candidate.value}</strong>{candidate.conflictingValues.length > 0 ? <em className="tc-row-quote">另有写法：{candidate.conflictingValues.join(" ↔ ")}</em> : candidate.evidence[0] && <em className="tc-row-quote">“{candidate.evidence[0].quote}”</em>}</div>
 <span>AI 把握 {candidate.confidence === null ? "未知" : `${Math.round(candidate.confidence * 100)}%`}</span>
 <button disabled={busy} onClick={() => confirm(candidate)}>{candidate.status === "conflict" ? "定为最终值" : "就按这个"}</button>
@@ -1089,24 +1014,24 @@ function InquiryView({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, 
 </div>;
 }
 
-function OwnerView({ inquiry, tasks, busy, command }: { inquiry: TrialInquiry | null; tasks: OwnerTask[]; busy: boolean; command: (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => void }) {
-  const [amount, setAmount] = useState(""); const [note, setNote] = useState(""); const [checked, setChecked] = useState(false);
-  const open = tasks.filter((t) => t.state === "open");
+function OwnerView({ inquiry, tasks, busy, command }: { inquiry: TrialInquiry | null; tasks: OwnerTask[]; busy: boolean; command: (kind: "quote" | "review" | "accept", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => void }) {
+  const [amount, setAmount] = useState(""); const [note, setNote] = useState("");
+  const open = tasks.filter((t) => t.state === "open" && t.kind !== "production_review");
   return <div className="tc-stack">
-<Panel title="老板处理流程" detail="单用户全权限，但两次审核是独立节点。" aside={<Badge tone="violet">固定老板</Badge>}>
-<ol className="tc-flow">{["手工录入测试报价", "报价一审", "客户接受候选", "生产二审"].map((x, i) => <li key={x}>
+<Panel title="老板报价流程" detail="当前阶段止于报价与客户回复，不进入生产放行。" aside={<Badge tone="violet">固定老板</Badge>}>
+<ol className="tc-flow">{["AI 整理询盘", "手工录入测试报价", "老板报价审批", "记录客户反馈"].map((x, i) => <li key={x}>
 <b>{i + 1}</b>
 <span>{x}</span>
 </li>)}</ol>
-<div className="tc-note">未经审批不会发送价格或放行生产。报价一审与生产二审不能合并。</div>
+<div className="tc-note">未经老板审批不会发送价格；生产放行不在当前系统范围内。</div>
 </Panel>
 <div className="tc-two">
 <Panel title="待处理事项" detail={`${open.length} 项真实状态机待办`}>{!open.length ? <Empty title="当前没有老板待办" detail="Agent 转人工、报价待审或生产二审会出现在这里。" /> : <div className="tc-tasks">{open.map((t) => <article key={t.id}>
-<Badge tone={t.kind}>{t.kind}</Badge>
+<Badge tone={t.kind}>{t.manualWorkType}</Badge>
 <time>{t.createdAt}</time>
 <h3>{t.title}</h3>
 <p>{t.reason}</p>
-<small>证据：{t.evidenceSummary}</small>{t.kind === "quote_review" && <button disabled={busy} onClick={() => command("review", { taskId: t.id, note })}>{t.title}</button>}{t.kind === "customer_acceptance" && <button disabled={busy} onClick={() => command("accept", { taskId: t.id })}>确认客户接受</button>}{t.kind === "production_review" && <button disabled={busy || !checked} onClick={() => command("release", { taskId: t.id, note })}>批准生产二审</button>}</article>)}</div>}</Panel>
+<small>证据：{t.evidenceSummary}</small>{t.kind === "quote_review" && <button disabled={busy} onClick={() => command("review", { taskId: t.id, note })}>{t.title}</button>}{t.kind === "customer_acceptance" && <button disabled={busy} onClick={() => command("accept", { taskId: t.id })}>确认客户接受</button>}</article>)}</div>}</Panel>
 <div className="tc-stack">
 <Panel title="手工录入测试报价" detail="首版不让模型编造价格">
 <form className="tc-form" onSubmit={(e) => { e.preventDefault(); command("quote", { amount, validDays: 7, note }); }}>
@@ -1116,10 +1041,6 @@ function OwnerView({ inquiry, tasks, busy, command }: { inquiry: TrialInquiry | 
 </label>
 <button disabled={!inquiry || !amount || busy}>保存测试报价草案</button>
 </form>
-</Panel>
-<Panel title="生产二审核对">
-<label className="tc-check">
-<input type="checkbox" checked={checked} onChange={(e) => setChecked(e.target.checked)} />我已独立核对客户接受版本和生产前置条件</label>
 </Panel>
 </div>
 </div>
@@ -1248,7 +1169,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
   const current = data.inquiry; const requireInquiry = () => { if (!current) throw new Error("请先发送测试询盘"); return current; };
   const isCustomerDemo = current?.sourceChannel === "customer_demo";
   const evalRun = (runId: string, x: RunEvaluationInput) => { void exec(() => gateway.evaluateResponse(session.accessToken, { commandId: id(), runId, ...x }), "评价已保存"); };
-  const ownerCommand = (kind: "quote" | "review" | "accept" | "release", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => { const q = requireInquiry(); const base = { commandId: id(), inquiryId: q.id, expectedVersion: q.version }; const work = kind === "quote" ? () => gateway.submitManualQuote(session.accessToken, { ...base, amount: input.amount!, currency: "CNY", validDays: input.validDays!, note: input.note ?? "" }) : kind === "review" ? () => gateway.approveQuote(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }) : kind === "accept" ? () => gateway.confirmCustomerAcceptance(session.accessToken, { ...base, taskId: input.taskId! }) : () => gateway.approveProduction(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }); void exec(work, "老板操作已记录"); };
+  const ownerCommand = (kind: "quote" | "review" | "accept", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => { const q = requireInquiry(); const base = { commandId: id(), inquiryId: q.id, expectedVersion: q.version }; const work = kind === "quote" ? () => gateway.submitManualQuote(session.accessToken, { ...base, amount: input.amount!, currency: "CNY", validDays: input.validDays!, note: input.note ?? "" }) : kind === "review" ? () => gateway.approveQuote(session.accessToken, { ...base, taskId: input.taskId!, note: input.note ?? "" }) : () => gateway.confirmCustomerAcceptance(session.accessToken, { ...base, taskId: input.taskId! }); void exec(work, "老板操作已记录"); };
   const decideDrawingReview = (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => {
     const analysisRevisionId = analysis.analysisRevisionId;
     if (analysisRevisionId === null) {
@@ -1286,7 +1207,16 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })}
     />;
   } else if (view === "inquiry") {
-    content = <InquiryView inquiry={current} ownerTasks={data.ownerTasks} busy={busy} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} requestDrawingReanalysis={requestDrawingReanalysis} loadDrawingEvidence={loadDrawingEvidence} loadDrawingRevision={loadDrawingRevision} confirm={(candidate) => {
+    content = <InquiryView inquiry={current} ownerTasks={data.ownerTasks} runs={data.runs} busy={busy} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} requestDrawingReanalysis={requestDrawingReanalysis} loadDrawingEvidence={loadDrawingEvidence} loadDrawingRevision={loadDrawingRevision} sendOwnerReply={(analysis, body) => {
+      const inquiry = requireInquiry();
+      return exec(() => gateway.sendOwnerReply(session.accessToken, {
+        commandId: id(),
+        conversationId: inquiry.conversationId,
+        manufacturingAnalysisId: analysis.id,
+        expectedCaseFingerprint: analysis.caseFingerprint,
+        body,
+      }), "推荐回复已发送给客户");
+    }} confirm={(candidate) => {
       const inquiry = requireInquiry();
       void exec(() => gateway.confirmCandidate(session.accessToken, {
         commandId: id(),
@@ -1783,6 +1713,11 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
 .tc-goto-quote{display:block;width:100%;padding:13px 16px;border:1px solid var(--g);border-radius:10px;color:#fff;background:var(--g);font-size:13.5px;font-weight:700;text-align:center;box-shadow:0 3px 10px rgba(21,90,65,.2);transition:background .15s}
 .tc-goto-quote:hover{background:var(--g-strong)}
 .tc-row-quote{display:block;margin-top:3px;max-width:52ch;color:var(--faint);font-size:11px;font-style:normal;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tc-recommended-reply{margin-top:12px;max-width:none;padding:12px;border:1px solid var(--line);border-radius:10px;background:#fff;overflow:visible;white-space:normal}
+.tc-recommended-reply>strong{display:block;margin-bottom:8px;color:var(--ink);font-size:13px}
+.tc-recommended-reply textarea{box-sizing:border-box;width:100%;resize:vertical;border:1px solid var(--line);border-radius:8px;padding:10px;color:var(--ink);font:inherit;line-height:1.6;background:var(--soft)}
+.tc-recommended-reply>div{display:flex;align-items:center;gap:10px;margin-top:8px}
+.tc-recommended-reply small{color:var(--g);font-size:11px}
 .tc-draft-pending{color:var(--muted);font-size:11px}
 
 /* ================= 响应式 ================= */

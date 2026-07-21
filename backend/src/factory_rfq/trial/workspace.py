@@ -72,6 +72,8 @@ from factory_rfq.trial.contracts import (
     RequestDrawingReanalysis,
     ResponseEvaluation,
     ResponseEvaluationInput,
+    ResponseOrigin,
+    SendOwnerReply,
     SettleDrawingReanalysis,
     SettleInitialDrawingAnalysis,
     StoredTrialEvent,
@@ -250,6 +252,7 @@ class _State:
     manufacturing_analysis_ids_by_conversation: dict[str, list[str]] = field(
         default_factory=dict
     )
+    owner_reply_response_id_by_command: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self) -> _State:
         """Container-level copy; values are frozen contracts safe to share."""
@@ -346,6 +349,9 @@ class _State:
                 key: list(value)
                 for key, value in self.manufacturing_analysis_ids_by_conversation.items()
             },
+            owner_reply_response_id_by_command=dict(
+                self.owner_reply_response_id_by_command
+            ),
         )
 
 
@@ -2316,6 +2322,8 @@ class TrialWorkspace:
             state = self._load()
             if command.response_id not in state.responses:
                 raise KeyError(command.response_id)
+            if state.responses[command.response_id].origin is not ResponseOrigin.AGENT:
+                raise ValueError("only Agent responses can be evaluated or replayed")
             existing_id = state.evaluation_id_by_command.get(command.command_id)
             if existing_id is not None:
                 existing = state.evaluations[existing_id]
@@ -2419,6 +2427,70 @@ class TrialWorkspace:
                 (),
             )
         )
+
+    def send_owner_reply(self, command: SendOwnerReply) -> AgentResponse:
+        """Append an owner-approved customer reply bound to one persisted brief."""
+
+        for _ in range(20):
+            state = self._load()
+            conversation = self._conversation(state, command.conversation_id)
+            existing_id = state.owner_reply_response_id_by_command.get(
+                command.command_id
+            )
+            if existing_id is not None:
+                existing = state.responses[existing_id]
+                if _same_owner_reply(existing, command):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "owner reply command id was reused with different content"
+                )
+            if conversation.status is not ConversationStatus.OPEN:
+                raise ValueError("owner reply requires an open conversation")
+            analysis_ids = state.manufacturing_analysis_ids_by_conversation.get(
+                conversation.id,
+                (),
+            )
+            if not analysis_ids:
+                raise ValueError("owner reply requires a persisted manufacturing analysis")
+            latest = state.manufacturing_analyses[analysis_ids[-1]]
+            if (
+                latest.id != command.manufacturing_analysis_id
+                or latest.case_fingerprint != command.expected_case_fingerprint
+            ):
+                raise ValueError("manufacturing analysis changed; refresh before sending")
+            if not conversation.message_ids:
+                raise ValueError("owner reply requires a customer message")
+            response_id = self._new_id()
+            event = _event(
+                "owner_reply_sent",
+                command.sent_at,
+                {
+                    "id": response_id,
+                    "command_id": command.command_id,
+                    "conversation_id": conversation.id,
+                    "message_id": conversation.message_ids[-1],
+                    "redacted_text": command.redacted_text,
+                    "manufacturing_analysis_id": command.manufacturing_analysis_id,
+                    "sent_by": command.sent_by,
+                },
+            )
+            if self._commit(state, (event,)):
+                return AgentResponse(
+                    id=response_id,
+                    run_id=f"owner-reply:{response_id}",
+                    message_id=conversation.message_ids[-1],
+                    conversation_id=conversation.id,
+                    action=TrialAgentAction.REPLY,
+                    redacted_text=command.redacted_text,
+                    requested_fields=(),
+                    guided_fields=(),
+                    created_at=command.sent_at,
+                    customer_intent=None,
+                    origin=ResponseOrigin.OWNER,
+                    manufacturing_analysis_id=command.manufacturing_analysis_id,
+                    sent_by=command.sent_by,
+                )
+        raise TrialConcurrencyError("Could not send owner reply after 20 retries.")
 
     def replay(
         self,
@@ -3163,6 +3235,49 @@ class TrialWorkspace:
                     manufacturing_analysis.conversation_id,
                     [],
                 ).append(manufacturing_analysis.id)
+        elif event.kind == "owner_reply_sent":
+            conversation_id = _text(payload, "conversation_id")
+            message_id = _text(payload, "message_id")
+            if conversation_id not in state.conversations:
+                raise ValueError("owner reply references an unknown conversation")
+            if message_id not in state.messages:
+                raise ValueError("owner reply references an unknown message")
+            if state.messages[message_id].conversation_id != conversation_id:
+                raise ValueError("owner reply message belongs to another conversation")
+            analysis_id = _text(payload, "manufacturing_analysis_id")
+            manufacturing_analysis_ref = state.manufacturing_analyses.get(analysis_id)
+            if (
+                manufacturing_analysis_ref is None
+                or manufacturing_analysis_ref.conversation_id != conversation_id
+            ):
+                raise ValueError("owner reply references an invalid manufacturing analysis")
+            owner_reply_command_id = _text(payload, "command_id")
+            if owner_reply_command_id in state.owner_reply_response_id_by_command:
+                raise ValueError("duplicate owner reply command id")
+            response = AgentResponse(
+                id=_text(payload, "id"),
+                run_id=f"owner-reply:{_text(payload, 'id')}",
+                message_id=message_id,
+                conversation_id=conversation_id,
+                action=TrialAgentAction.REPLY,
+                redacted_text=_text(payload, "redacted_text"),
+                requested_fields=(),
+                guided_fields=(),
+                created_at=event.occurred_at,
+                customer_intent=None,
+                origin=ResponseOrigin.OWNER,
+                manufacturing_analysis_id=analysis_id,
+                sent_by=_text(payload, "sent_by"),
+            )
+            if response.id in state.responses:
+                raise ValueError("duplicate owner reply response id")
+            state.responses[response.id] = response
+            state.response_ordinal_by_id[response.id] = ordinal
+            state.response_ids_by_message.setdefault(message_id, []).append(response.id)
+            state.conversations[conversation_id].response_ids.append(response.id)
+            state.owner_reply_response_id_by_command[
+                owner_reply_command_id
+            ] = response.id
         elif event.kind == "conversation_closed":
             conversation = state.conversations[_text(payload, "conversation_id")]
             conversation.status = ConversationStatus.CLOSED
@@ -3872,6 +3987,16 @@ def _same_evaluation(
         and existing.expected_candidates == command.expected_candidates
         and existing.issue_tags == command.issue_tags
         and existing.note == command.note
+    )
+
+
+def _same_owner_reply(existing: AgentResponse, command: SendOwnerReply) -> bool:
+    return (
+        existing.origin is ResponseOrigin.OWNER
+        and existing.conversation_id == command.conversation_id
+        and existing.manufacturing_analysis_id == command.manufacturing_analysis_id
+        and existing.redacted_text == command.redacted_text
+        and existing.sent_by == command.sent_by
     )
 
 

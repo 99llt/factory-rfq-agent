@@ -95,6 +95,25 @@ export interface ManufacturingRisk {
   evidenceRefs: string[];
 }
 
+export type ManualWorkType =
+  | "customer_question"
+  | "internal_engineering"
+  | "quick_confirm"
+  | "system_retry"
+  | "hidden"
+  | "quote_blocker";
+
+export interface ManualWorkItem {
+  key: string;
+  workType: ManualWorkType;
+  title: string;
+  detail: string;
+  priority: number;
+  ownerActionRequired: boolean;
+  state: "open" | "auto_handled" | "hidden";
+  evidenceRefs: string[];
+}
+
 export interface ManufacturingAnalysis {
   id: string;
   caseFingerprint: string;
@@ -112,6 +131,8 @@ export interface ManufacturingAnalysis {
   quoteStatus: ManufacturingQuoteStatus;
   recommendedReply: string;
   evidenceRefs: string[];
+  ownerActionCount: number;
+  manualWorkItems: ManualWorkItem[];
 }
 
 export interface DrawingAnalysisRevisionProvenance {
@@ -156,6 +177,7 @@ export type OwnerTaskKind =
 export interface OwnerTask {
   id: string;
   kind: OwnerTaskKind;
+  manualWorkType: ManualWorkType;
   title: string;
   reason: string;
   createdAt: string;
@@ -462,6 +484,7 @@ export interface TrialConsoleGateway {
   uploadAttachment(token: string, input: { file: File; customerRef: string }): Promise<UploadedAttachment>;
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
+  sendOwnerReply(token: string, input: { commandId: string; conversationId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; body: string }): Promise<TrialSnapshot>;
   decideDrawingReview(token: string, input: DrawingReviewDecisionInput): Promise<TrialSnapshot>;
   requestDrawingReanalysis(token: string, input: { commandId: string; messageId: string; expectedAnalysisRevisionId: string }): Promise<TrialSnapshot>;
   fetchDrawingEvidenceImage(token: string, input: { messageId: string; analysisRevisionId: string; evidenceReference: string; mode: "crop" | "page" }): Promise<Blob>;

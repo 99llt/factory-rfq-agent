@@ -119,6 +119,17 @@ interface BackendManufacturingAnalysis {
   quote_status: ManufacturingAnalysis["quoteStatus"];
   recommended_reply: string;
   evidence_refs: string[];
+  owner_action_count?: number;
+  manual_work_items?: Array<{
+    key: string;
+    work_type: ManufacturingAnalysis["manualWorkItems"][number]["workType"];
+    title: string;
+    detail: string;
+    priority: number;
+    owner_action_required: boolean;
+    state: ManufacturingAnalysis["manualWorkItems"][number]["state"];
+    evidence_refs: string[];
+  }>;
 }
 
 interface BackendDrawingAnalysisRevisionSummary {
@@ -285,6 +296,7 @@ interface BackendStoredDrawingAnalysis {
 interface BackendOwnerTask {
   id: string;
   kind: OwnerTask["kind"];
+  work_type?: OwnerTask["manualWorkType"];
   title: string;
   reason: string;
   created_at: string;
@@ -766,6 +778,17 @@ function mapManufacturingAnalysis(
     quoteStatus: value.quote_status,
     recommendedReply: value.recommended_reply,
     evidenceRefs: value.evidence_refs,
+    ownerActionCount: value.owner_action_count ?? 0,
+    manualWorkItems: (value.manual_work_items ?? []).map((item) => ({
+      key: item.key,
+      workType: item.work_type,
+      title: item.title,
+      detail: item.detail,
+      priority: item.priority,
+      ownerActionRequired: item.owner_action_required,
+      state: item.state,
+      evidenceRefs: item.evidence_refs,
+    })),
   };
 }
 
@@ -773,6 +796,7 @@ function mapOwnerTask(value: BackendOwnerTask): OwnerTask {
   return {
     id: value.id,
     kind: value.kind,
+    manualWorkType: value.work_type ?? "internal_engineering",
     title: value.title,
     reason: value.reason,
     createdAt: value.created_at,
@@ -1053,6 +1077,19 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
         attachment_ids: input.attachmentIds,
       });
       return waitForWorker(token, beforeRunIds, snapshot).catch(() => snapshot);
+    },
+
+    sendOwnerReply(token, input) {
+      return mutation(
+        `/conversations/${encodeURIComponent(input.conversationId)}/owner-replies`,
+        token,
+        input.commandId,
+        {
+          manufacturing_analysis_id: input.manufacturingAnalysisId,
+          expected_case_fingerprint: input.expectedCaseFingerprint,
+          body: input.body,
+        },
+      );
     },
 
     decideDrawingReview(token, input) {

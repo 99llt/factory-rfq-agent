@@ -74,11 +74,13 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
         analysis = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
         workspace.record_manufacturing_analysis(analysis)
 
-        payload = TrialPresenter(
+        presenter = TrialPresenter(
             workspace=workspace,
             inquiries=NoInquiries(),
             clock=lambda: NOW,
-        ).snapshot()
+        )
+        payload = presenter.snapshot()
+        refreshed = presenter.snapshot()
 
         inquiry = payload["inquiry"]
         assert isinstance(inquiry, dict)
@@ -88,6 +90,13 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
         self.assertEqual(presented["quote_status"], "formal_blocked")
         self.assertEqual(len(presented["cost_drivers"]), 3)
         self.assertIn("recommended_reply", presented)
+        self.assertEqual(presented["manual_work_items"][0]["work_type"], "quote_blocker")
+        self.assertEqual(presented["owner_action_count"], 0)
+        self.assertEqual(
+            refreshed["inquiry"]["manufacturing_analysis"]["id"],
+            analysis.id,
+        )
+        self.assertEqual(len(workspace.manufacturing_analysis_history(receipt.conversation_id)), 1)
 
     def test_drawing_presenter_exposes_a_blocked_quote_estimate_without_prices(self) -> None:
         workspace = TrialWorkspace(

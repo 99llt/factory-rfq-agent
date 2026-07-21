@@ -1,5 +1,8 @@
 from .analysis import ManufacturingAnalysisModule
 from .contracts import (
+    ManualWorkItem,
+    ManualWorkState,
+    ManualWorkType,
     ManufacturingAnalysisSnapshot,
     ManufacturingCostDriver,
     ManufacturingProcessStep,
@@ -9,6 +12,9 @@ from .contracts import (
 
 __all__ = [
     "ManufacturingAnalysisModule",
+    "ManualWorkItem",
+    "ManualWorkState",
+    "ManualWorkType",
     "ManufacturingAnalysisSnapshot",
     "ManufacturingCostDriver",
     "ManufacturingProcessStep",

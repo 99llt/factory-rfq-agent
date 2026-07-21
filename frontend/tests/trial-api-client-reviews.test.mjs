@@ -74,6 +74,17 @@ test("trial adapter maps drawing review items without losing candidate evidence"
         quote_status: "preliminary_ready",
         recommended_reply: "图纸分析已完成，请提供STEP模型。",
         evidence_refs: [reference],
+        owner_action_count: 1,
+        manual_work_items: [{
+          key: "quote-blocker:drawing-review",
+          work_type: "quote_blocker",
+          title: "报价关键图纸项尚未解决",
+          detail: "仍有一项真冲突。",
+          priority: 100,
+          owner_action_required: true,
+          state: "open",
+          evidence_refs: [reference],
+        }],
       },
       active_drawing_analysis_revision: {
         id: "analysis-revision-002",
@@ -203,10 +214,43 @@ test("trial adapter maps drawing review items without losing candidate evidence"
   assert.equal(mapped.inquiry.manufacturingAnalysis.quoteStatus, "preliminary_ready");
   assert.equal(mapped.inquiry.manufacturingAnalysis.processRoute[0].label, "CNC车削");
   assert.equal(mapped.inquiry.manufacturingAnalysis.risks[0].handling, "量规检测");
+  assert.equal(mapped.inquiry.manufacturingAnalysis.ownerActionCount, 1);
+  assert.equal(mapped.inquiry.manufacturingAnalysis.manualWorkItems[0].workType, "quote_blocker");
   assert.deepEqual(
     review.candidates[0].evidence[0].normalizedBoundingBox,
     [0.7, 0.4, 0.1, 0.03],
   );
+});
+
+test("trial adapter sends an edited persisted manufacturing reply idempotently", async () => {
+  const { createTrialConsoleGateway } = await loadApiClient();
+  const calls = [];
+  const gateway = createTrialConsoleGateway({
+    baseUrl: "https://factory.example/",
+    fetch: async (input, init) => {
+      calls.push({ input: String(input), init });
+      return new Response(JSON.stringify(emptyBackendSnapshot), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  await gateway.sendOwnerReply("owner-token", {
+    commandId: "owner-reply-command-001",
+    conversationId: "conversation/001",
+    manufacturingAnalysisId: "manufacturing-001",
+    expectedCaseFingerprint: "f".repeat(64),
+    body: "请补充STEP模型。",
+  });
+
+  assert.equal(calls[0].input, "https://factory.example/api/v1/trial/conversations/conversation%2F001/owner-replies");
+  assert.equal(calls[0].init.headers["Idempotency-Key"], "owner-reply-command-001");
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    manufacturing_analysis_id: "manufacturing-001",
+    expected_case_fingerprint: "f".repeat(64),
+    body: "请补充STEP模型。",
+  });
 });
 
 test("trial adapter maps the drawing quote estimate without changing money units", async () => {

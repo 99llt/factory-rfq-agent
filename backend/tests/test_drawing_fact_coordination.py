@@ -16,6 +16,32 @@ from factory_rfq.drawing.model import DrawingFactKind
 
 
 class DrawingFactCoordinationTests(unittest.TestCase):
+    def test_duplicate_ra_2_5_is_merged_without_owner_review(self) -> None:
+        result = coordinate_facts(
+            (
+                _observation("roughness-ocr", DrawingFactKind.SURFACE_ROUGHNESS, "Ra 2.5"),
+                _observation("roughness-vision", DrawingFactKind.SURFACE_ROUGHNESS, "Ra2,5"),
+            )
+        )
+
+        self.assertEqual(result.relationships[0].relation, FactRelation.SAME)
+        self.assertEqual(result.issues, ())
+        self.assertEqual(
+            result.outcome_for("roughness-ocr").same_observation_ids,
+            ("roughness-vision",),
+        )
+
+    def test_different_unscoped_roughness_values_are_not_forced_into_a_conflict(self) -> None:
+        result = coordinate_facts(
+            (
+                _observation("roughness-a", DrawingFactKind.SURFACE_ROUGHNESS, "Ra 1.6"),
+                _observation("roughness-b", DrawingFactKind.SURFACE_ROUGHNESS, "Ra 3.2"),
+            )
+        )
+
+        self.assertEqual(result.relationships[0].relation, FactRelation.SCOPE_UNCERTAIN)
+        self.assertEqual(result.issues[0].code, "drawing_fact_scope_uncertain")
+
     def test_policy_v2_keeps_equal_unscoped_occurrences_distinct(self) -> None:
         result = coordinate_facts(
             (

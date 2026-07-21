@@ -260,6 +260,14 @@ class TrialMessagePayload(BaseModel):
     attachment_ids: list[str] = Field(default_factory=list, max_length=5)
 
 
+class TrialOwnerReplyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    manufacturing_analysis_id: str = Field(min_length=1, max_length=200)
+    expected_case_fingerprint: str = Field(min_length=1, max_length=128)
+    body: str = Field(min_length=1, max_length=4_000)
+
+
 class DrawingAnalysisPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -893,6 +901,36 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
+        )
+
+    @api.post(
+        "/api/v1/trial/conversations/{conversation_id}/owner-replies",
+        tags=["trial"],
+    )
+    def send_trial_owner_reply(
+        conversation_id: str,
+        payload: TrialOwnerReplyPayload,
+        context: CommandContext = Depends(authenticated_owner_command),
+    ) -> object:
+        if trial_commands is None or trial_presenter is None:
+            raise HTTPException(status_code=503, detail="Trial workspace is not configured.")
+        try:
+            selected_conversation_id = trial_commands.send_owner_reply(
+                command_id=context.command_id,
+                actor=context.actor,
+                conversation_id=conversation_id,
+                manufacturing_analysis_id=payload.manufacturing_analysis_id,
+                expected_case_fingerprint=payload.expected_case_fingerprint,
+                body=payload.body,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail="Trial conversation not found.") from error
+        except TrialIdempotencyConflict as error:
+            raise _trial_idempotency_conflict() from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return jsonable_encoder(
+            trial_presenter.snapshot(conversation_id=selected_conversation_id)
         )
 
     @api.get("/api/v1/trial/workspace", tags=["trial"])

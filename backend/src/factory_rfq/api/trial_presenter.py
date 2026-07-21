@@ -281,10 +281,12 @@ class TrialPresenter:
                     response.created_at,
                     {
                         "id": response.id,
-                        "sender": "agent",
+                        "sender": response.origin.value,
                         "body": response.redacted_text,
                         "sent_at": response.created_at.isoformat(),
-                        "agent_run_id": response.run_id,
+                        "agent_run_id": (
+                            response.run_id if response.origin.value == "agent" else None
+                        ),
                         "evaluation": (
                             {"verdict": evaluation.verdict.value}
                             if evaluation is not None
@@ -765,6 +767,11 @@ class TrialPresenter:
                 {
                     "id": task.id,
                     "kind": presented_kind,
+                    "work_type": (
+                        "quote_blocker"
+                        if presented_kind in {"manual_quote", "quote_review"}
+                        else "internal_engineering"
+                    ),
                     "title": _task_title(presented_kind),
                     "reason": _task_reason(task),
                     "created_at": task.created_at.isoformat(),
@@ -812,6 +819,11 @@ class TrialPresenter:
                 {
                     "id": authoritative_owner_task_id(inquiry, kind),
                     "kind": kind,
+                    "work_type": (
+                        "quote_blocker"
+                        if kind in {"manual_quote", "quote_review"}
+                        else "internal_engineering"
+                    ),
                     "title": title,
                     "reason": reason,
                     "created_at": inquiry.updated_at.isoformat(),
@@ -1072,6 +1084,20 @@ def _present_manufacturing_analysis(
         "quote_status": snapshot.quote_status.value,
         "recommended_reply": snapshot.recommended_reply,
         "evidence_refs": list(snapshot.evidence_refs),
+        "owner_action_count": snapshot.owner_action_count,
+        "manual_work_items": [
+            {
+                "key": item.key,
+                "work_type": item.work_type.value,
+                "title": item.title,
+                "detail": item.detail,
+                "priority": item.priority,
+                "owner_action_required": item.owner_action_required,
+                "state": item.state.value,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in snapshot.manual_work_items
+        ],
     }
 
 

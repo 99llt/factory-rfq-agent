@@ -19,6 +19,9 @@ from factory_rfq.trial.inquiry_case import (
 )
 
 from .contracts import (
+    ManualWorkItem,
+    ManualWorkState,
+    ManualWorkType,
     ManufacturingAnalysisSnapshot,
     ManufacturingCostDriver,
     ManufacturingProcessStep,
@@ -155,13 +158,11 @@ class ManufacturingAnalysisModule:
         has_quantity = any(
             field.field == "quantity" and field.value for field in active
         ) or quantity_in_latest_message
-        has_hard_blocker = any(
+        # Review blockers are effective/versioned in the case snapshot. Raw
+        # report blocker codes remain immutable after an owner resolves them,
+        # so consulting them here would keep a completed review blocked forever.
+        has_hard_blocker = bool(case.open_quote_review_ids) or any(
             analysis.disposition in {"failed", "unsupported"}
-            or analysis.blocker_codes
-            or any(
-                item.severity == "blocker"
-                for item in analysis.review_items
-            )
             for analysis in case.drawing_analyses
         )
         if has_hard_blocker:
@@ -201,6 +202,15 @@ class ManufacturingAnalysisModule:
             questions=customer_questions,
             has_internal_reviews=bool(internal_reviews),
         )
+        manual_work_items = _manual_work_items(
+            case=case,
+            quote_status=quote_status,
+            missing_inputs=tuple(missing_inputs),
+            customer_questions=customer_questions,
+            internal_reviews=tuple(internal_reviews),
+            auto_handled=auto_handled,
+            evidence_refs=evidence,
+        )
         analysis_id = "manufacturing-analysis:" + sha256(
             f"{case.input_fingerprint}:{self.module_version}".encode()
         ).hexdigest()
@@ -223,7 +233,151 @@ class ManufacturingAnalysisModule:
             quote_status=quote_status,
             recommended_reply=recommended_reply,
             evidence_refs=evidence,
+            manual_work_items=manual_work_items,
         )
+
+
+def _manual_work_items(
+    *,
+    case: InquiryCaseSnapshot,
+    quote_status: QuoteAnalysisStatus,
+    missing_inputs: tuple[str, ...],
+    customer_questions: tuple[str, ...],
+    internal_reviews: tuple[str, ...],
+    auto_handled: tuple[str, ...],
+    evidence_refs: tuple[str, ...],
+) -> tuple[ManualWorkItem, ...]:
+    items: list[ManualWorkItem] = []
+
+    def add(
+        work_type: ManualWorkType,
+        key: str,
+        title: str,
+        detail: str,
+        *,
+        priority: int,
+        owner_action_required: bool,
+        state: ManualWorkState = ManualWorkState.OPEN,
+        refs: tuple[str, ...] = (),
+    ) -> None:
+        items.append(
+            ManualWorkItem(
+                key=key,
+                work_type=work_type,
+                title=title,
+                detail=detail,
+                priority=priority,
+                owner_action_required=owner_action_required,
+                state=state,
+                evidence_refs=refs,
+            )
+        )
+
+    for index, question in enumerate(customer_questions):
+        add(
+            ManualWorkType.CUSTOMER_QUESTION,
+            f"customer-question:{index}",
+            "向客户补充确认",
+            question,
+            priority=70 - index,
+            owner_action_required=False,
+        )
+    for index, review in enumerate(internal_reviews):
+        add(
+            ManualWorkType.INTERNAL_ENGINEERING,
+            f"internal-engineering:{index}",
+            "内部工程复核",
+            review,
+            priority=80 - index,
+            owner_action_required=True,
+            refs=evidence_refs,
+        )
+    for index, handled in enumerate(auto_handled):
+        add(
+            ManualWorkType.QUICK_CONFIRM,
+            f"quick-confirm:{index}",
+            "系统已自动采用",
+            handled,
+            priority=20,
+            owner_action_required=False,
+            state=ManualWorkState.AUTO_HANDLED,
+            refs=evidence_refs,
+        )
+
+    failed_analyses = tuple(
+        analysis
+        for analysis in case.drawing_analyses
+        if analysis.disposition in {"failed", "unsupported"}
+    )
+    for analysis in failed_analyses:
+        add(
+            ManualWorkType.SYSTEM_RETRY,
+            f"system-retry:{analysis.attachment_id}",
+            "图纸需要重新识别",
+            "本次图纸解析失败或格式暂不支持，请重新识别；连续失败后再转人工。",
+            priority=90,
+            owner_action_required=False,
+            refs=tuple(
+                dict.fromkeys(
+                    ref
+                    for item in analysis.review_items
+                    for ref in item.evidence_refs
+                )
+            ),
+        )
+
+    hidden_review_ids = tuple(
+        item.id
+        for analysis in case.drawing_analyses
+        for item in analysis.review_items
+        if item.id not in case.open_quote_review_ids
+        and item.affected_field
+        in {"drawing_number", "revision", "scale", "technical_note"}
+    )
+    if hidden_review_ids:
+        add(
+            ManualWorkType.HIDDEN,
+            "hidden:drawing-low-value",
+            "低价值图纸信息",
+            f"已隐藏 {len(hidden_review_ids)} 项不影响当前报价的图框或普通备注。",
+            priority=0,
+            owner_action_required=False,
+            state=ManualWorkState.HIDDEN,
+            refs=tuple(f"drawing-review:{item_id}" for item_id in hidden_review_ids),
+        )
+
+    if case.open_quote_review_ids:
+        add(
+            ManualWorkType.QUOTE_BLOCKER,
+            "quote-blocker:drawing-review",
+            "报价关键图纸项尚未解决",
+            f"仍有 {len(case.open_quote_review_ids)} 项影响报价的图纸事实需要确认。",
+            priority=100,
+            owner_action_required=True,
+            refs=tuple(
+                f"drawing-review:{item_id}" for item_id in case.open_quote_review_ids
+            ),
+        )
+    elif quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED:
+        add(
+            ManualWorkType.QUOTE_BLOCKER,
+            "quote-blocker:drawing-analysis",
+            "图纸分析异常阻塞报价",
+            "关键图纸事实尚未形成可靠结论，请先重新识别或转内部工程复核。",
+            priority=100,
+            owner_action_required=True,
+        )
+    elif quote_status is QuoteAnalysisStatus.FORMAL_BLOCKED and missing_inputs:
+        add(
+            ManualWorkType.QUOTE_BLOCKER,
+            "quote-blocker:customer-input",
+            "报价条件尚未齐全",
+            "等待客户补充：" + "、".join(missing_inputs[:3]),
+            priority=100,
+            owner_action_required=False,
+        )
+
+    return tuple(sorted(items, key=lambda item: (-item.priority, item.key)))
 
 
 def _values(

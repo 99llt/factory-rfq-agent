@@ -12,6 +12,7 @@ from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.commands import ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
+from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.trial.application import (
     TrialCommandService,
     TrialReplayRequiresEvaluation,
@@ -30,6 +31,7 @@ from factory_rfq.trial.contracts import (
     TrialAgentAction,
 )
 from factory_rfq.trial.flow import InboundMessagePolicy, TrialOwnerOperations
+from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
 
@@ -310,6 +312,42 @@ class ApiTrialTests(unittest.TestCase):
         )
         self.assertEqual(conflict.status_code, 409, conflict.text)
         self.assertEqual(conflict.json()["detail"]["code"], "idempotency_conflict")
+
+    def test_owner_can_edit_and_send_a_persisted_recommended_reply(self) -> None:
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-recommended-reply",
+                customer_ref="trial-customer",
+                redacted_text="请报价100件。",
+                received_at=NOW,
+            )
+        )
+        case = build_inquiry_case_snapshot(
+            conversation=self.workspace.view_conversation(receipt.conversation_id),
+            drawing_package=None,
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+        analysis = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+        self.workspace.record_manufacturing_analysis(analysis)
+
+        response = self.client.post(
+            f"/api/v1/trial/conversations/{receipt.conversation_id}/owner-replies",
+            headers=self._headers("owner-reply-api-001"),
+            json={
+                "manufacturing_analysis_id": analysis.id,
+                "expected_case_fingerprint": analysis.case_fingerprint,
+                "body": "已完成初步分析，请补充材料要求。",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        messages = response.json()["inquiry"]["messages"]
+        self.assertEqual(messages[-1]["sender"], "owner")
+        self.assertEqual(messages[-1]["body"], "已完成初步分析，请补充材料要求。")
+        self.assertIsNone(messages[-1]["agent_run_id"])
 
     def test_trial_workspace_is_visible_only_to_the_fixed_owner(self) -> None:
         missing = self.client.get("/api/v1/trial/workspace")

@@ -15,6 +15,41 @@ class QuoteAnalysisStatus(StrEnum):
     MANUAL_REQUIRED = "manual_required"
 
 
+class ManualWorkType(StrEnum):
+    CUSTOMER_QUESTION = "customer_question"
+    INTERNAL_ENGINEERING = "internal_engineering"
+    QUICK_CONFIRM = "quick_confirm"
+    SYSTEM_RETRY = "system_retry"
+    HIDDEN = "hidden"
+    QUOTE_BLOCKER = "quote_blocker"
+
+
+class ManualWorkState(StrEnum):
+    OPEN = "open"
+    AUTO_HANDLED = "auto_handled"
+    HIDDEN = "hidden"
+
+
+@dataclass(frozen=True, slots=True)
+class ManualWorkItem:
+    key: str
+    work_type: ManualWorkType
+    title: str
+    detail: str
+    priority: int
+    owner_action_required: bool
+    state: ManualWorkState
+    evidence_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.key.strip() or not self.title.strip() or not self.detail.strip():
+            raise ValueError("manual work item text must not be empty")
+        if not 0 <= self.priority <= 100:
+            raise ValueError("manual work item priority must be between zero and 100")
+        if self.owner_action_required and self.state is not ManualWorkState.OPEN:
+            raise ValueError("owner work must remain open until the owner handles it")
+
+
 @dataclass(frozen=True, slots=True)
 class ManufacturingProcessStep:
     key: str
@@ -63,6 +98,7 @@ class ManufacturingAnalysisSnapshot:
     quote_status: QuoteAnalysisStatus
     recommended_reply: str
     evidence_refs: tuple[str, ...]
+    manual_work_items: tuple[ManualWorkItem, ...] = ()
 
     def __post_init__(self) -> None:
         if not 3 <= len(self.cost_drivers) <= 5:
@@ -71,6 +107,13 @@ class ManufacturingAnalysisSnapshot:
             raise ValueError("manufacturing analysis may ask at most two customer questions")
         if not self.recommended_reply.strip():
             raise ValueError("manufacturing analysis requires a recommended reply")
+
+    @property
+    def owner_action_count(self) -> int:
+        return sum(
+            item.owner_action_required and item.state is ManualWorkState.OPEN
+            for item in self.manual_work_items
+        )
 
 
 def manufacturing_analysis_payload(
@@ -122,6 +165,19 @@ def manufacturing_analysis_payload(
         "quote_status": snapshot.quote_status.value,
         "recommended_reply": snapshot.recommended_reply,
         "evidence_refs": list(snapshot.evidence_refs),
+        "manual_work_items": [
+            {
+                "key": item.key,
+                "work_type": item.work_type.value,
+                "title": item.title,
+                "detail": item.detail,
+                "priority": item.priority,
+                "owner_action_required": item.owner_action_required,
+                "state": item.state.value,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in snapshot.manual_work_items
+        ],
     }
 
 
@@ -147,6 +203,18 @@ def manufacturing_analysis_from_payload(
         if not isinstance(value, list) or any(not isinstance(ref, str) for ref in value):
             raise ValueError("manufacturing analysis evidence refs must be a string list")
         return tuple(value)
+
+    def integer(item: dict[str, object], name: str) -> int:
+        value = item.get(name)
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"manufacturing analysis {name} must be an integer")
+        return value
+
+    def boolean(item: dict[str, object], name: str) -> bool:
+        value = item.get(name)
+        if not isinstance(value, bool):
+            raise ValueError(f"manufacturing analysis {name} must be a boolean")
+        return value
 
     return ManufacturingAnalysisSnapshot(
         id=str(payload["id"]),
@@ -197,4 +265,17 @@ def manufacturing_analysis_from_payload(
         quote_status=QuoteAnalysisStatus(str(payload["quote_status"])),
         recommended_reply=str(payload["recommended_reply"]),
         evidence_refs=texts("evidence_refs"),
+        manual_work_items=tuple(
+            ManualWorkItem(
+                key=str(item["key"]),
+                work_type=ManualWorkType(str(item["work_type"])),
+                title=str(item["title"]),
+                detail=str(item["detail"]),
+                priority=integer(item, "priority"),
+                owner_action_required=boolean(item, "owner_action_required"),
+                state=ManualWorkState(str(item["state"])),
+                evidence_refs=refs(item),
+            )
+            for item in rows("manual_work_items")
+        ),
     )

@@ -1022,7 +1022,7 @@ class DemoConversationService:
                         "sender": "agent",
                         "body": response.redacted_text,
                         "sent_at": response.created_at.isoformat(),
-                        "run_id": response.run_id,
+                        "run_id": response.run_id if run is not None else None,
                         "summary": {
                             **summary,
                             "result": _linked_result(response.action),

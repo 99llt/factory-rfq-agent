@@ -30,6 +30,7 @@ from factory_rfq.trial.contracts import (
     ReplayRunner,
     RequestDrawingReanalysis,
     ResponseEvaluationInput,
+    SendOwnerReply,
     TrialAgentAction,
 )
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
@@ -193,6 +194,30 @@ class TrialCommandService:
                 "The message resolved to a different current conversation."
             )
         return receipt.conversation_id
+
+    def send_owner_reply(
+        self,
+        *,
+        command_id: str,
+        actor: Actor,
+        conversation_id: str,
+        manufacturing_analysis_id: str,
+        expected_case_fingerprint: str,
+        body: str,
+    ) -> str:
+        prepared = self._inbound_policy.prepare(body)
+        response = self._workspace.send_owner_reply(
+            SendOwnerReply(
+                command_id=command_id,
+                conversation_id=conversation_id,
+                manufacturing_analysis_id=manufacturing_analysis_id,
+                expected_case_fingerprint=expected_case_fingerprint,
+                redacted_text=prepared.redacted_text,
+                sent_by=actor.id,
+                sent_at=self._clock(),
+            )
+        )
+        return response.conversation_id
 
     def _submit_initial_drawing_analysis(
         self,

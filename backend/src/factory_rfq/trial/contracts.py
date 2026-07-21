@@ -532,7 +532,37 @@ class CompleteAgentRun:
         if len(set(self.requested_fields)) != len(self.requested_fields):
             raise ValueError("requested_fields must not contain duplicates")
         if len(set(self.guided_fields)) != len(self.guided_fields):
-            raise ValueError("guided_fields must not contain duplicates")
+                raise ValueError("guided_fields must not contain duplicates")
+
+
+class ResponseOrigin(StrEnum):
+    AGENT = "agent"
+    OWNER = "owner"
+
+
+@dataclass(frozen=True, slots=True)
+class SendOwnerReply:
+    command_id: str
+    conversation_id: str
+    manufacturing_analysis_id: str
+    expected_case_fingerprint: str
+    redacted_text: str
+    sent_by: str
+    sent_at: datetime
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("command_id", self.command_id),
+            ("conversation_id", self.conversation_id),
+            ("manufacturing_analysis_id", self.manufacturing_analysis_id),
+            ("expected_case_fingerprint", self.expected_case_fingerprint),
+            ("redacted_text", self.redacted_text),
+            ("sent_by", self.sent_by),
+        ):
+            _required(name, value)
+        _aware("sent_at", self.sent_at)
+        if len(self.redacted_text) > 4_000:
+            raise ValueError("owner reply must not exceed 4000 characters")
 
 
 @dataclass(frozen=True, slots=True)
@@ -547,6 +577,9 @@ class AgentResponse:
     guided_fields: tuple[str, ...]
     created_at: datetime
     customer_intent: CustomerIntent | None
+    origin: ResponseOrigin = ResponseOrigin.AGENT
+    manufacturing_analysis_id: str | None = None
+    sent_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

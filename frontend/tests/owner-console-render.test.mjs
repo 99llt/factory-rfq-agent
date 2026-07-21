@@ -342,6 +342,17 @@ test("老板后台优先展示持久化制造分析而不是前端硬编码工�
     quoteStatus: "preliminary_ready",
     recommendedReply: "图纸分析已完成，请提供与图纸一致的STEP模型。",
     evidenceRefs: [],
+    ownerActionCount: 1,
+    manualWorkItems: [{
+      key: "quote-blocker:drawing-review",
+      workType: "quote_blocker",
+      title: "报价关键图纸项尚未解决",
+      detail: "仍有 1 项影响报价的图纸事实需要确认。",
+      priority: 100,
+      ownerActionRequired: true,
+      state: "open",
+      evidenceRefs: [],
+    }],
   };
 
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
@@ -356,7 +367,12 @@ test("老板后台优先展示持久化制造分析而不是前端硬编码工�
   assert.match(html, /主要成本驱动/);
   assert.match(html, /阳极后螺纹配合可能变紧/);
   assert.match(html, /推荐客户回复/);
+  assert.match(html, /报价阻塞 · 优先处理/);
+  assert.match(html, /发送给客户/);
+  assert.match(html, /完整图纸识别、OCR 与分析版本/);
   assert.doesNotMatch(html, /CNC 车削为主（AI 推断）/);
+  const source = await readFile(new URL("../app/owner/trial-console.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /function DrawingQuoteBrief|function dimensionDigest|function machiningGradeText/);
 });
 
 test("true conflict 多候选仍要求排他选择", async () => {

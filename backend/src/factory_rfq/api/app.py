@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -118,6 +119,8 @@ from factory_rfq.trial.workspace import (
 )
 from factory_rfq.usage import TokenUsageModule
 
+LOGGER = logging.getLogger(__name__)
+
 
 class InquiryApplication(Protocol):
     def execute(
@@ -138,6 +141,16 @@ class OwnerSessionIssuer(Protocol):
 
 class DrawingUnderstanding(Protocol):
     def analyze(self, request: DrawingAnalysisRequest) -> DrawingAnalysisResult: ...
+
+
+class TrialShadowResumer(Protocol):
+    def resume_shadow_owner_review(
+        self,
+        *,
+        conversation_id: str,
+        decision_reference: str,
+        approved_by: str,
+    ) -> object | None: ...
 
 
 class CommandContext(BaseModel):
@@ -365,6 +378,7 @@ def create_app(
     model_usage: TokenUsageModule | None = None,
     trial_workspace: TrialWorkspace | None = None,
     trial_owner_operations: TrialOwnerOperations | None = None,
+    trial_shadow_resumer: TrialShadowResumer | None = None,
     trial_replay_runner: ReplayRunner | None = None,
     trial_inbound_policy: InboundMessagePolicy | None = None,
     trial_clock: Callable[[], datetime] | None = None,
@@ -384,6 +398,7 @@ def create_app(
     usage_query: TokenUsageModule | None
     trial_space: TrialWorkspace | None
     owner_operations: TrialOwnerOperations | None
+    shadow_resumer: TrialShadowResumer | None
     replay_runner: ReplayRunner | None
     trial_commands: TrialCommandService | None
     drawing_analyzer: DrawingUnderstanding | None
@@ -413,6 +428,7 @@ def create_app(
         owner_operations = (
             trial_owner_operations or owned_runtime.trial_owner_operations
         )
+        shadow_resumer = trial_shadow_resumer or owned_runtime.trial_worker
         replay_runner = trial_replay_runner or owned_runtime.trial_replay_runner
         allowed_origins = (
             owned_runtime.settings.cors_origins if cors_origins is None else cors_origins
@@ -433,6 +449,7 @@ def create_app(
         usage_query = model_usage
         trial_space = trial_workspace
         owner_operations = trial_owner_operations
+        shadow_resumer = trial_shadow_resumer
         replay_runner = trial_replay_runner
         allowed_origins = () if cors_origins is None else cors_origins
         required_owner_id = configured_owner_id
@@ -467,6 +484,26 @@ def create_app(
         if trial_space is not None
         else None
     )
+
+    def resume_shadow_review(
+        *,
+        conversation_id: str,
+        decision_reference: str,
+        actor: Actor,
+    ) -> None:
+        if shadow_resumer is None:
+            return
+        try:
+            shadow_resumer.resume_shadow_owner_review(
+                conversation_id=conversation_id,
+                decision_reference=decision_reference,
+                approved_by=actor.id,
+            )
+        except Exception:
+            LOGGER.warning(
+                "Owner command succeeded but LangGraph shadow resume failed.",
+                exc_info=True,
+            )
     api = FastAPI(
         title="Factory RFQ API",
         version="0.1.0",
@@ -951,6 +988,11 @@ def create_app(
             ) from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
+        resume_shadow_review(
+            conversation_id=conversation_id,
+            decision_reference=f"drawing-review-command:{context.command_id}",
+            actor=context.actor,
+        )
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1176,6 +1218,11 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(error)) from error
         except TrialFlowError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+        resume_shadow_review(
+            conversation_id=conversation_id,
+            decision_reference=f"manual-quote-command:{context.command_id}",
+            actor=context.actor,
+        )
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1210,6 +1257,11 @@ def create_app(
             raise _trial_command_error(error) from error
         except TrialFlowError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
+        resume_shadow_review(
+            conversation_id=conversation_id,
+            decision_reference=f"quote-review-command:{context.command_id}",
+            actor=context.actor,
+        )
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )

@@ -14,6 +14,7 @@ from typing import Any, Protocol, TypedDict, cast
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 
 from factory_rfq.agent.contracts import (
     ConversationApplication,
@@ -26,12 +27,14 @@ from factory_rfq.trial.inquiry_case import InquiryCaseSnapshot
 from .contracts import (
     InquiryShadowRequest,
     InquiryShadowResult,
+    InquiryShadowResume,
     ShadowExecutionStatus,
 )
 
 __all__ = [
     "GraphFaultInjector",
     "InquiryShadowRequest",
+    "InquiryShadowResume",
     "LangGraphShadowExecution",
     "ShadowExecutionStatus",
 ]
@@ -63,6 +66,8 @@ class InquiryGraphState(TypedDict, total=False):
     drawing_context_fingerprint: str
     drawing_fact_count: int
     drawing_decision_count: int
+    drawing_decision_ids: tuple[str, ...]
+    open_quote_review_ids: tuple[str, ...]
     joined_input_fingerprint: str
     manufacturing_analysis_id: str
     manufacturing_quote_status: str
@@ -83,6 +88,14 @@ class InquiryGraphState(TypedDict, total=False):
     send_policy_matches: bool
     candidate_fields_match: bool
     requested_question_count_matches: bool
+    owner_review_required: bool
+    owner_review_reason_codes: tuple[str, ...]
+    owner_review_status: str
+    resumed_by: str
+    resume_decision_reference: str
+    resume_case_fingerprint: str
+    resume_inquiry_version: int
+    resume_reason_codes: tuple[str, ...]
     status: str
 
 
@@ -96,14 +109,19 @@ class _ExecutionContext:
 class LangGraphShadowExecution:
     """Run a second, observable graph without exposing business command ports."""
 
-    graph_version = "inquiry-shadow-g2-v1"
-    completed_node_names = (
+    graph_version = "inquiry-shadow-g3-v1"
+    base_node_names = (
         "load_bounded_context",
         "text_context",
         "drawing_context",
         "manufacturing_analysis",
         "conversation_agent",
         "compare_primary",
+        "owner_review_plan",
+    )
+    completed_node_names = (
+        *base_node_names,
+        "owner_review_interrupt",
         "finalize_shadow",
     )
 
@@ -132,6 +150,8 @@ class LangGraphShadowExecution:
         builder.add_node("manufacturing_analysis", self._run_manufacturing)
         builder.add_node("conversation_agent", self._run_conversation)
         builder.add_node("compare_primary", self._compare_primary)
+        builder.add_node("owner_review_plan", self._plan_owner_review)
+        builder.add_node("owner_review_interrupt", self._interrupt_for_owner)
         builder.add_node("finalize_shadow", self._finalize)
         builder.add_edge(START, "load_bounded_context")
         builder.add_edge("load_bounded_context", "text_context")
@@ -142,7 +162,16 @@ class LangGraphShadowExecution:
         )
         builder.add_edge("manufacturing_analysis", "conversation_agent")
         builder.add_edge("conversation_agent", "compare_primary")
-        builder.add_edge("compare_primary", "finalize_shadow")
+        builder.add_edge("compare_primary", "owner_review_plan")
+        builder.add_conditional_edges(
+            "owner_review_plan",
+            self._owner_review_route,
+            {
+                "interrupt": "owner_review_interrupt",
+                "finalize": "finalize_shadow",
+            },
+        )
+        builder.add_edge("owner_review_interrupt", "finalize_shadow")
         builder.add_edge("finalize_shadow", END)
         self._graph: Any = builder.compile(checkpointer=checkpointer)
 
@@ -174,25 +203,80 @@ class LangGraphShadowExecution:
         try:
             previous = self._graph.get_state(config)
             previous_state = cast(InquiryGraphState, dict(previous.values))
-            if previous_state.get("status") == ShadowExecutionStatus.COMPLETED.value:
+            if previous_state.get("status") in {
+                ShadowExecutionStatus.COMPLETED.value,
+                ShadowExecutionStatus.STALE.value,
+            }:
                 if previous_state.get("case_fingerprint") != initial["case_fingerprint"]:
                     raise ValueError("completed shadow input fingerprint changed")
                 return self._result(previous_state)
+            if self._is_paused(previous):
+                return self._result(
+                    {
+                        **previous_state,
+                        "status": ShadowExecutionStatus.PAUSED.value,
+                    }
+                )
             graph_input: InquiryGraphState | None = (
                 None if previous.next else initial
             )
-            output = cast(
-                InquiryGraphState,
-                self._graph.invoke(graph_input, config=config),
-            )
-            return self._result(output)
+            self._graph.invoke(graph_input, config=config)
+            latest = self._graph.get_state(config)
+            latest_state = cast(InquiryGraphState, dict(latest.values))
+            if self._is_paused(latest):
+                latest_state = {
+                    **latest_state,
+                    "status": ShadowExecutionStatus.PAUSED.value,
+                }
+            return self._result(latest_state)
         finally:
             with self._lock:
                 self._contexts.pop(request.graph_run_id, None)
 
+    def resume(
+        self,
+        command: InquiryShadowResume,
+    ) -> InquiryShadowResult | None:
+        config = self._config(command.graph_run_id)
+        snapshot = self._graph.get_state(config)
+        if not self._is_paused(snapshot):
+            return None
+        state = cast(InquiryGraphState, dict(snapshot.values))
+        current = command.current_case_snapshot
+        stale_reasons: list[str] = []
+        if current.conversation_id != state["conversation_id"]:
+            stale_reasons.append("conversation_changed")
+        if current.latest_message_id != state["message_id"]:
+            stale_reasons.append("latest_message_changed")
+        expected_revision = state["analysis_revision_id"]
+        current_revision = current.analysis_revision_id or "none"
+        if expected_revision != current_revision:
+            stale_reasons.append("drawing_analysis_revision_changed")
+        if command.current_inquiry_version < state["inquiry_version"]:
+            stale_reasons.append("inquiry_version_regressed")
+        if not set(state["drawing_decision_ids"]).issubset(current.decision_ids):
+            stale_reasons.append("drawing_decisions_regressed")
+        disposition = "stale" if stale_reasons else "approved"
+        payload = {
+            "disposition": disposition,
+            "approved_by": command.approved_by,
+            "decision_reference": command.decision_reference,
+            "current_case_fingerprint": current.input_fingerprint,
+            "current_inquiry_version": command.current_inquiry_version,
+            "reason_codes": stale_reasons,
+        }
+        self._graph.invoke(Command(resume=payload), config=config)
+        latest = self._graph.get_state(config)
+        latest_state = cast(InquiryGraphState, dict(latest.values))
+        return self._result(latest_state)
+
     def inspect(self, graph_run_id: str) -> InquiryGraphState:
         snapshot = self._graph.get_state(self._config(graph_run_id))
         return cast(InquiryGraphState, dict(snapshot.values))
+
+    @staticmethod
+    def _is_paused(snapshot: Any) -> bool:
+        return any(getattr(task, "interrupts", ()) for task in snapshot.tasks)
 
     @staticmethod
     def _config(graph_run_id: str) -> dict[str, dict[str, str]]:
@@ -289,6 +373,8 @@ class LangGraphShadowExecution:
                 len(analysis.facts) for analysis in case.drawing_analyses
             ),
             "drawing_decision_count": len(case.decision_ids),
+            "drawing_decision_ids": case.decision_ids,
+            "open_quote_review_ids": case.open_quote_review_ids,
         }
 
     def _run_conversation(self, state: InquiryGraphState) -> InquiryGraphState:
@@ -330,10 +416,92 @@ class LangGraphShadowExecution:
         }
 
     @staticmethod
+    def _plan_owner_review(state: InquiryGraphState) -> InquiryGraphState:
+        reasons: list[str] = []
+        if state["manufacturing_quote_status"] == "manual_required":
+            reasons.append("manufacturing_manual_review_required")
+        if "human_approval_required" in {
+            state["primary_send_policy"],
+            state["shadow_send_policy"],
+        }:
+            reasons.append("send_policy_requires_owner")
+        if state["open_quote_review_ids"]:
+            reasons.append("drawing_quote_review_required")
+        required = bool(reasons)
+        return {
+            "owner_review_required": required,
+            "owner_review_reason_codes": tuple(reasons),
+            "owner_review_status": "required" if required else "not_required",
+        }
+
+    @staticmethod
+    def _owner_review_route(state: InquiryGraphState) -> str:
+        return "interrupt" if state["owner_review_required"] else "finalize"
+
+    @staticmethod
+    def _interrupt_for_owner(state: InquiryGraphState) -> InquiryGraphState:
+        resume_value = interrupt(
+            {
+                "schema_version": 1,
+                "kind": "owner_review",
+                "graph_run_id": state["graph_run_id"],
+                "conversation_id": state["conversation_id"],
+                "message_id": state["message_id"],
+                "inquiry_version": state["inquiry_version"],
+                "case_fingerprint": state["case_fingerprint"],
+                "analysis_revision_id": state["analysis_revision_id"],
+                "reason_codes": state["owner_review_reason_codes"],
+                "open_quote_review_ids": state["open_quote_review_ids"],
+            }
+        )
+        if not isinstance(resume_value, dict):
+            raise ValueError("owner review resume payload must be an object")
+        required = {
+            "disposition",
+            "approved_by",
+            "decision_reference",
+            "current_case_fingerprint",
+            "current_inquiry_version",
+            "reason_codes",
+        }
+        if not required.issubset(resume_value):
+            raise ValueError("owner review resume payload is incomplete")
+        disposition = str(resume_value["disposition"])
+        if disposition not in {"approved", "stale"}:
+            raise ValueError("owner review resume disposition is invalid")
+        reason_codes = resume_value["reason_codes"]
+        if not isinstance(reason_codes, list) or any(
+            not isinstance(item, str) for item in reason_codes
+        ):
+            raise ValueError("owner review resume reasons are invalid")
+        return {
+            "owner_review_status": (
+                "resumed" if disposition == "approved" else "stale"
+            ),
+            "resumed_by": str(resume_value["approved_by"]),
+            "resume_decision_reference": str(
+                resume_value["decision_reference"]
+            ),
+            "resume_case_fingerprint": str(
+                resume_value["current_case_fingerprint"]
+            ),
+            "resume_inquiry_version": int(
+                resume_value["current_inquiry_version"]
+            ),
+            "resume_reason_codes": tuple(reason_codes),
+        }
+
+    @staticmethod
     def _finalize(state: InquiryGraphState) -> InquiryGraphState:
         if not state["graph_run_id"]:
             raise ValueError("shadow graph identity is missing")
-        return {"status": ShadowExecutionStatus.COMPLETED.value}
+        return {
+            "status": (
+                ShadowExecutionStatus.STALE.value
+                if state.get("owner_review_status") == "stale"
+                else ShadowExecutionStatus.COMPLETED.value
+            )
+        }
 
     @staticmethod
     def _result(state: InquiryGraphState) -> InquiryShadowResult:
@@ -350,6 +518,28 @@ class LangGraphShadowExecution:
             )
             if not matches
         )
+        reason_codes = tuple(
+            dict.fromkeys(
+                (
+                    *mismatches,
+                    *state.get("owner_review_reason_codes", ()),
+                    *state.get("resume_reason_codes", ()),
+                )
+            )
+        )
+        owner_status = state.get("owner_review_status")
+        completed_nodes = (
+            LangGraphShadowExecution.base_node_names
+            if state["status"] == ShadowExecutionStatus.PAUSED.value
+            else (
+                LangGraphShadowExecution.completed_node_names
+                if owner_status in {"resumed", "stale"}
+                else (
+                    *LangGraphShadowExecution.base_node_names,
+                    "finalize_shadow",
+                )
+            )
+        )
         return InquiryShadowResult(
             graph_run_id=state["graph_run_id"],
             status=ShadowExecutionStatus(state["status"]),
@@ -364,8 +554,8 @@ class LangGraphShadowExecution:
             shadow_model_calls=state["shadow_model_calls"],
             primary_input_tokens=state["primary_input_tokens"],
             shadow_input_tokens=state["shadow_input_tokens"],
-            reason_codes=mismatches,
-            completed_nodes=LangGraphShadowExecution.completed_node_names,
+            reason_codes=reason_codes,
+            completed_nodes=completed_nodes,
         )
 
 

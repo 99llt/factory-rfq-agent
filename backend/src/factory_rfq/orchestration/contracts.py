@@ -34,6 +34,7 @@ class OrchestratorUnavailableError(RuntimeError):
 class ShadowExecutionStatus(StrEnum):
     COMPLETED = "completed"
     PAUSED = "paused"
+    STALE = "stale"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,5 +98,32 @@ class InquiryShadowResult:
     completed_nodes: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class InquiryShadowResume:
+    """Current authoritative versions supplied after one owner decision."""
+
+    graph_run_id: str
+    approved_by: str
+    decision_reference: str
+    current_inquiry_version: int
+    current_case_snapshot: InquiryCaseSnapshot
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("graph_run_id", self.graph_run_id),
+            ("approved_by", self.approved_by),
+            ("decision_reference", self.decision_reference),
+        ):
+            if not value.strip():
+                raise ValueError(f"{name} must not be empty")
+        if self.current_inquiry_version < 1:
+            raise ValueError("current inquiry version must be positive")
+
+
 class InquiryShadowExecution(Protocol):
     def run(self, request: InquiryShadowRequest) -> InquiryShadowResult: ...
+
+    def resume(
+        self,
+        command: InquiryShadowResume,
+    ) -> InquiryShadowResult | None: ...

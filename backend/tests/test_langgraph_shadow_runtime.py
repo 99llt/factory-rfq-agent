@@ -26,6 +26,7 @@ from factory_rfq.orchestration.checkpoints import open_checkpointer
 from factory_rfq.orchestration.langgraph_runtime import (
     GraphFaultInjector,
     InquiryShadowRequest,
+    InquiryShadowResume,
     LangGraphShadowExecution,
     ShadowExecutionStatus,
 )
@@ -175,7 +176,7 @@ class LangGraphShadowRuntimeTests(unittest.TestCase):
         self.assertNotIn("收到，请补充材料要求。", serialized)
         self.assertEqual(
             result.completed_nodes,
-            LangGraphShadowExecution.completed_node_names,
+            (*LangGraphShadowExecution.base_node_names, "finalize_shadow"),
         )
 
     def test_parallel_pending_write_recovery_does_not_repeat_the_successful_sibling(self) -> None:
@@ -331,6 +332,143 @@ class LangGraphShadowRuntimeTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "drawing analysis revision changed"):
             runtime.run(request)
+
+    def test_high_risk_result_interrupts_and_resumes_without_repeating_model_work(self) -> None:
+        risky = replace(
+            _outcome(),
+            send_policy=SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+            reason_codes=("owner_approval_required",),
+        )
+        manufacturing = _CountingManufacturing()
+        agent = _EchoAgent(risky)
+        runtime = LangGraphShadowExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        request = InquiryShadowRequest(
+            graph_run_id="shadow:owner-review",
+            work_item_id="work-owner",
+            agent_run_id="run-1",
+            conversation_id="conversation-1",
+            message_id="message-1",
+            inquiry_id="inquiry-1",
+            inquiry_version=3,
+            case_snapshot=_case(),
+            turn=_turn(),
+            primary_outcome=risky,
+            analysis_revision_id=None,
+            drawing_processing=False,
+        )
+
+        paused = runtime.run(request)
+
+        self.assertEqual(paused.status, ShadowExecutionStatus.PAUSED)
+        self.assertIn("send_policy_requires_owner", paused.reason_codes)
+        self.assertEqual(manufacturing.calls, 1)
+        self.assertEqual(agent.calls, 1)
+        state = runtime.inspect("shadow:owner-review")
+        self.assertEqual(state["owner_review_status"], "required")
+        self.assertNotIn(_case().latest_message_text, repr(state))
+
+        resumed = runtime.resume(
+            InquiryShadowResume(
+                graph_run_id="shadow:owner-review",
+                approved_by="owner-001",
+                decision_reference="drawing-review-decision:decision-1",
+                current_inquiry_version=3,
+                current_case_snapshot=_case(),
+            )
+        )
+
+        self.assertIsNotNone(resumed)
+        assert resumed is not None
+        self.assertEqual(resumed.status, ShadowExecutionStatus.COMPLETED)
+        self.assertEqual(manufacturing.calls, 1)
+        self.assertEqual(agent.calls, 1)
+        self.assertEqual(
+            runtime.inspect("shadow:owner-review")["owner_review_status"],
+            "resumed",
+        )
+
+    def test_open_quote_drawing_review_interrupts_even_when_reply_is_low_risk(self) -> None:
+        runtime = LangGraphShadowExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=_CountingManufacturing(),
+            agent=_EchoAgent(_outcome()),
+        )
+        case = replace(_case(), open_quote_review_ids=("review-thread-1",))
+
+        result = runtime.run(
+            InquiryShadowRequest(
+                graph_run_id="shadow:drawing-review",
+                work_item_id="work-drawing-review",
+                agent_run_id="run-1",
+                conversation_id="conversation-1",
+                message_id="message-1",
+                inquiry_id="inquiry-1",
+                inquiry_version=3,
+                case_snapshot=case,
+                turn=_turn(),
+                primary_outcome=_outcome(),
+                analysis_revision_id=None,
+                drawing_processing=False,
+            )
+        )
+
+        self.assertEqual(result.status, ShadowExecutionStatus.PAUSED)
+        self.assertIn("drawing_quote_review_required", result.reason_codes)
+
+    def test_resume_revalidates_latest_message_and_finishes_stale_without_continuing(self) -> None:
+        risky = replace(
+            _outcome(),
+            send_policy=SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+        )
+        agent = _EchoAgent(risky)
+        runtime = LangGraphShadowExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=_CountingManufacturing(),
+            agent=agent,
+        )
+        request = InquiryShadowRequest(
+            graph_run_id="shadow:owner-stale",
+            work_item_id="work-stale-owner",
+            agent_run_id="run-1",
+            conversation_id="conversation-1",
+            message_id="message-1",
+            inquiry_id="inquiry-1",
+            inquiry_version=3,
+            case_snapshot=_case(),
+            turn=_turn(),
+            primary_outcome=risky,
+            analysis_revision_id=None,
+            drawing_processing=False,
+        )
+        self.assertEqual(
+            runtime.run(request).status,
+            ShadowExecutionStatus.PAUSED,
+        )
+        newer_case = replace(
+            _case(),
+            latest_message_id="message-2",
+            input_fingerprint=sha256(b"case-2").hexdigest(),
+        )
+
+        stale = runtime.resume(
+            InquiryShadowResume(
+                graph_run_id="shadow:owner-stale",
+                approved_by="owner-001",
+                decision_reference="owner-task:task-1",
+                current_inquiry_version=4,
+                current_case_snapshot=newer_case,
+            )
+        )
+
+        self.assertIsNotNone(stale)
+        assert stale is not None
+        self.assertEqual(stale.status, ShadowExecutionStatus.STALE)
+        self.assertIn("latest_message_changed", stale.reason_codes)
+        self.assertEqual(agent.calls, 1)
 
     def test_shadow_result_reports_a_difference_without_writing_primary_outcome(self) -> None:
         primary = _outcome()

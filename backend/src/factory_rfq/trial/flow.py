@@ -81,6 +81,8 @@ from factory_rfq.manufacturing import (
 from factory_rfq.orchestration.contracts import (
     InquiryShadowExecution,
     InquiryShadowRequest,
+    InquiryShadowResult,
+    InquiryShadowResume,
 )
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
@@ -713,7 +715,7 @@ class TrialWorker:
         self._workspace.record_node(
             NodeObservation(
                 run_id=run_id,
-                name="langgraph_shadow_completed",
+                    name=f"langgraph_shadow_{result.status.value}",
                 status=NodeStatus.SUCCEEDED,
                 duration_ms=0,
                 input_summary=(
@@ -758,6 +760,60 @@ class TrialWorker:
                     observed_at=self._clock(),
                 )
             )
+
+    def resume_shadow_owner_review(
+        self,
+        *,
+        conversation_id: str,
+        decision_reference: str,
+        approved_by: str,
+    ) -> InquiryShadowResult | None:
+        """Resume the newest matching graph pause after an append-only decision."""
+
+        if self._shadow_execution is None:
+            return None
+        conversation = self._workspace.view_conversation(conversation_id)
+        if conversation.inquiry_id is None:
+            return None
+        inquiry = self._inquiries.get(conversation.inquiry_id)
+        current_case = build_inquiry_case_snapshot(
+            conversation=conversation,
+            drawing_package=self._workspace.active_drawing_package_snapshot(
+                conversation_id,
+                include_history=True,
+            ),
+            model_version=self._versions.model,
+            rule_version=self._versions.rules,
+            knowledge_version=self._versions.knowledge,
+            captured_at=self._clock(),
+        )
+        paused_runs = tuple(
+            view
+            for view in self._workspace.list_run_views()
+            if view.run.conversation_id == conversation_id
+            and any(node.name == "langgraph_shadow_paused" for node in view.nodes)
+        )
+        for view in paused_runs:
+            try:
+                result = self._shadow_execution.resume(
+                    InquiryShadowResume(
+                        graph_run_id=f"langgraph-shadow:{view.run.id}",
+                        approved_by=approved_by,
+                        decision_reference=decision_reference,
+                        current_inquiry_version=inquiry.version,
+                        current_case_snapshot=current_case,
+                    )
+                )
+            except Exception:
+                LOGGER.warning(
+                    "LangGraph shadow resume failed for run %s.",
+                    view.run.id,
+                    exc_info=True,
+                )
+                continue
+            if result is not None:
+                return result
+        return None
 
     def _settle_pending_drawing_analyses(self) -> None:
         """Freeze finished drawing analyses and queue one idempotent follow-up run."""

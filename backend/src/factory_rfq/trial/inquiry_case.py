@@ -14,7 +14,7 @@ from enum import StrEnum
 from hashlib import sha256
 
 from .contracts import ConversationView, DrawingAnalysisSnapshot, DrawingPackageSnapshot
-from .drawing_review_policy import drawing_review_items
+from .drawing_review_policy import drawing_review_items, resolve_drawing_reviews
 
 
 class InquiryFieldSource(StrEnum):
@@ -69,6 +69,7 @@ class InquiryCaseSnapshot:
     input_fingerprint: str
     captured_at: datetime
     attachments: tuple[InquiryAttachmentSnapshot, ...] = ()
+    open_quote_review_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.input_fingerprint) != 64 or any(
@@ -281,12 +282,27 @@ def build_inquiry_case_snapshot(
         if drawing_package is not None
         else ()
     )
+    effective_reviews = (
+        resolve_drawing_reviews(
+            tuple(
+                (drawing_package.message_id, analysis)
+                for analysis in drawing_package.analyses
+            ),
+            drawing_package.decisions,
+        )
+        if drawing_package is not None
+        else ()
+    )
+    open_quote_review_ids = tuple(
+        review.review_item_id for review in effective_reviews if review.blocks_quote
+    )
     fingerprint_payload = {
         "latest_message_id": latest.id,
         "latest_message_text": latest.redacted_text,
         "drawing_message_id": drawing_message_id,
         "analysis_revision_id": analysis_revision_id,
         "decision_ids": decision_ids,
+        "open_quote_review_ids": open_quote_review_ids,
         "knowledge_version": knowledge_version,
         "rule_version": rule_version,
         "model_version": model_version,
@@ -338,4 +354,5 @@ def build_inquiry_case_snapshot(
         input_fingerprint=fingerprint,
         captured_at=captured_at,
         attachments=attachments,
+        open_quote_review_ids=open_quote_review_ids,
     )

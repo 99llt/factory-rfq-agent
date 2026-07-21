@@ -58,6 +58,20 @@ class _EvidenceImageRenderer:
         return b"\x89PNG\r\n\x1a\nowner-evidence"
 
 
+class _ShadowResumer:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str]] = []
+
+    def resume_shadow_owner_review(
+        self,
+        *,
+        conversation_id: str,
+        decision_reference: str,
+        approved_by: str,
+    ) -> None:
+        self.calls.append((conversation_id, decision_reference, approved_by))
+
+
 class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
     def test_api_bulk_accept_limit_matches_coordination_limit(self) -> None:
         base = {
@@ -174,6 +188,7 @@ class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
             verifier_version="verifier-api-v2",
             policy_version="policy-api-v2",
         )
+        self.shadow_resumer = _ShadowResumer()
         self.client = TestClient(
             create_app(
                 module=inquiries,
@@ -183,6 +198,7 @@ class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
                 owner_actor_id="owner-001",
                 drawing_analysis_module=self.drawing_analysis,
                 drawing_evidence_image_renderer=_EvidenceImageRenderer(),
+                trial_shadow_resumer=self.shadow_resumer,
             )
         )
 
@@ -400,6 +416,21 @@ class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
         self.assertEqual(
             self.workspace.drawing_analyses_for_message(self.message_id),
             (self.analysis,),
+        )
+        self.assertEqual(
+            self.shadow_resumer.calls,
+            [
+                (
+                    first.json()["inquiry"]["conversation_id"],
+                    "drawing-review-command:decision-command-001",
+                    "owner-001",
+                ),
+                (
+                    first.json()["inquiry"]["conversation_id"],
+                    "drawing-review-command:decision-command-001",
+                    "owner-001",
+                ),
+            ],
         )
 
     def test_owner_can_accept_all_scope_candidates_with_presented_subject_metadata(

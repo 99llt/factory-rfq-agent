@@ -352,6 +352,52 @@ class TrialFlowTests(unittest.TestCase):
         )
         self.assertIn(("business_side_effects", "none"), shadow_node.output_summary)
 
+    def test_owner_decision_resumes_a_shadow_pause_without_repeating_the_agent(self) -> None:
+        receipt = self.receive("source-shadow-owner", "请老板确认后回复我。")
+        scripted = {
+            "action": ConversationAction.HANDOFF,
+            "questions": (),
+            "draft": "已转交负责人确认。",
+            "reasons": ("owner_approval_required",),
+            "send_policy": SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+        }
+        agent = ScriptedConversationAgent([scripted, scripted])
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        shadow = LangGraphShadowExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-shadow-owner",
+            manufacturing_analysis=manufacturing,
+            shadow_execution=shadow,
+        )
+
+        worker.run_once()
+
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(len(conversation.responses), 1)
+        self.assertEqual(len(conversation.owner_tasks), 1)
+        run = self.workspace.view_run(conversation.responses[0].run_id)
+        self.assertTrue(any(node.name == "langgraph_shadow_paused" for node in run.nodes))
+
+        resumed = worker.resume_shadow_owner_review(
+            conversation_id=receipt.conversation_id,
+            decision_reference=f"owner-task:{conversation.owner_tasks[0].id}",
+            approved_by="owner-001",
+        )
+
+        self.assertIsNotNone(resumed)
+        assert resumed is not None
+        self.assertEqual(resumed.status.value, "completed")
+        self.assertEqual(len(agent.turns), 2)
+
     def test_routine_run_auto_confirms_conflict_free_candidates(self) -> None:
         first = self.receive("source-001", "资料齐全")
         fields = (

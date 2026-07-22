@@ -184,7 +184,6 @@ _QUOTE_AFFECTING_FIELDS = frozenset(
         "general_tolerance",
         "dimensional_tolerance",
         "geometric_tolerance",
-        "unresolved_annotation",
         "surface_roughness",
         "thread",
         "surface_treatment",

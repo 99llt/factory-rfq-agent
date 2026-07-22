@@ -244,6 +244,100 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
             workspace.quote_blockers[1].issue_key,
         )
 
+    def test_drawing_review_noise_is_hidden_and_real_blockers_are_business_grouped(self) -> None:
+        raw_dimension_text = (
+            "unresolved_annotation: dimension text cluster | nominal 39.5 | deviation 0.1"
+        )
+        analysis = replace(
+            _analysis(),
+            manual_work_items=(
+                ManualWorkItem(
+                    key="quote-blocker:drawing-review:noise",
+                    work_type=ManualWorkType.QUOTE_BLOCKER,
+                    title="报价关键图纸项待确认",
+                    detail=raw_dimension_text,
+                    priority=100,
+                    owner_action_required=True,
+                    state=ManualWorkState.OPEN,
+                    affected_field="unresolved_annotation",
+                    candidate_values=(raw_dimension_text,),
+                    evidence_refs=("drawing:noise",),
+                ),
+                ManualWorkItem(
+                    key="quote-blocker:drawing-review:model",
+                    work_type=ManualWorkType.QUOTE_BLOCKER,
+                    title="报价关键图纸项待确认",
+                    detail="drawing_requires_3d_model 尚无可安全采用的候选值。",
+                    priority=100,
+                    owner_action_required=True,
+                    state=ManualWorkState.OPEN,
+                    affected_field="drawing_requires_3d_model",
+                    evidence_refs=("drawing:model",),
+                ),
+                ManualWorkItem(
+                    key="quote-blocker:drawing-review:unit",
+                    work_type=ManualWorkType.QUOTE_BLOCKER,
+                    title="报价关键图纸项待确认",
+                    detail="drawing_unit_not_declared 尚无可安全采用的候选值。",
+                    priority=100,
+                    owner_action_required=True,
+                    state=ManualWorkState.OPEN,
+                    affected_field="drawing_unit_not_declared",
+                    evidence_refs=("drawing:unit",),
+                ),
+                ManualWorkItem(
+                    key="quote-blocker:drawing-review:thread",
+                    work_type=ManualWorkType.QUOTE_BLOCKER,
+                    title="报价关键图纸项待确认",
+                    detail="thread: raw OCR candidate A / raw OCR candidate B",
+                    priority=100,
+                    owner_action_required=True,
+                    state=ManualWorkState.OPEN,
+                    affected_field="thread",
+                    candidate_values=("raw OCR candidate A", "raw OCR candidate B"),
+                    evidence_refs=("drawing:thread",),
+                ),
+                ManualWorkItem(
+                    key="quote-blocker:drawing-review:surface",
+                    work_type=ManualWorkType.QUOTE_BLOCKER,
+                    title="报价关键图纸项待确认",
+                    detail="surface_treatment: raw OCR process note",
+                    priority=100,
+                    owner_action_required=True,
+                    state=ManualWorkState.OPEN,
+                    affected_field="surface_treatment",
+                    candidate_values=("raw OCR process note",),
+                    evidence_refs=("drawing:surface",),
+                ),
+            ),
+        )
+
+        workspace = project_owner_quote_workspace(analysis)
+
+        self.assertEqual(
+            {item.title for item in workspace.quote_blockers},
+            {"还缺客户资料", "关键工艺要求待集中复核"},
+        )
+        default_copy = " ".join(
+            (
+                *(item.title for item in workspace.quote_blockers),
+                *(item.detail for item in workspace.quote_blockers),
+                *(item.title for item in workspace.next_actions),
+                *(item.detail for item in workspace.next_actions),
+            )
+        )
+        for technical_token in (
+            "unresolved_annotation",
+            "dimension text cluster",
+            "drawing_requires_3d_model",
+            "raw OCR",
+        ):
+            self.assertNotIn(technical_token, default_copy)
+        self.assertFalse(
+            {item.issue_key for item in workspace.quote_blockers}
+            & {item.issue_key for item in workspace.next_actions}
+        )
+
     def test_duplicate_cost_and_risk_records_merge_all_evidence(self) -> None:
         material = ManufacturingCostDriver(
             key="material",

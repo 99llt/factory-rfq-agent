@@ -394,6 +394,17 @@ test("报价工作台默认只显示报价结论并完整折叠溢出项", async
     targetMarginRate: null,
     expectedMarginRate: null,
     costDataCompleteness: "none",
+    partSummary: {
+      partName: "Ocular Lens Casing",
+      drawingNumber: "PTV.073.320.501",
+      revision: "Version 3",
+      sections: [{ key: "material", title: "材料", lines: ["6061 Alloy"], suggested: false, evidenceRefs: [] },
+        { key: "overall_size", title: "成品尺寸", lines: ["约 46.8 × 46.5 mm（图纸尺寸候选，待确认）"], suggested: false, evidenceRefs: [] },
+        { key: "weight", title: "重量", lines: ["36.429（单位待确认）"], suggested: false, evidenceRefs: [] },
+        { key: "threads", title: "关键螺纹", lines: ["M42×4(P1)-6g", "M43×0.5-6H", "2×M2.5-6H"], suggested: false, evidenceRefs: [] },
+        { key: "tolerances", title: "关键精度", lines: ["44 h9", "0.05 mm 级尺寸公差"], suggested: false, evidenceRefs: [] },
+        { key: "surface_requirements", title: "表面与外观", lines: ["#120 喷砂", "黑色硬质阳极氧化"], suggested: false, evidenceRefs: [] }],
+    },
     processSummary: "下料 → CNC车削 → 表面处理 → 检验",
     deliveryImpact: "15天交期需确认机台与外协产能。",
     coreConclusions: [
@@ -459,6 +470,10 @@ test("报价工作台默认只显示报价结论并完整折叠溢出项", async
   assert.match(html, /15天/);
   assert.match(html, /待核价/);
   assert.match(html, /目标毛利待配置/);
+  assert.match(html, /报价关键参数/);
+  assert.match(html, /约 46.8 × 46.5 mm/);
+  assert.match(html, /M42×4\(P1\)-6g/);
+  assert.match(html, /黑色硬质阳极氧化/);
   assert.match(html, /还有 2 项报价阻塞/);
   assert.match(html, /报价阻塞 5/);
   assert.match(html, /还有 2 项成本驱动/);
@@ -470,6 +485,67 @@ test("报价工作台默认只显示报价结论并完整折叠溢出项", async
   assert.match(html, /预览并确认发送/);
   assert.doesNotMatch(html, />确认发送</);
   assert.match(html, /完整技术追溯/);
+});
+
+test("老板默认页不渲染遗留快照中的 OCR 与内部字段串", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  snapshot.inquiry.ownerQuoteWorkspace = {
+    analysisId: "manufacturing-safe-copy",
+    conversationId: snapshot.inquiry.conversationId,
+    inquiryId: snapshot.inquiry.id,
+    caseFingerprint: "b".repeat(64),
+    freshness: "fresh",
+    freshnessReason: null,
+    quoteStatus: "manual_required",
+    quantity: 100,
+    requestedDelivery: "15天",
+    currency: "CNY",
+    suggestedUnitPrice: null,
+    suggestedTotalPrice: null,
+    targetMarginRate: null,
+    expectedMarginRate: null,
+    costDataCompleteness: "none",
+    processSummary: "CNC车削",
+    deliveryImpact: "交期待确认",
+    coreConclusions: ["等待核价"],
+    missingInputs: [],
+    costDrivers: [],
+    risks: [],
+    quoteBlockers: [{
+      issueKey: "legacy-raw-blocker",
+      sourceKey: "quote-blocker:drawing-review:legacy",
+      title: "报价关键图纸项待确认",
+      detail: "unresolved_annotation: dimension text cluster | nominal 39.5",
+      priority: 100,
+      evidenceRefs: ["drawing:evidence:1"],
+    }],
+    customerQuestions: [],
+    internalReviews: [],
+    nextActions: [{
+      issueKey: "legacy-raw-action",
+      sourceKey: "quote-blocker:drawing-review:legacy",
+      title: "报价关键图纸项待确认",
+      detail: "drawing_requires_3d_model 尚无可安全采用的候选值。",
+      priority: 100,
+      evidenceRefs: [],
+    }],
+    recommendedReply: "我们正在核价。",
+    technicalTrace: { available: true, counts: { evidence: 1 } },
+    canSendRecommendedReply: true,
+    canGenerateQuote: false,
+    canApproveQuote: false,
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.doesNotMatch(html, /unresolved_annotation|dimension text cluster|drawing_requires_3d_model/);
+  assert.match(html, /详细识别内容已放入技术追溯/);
 });
 
 test("true conflict 多候选仍要求排他选择", async () => {

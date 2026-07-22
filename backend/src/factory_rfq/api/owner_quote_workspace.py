@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from hashlib import sha256
 
+from factory_rfq.drawing.part_summary import PartSummaryCard
 from factory_rfq.manufacturing import (
+    ManualWorkItem,
     ManualWorkState,
     ManualWorkType,
     ManufacturingAnalysisSnapshot,
@@ -156,6 +158,7 @@ class OwnerQuoteWorkspace:
     target_margin_rate: float | None
     expected_margin_rate: float | None
     cost_data_completeness: CostDataCompleteness
+    part_summary: PartSummaryCard | None
     process_summary: str
     delivery_impact: str
     core_conclusions: tuple[str, ...]
@@ -177,6 +180,7 @@ def project_owner_quote_workspace(
     analysis: ManufacturingAnalysisSnapshot,
     quote_estimate: QuoteEstimate | None = None,
     *,
+    part_summary: PartSummaryCard | None = None,
     state: WorkspaceProjectionState | None = None,
 ) -> OwnerQuoteWorkspace:
     """Project the persisted manufacturing result without doing any I/O."""
@@ -236,6 +240,7 @@ def project_owner_quote_workspace(
             if quote_estimate is not None
             else CostDataCompleteness.NONE
         ),
+        part_summary=part_summary,
         process_summary=" → ".join(step.label for step in analysis.process_route),
         delivery_impact=_delivery_impact(analysis, quote_estimate),
         core_conclusions=analysis.core_conclusions,
@@ -245,7 +250,7 @@ def project_owner_quote_workspace(
         quote_blockers=quote_blockers,
         customer_questions=customer_questions,
         internal_reviews=internal_reviews,
-        next_actions=_merge_issues((*quote_blockers, *customer_questions, *internal_reviews)),
+        next_actions=_merge_issues((*customer_questions, *internal_reviews)),
         recommended_reply=analysis.recommended_reply,
         technical_trace=_technical_trace(analysis),
         can_send_recommended_reply=freshness is WorkspaceFreshness.FRESH,
@@ -300,8 +305,22 @@ def _text_issues(
 def _quote_blockers(
     analysis: ManufacturingAnalysisSnapshot,
 ) -> tuple[OwnerQuoteIssue, ...]:
+    open_blockers = tuple(
+        item
+        for item in analysis.manual_work_items
+        if item.work_type is ManualWorkType.QUOTE_BLOCKER
+        and item.state is ManualWorkState.OPEN
+    )
+    drawing_blockers = tuple(
+        item
+        for item in open_blockers
+        if item.key.startswith("quote-blocker:drawing-review:")
+    )
+    direct_blockers = tuple(item for item in open_blockers if item not in drawing_blockers)
     return _merge_issues(
-        tuple(
+        (
+            *_business_drawing_blockers(drawing_blockers),
+            *(
             OwnerQuoteIssue(
                 issue_key=QuoteIssueKey.from_parts(
                     field=item.affected_field or item.title,
@@ -317,10 +336,102 @@ def _quote_blockers(
                 priority=item.priority,
                 evidence_refs=item.evidence_refs,
             )
-            for item in analysis.manual_work_items
-            if item.work_type is ManualWorkType.QUOTE_BLOCKER and item.state is ManualWorkState.OPEN
+            for item in direct_blockers
+            ),
         )
     )
+
+
+_DRAWING_CUSTOMER_INPUT_LABELS = {
+    "drawing_requires_3d_model": "与图纸版本一致的 STEP 模型",
+    "drawing_unit_not_declared": "图纸单位",
+    "declared_unit": "图纸标注单位",
+    "cad_unit": "3D 模型单位",
+}
+
+_DRAWING_ENGINEERING_LABELS = {
+    "drawing_annotation_requires_visual_review": "关键图纸标注",
+    "possible_geometric_tolerance_graphics_require_visual_review": "形位公差",
+    "general_tolerance": "一般公差范围",
+    "dimensional_tolerance": "关键尺寸公差",
+    "geometric_tolerance": "形位公差",
+    "unresolved_annotation": "未分类的关键标注",
+    "material": "材料牌号或状态",
+    "surface_roughness": "关键表面粗糙度",
+    "thread": "螺纹位置或规格",
+    "surface_treatment": "表面处理范围",
+    "heat_treatment": "热处理要求",
+    "inspection_requirement": "检验要求",
+}
+
+
+def _business_drawing_blockers(
+    items: tuple[ManualWorkItem, ...],
+) -> tuple[OwnerQuoteIssue, ...]:
+    """Compress technical review rows into at most two owner-readable actions."""
+
+    customer_labels: list[str] = []
+    customer_refs: list[str] = []
+    customer_priority = 0
+    engineering_labels: list[str] = []
+    engineering_refs: list[str] = []
+    engineering_priority = 0
+
+    for item in items:
+        field = _normalized_text(item.affected_field or "")
+        customer_label = _DRAWING_CUSTOMER_INPUT_LABELS.get(field)
+        if customer_label is not None:
+            customer_labels.append(customer_label)
+            customer_refs.extend(item.evidence_refs)
+            customer_priority = max(customer_priority, item.priority)
+            continue
+        engineering_labels.append(
+            _DRAWING_ENGINEERING_LABELS.get(field, "其他影响核价的图纸要求")
+        )
+        engineering_refs.extend(item.evidence_refs)
+        engineering_priority = max(engineering_priority, item.priority)
+
+    grouped: list[OwnerQuoteIssue] = []
+    unique_customer_labels = tuple(dict.fromkeys(customer_labels))
+    if unique_customer_labels:
+        grouped.append(
+            OwnerQuoteIssue(
+                issue_key=QuoteIssueKey.from_parts(
+                    field="drawing_customer_input",
+                    impact_code=ManualWorkType.QUOTE_BLOCKER.value,
+                ),
+                source_key="quote-blocker:drawing-customer-input",
+                title="还缺客户资料",
+                detail=(
+                    "请客户补充或确认："
+                    + "、".join(unique_customer_labels)
+                    + "。收到后再继续正式核价。"
+                ),
+                priority=customer_priority,
+                evidence_refs=tuple(dict.fromkeys(customer_refs)),
+            )
+        )
+
+    unique_engineering_labels = tuple(dict.fromkeys(engineering_labels))
+    if unique_engineering_labels:
+        grouped.append(
+            OwnerQuoteIssue(
+                issue_key=QuoteIssueKey.from_parts(
+                    field="drawing_engineering_review",
+                    impact_code=ManualWorkType.QUOTE_BLOCKER.value,
+                ),
+                source_key="quote-blocker:drawing-engineering-review",
+                title="关键工艺要求待集中复核",
+                detail=(
+                    "需要工程人员一次确认："
+                    + "、".join(unique_engineering_labels)
+                    + "。原始标注和证据已放入技术追溯。"
+                ),
+                priority=engineering_priority,
+                evidence_refs=tuple(dict.fromkeys(engineering_refs)),
+            )
+        )
+    return tuple(grouped)
 
 
 def _cost_drivers(

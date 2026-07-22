@@ -24,7 +24,11 @@ from factory_rfq.api.owner_quote_workspace import (
 )
 from factory_rfq.application.inquiry_module import InquiryNotFound
 from factory_rfq.domain.model import InquiryStatus, InquiryView, RequirementSet
-from factory_rfq.drawing.part_summary import PartSummaryCard, build_part_summary
+from factory_rfq.drawing.part_summary import (
+    PartSummaryCandidate,
+    PartSummaryCard,
+    build_quote_part_summary,
+)
 from factory_rfq.drawing.part_summary_ai import PartSummaryComposer
 from factory_rfq.manufacturing import ManufacturingAnalysisSnapshot
 from factory_rfq.trial.contracts import (
@@ -516,6 +520,11 @@ class TrialPresenter:
                         requested_delivery=requested_delivery,
                         cost_data_completeness=CostDataCompleteness.NONE,
                     ),
+                    part_summary=(
+                        self._quote_part_summary(active_package.analyses[0])
+                        if len(active_package.analyses) == 1
+                        else None
+                    ),
                     state=projection_state,
                 )
             )
@@ -547,8 +556,31 @@ class TrialPresenter:
         self,
         analysis: DrawingAnalysisSnapshot,
     ) -> dict[str, object]:
-        card = build_part_summary(analysis.facts)
+        card = self._quote_part_summary(analysis)
         return _present_part_summary_card(card, {})
+
+    def _quote_part_summary(
+        self,
+        analysis: DrawingAnalysisSnapshot,
+    ) -> PartSummaryCard:
+        candidates: list[PartSummaryCandidate] = []
+        for item in analysis.review_items:
+            for candidate in item.candidates:
+                evidence_ref = next(
+                    (evidence.ref for evidence in candidate.evidence),
+                    next(iter(item.evidence_refs), ""),
+                )
+                if not evidence_ref:
+                    continue
+                candidates.append(
+                    PartSummaryCandidate(
+                        kind=item.affected_field or "",
+                        value=candidate.value,
+                        confidence=candidate.confidence or 0.0,
+                        evidence_ref=evidence_ref,
+                    )
+                )
+        return build_quote_part_summary(analysis.facts, candidates)
 
     def _present_drawing_analyses(
         self,
@@ -1093,7 +1125,7 @@ def _present_part_summary_card(
         lines: tuple[str, ...] = section.lines
         if section.suggested:
             suggestion = suggestion_lines.get(section.key)
-            lines = (suggestion,) if suggestion else ("待人工评估",)
+            lines = (suggestion,) if suggestion else section.lines or ("待人工评估",)
         sections.append(
             {
                 "key": section.key,
@@ -1162,6 +1194,11 @@ def _present_owner_quote_workspace(
         "target_margin_rate": workspace.target_margin_rate,
         "expected_margin_rate": workspace.expected_margin_rate,
         "cost_data_completeness": workspace.cost_data_completeness.value,
+        "part_summary": (
+            _present_part_summary_card(workspace.part_summary, {})
+            if workspace.part_summary is not None
+            else None
+        ),
         "process_summary": workspace.process_summary,
         "delivery_impact": workspace.delivery_impact,
         "core_conclusions": list(workspace.core_conclusions),

@@ -184,6 +184,7 @@ export interface OwnerQuoteWorkspace {
   targetMarginRate: number | null;
   expectedMarginRate: number | null;
   costDataCompleteness: CostDataCompleteness;
+  partSummary?: PartSummary | null;
   processSummary: string;
   deliveryImpact: string;
   coreConclusions: string[];

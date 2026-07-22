@@ -696,11 +696,39 @@ function OverflowItems<T>({ items, limit, label, itemKey, render }: {
   </>;
 }
 
+const OWNER_TECHNICAL_COPY = /unresolved_annotation|dimension text cluster|possible control-frame text cluster|drawing_requires_3d_model|drawing_unit_not_declared/i;
+
+function readableOwnerIssue(issue: OwnerQuoteIssue) {
+  if (!OWNER_TECHNICAL_COPY.test(`${issue.title} ${issue.detail}`)) {
+    return { title: issue.title, detail: issue.detail };
+  }
+  return {
+    title: "图纸关键信息待确认",
+    detail: "详细识别内容已放入技术追溯，请按业务结论处理。",
+  };
+}
+
 function OwnerIssueCard({ issue, tone = "warning" }: { issue: OwnerQuoteIssue; tone?: "warning" | "danger" }) {
+  const copy = readableOwnerIssue(issue);
   return <article className={`tc-quote-issue tc-${tone}`}>
-    <div><strong>{issue.title}</strong><p>{issue.detail}</p></div>
+    <div><strong>{copy.title}</strong><p>{copy.detail}</p></div>
     {issue.evidenceRefs.length > 0 && <small>{issue.evidenceRefs.length} 处证据</small>}
   </article>;
+}
+
+const QUOTE_PART_FACT_KEYS = new Set(["material", "overall_size", "weight", "threads", "tolerances", "surface_requirements", "special_requirements"]);
+
+function QuotePartSummaryView({ summary }: { summary: PartSummary }) {
+  const identity = [summary.partName, summary.drawingNumber ? `图号 ${summary.drawingNumber}` : null, summary.revision ? `版本 ${summary.revision}` : null].filter(Boolean).join(" · ");
+  const sections = summary.sections
+    .filter((section) => QUOTE_PART_FACT_KEYS.has(section.key))
+    .map((section) => ({ ...section, lines: section.lines.filter((line) => line !== "待人工评估") }))
+    .filter((section) => section.lines.length > 0);
+  if (!identity && sections.length === 0) return null;
+  return <section className="tc-quote-part-facts">
+    <header><div><h3>报价关键参数</h3><small>{identity || "图纸身份待确认"}</small></div><Badge tone="neutral">只保留核价信息</Badge></header>
+    <div>{sections.map((section) => <article key={section.key}><strong>{section.title}</strong><p>{section.lines.join("；")}</p></article>)}</div>
+  </section>;
 }
 
 function OwnerQuoteWorkspaceView({ workspace, busy, sendReply }: {
@@ -740,6 +768,7 @@ function OwnerQuoteWorkspaceView({ workspace, busy, sendReply }: {
       <article><small>毛利</small><strong>{margin(workspace.expectedMarginRate) ?? "目标毛利待配置"}</strong><span>{margin(workspace.targetMarginRate) ? `目标 ${margin(workspace.targetMarginRate)}` : "有可靠成本后计算预计毛利"}</span></article>
       <article><small>报价状态</small><strong>{workspace.canGenerateQuote ? "可生成报价" : "尚不可正式报价"}</strong><span>{workspace.missingInputs.length > 0 ? `还缺 ${workspace.missingInputs.length} 项输入` : "等待内部核价"}</span></article>
     </div>
+    {workspace.partSummary && <QuotePartSummaryView summary={workspace.partSummary} />}
     {workspace.quoteBlockers.length > 0 && <section className="tc-quote-blockers">
       <header><strong>报价阻塞 · 优先处理</strong><Badge tone="danger">{workspace.quoteBlockers.length} 项</Badge></header>
       <OverflowItems items={workspace.quoteBlockers} limit={3} label="报价阻塞" itemKey={(item) => item.issueKey} render={(item) => <OwnerIssueCard issue={item} tone="danger" />} />
@@ -1801,6 +1830,12 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
 .tc-quote-kpis article{min-width:0;padding:12px 13px;border:1px solid var(--line);border-radius:10px;background:#fff}
 .tc-quote-kpis small,.tc-quote-kpis span{display:block;color:var(--faint);font-size:10.5px}
 .tc-quote-kpis strong{display:block;margin:4px 0 2px;font-size:16px;line-height:1.35;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tc-quote-part-facts{padding:13px 14px;border:1px solid var(--g-line);border-radius:10px;background:#fff}
+.tc-quote-part-facts>header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
+.tc-quote-part-facts h3{margin:0;font-size:13px}.tc-quote-part-facts header small{display:block;margin-top:3px;color:var(--muted);font-size:10.5px}
+.tc-quote-part-facts>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.tc-quote-part-facts article{min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#f8fbf9}
+.tc-quote-part-facts article strong{font-size:11px}.tc-quote-part-facts article p{margin:3px 0 0;color:var(--muted);font-size:11.5px;line-height:1.55;overflow-wrap:anywhere}
 .tc-quote-blockers,.tc-quote-next-actions,.tc-quote-summary-grid>section,.tc-quote-detail-grid>section{padding:13px 14px;border:1px solid var(--line);border-radius:10px;background:#fff}
 .tc-quote-blockers{border-color:#eec7c2;background:#fffafa}
 .tc-quote-blockers>header,.tc-quote-next-actions>header,.tc-quote-detail-grid>section>header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
@@ -1829,7 +1864,7 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
 .tc-review-workbench[open]>summary{border-bottom:1px solid var(--line);background:#fbfdfc}
 
 /* ================= 响应式 ================= */
-@media(max-width:1080px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:230px 1fr}.tc-quote-kpis{grid-template-columns:1fr 1fr}}
+@media(max-width:1080px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:230px 1fr}.tc-quote-kpis,.tc-quote-part-facts>div{grid-template-columns:1fr 1fr}}
 @media(max-width:760px){
   .tc-side{display:none}
   .tc-shell>main{margin-left:0}
@@ -1854,6 +1889,7 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
   .tc-candidate-row>span{margin-left:0}
   .tc-replay{align-items:flex-start;flex-direction:column;gap:10px}
   .tc-quote-kpis{grid-template-columns:1fr}
+  .tc-quote-part-facts>div{grid-template-columns:1fr}
   .tc-quote-workspace{padding:12px}
   .tc-quote-workspace-head{flex-direction:column}.tc-quote-workspace-head>div:last-child{justify-items:start}
 }

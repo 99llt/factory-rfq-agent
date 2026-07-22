@@ -26,6 +26,7 @@ from factory_rfq.trial.drawing_review_policy import (
     DrawingQuoteGate,
     DrawingReviewCarryForwardDisposition,
     DrawingReviewState,
+    drawing_field_affects_quote,
     drawing_review_accepts_candidates,
     drawing_review_items,
     drawing_review_resolution_mode,
@@ -58,6 +59,14 @@ class _RecordingOwnerOperations:
 
 
 class TrialDrawingReviewPolicyTests(unittest.TestCase):
+    def test_unclassified_warning_stays_in_trace_instead_of_blocking_quote(self) -> None:
+        self.assertFalse(
+            drawing_field_affects_quote("unresolved_annotation", severity="warning")
+        )
+        self.assertTrue(
+            drawing_field_affects_quote("unresolved_annotation", severity="blocker")
+        )
+
     def test_bulk_accept_uses_an_explicit_multi_instance_field_allowlist(self) -> None:
         base = DrawingReviewItemSnapshot(
             id="review-multiple",

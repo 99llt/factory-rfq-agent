@@ -18,7 +18,6 @@ import type {
   EvaluationMetrics,
   EvaluationVerdict,
   InquirySummary,
-  ManufacturingAnalysis,
   OwnerQuoteIssue,
   OwnerQuoteWorkspace,
   OwnerSession,
@@ -393,7 +392,7 @@ function InquiryList({ inquiries, selectedId, busy, onSelect }: { inquiries: Inq
           <strong>{item.customerLabel}</strong>
           <time>{formatActivityTime(item.lastActivityAt)}</time>
         </header>
-        <small>{item.lastMessagePreview ?? "（还没有客户消息）"}</small>
+        <small>{item.runCount > 0 ? `已分析 ${item.runCount} 次` : "等待系统分析"}{item.openTaskCount > 0 ? ` · ${item.openTaskCount} 项待处理` : " · 暂无待办"}</small>
         <span className="tc-inquiry-badges">
           {item.openTaskCount > 0 && <Badge tone="warning">待办 {item.openTaskCount}</Badge>}
           {item.unconfirmedCandidateCount > 0 && <Badge tone="neutral">待确认 {item.unconfirmedCandidateCount}</Badge>}
@@ -638,169 +637,148 @@ function drawingDecisionActionLabel(action: DrawingReviewDecisionAction): string
   }[action];
 }
 
-const MANUFACTURING_STATUS: Record<ManufacturingAnalysis["quoteStatus"], { label: string; tone: "success" | "warning" | "danger" }> = {
-  preliminary_ready: { label: "可初步核价，正式报价仍有条件未齐", tone: "warning" },
-  formal_blocked: { label: "信息不足，暂不能核价", tone: "danger" },
-  formal_ready: { label: "正式报价条件已齐", tone: "success" },
-  manual_required: { label: "关键项需人工处理", tone: "danger" },
-};
-
-function ManufacturingAnalysisView({ analysis, busy, sendReply }: { analysis: ManufacturingAnalysis; busy: boolean; sendReply: (body: string) => Promise<boolean> }) {
-  const status = MANUFACTURING_STATUS[analysis.quoteStatus];
-  const [reply, setReply] = useState(analysis.recommendedReply);
-  const [confirming, setConfirming] = useState(false);
-  const [sent, setSent] = useState(false);
-  const manualWorkItems = analysis.manualWorkItems ?? [];
-  const blockers = manualWorkItems.filter((item) => item.workType === "quote_blocker" && item.state === "open");
-  const submitReply = () => {
-    const body = reply.trim();
-    if (!body) return;
-    void sendReply(body).then((ok) => {
-      setSent(ok);
-      if (ok) setConfirming(false);
-    });
-  };
-  return <section className="tc-part-summary tc-manufacturing-analysis" aria-label="制造分析结论">
-<header><div><strong>询盘制造分析</strong><small>系统已消化图纸和客户补充，只展示影响核价的结论</small></div><Badge tone={status.tone}>{status.label}</Badge></header>
-{blockers.length > 0 && <section className="tc-drawing-reviews" aria-label="报价阻塞"><header><strong>报价阻塞 · 优先处理</strong></header>{blockers.map((item) => <article key={item.key} className="tc-drawing-review-card"><header><strong>{item.title}</strong><Badge tone="danger">置顶</Badge></header><p>{item.detail}</p></article>)}</section>}
-<div className="tc-part-summary-grid">
-<article className="tc-part-summary-section"><header><strong>核心结论</strong></header><ol>{analysis.coreConclusions.map((item) => <li key={item}>{item}</li>)}</ol></article>
-<article className="tc-part-summary-section"><header><strong>建议工艺路线</strong></header><ol>{analysis.processRoute.map((item) => <li key={item.key}><b>{item.label}</b><small>{item.basis}</small></li>)}</ol></article>
-<article className="tc-part-summary-section"><header><strong>主要成本驱动</strong></header><ol>{analysis.costDrivers.map((item) => <li key={item.key}><b>{item.label}</b><small>{item.reason}</small></li>)}</ol></article>
-</div>
-{analysis.risks.length > 0 && <section className="tc-drawing-reviews"><header><strong>主要制造风险</strong></header>{analysis.risks.map((risk) => <article key={risk.key} className="tc-drawing-review-card"><header><strong>{risk.title}</strong><Badge tone={risk.severity === "high" ? "danger" : "warning"}>{risk.impact}</Badge></header><p>{risk.whyImportant}</p><small>处理建议：{risk.handling}</small></article>)}</section>}
-<div className="tc-part-summary-grid">
-<article className="tc-part-summary-section"><header><strong>向客户确认</strong></header>{analysis.customerQuestions.length > 0 ? <ol>{analysis.customerQuestions.map((item) => <li key={item}>{item}</li>)}</ol> : <p>当前没有必须追问客户的问题。</p>}</article>
-<article className="tc-part-summary-section"><header><strong>内部工程复核</strong></header>{analysis.internalReviews.length > 0 ? <ol>{analysis.internalReviews.map((item) => <li key={item}>{item}</li>)}</ol> : <p>当前没有新增工程复核项。</p>}</article>
-</div>
-<section className="tc-row-quote tc-recommended-reply"><strong>推荐客户回复</strong><textarea rows={4} value={reply} onChange={(event) => { setReply(event.target.value); setConfirming(false); setSent(false); }} />{!confirming ? <div><button type="button" disabled={busy || !reply.trim()} onClick={() => setConfirming(true)}>预览并确认发送</button>{sent && <small>已发送并留痕；客户测试 Demo 可立即看到。</small>}</div> : <div className="tc-send-confirm"><div><strong>发送前确认</strong><blockquote>{reply.trim()}</blockquote></div><button type="button" onClick={() => setConfirming(false)}>返回修改</button><button type="button" disabled={busy} onClick={submitReply}>{busy ? "发送中…" : "确认发送"}</button></div>}</section>
-<details className="tc-tech-details"><summary>完整识别、自动处理与技术追溯</summary><div className="tc-tech-details-body">{analysis.autoHandled.length > 0 && <><strong>系统已自动处理</strong><ol>{analysis.autoHandled.map((item) => <li key={item}>{item}</li>)}</ol></>}<strong>任务分流</strong><ol>{manualWorkItems.map((item) => <li key={item.key}>{item.workType} · {item.title} · {item.state}</li>)}</ol><small>{analysis.moduleVersion} · {analysis.knowledgeVersion}</small><code>{analysis.caseFingerprint}</code><small>证据 {analysis.evidenceRefs.length} 项</small></div></details>
-</section>;
-}
-
-function OverflowItems<T>({ items, limit, label, itemKey, render }: {
-  items: T[];
-  limit: number;
-  label: string;
-  itemKey: (item: T) => string;
-  render: (item: T) => React.ReactNode;
-}) {
-  const visible = items.slice(0, limit);
-  const remainder = items.slice(limit);
-  return <>
-    {visible.map((item) => <div key={itemKey(item)}>{render(item)}</div>)}
-    {remainder.length > 0 && <details className="tc-overflow-items">
-      <summary>还有 {remainder.length} 项{label}</summary>
-      <div>{remainder.map((item) => <div key={itemKey(item)}>{render(item)}</div>)}</div>
-    </details>}
-  </>;
+function uniqueBusinessLines(lines: string[]) {
+  const seen = new Set<string>();
+  return lines.filter((line) => {
+    const key = line.normalize("NFKC").trim().toLocaleLowerCase("zh-CN").replace(/[\s，,；;。.]+/g, "");
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 const OWNER_TECHNICAL_COPY = /unresolved_annotation|dimension text cluster|possible control-frame text cluster|drawing_requires_3d_model|drawing_unit_not_declared/i;
 
 function readableOwnerIssue(issue: OwnerQuoteIssue) {
-  if (!OWNER_TECHNICAL_COPY.test(`${issue.title} ${issue.detail}`)) {
-    return { title: issue.title, detail: issue.detail };
-  }
+  if (!OWNER_TECHNICAL_COPY.test(`${issue.title} ${issue.detail}`)) return issue;
   return {
-    title: "图纸关键信息待确认",
-    detail: "详细识别内容已放入技术追溯，请按业务结论处理。",
+    ...issue,
+    title: "图纸关键信息需要确认",
+    detail: "详细识别内容已保留在技术追溯中，请进入老板待办查看图纸证据。",
   };
 }
 
-function OwnerIssueCard({ issue, tone = "warning" }: { issue: OwnerQuoteIssue; tone?: "warning" | "danger" }) {
-  const copy = readableOwnerIssue(issue);
-  return <article className={`tc-quote-issue tc-${tone}`}>
-    <div><strong>{copy.title}</strong><p>{copy.detail}</p></div>
-    {issue.evidenceRefs.length > 0 && <small>{issue.evidenceRefs.length} 处证据</small>}
+type QuoteTodoKind = "blocker" | "customer" | "internal" | "action";
+type QuoteTodo = { issue: OwnerQuoteIssue; kind: QuoteTodoKind };
+
+function quoteTodoItems(workspace: OwnerQuoteWorkspace): QuoteTodo[] {
+  const seen = new Map<string, QuoteTodo>();
+  const add = (issues: OwnerQuoteIssue[], kind: QuoteTodoKind) => {
+    for (const issue of issues) {
+      if (!seen.has(issue.issueKey)) seen.set(issue.issueKey, { issue: readableOwnerIssue(issue), kind });
+    }
+  };
+  add(workspace.quoteBlockers, "blocker");
+  add(workspace.customerQuestions, "customer");
+  add(workspace.internalReviews, "internal");
+  add(workspace.nextActions, "action");
+  return [...seen.values()].sort((left, right) => right.issue.priority - left.issue.priority);
+}
+
+const QUOTE_FACT_GROUPS = [
+  { label: "基础", keys: ["material", "overall_size", "weight", "blank"] },
+  { label: "工艺分析", keys: ["process", "features"] },
+  { label: "螺纹", keys: ["threads"] },
+  { label: "精度", keys: ["tolerances"] },
+  { label: "表面与外观", keys: ["surface_requirements"] },
+  { label: "特殊要求", keys: ["special_requirements"] },
+] as const;
+
+function QuoteFactsView({ summary, analyses }: { summary: PartSummary; analyses: StoredDrawingAnalysis[] }) {
+  const sectionMap = new Map(summary.sections.map((section) => [section.key, section]));
+  const sections = QUOTE_FACT_GROUPS.flatMap((group) => group.keys)
+    .map((key) => sectionMap.get(key))
+    .filter((section): section is NonNullable<typeof section> => Boolean(section))
+    .map((section) => ({
+      ...section,
+      lines: uniqueBusinessLines(section.lines.length > 0 ? section.lines : section.suggested ? ["待人工评估"] : []),
+    }));
+  const drawingSummary = { ...summary, sections };
+  const primary = analyses[0] ?? null;
+  const pagesProcessed = analyses.reduce((total, analysis) => total + analysis.pagesProcessed, 0);
+  const factCount = analyses.reduce((total, analysis) => total + analysis.facts.length, 0);
+  const reviewCount = analyses.reduce((total, analysis) => total + analysis.reviewItems.length, 0);
+  return <article className="tc-drawing-item">
+    <header>
+      <div><strong>图纸识别结果</strong><small>共 {pagesProcessed} 页 · {factCount} 项事实 · {reviewCount} 项复核</small></div>
+      {primary && <Badge tone={drawingDispositionTone(primary.disposition)}>{DRAWING_DISPOSITIONS[primary.disposition]}</Badge>}
+    </header>
+    <PartSummaryCardView summary={drawingSummary} />
   </article>;
 }
 
-const QUOTE_PART_FACT_KEYS = new Set(["material", "overall_size", "weight", "threads", "tolerances", "surface_requirements", "special_requirements"]);
-
-function QuotePartSummaryView({ summary }: { summary: PartSummary }) {
-  const identity = [summary.partName, summary.drawingNumber ? `图号 ${summary.drawingNumber}` : null, summary.revision ? `版本 ${summary.revision}` : null].filter(Boolean).join(" · ");
-  const sections = summary.sections
-    .filter((section) => QUOTE_PART_FACT_KEYS.has(section.key))
-    .map((section) => ({ ...section, lines: section.lines.filter((line) => line !== "待人工评估") }))
-    .filter((section) => section.lines.length > 0);
-  if (!identity && sections.length === 0) return null;
-  return <section className="tc-quote-part-facts">
-    <header><div><h3>报价关键参数</h3><small>{identity || "图纸身份待确认"}</small></div><Badge tone="neutral">只保留核价信息</Badge></header>
-    <div>{sections.map((section) => <article key={section.key}><strong>{section.title}</strong><p>{section.lines.join("；")}</p></article>)}</div>
-  </section>;
-}
-
-function OwnerQuoteWorkspaceView({ workspace, busy, sendReply }: {
+function OwnerQuoteWorkspaceView({ inquiry, workspace, openOwnerWork, sendReply, busy }: {
+  inquiry: TrialInquiry;
   workspace: OwnerQuoteWorkspace;
-  busy: boolean;
+  openOwnerWork: () => void;
   sendReply: (body: string) => Promise<boolean>;
+  busy: boolean;
 }) {
-  const status = MANUFACTURING_STATUS[workspace.quoteStatus];
+  const analyses = inquiry.drawingAnalyses;
+  const summary = workspace.partSummary;
+  const material = summary?.sections.find((section) => section.key === "material")?.lines[0] ?? "材料待确认";
+  const todos = quoteTodoItems(workspace);
+  const visibleTodos = todos.slice(0, 4);
+  const overflowTodos = todos.slice(4);
   const [reply, setReply] = useState(workspace.recommendedReply);
   const [confirming, setConfirming] = useState(false);
   const [sent, setSent] = useState(false);
+  const replyRef = useRef<HTMLElement | null>(null);
   const money = (value: number | null) => value === null
     ? "待核价"
     : new Intl.NumberFormat("zh-CN", { style: "currency", currency: workspace.currency }).format(value);
   const margin = (value: number | null) => value === null ? null : `${Math.round(value * 1000) / 10}%`;
-  const freshnessLabel = workspace.freshness === "fresh"
-    ? "分析已更新"
-    : workspace.freshness === "recomputing" ? "正在重新分析" : "分析已失效";
-  const canSend = workspace.canSendRecommendedReply && workspace.freshness === "fresh";
+  const quoteState = workspace.freshness === "recomputing"
+    ? { label: "正在重新分析", detail: workspace.freshnessReason ?? "等待最新数据合流" }
+    : workspace.freshness === "stale"
+      ? { label: "报价信息需更新", detail: workspace.freshnessReason ?? "等待重新分析" }
+      : { label: workspace.canGenerateQuote ? "可生成报价" : "尚不可正式报价", detail: workspace.missingInputs.length > 0 ? `还缺 ${workspace.missingInputs.length} 项输入` : "等待内部核价" };
+  const canSend = workspace.canSendRecommendedReply && workspace.freshness === "fresh" && reply.trim().length > 0;
   const submitReply = () => {
-    const body = reply.trim();
-    if (!body || !canSend) return;
-    void sendReply(body).then((ok) => {
-      setSent(ok);
-      if (ok) setConfirming(false);
+    if (!canSend) return;
+    void sendReply(reply.trim()).then((succeeded) => {
+      if (succeeded) { setSent(true); setConfirming(false); }
     });
   };
-  return <section className="tc-quote-workspace" aria-label="老板报价工作台">
-    <header className="tc-quote-workspace-head">
-      <div><small>报价助手</small><h2>报价工作台</h2><p>只展示影响核价、风险和下一步的持久化结论。</p></div>
-      <div><Badge tone={workspace.freshness === "fresh" ? status.tone : "warning"}>{status.label}</Badge><small>{freshnessLabel}</small></div>
-    </header>
-    {workspace.freshness !== "fresh" && <div className="tc-workspace-stale"><strong>{freshnessLabel}</strong><span>{workspace.freshnessReason ?? "请等待最新输入完成分析后再操作。"}</span></div>}
-    <div className="tc-quote-kpis">
-      <article><small>建议单价</small><strong>{money(workspace.suggestedUnitPrice)}</strong><span>{workspace.costDataCompleteness === "complete" ? "成本数据完整" : "真实费率尚未齐全"}</span></article>
-      <article><small>数量 / 交期</small><strong>{workspace.quantity ? `${workspace.quantity} 件` : "数量待确认"}</strong><span>{workspace.requestedDelivery ?? "交期待确认"}</span></article>
-      <article><small>毛利</small><strong>{margin(workspace.expectedMarginRate) ?? "目标毛利待配置"}</strong><span>{margin(workspace.targetMarginRate) ? `目标 ${margin(workspace.targetMarginRate)}` : "有可靠成本后计算预计毛利"}</span></article>
-      <article><small>报价状态</small><strong>{workspace.canGenerateQuote ? "可生成报价" : "尚不可正式报价"}</strong><span>{workspace.missingInputs.length > 0 ? `还缺 ${workspace.missingInputs.length} 项输入` : "等待内部核价"}</span></article>
-    </div>
-    {workspace.partSummary && <QuotePartSummaryView summary={workspace.partSummary} />}
-    {workspace.quoteBlockers.length > 0 && <section className="tc-quote-blockers">
-      <header><strong>报价阻塞 · 优先处理</strong><Badge tone="danger">{workspace.quoteBlockers.length} 项</Badge></header>
-      <OverflowItems items={workspace.quoteBlockers} limit={3} label="报价阻塞" itemKey={(item) => item.issueKey} render={(item) => <OwnerIssueCard issue={item} tone="danger" />} />
-    </section>}
-    <div className="tc-quote-summary-grid">
-      <section><h3>核心结论</h3><OverflowItems items={workspace.coreConclusions} limit={3} label="核心结论" itemKey={(item) => item} render={(item) => <p className="tc-core-conclusion">• {item}</p>} /></section>
-      <section><h3>建议工艺路线</h3><p className="tc-process-line">{workspace.processSummary || "工艺路线待分析"}</p><small>{workspace.deliveryImpact}</small></section>
-    </div>
-    <section className="tc-quote-next-actions">
-      <header><h3>下一步行动</h3><Badge tone="neutral">{workspace.nextActions.length} 项</Badge></header>
-      {workspace.nextActions.length === 0 ? <p className="tc-muted-copy">当前没有新增待处理事项。</p> : <OverflowItems items={workspace.nextActions} limit={3} label="下一步行动" itemKey={(item) => item.issueKey} render={(item) => <OwnerIssueCard issue={item} />} />}
+  const todoAction = (kind: QuoteTodoKind) => {
+    if (kind === "customer") {
+      replyRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
+    openOwnerWork();
+  };
+  const todoRow = (todo: QuoteTodo, index: number) => <article className="tc-approved-todo-item" key={todo.issue.issueKey}>
+    <i>{index + 1}</i><div><strong>{todo.issue.title}{todo.kind === "blocker" && <em>阻塞报价</em>}</strong><p>{todo.issue.detail}</p></div>
+    <button type="button" onClick={() => todoAction(todo.kind)}>{todo.kind === "customer" ? "使用推荐回复" : "去处理"}</button>
+  </article>;
+  return <section className="tc-approved-workspace" aria-label="报价助手老板工作台">
+    <div className="tc-approved-brand"><strong>报价助手 · 老板工作台</strong><span>正式数据 · 不在前端编造价格</span></div>
+    <section className="tc-approved-rfq-head">
+      <div className="tc-approved-rfq-title"><strong>{summary?.drawingNumber ?? "图号待确认"}</strong><span>{summary?.partName ?? inquiry.customerLabel}</span></div>
+      <div className="tc-approved-meta"><span>材料 <b>{material}</b></span><span>数量 <b>{workspace.quantity ? `${workspace.quantity} 件` : "待确认"}</b></span><span>交期 <b>{workspace.requestedDelivery ?? "待确认"}</b></span><span>来源 <b>客户聊天 · {analyses.length} 张图纸</b></span></div>
     </section>
-    <div className="tc-quote-detail-grid">
-      <section><header><h3>主要成本驱动</h3><Badge tone="neutral">{workspace.costDrivers.length} 项</Badge></header>
-        <OverflowItems items={workspace.costDrivers} limit={5} label="成本驱动" itemKey={(item) => item.issueKey} render={(item) => <article className="tc-quote-list-item"><strong>{item.label}</strong><p>{item.reason}</p></article>} />
-      </section>
-      <section><header><h3>主要制造风险</h3><Badge tone="neutral">{workspace.risks.length} 项</Badge></header>
-        {workspace.risks.length === 0 ? <p className="tc-muted-copy">当前没有新增的高优先级制造风险。</p> : <OverflowItems items={workspace.risks} limit={3} label="制造风险" itemKey={(item) => item.issueKey} render={(item) => <article className="tc-quote-list-item"><strong>{item.title}</strong><p>{item.whyImportant}</p><small>处理：{item.handling}</small></article>} />}
-      </section>
-    </div>
-    <div className="tc-quote-detail-grid">
-      <section><header><h3>向客户确认</h3><Badge tone="neutral">{workspace.customerQuestions.length} 项</Badge></header>
-        {workspace.customerQuestions.length === 0 ? <p className="tc-muted-copy">当前无需新增追问。</p> : <OverflowItems items={workspace.customerQuestions} limit={2} label="客户问题" itemKey={(item) => item.issueKey} render={(item) => <OwnerIssueCard issue={item} />} />}
-      </section>
-      <section><header><h3>内部工程复核</h3><Badge tone="neutral">{workspace.internalReviews.length} 项</Badge></header>
-        {workspace.internalReviews.length === 0 ? <p className="tc-muted-copy">当前无需新增内部复核。</p> : <OverflowItems items={workspace.internalReviews} limit={2} label="内部复核" itemKey={(item) => item.issueKey} render={(item) => <OwnerIssueCard issue={item} />} />}
-      </section>
-    </div>
-    <section className="tc-recommended-reply tc-quote-reply"><strong>推荐客户回复</strong><textarea rows={4} value={reply} onChange={(event) => { setReply(event.target.value); setConfirming(false); setSent(false); }} />
-      {!confirming ? <div><button type="button" disabled={busy || !reply.trim() || !canSend} onClick={() => setConfirming(true)}>预览并确认发送</button>{!canSend && <small>分析更新完成后才能发送。</small>}{sent && <small>已由老板发送并写入操作日志。</small>}</div> : <div className="tc-send-confirm"><div><strong>发送前确认</strong><small>将以固定老板身份发送并留痕；包含价格、付款条件或报价有效期的内容必须改走正式报价。</small><blockquote>{reply.trim()}</blockquote></div><button type="button" onClick={() => setConfirming(false)}>返回修改</button><button type="button" disabled={busy} onClick={submitReply}>{busy ? "发送中…" : "确认发送"}</button></div>}
+    <section className="tc-approved-quote-bar">
+      <div className="tc-approved-quote-grid">
+        <article className={workspace.suggestedUnitPrice === null ? "pending" : ""}><small>建议单价</small><strong>{money(workspace.suggestedUnitPrice)}</strong><span>{workspace.costDataCompleteness === "complete" ? "成本数据完整" : "真实费率尚未齐全"}</span></article>
+        <article><small>数量 / 交期</small><strong>{workspace.quantity ? `${workspace.quantity} 件` : "数量待确认"}</strong><span>{workspace.requestedDelivery ?? "交期待确认"}</span></article>
+        <article><small>预计毛利</small><strong>{margin(workspace.expectedMarginRate) ?? "目标毛利待配置"}</strong><span>{margin(workspace.targetMarginRate) ? `目标 ${margin(workspace.targetMarginRate)}` : "有可靠成本后计算"}</span></article>
+        <article className={workspace.canGenerateQuote ? "ready" : "blocked"}><small>报价状态</small><strong>{quoteState.label}</strong><span>{quoteState.detail}</span></article>
+      </div>
+      <div className="tc-approved-quote-actions"><button type="button" disabled={!workspace.canGenerateQuote || workspace.freshness !== "fresh"} onClick={openOwnerWork}>生成报价草案</button><span>{workspace.canGenerateQuote ? "进入老板报价流程填写并审批价格" : `先处理 ${todos.length} 项报价待办`}</span></div>
     </section>
-    <details className="tc-tech-details"><summary><span><strong>完整技术追溯</strong><small>字段、证据、模型版本和节点日志不占默认页面</small></span></summary><div className="tc-tech-details-body"><code>{workspace.caseFingerprint}</code>{Object.entries(workspace.technicalTrace.counts).map(([key, value]) => <small key={key}>{key}：{value}</small>)}</div></details>
+    <section className="tc-approved-todos">
+      <header className="tc-approved-section-title"><strong>待办清单 <b>{todos.length}</b></strong><span>按报价影响排序，操作进入真实后台命令</span></header>
+      <div className="tc-approved-todo-done"><i>✓</i><div><strong>数量和目标交期</strong><p>{workspace.quantity ? `${workspace.quantity} 件` : "数量待确认"} · {workspace.requestedDelivery ?? "交期待确认"}</p></div></div>
+      {visibleTodos.map(todoRow)}
+      {overflowTodos.length > 0 && <details className="tc-approved-more"><summary>还有 {overflowTodos.length} 项待办</summary><div>{overflowTodos.map((todo, index) => todoRow(todo, index + visibleTodos.length))}</div></details>}
+    </section>
+    {summary && <QuoteFactsView summary={summary} analyses={analyses} />}
+    <section className="tc-approved-reply" ref={replyRef}>
+      <header className="tc-approved-section-title"><strong>推荐客户回复</strong><span>可编辑 · 发送需二次确认并记录老板操作</span></header>
+      <textarea rows={5} value={reply} onChange={(event) => { setReply(event.target.value); setConfirming(false); setSent(false); }} />
+      {!confirming ? <div className="tc-approved-reply-actions"><span>{sent ? "已发送并写入操作记录" : workspace.freshness === "fresh" ? "使用当前持久化分析结果" : "分析更新完成后才能发送"}</span><button type="button" disabled={busy || !canSend} onClick={() => setConfirming(true)}>预览并确认发送</button></div> : <div className="tc-approved-send-confirm"><blockquote>{reply.trim()}</blockquote><button type="button" onClick={() => setConfirming(false)}>返回修改</button><button type="button" disabled={busy} onClick={submitReply}>{busy ? "发送中…" : "确认发送"}</button></div>}
+    </section>
+    <details className="tc-approved-trace"><summary>技术追溯（OCR、置信度、证据定位和节点日志默认隐藏）</summary><div><p>当前分析版本：{workspace.analysisId}</p>{Object.entries(workspace.technicalTrace.counts).map(([key, value]) => <span key={key}>{key}：{value}</span>)}<button type="button" onClick={openOwnerWork}>进入完整图纸复核与技术追溯</button></div></details>
   </section>;
 }
 
@@ -1057,7 +1035,28 @@ function DrawingAnalysisRevisionStatus({
 
 const CANDIDATE_STATUS_LABELS: Record<string, string> = { candidate: "待确认", confirmed: "已确认", conflict: "有冲突" };
 
-function InquiryView({ inquiry, ownerTasks, runs, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote, sendOwnerReply }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; runs: AgentRun[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void; sendOwnerReply: (analysisId: string, caseFingerprint: string, body: string) => Promise<boolean> }) {
+function InquiryView({ inquiry, busy, openManualQuote, sendOwnerReply }: {
+  inquiry: TrialInquiry | null;
+  busy: boolean;
+  openManualQuote: () => void;
+  sendOwnerReply: (workspace: OwnerQuoteWorkspace, body: string) => Promise<boolean>;
+}) {
+  return <div className="tc-stack tc-inquiry-summary-only">
+    {inquiry?.ownerQuoteWorkspace?.canGenerateQuote && <button type="button" className="tc-goto-quote" onClick={openManualQuote}>报价条件已齐，去生成报价 →</button>}
+    {inquiry?.ownerQuoteWorkspace
+      ? <OwnerQuoteWorkspaceView
+          key={inquiry.ownerQuoteWorkspace.analysisId}
+          inquiry={inquiry}
+          workspace={inquiry.ownerQuoteWorkspace}
+          openOwnerWork={openManualQuote}
+          sendReply={(body) => sendOwnerReply(inquiry.ownerQuoteWorkspace!, body)}
+          busy={busy}
+        />
+      : <Empty title="报价摘要尚未完成" detail="图纸和客户信息合流后，这里只显示报价所需数据。" />}
+  </div>;
+}
+
+function InquiryReviewWorkspace({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void }) {
   const analyses = inquiry?.drawingAnalyses ?? [];
   const unconfirmed = (inquiry?.candidates ?? []).filter((candidate) => candidate.value && candidate.status !== "confirmed");
   const conflictingCandidates = unconfirmed.filter((candidate) => candidate.status === "conflict");
@@ -1071,15 +1070,6 @@ function InquiryView({ inquiry, ownerTasks, runs, busy, confirm, decideDrawingRe
     return candidateRank(left) - candidateRank(right);
   });
   return <div className="tc-stack">
-{inquiry?.ownerQuoteWorkspace?.canGenerateQuote && <button type="button" className="tc-goto-quote" onClick={openManualQuote}>报价条件已齐，去生成报价 →</button>}
-<Panel title="询盘分析" detail="默认只展示报价结论、工艺、成本、风险和下一步；完整识别信息在折叠区。" id="tc-panel-drawing">
-  {inquiry?.ownerQuoteWorkspace ? <OwnerQuoteWorkspaceView key={inquiry.ownerQuoteWorkspace.analysisId} workspace={inquiry.ownerQuoteWorkspace} busy={busy} sendReply={(body) => sendOwnerReply(inquiry.ownerQuoteWorkspace!.analysisId, inquiry.ownerQuoteWorkspace!.caseFingerprint, body)} /> : inquiry?.manufacturingAnalysis ? <ManufacturingAnalysisView key={inquiry.manufacturingAnalysis.id} analysis={inquiry.manufacturingAnalysis} busy={busy} sendReply={(body) => sendOwnerReply(inquiry.manufacturingAnalysis!.id, inquiry.manufacturingAnalysis!.caseFingerprint, body)} /> : <Empty title="制造分析尚未完成" detail="Worker 完成客户信息与图纸合流后，这里会出现持久化分析结果。" />}
-  <details className="tc-panel-fold"><summary><span><strong>完整图纸识别、OCR 与分析版本</strong><small>所有尺寸、哈希、模型版本、历史结果和重新识别入口</small></span></summary>
-    <DrawingAnalysisRevisionStatus active={inquiry?.activeDrawingAnalysisRevision ?? null} history={inquiry?.drawingAnalysisRevisionHistory ?? []} busy={busy} requestReanalysis={requestDrawingReanalysis} loadRevision={loadDrawingRevision} loadEvidence={loadDrawingEvidence} />
-    {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.analysisRevisionId ?? "legacy"}:${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} loadEvidence={loadDrawingEvidence} showReviewItems="terminal" />)}</div>}
-  </details>
-  <details className="tc-panel-fold"><summary><span><strong>Agent 节点日志</strong><small>{runs.length} 次运行；仅用于排查，不占用默认页面</small></span></summary><ol>{runs.map((run) => <li key={run.id}><strong>{run.actionLabel}</strong> · {run.status} · {run.durationMs} ms · {run.inputTokens + run.outputTokens} Token<details><summary>查看节点</summary><ol>{run.nodes.map((node) => <li key={node.id}>{node.nodeLabel} · {node.durationMs} ms · {node.errorCode ?? "成功"}</li>)}</ol></details></li>)}</ol></details>
-</Panel>
 {decisionCount > 0 && <details className="tc-panel tc-review-workbench" id="tc-panel-decisions"><summary><span><strong>报价相关图纸复核 · {decisionCount} 项</strong><small>仅在需要核对原图证据或裁决冲突时展开</small></span><Badge tone="danger">需处理</Badge></summary>
 <div className="tc-decision-queue">
 {conflictingCandidates.map((candidate) => <article className="tc-candidate-row" key={candidate.id}>
@@ -1091,6 +1081,10 @@ function InquiryView({ inquiry, ownerTasks, runs, busy, confirm, decideDrawingRe
 </div>
 </details>}
 <DrawingReviewResolutionBanner inquiry={inquiry} tasks={ownerTasks} openManualQuote={openManualQuote} />
+<details className="tc-panel tc-review-workbench"><summary><span><strong>完整图纸识别与分析版本</strong><small>重新识别、历史结果和已处理事项</small></span><Badge tone="neutral">技术追溯</Badge></summary>
+  <DrawingAnalysisRevisionStatus active={inquiry?.activeDrawingAnalysisRevision ?? null} history={inquiry?.drawingAnalysisRevisionHistory ?? []} busy={busy} requestReanalysis={requestDrawingReanalysis} loadRevision={loadDrawingRevision} loadEvidence={loadDrawingEvidence} />
+  {!inquiry?.drawingAnalyses?.length ? <Empty title="当前没有图纸识别记录" detail="客户消息附带图纸并经 Worker 处理后，识别结果会显示在这里。" /> : <div className="tc-drawing-list">{inquiry.drawingAnalyses.map((analysis) => <StoredDrawingAnalysisView key={`${analysis.analysisRevisionId ?? "legacy"}:${analysis.messageId}:${analysis.attachmentId}:${analysis.attachmentSha256}`} analysis={analysis} busy={busy} decide={(item, decision) => decideDrawingReview(analysis, item, decision)} loadEvidence={loadDrawingEvidence} showReviewItems="terminal" />)}</div>}
+</details>
 <details className="tc-panel tc-review-workbench" id="tc-panel-candidates"><summary><span><strong>完整候选要求 · {unconfirmed.length} 个待确认</strong><small>客户原话和字段证据，默认不占报价页面</small></span><Badge tone="warning">技术追溯</Badge></summary>
 {conflictCount > 0 && <div className="tc-candidates-conflict-note"><strong>{conflictCount} 个字段存在冲突</strong><span>先在下方对应卡片确认最终值，确认后才写入正式要求。</span></div>}
 <div className="tc-candidates">{sortedFields.map((field) => { const c = inquiry?.candidates.find((x) => x.field === field); return <article key={field} className={!c ? "tc-waiting" : ""}>
@@ -1291,6 +1285,15 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       expectedAnalysisRevisionId: revision.id,
     }), "图纸重新解析任务已提交");
   };
+  const confirmCandidate = (candidate: CandidateRequirement) => {
+    const inquiry = requireInquiry();
+    void exec(() => gateway.confirmCandidate(session.accessToken, {
+      commandId: id(),
+      inquiryId: inquiry.id,
+      candidateId: candidate.id,
+      expectedVersion: inquiry.version,
+    }), "候选要求已确认");
+  };
   let content;
   if (view === "conversation") {
     content = <Conversation
@@ -1302,27 +1305,24 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })}
     />;
   } else if (view === "inquiry") {
-    content = <InquiryView inquiry={current} ownerTasks={data.ownerTasks} runs={data.runs} busy={busy} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} requestDrawingReanalysis={requestDrawingReanalysis} loadDrawingEvidence={loadDrawingEvidence} loadDrawingRevision={loadDrawingRevision} sendOwnerReply={(analysisId, caseFingerprint, body) => {
-      const inquiry = requireInquiry();
-      return exec(() => gateway.sendOwnerReply(session.accessToken, {
-        commandId: id(),
-        conversationId: inquiry.conversationId,
-        manufacturingAnalysisId: analysisId,
-        expectedCaseFingerprint: caseFingerprint,
-        body,
-        ownerConfirmed: true,
-      }), "推荐回复已发送给客户");
-    }} confirm={(candidate) => {
-      const inquiry = requireInquiry();
-      void exec(() => gateway.confirmCandidate(session.accessToken, {
-        commandId: id(),
-        inquiryId: inquiry.id,
-        candidateId: candidate.id,
-        expectedVersion: inquiry.version,
-      }), "候选要求已确认");
-    }} />;
+    content = <InquiryView
+      inquiry={current}
+      busy={busy}
+      openManualQuote={() => setView("owner")}
+      sendOwnerReply={(workspace, body) => {
+        const inquiry = requireInquiry();
+        return exec(() => gateway.sendOwnerReply(session.accessToken, {
+          commandId: id(),
+          conversationId: inquiry.conversationId,
+          manufacturingAnalysisId: workspace.analysisId,
+          expectedCaseFingerprint: workspace.caseFingerprint,
+          body,
+          ownerConfirmed: true,
+        }), "推荐回复已发送给客户");
+      }}
+    />;
   } else if (view === "owner") {
-    content = <OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} />;
+    content = <div className="tc-stack"><OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /><InquiryReviewWorkspace inquiry={current} ownerTasks={data.ownerTasks} busy={busy} confirm={confirmCandidate} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} requestDrawingReanalysis={requestDrawingReanalysis} loadDrawingEvidence={loadDrawingEvidence} loadDrawingRevision={loadDrawingRevision} /></div>;
   } else if (view === "runs") {
     content = <RunsView
       runs={data.runs}
@@ -1817,54 +1817,54 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
 .tc-draft-pending{color:var(--muted);font-size:11px}
 
 /* ================= 报价优先老板工作台 ================= */
-.tc-quote-workspace{padding:18px;display:grid;gap:14px;background:#f8fbf9}
-.tc-quote-workspace-head{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;padding-bottom:14px;border-bottom:1px solid var(--line)}
-.tc-quote-workspace-head>div:first-child small{color:var(--g);font-size:10.5px;font-weight:800;letter-spacing:.12em}
-.tc-quote-workspace-head h2{margin:2px 0 2px;font-size:20px}
-.tc-quote-workspace-head p{margin:0;color:var(--muted);font-size:11.5px}
-.tc-quote-workspace-head>div:last-child{display:grid;justify-items:end;gap:5px}
-.tc-quote-workspace-head>div:last-child small{color:var(--faint);font-size:10.5px}
-.tc-workspace-stale{padding:11px 13px;display:grid;gap:2px;border:1px solid #ecd8a8;border-left-width:3px;border-radius:9px;color:#8a6310;background:#fdf5df}
-.tc-workspace-stale strong{font-size:12px}.tc-workspace-stale span{font-size:11px}
-.tc-quote-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:9px}
-.tc-quote-kpis article{min-width:0;padding:12px 13px;border:1px solid var(--line);border-radius:10px;background:#fff}
-.tc-quote-kpis small,.tc-quote-kpis span{display:block;color:var(--faint);font-size:10.5px}
-.tc-quote-kpis strong{display:block;margin:4px 0 2px;font-size:16px;line-height:1.35;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.tc-quote-part-facts{padding:13px 14px;border:1px solid var(--g-line);border-radius:10px;background:#fff}
-.tc-quote-part-facts>header{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;margin-bottom:10px}
-.tc-quote-part-facts h3{margin:0;font-size:13px}.tc-quote-part-facts header small{display:block;margin-top:3px;color:var(--muted);font-size:10.5px}
-.tc-quote-part-facts>div{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-.tc-quote-part-facts article{min-width:0;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#f8fbf9}
-.tc-quote-part-facts article strong{font-size:11px}.tc-quote-part-facts article p{margin:3px 0 0;color:var(--muted);font-size:11.5px;line-height:1.55;overflow-wrap:anywhere}
-.tc-quote-blockers,.tc-quote-next-actions,.tc-quote-summary-grid>section,.tc-quote-detail-grid>section{padding:13px 14px;border:1px solid var(--line);border-radius:10px;background:#fff}
-.tc-quote-blockers{border-color:#eec7c2;background:#fffafa}
-.tc-quote-blockers>header,.tc-quote-next-actions>header,.tc-quote-detail-grid>section>header{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px}
-.tc-quote-summary-grid,.tc-quote-detail-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.tc-quote-summary-grid h3,.tc-quote-next-actions h3,.tc-quote-detail-grid h3{margin:0 0 8px;font-size:13px}
-.tc-quote-summary-grid ol{margin:0;padding-left:19px}.tc-quote-summary-grid li{margin:4px 0;font-size:12px;line-height:1.6}
-.tc-core-conclusion{margin:4px 0;font-size:12px;line-height:1.6}
-.tc-process-line{margin:0 0 8px;color:var(--ink);font-size:13px;font-weight:650;line-height:1.7}
-.tc-quote-summary-grid section>small{color:var(--muted);font-size:11px;line-height:1.6}
-.tc-quote-issue,.tc-quote-list-item{margin-top:7px;padding:9px 10px;border:1px solid var(--line);border-radius:8px;background:#fafcfb}
-.tc-quote-issue.tc-danger{border-color:#efd0cc;background:#fff7f6}
-.tc-quote-issue>div>strong,.tc-quote-list-item>strong{font-size:12px}
-.tc-quote-issue p,.tc-quote-list-item p{margin:3px 0 0;color:var(--muted);font-size:11.5px;line-height:1.55}
-.tc-quote-issue>small,.tc-quote-list-item>small{display:block;margin-top:4px;color:var(--faint);font-size:10.5px}
-.tc-muted-copy{margin:0;color:var(--faint);font-size:11.5px}
-.tc-overflow-items{margin-top:8px;border-top:1px dashed var(--line)}
-.tc-overflow-items>summary{padding:9px 2px 2px;cursor:pointer;color:var(--g);font-size:11px;font-weight:700}
-.tc-overflow-items>div{padding-top:2px}
-.tc-quote-reply{margin:0}
-.tc-quote-reply button{padding:9px 14px;border:1px solid var(--g);border-radius:8px;color:#fff;background:var(--g);font-size:12px;font-weight:700}
-.tc-send-confirm{align-items:flex-end!important;flex-wrap:wrap;padding:11px;border:1px solid #ecd8a8;border-radius:8px;background:#fffaf0}
-.tc-send-confirm>div{flex:1 1 100%;display:grid;gap:4px}.tc-send-confirm blockquote{margin:6px 0;padding:9px 11px;border-left:3px solid var(--g);background:#fff;font-size:12px;white-space:pre-wrap}
-.tc-send-confirm button:first-of-type{color:var(--g);background:#fff}
+.tc-inquiry-summary-only{gap:12px}
+.tc-approved-workspace{display:grid;gap:12px}
+.tc-approved-workspace>section,.tc-approved-brand{border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:var(--shadow)}
+.tc-approved-brand{padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;color:var(--g);background:#f7fbf9}
+.tc-approved-brand strong{font-size:12.5px}.tc-approved-brand span{color:var(--faint);font-size:10.5px}
+.tc-approved-rfq-head{padding:16px 18px}
+.tc-approved-rfq-title{display:flex;align-items:baseline;gap:8px;padding-bottom:11px;border-bottom:1px solid var(--line)}
+.tc-approved-rfq-title strong{font-size:17px}.tc-approved-rfq-title span{color:var(--muted);font-size:13px}
+.tc-approved-meta{display:flex;flex-wrap:wrap;gap:8px 22px;padding-top:11px;color:var(--faint);font-size:11px}
+.tc-approved-meta b{margin-left:5px;color:var(--ink);font-weight:650}
+.tc-approved-quote-bar{overflow:hidden}
+.tc-approved-quote-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line)}
+.tc-approved-quote-grid article{min-width:0;padding:14px 16px;background:#fff}
+.tc-approved-quote-grid article.pending{background:#fffaf0}.tc-approved-quote-grid article.blocked{background:#fff6f4}.tc-approved-quote-grid article.ready{background:#f2faf5}
+.tc-approved-quote-grid small,.tc-approved-quote-grid span{display:block;color:var(--faint);font-size:10.5px}
+.tc-approved-quote-grid strong{display:block;margin:4px 0 2px;font-size:17px;line-height:1.35;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tc-approved-quote-actions{padding:10px 14px;display:flex;align-items:center;gap:10px;border-top:1px solid var(--line);background:#fafcfb}
+.tc-approved-quote-actions button,.tc-approved-reply-actions button,.tc-approved-send-confirm button,.tc-approved-trace button{padding:8px 13px;border:1px solid var(--g);border-radius:7px;color:#fff;background:var(--g);font-size:11.5px;font-weight:700}
+.tc-approved-quote-actions span{color:var(--muted);font-size:11px}
+.tc-approved-section-title{padding:13px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--line)}
+.tc-approved-section-title>strong{font-size:13.5px}.tc-approved-section-title>strong b{margin-left:4px;color:var(--g)}.tc-approved-section-title>span{color:var(--faint);font-size:10.5px;text-align:right}
+.tc-approved-todos{overflow:hidden}
+.tc-approved-todo-done,.tc-approved-todo-item{padding:11px 14px;display:grid;grid-template-columns:25px minmax(0,1fr) auto;align-items:center;gap:10px;border-bottom:1px solid var(--line)}
+.tc-approved-todo-done i,.tc-approved-todo-item>i{display:grid;width:24px;height:24px;place-items:center;border-radius:50%;font-style:normal;font-size:11px;font-weight:800}
+.tc-approved-todo-done i{color:#fff;background:#2d9669}.tc-approved-todo-item>i{color:#8a6310;background:#f8e9bd}
+.tc-approved-todo-done strong,.tc-approved-todo-item strong{font-size:12.5px}.tc-approved-todo-done p,.tc-approved-todo-item p{margin:2px 0 0;color:var(--muted);font-size:11px;line-height:1.5}
+.tc-approved-todo-item em{margin-left:7px;padding:2px 6px;border-radius:99px;color:#ae382d;background:#fdecea;font-size:9.5px;font-style:normal}
+.tc-approved-todo-item>button{padding:6px 10px;border:1px solid var(--line-strong);border-radius:7px;color:var(--g);background:#fff;font-size:10.5px;font-weight:700}
+.tc-approved-more>summary{padding:10px 14px;cursor:pointer;color:var(--g);background:#fafcfb;font-size:11px;font-weight:700}.tc-approved-more>div .tc-approved-todo-item:last-child{border-bottom:0}
+.tc-approved-facts{overflow:hidden}
+.tc-approved-part-title{padding:11px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;background:#fafcfb}
+.tc-approved-part-title strong{font-size:13px}.tc-approved-part-title span{color:var(--faint);font-size:10.5px}
+.tc-approved-fact-group{display:grid;grid-template-columns:112px minmax(0,1fr);border-top:1px solid var(--line)}
+.tc-approved-group-name{padding:12px 14px;color:var(--muted);background:#f7f9f8;font-size:11px;font-weight:700}
+.tc-approved-fact-rows{padding:10px 12px;display:flex;flex-wrap:wrap;gap:7px}
+.tc-approved-fact{min-width:0;padding:7px 10px;display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:7px;color:var(--ink);background:#fff;font-size:11.5px;text-align:left}
+button.tc-approved-fact{cursor:pointer}.tc-approved-fact.pending{border-style:dashed;border-color:#e2c478;background:#fffaf0}
+.tc-approved-fact i{color:#24835a;font-style:normal}.tc-approved-fact.pending i{color:#a97516}.tc-approved-fact small{color:var(--faint);font-size:9.5px;white-space:nowrap}
+.tc-approved-reply{overflow:hidden}.tc-approved-reply textarea{display:block;width:calc(100% - 28px);margin:14px;padding:11px 12px;border:1px solid var(--line-strong);border-radius:8px;color:var(--ink);background:#fbfdfc;resize:vertical;line-height:1.7}
+.tc-approved-reply-actions{padding:0 14px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px}.tc-approved-reply-actions span{color:var(--muted);font-size:10.5px}
+.tc-approved-send-confirm{margin:0 14px 14px;padding:12px;border:1px solid #ecd8a8;border-radius:8px;background:#fffaf0}.tc-approved-send-confirm blockquote{margin:0 0 10px;white-space:pre-wrap;font-size:11.5px;line-height:1.65}.tc-approved-send-confirm button+button{margin-left:7px}.tc-approved-send-confirm button:first-of-type{color:var(--muted);border-color:var(--line-strong);background:#fff}
+.tc-approved-trace{padding:11px 14px}.tc-approved-trace>summary{cursor:pointer;color:var(--muted);font-size:11px;font-weight:650}.tc-approved-trace>div{margin-top:10px;padding-top:9px;border-top:1px dashed var(--line)}.tc-approved-trace p{margin:0 0 7px;color:var(--faint);font-size:10.5px;overflow-wrap:anywhere}.tc-approved-trace span{display:inline-block;margin:0 7px 7px 0;padding:3px 7px;border-radius:5px;background:#f3f6f4;color:var(--muted);font-size:10px}.tc-approved-trace button{display:block;margin-top:4px}
 .tc-review-workbench>summary{padding:13px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;list-style:none}
 .tc-review-workbench>summary::-webkit-details-marker{display:none}.tc-review-workbench>summary>span{display:grid;gap:2px}.tc-review-workbench>summary strong{font-size:13px}.tc-review-workbench>summary small{color:var(--faint);font-size:11px}
 .tc-review-workbench[open]>summary{border-bottom:1px solid var(--line);background:#fbfdfc}
 
 /* ================= 响应式 ================= */
-@media(max-width:1080px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:230px 1fr}.tc-quote-kpis,.tc-quote-part-facts>div{grid-template-columns:1fr 1fr}}
+@media(max-width:1080px){.tc-two{grid-template-columns:1fr}.tc-candidates{grid-template-columns:repeat(2,1fr)}.tc-run-grid{grid-template-columns:230px 1fr}.tc-approved-quote-grid{grid-template-columns:1fr 1fr}}
 @media(max-width:760px){
   .tc-side{display:none}
   .tc-shell>main{margin-left:0}
@@ -1877,7 +1877,6 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
   .tc-run-grid{grid-template-columns:1fr}
   .tc-action-strip{grid-template-columns:1fr 1fr}
   .tc-action-cell.meta{display:none}
-  .tc-quote-summary-grid,.tc-quote-detail-grid{grid-template-columns:1fr}
 }
 @media(max-width:540px){
   .tc-stats,.tc-metrics{grid-template-columns:1fr 1fr}
@@ -1888,9 +1887,11 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
   .tc-candidate-row{flex-wrap:wrap}
   .tc-candidate-row>span{margin-left:0}
   .tc-replay{align-items:flex-start;flex-direction:column;gap:10px}
-  .tc-quote-kpis{grid-template-columns:1fr}
-  .tc-quote-part-facts>div{grid-template-columns:1fr}
-  .tc-quote-workspace{padding:12px}
-  .tc-quote-workspace-head{flex-direction:column}.tc-quote-workspace-head>div:last-child{justify-items:start}
+  .tc-approved-brand,.tc-approved-section-title,.tc-approved-reply-actions{align-items:flex-start;flex-direction:column}
+  .tc-approved-quote-grid{grid-template-columns:1fr}
+  .tc-approved-fact-group{grid-template-columns:1fr}
+  .tc-approved-group-name{padding:8px 12px;border-bottom:1px solid var(--line)}
+  .tc-approved-fact-rows{display:grid}.tc-approved-fact{width:100%}
+  .tc-approved-todo-done,.tc-approved-todo-item{grid-template-columns:25px minmax(0,1fr)}.tc-approved-todo-item>button{grid-column:2;justify-self:start}
 }
 `;

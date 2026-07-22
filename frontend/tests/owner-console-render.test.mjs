@@ -241,6 +241,7 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -307,6 +308,7 @@ test("scope uncertain 多候选按非互斥事实展示并提供一次性全部�
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -322,7 +324,7 @@ test("scope uncertain 多候选按非互斥事实展示并提供一次性全部�
   assert.doesNotMatch(source, /submit\("manual_value"[\s\S]{0,240}candidates\.map[\s\S]{0,160}\.join\(/);
 });
 
-test("老板后台优先展示持久化制造分析而不是前端硬编码工艺猜测", async () => {
+test("没有报价工作区时默认页不回退展示制造分析噪声", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);
   snapshot.inquiry.manufacturingAnalysis = {
@@ -362,20 +364,14 @@ test("老板后台优先展示持久化制造分析而不是前端硬编码工�
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /可初步核价，正式报价仍有条件未齐/);
-  assert.match(html, /建议工艺路线/);
-  assert.match(html, /主要成本驱动/);
-  assert.match(html, /阳极后螺纹配合可能变紧/);
-  assert.match(html, /推荐客户回复/);
-  assert.match(html, /报价阻塞 · 优先处理/);
-  assert.match(html, /预览并确认发送/);
-  assert.match(html, /完整图纸识别、OCR 与分析版本/);
+  assert.match(html, /报价摘要尚未完成/);
+  assert.doesNotMatch(html, /建议工艺路线|主要成本驱动|阳极后螺纹配合可能变紧|推荐客户回复|报价阻塞/);
   assert.doesNotMatch(html, /CNC 车削为主（AI 推断）/);
   const source = await readFile(new URL("../app/owner/trial-console.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /function DrawingQuoteBrief|function dimensionDigest|function machiningGradeText/);
 });
 
-test("报价工作台默认只显示报价结论并完整折叠溢出项", async () => {
+test("询单确认使用批准的报价助手布局并保留订单选择与真实待办", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);
   snapshot.inquiry.ownerQuoteWorkspace = {
@@ -401,9 +397,13 @@ test("报价工作台默认只显示报价结论并完整折叠溢出项", async
       sections: [{ key: "material", title: "材料", lines: ["6061 Alloy"], suggested: false, evidenceRefs: [] },
         { key: "overall_size", title: "成品尺寸", lines: ["约 46.8 × 46.5 mm（图纸尺寸候选，待确认）"], suggested: false, evidenceRefs: [] },
         { key: "weight", title: "重量", lines: ["36.429（单位待确认）"], suggested: false, evidenceRefs: [] },
-        { key: "threads", title: "关键螺纹", lines: ["M42×4(P1)-6g", "M43×0.5-6H", "2×M2.5-6H"], suggested: false, evidenceRefs: [] },
+        { key: "blank", title: "预计毛坯", lines: [], suggested: true, evidenceRefs: [] },
+        { key: "process", title: "工艺路线", lines: [], suggested: true, evidenceRefs: [] },
+        { key: "threads", title: "关键螺纹", lines: ["M42×4(P1)-6g", "M43×0.5-6H", "2×M2.5-6H", "M42×4(P1)-6g"], suggested: false, evidenceRefs: [] },
         { key: "tolerances", title: "关键精度", lines: ["44 h9", "0.05 mm 级尺寸公差"], suggested: false, evidenceRefs: [] },
-        { key: "surface_requirements", title: "表面与外观", lines: ["#120 喷砂", "黑色硬质阳极氧化"], suggested: false, evidenceRefs: [] }],
+        { key: "features", title: "复杂特征", lines: [], suggested: true, evidenceRefs: [] },
+        { key: "surface_requirements", title: "表面与外观", lines: ["#120 喷砂", "黑色硬质阳极氧化"], suggested: false, evidenceRefs: [] },
+        { key: "special_requirements", title: "特殊要求", lines: ["锐边倒钝"], suggested: false, evidenceRefs: [] }],
     },
     processSummary: "下料 → CNC车削 → 表面处理 → 检验",
     deliveryImpact: "15天交期需确认机台与外协产能。",
@@ -457,6 +457,48 @@ test("报价工作台默认只显示报价结论并完整折叠溢出项", async
     canGenerateQuote: false,
     canApproveQuote: false,
   };
+  snapshot.inquiry.drawingAnalyses[0].facts = [{
+    kind: "material", value: "6061 Alloy", confidence: 0.98,
+    evidenceReference: "drawing:material:1", requiresOwnerConfirmation: false,
+    evidence: { page: 1, line: 10, kind: "text", excerpt: "6061 Alloy", normalizedBoundingBox: null },
+  }, {
+    kind: "part_name", value: "Ocular Lens Casing", confidence: 0.98,
+    evidenceReference: "drawing:name:1", requiresOwnerConfirmation: false,
+    evidence: { page: 1, line: 11, kind: "text", excerpt: "Ocular Lens Casing", normalizedBoundingBox: null },
+  }, {
+    kind: "drawing_number", value: "PTV.073.320.501", confidence: 0.98,
+    evidenceReference: "drawing:number:1", requiresOwnerConfirmation: false,
+    evidence: { page: 1, line: 12, kind: "text", excerpt: "PTV.073.320.501", normalizedBoundingBox: null },
+  }];
+  snapshot.inquiries = [{
+    conversationId: snapshot.inquiry.conversationId,
+    inquiryId: snapshot.inquiry.id,
+    customerLabel: "订单甲",
+    sourceChannel: "internal_trial",
+    operatingMode: "internal_trial",
+    status: "active",
+    openedAt: "2026-07-22T08:00:00Z",
+    lastActivityAt: "2026-07-22T08:30:00Z",
+    lastMessagePreview: "100件，15天，材料和表面按图",
+    openTaskCount: 2,
+    unconfirmedCandidateCount: 1,
+    hasDrawingReview: true,
+    runCount: 2,
+  }, {
+    conversationId: "conversation-other",
+    inquiryId: "inquiry-other",
+    customerLabel: "订单乙",
+    sourceChannel: "customer_demo",
+    operatingMode: "internal_trial",
+    status: "active",
+    openedAt: "2026-07-22T07:00:00Z",
+    lastActivityAt: "2026-07-22T07:30:00Z",
+    lastMessagePreview: "另一个询盘",
+    openTaskCount: 0,
+    unconfirmedCandidateCount: 0,
+    hasDrawingReview: false,
+    runCount: 1,
+  }];
 
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
@@ -465,26 +507,37 @@ test("报价工作台默认只显示报价结论并完整折叠溢出项", async
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /报价工作台/);
+  assert.match(html, /询单列表/);
+  assert.match(html, /订单甲/);
+  assert.match(html, /订单乙/);
+  assert.doesNotMatch(html, /100件，15天，材料和表面按图|另一个询盘/);
+  assert.match(html, /报价助手 · 老板工作台/);
   assert.match(html, /100 件/);
   assert.match(html, /15天/);
   assert.match(html, /待核价/);
   assert.match(html, /目标毛利待配置/);
-  assert.match(html, /报价关键参数/);
+  assert.match(html, /PTV\.073\.320\.501/);
+  assert.match(html, /Ocular Lens Casing/);
+  assert.match(html, /客户聊天 · 1 张图纸/);
+  assert.match(html, /待办清单/);
+  assert.match(html, /报价阻塞 1/);
+  assert.match(html, /还有 6 项待办/);
+  assert.match(html, /图纸识别结果/);
+  assert.match(html, /共 1 页 · 3 项事实 · 0 项复核/);
   assert.match(html, /约 46.8 × 46.5 mm/);
-  assert.match(html, /M42×4\(P1\)-6g/);
+  assert.match(html, /M42，螺距 4（P1）；公差 6g/);
   assert.match(html, /黑色硬质阳极氧化/);
-  assert.match(html, /还有 2 项报价阻塞/);
-  assert.match(html, /报价阻塞 5/);
-  assert.match(html, /还有 2 项成本驱动/);
-  assert.match(html, /成本项 7/);
-  assert.match(html, /还有 2 项核心结论/);
-  assert.match(html, /交期取决于外协产能/);
-  assert.match(html, /还有 2 项下一步行动/);
-  assert.match(html, /下一步行动 5/);
+  assert.match(html, /预计毛坯/);
+  assert.match(html, /工艺路线/);
+  assert.match(html, /复杂特征/);
+  assert.match(html, /AI建议·待确认/);
+  assert.doesNotMatch(html, /询盘关键数据|图纸已核验/);
+  assert.match(html, /推荐客户回复/);
+  assert.match(html, /图纸已分析，请补充STEP模型/);
   assert.match(html, /预览并确认发送/);
-  assert.doesNotMatch(html, />确认发送</);
-  assert.match(html, /完整技术追溯/);
+  assert.match(html, /技术追溯/);
+  assert.equal((html.match(/M42，螺距 4（P1）；公差 6g/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /核心结论|主要成本驱动|主要制造风险|Agent 节点日志/);
 });
 
 test("老板默认页不渲染遗留快照中的 OCR 与内部字段串", async () => {
@@ -545,7 +598,7 @@ test("老板默认页不渲染遗留快照中的 OCR 与内部字段串", async 
   }));
 
   assert.doesNotMatch(html, /unresolved_annotation|dimension text cluster|drawing_requires_3d_model/);
-  assert.match(html, /详细识别内容已放入技术追溯/);
+  assert.doesNotMatch(html, /详细识别内容已放入技术追溯|报价关键图纸项待确认/);
 });
 
 test("true conflict 多候选仍要求排他选择", async () => {
@@ -589,6 +642,7 @@ test("true conflict 多候选仍要求排他选择", async () => {
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -631,6 +685,7 @@ test("legacy scope uncertain 的全局单值字段不会显示批量保留", asy
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -715,6 +770,7 @@ test("老板后台突出当前图纸分析版本和沿用结果但不展开历�
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -764,6 +820,7 @@ test("owner drawing revision shows a disabled pending state during reanalysis", 
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "owner" },
     initialSnapshot: snapshot,
   }));
@@ -836,6 +893,7 @@ test("无法判断会停止自动报价并复用现有人工报价入口", async
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -870,6 +928,7 @@ test("无法判断且仍有开放复核时只给安全澄清指引", async () =>
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -969,6 +1028,7 @@ test("老板已裁决的图纸项显示当前结果和追加式历史，同时�
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));
@@ -1200,6 +1260,7 @@ test("同类低置信图纸项默认折叠，避免老板面对几十张平铺�
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
     usageGateway,
+    initialView: "owner",
     initialSession: { accessToken: "owner-secret", ownerName: "老板" },
     initialSnapshot: snapshot,
   }));

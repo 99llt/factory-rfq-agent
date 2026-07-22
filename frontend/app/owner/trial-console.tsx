@@ -4,6 +4,12 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import { drawingFactLabel, readableDrawingValue } from "../drawing-readable";
 import type { UsageGateway } from "../usage/usage-contracts";
 import { OwnerUsagePanel } from "./owner-usage";
+import {
+  QuoteAssistantEmpty,
+  QuoteAssistantWorkspace,
+  QuoteReviewWorkbench,
+  type QuoteReviewSubmission,
+} from "./quote-assistant-workbench";
 import type {
   AgentRun,
   CandidateRequirement,
@@ -1035,7 +1041,7 @@ function DrawingAnalysisRevisionStatus({
 
 const CANDIDATE_STATUS_LABELS: Record<string, string> = { candidate: "待确认", confirmed: "已确认", conflict: "有冲突" };
 
-function InquiryView({ inquiry, busy, openManualQuote, sendOwnerReply }: {
+export function InquiryView({ inquiry, busy, openManualQuote, sendOwnerReply }: {
   inquiry: TrialInquiry | null;
   busy: boolean;
   openManualQuote: () => void;
@@ -1056,7 +1062,7 @@ function InquiryView({ inquiry, busy, openManualQuote, sendOwnerReply }: {
   </div>;
 }
 
-function InquiryReviewWorkspace({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void }) {
+export function InquiryReviewWorkspace({ inquiry, ownerTasks, busy, confirm, decideDrawingReview, requestDrawingReanalysis, loadDrawingEvidence, loadDrawingRevision, openManualQuote }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; busy: boolean; confirm: (candidate: CandidateRequirement) => void; decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void; requestDrawingReanalysis: (revision: DrawingAnalysisRevisionSummary) => void; loadDrawingEvidence: LoadDrawingEvidence; loadDrawingRevision: LoadDrawingRevision; openManualQuote: () => void }) {
   const analyses = inquiry?.drawingAnalyses ?? [];
   const unconfirmed = (inquiry?.candidates ?? []).filter((candidate) => candidate.value && candidate.status !== "confirmed");
   const conflictingCandidates = unconfirmed.filter((candidate) => candidate.status === "conflict");
@@ -1216,6 +1222,7 @@ function RunsView({ runs, metrics, comparison, busy, evaluate, replay }: { runs:
 
 export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", initialSession, initialSnapshot }: { gateway: TrialConsoleGateway; usageGateway: UsageGateway; initialView?: TrialView; initialSession?: OwnerSession; initialSnapshot?: TrialSnapshot }) {
   const [view, setView] = useState(initialView); const [session, setSession] = useState<OwnerSession | null>(initialSession ?? null); const [data, setData] = useState(initialSnapshot ?? EMPTY);
+  const [manualQuoteOpen, setManualQuoteOpen] = useState(false);
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [comparison, setComparison] = useState<ReplayComparison | null>(null);
   const [pinnedId, setPinnedId] = useState<string | null>(null); const pinnedRef = useRef<string | null>(null); const workspaceWritesRef = useRef(createWorkspaceWriteCoordinator()); const drawingDecisionSubmissionsRef = useRef(createDrawingReviewSubmissionCoordinator());
   useEffect(() => {
@@ -1242,13 +1249,6 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
   const drawingEvidenceCache = useMemo(() => createDrawingEvidenceBlobCache(fetchDrawingEvidence), [fetchDrawingEvidence]);
   useEffect(() => () => drawingEvidenceCache.clear(), [drawingEvidenceCache]);
   const loadDrawingEvidence = drawingEvidenceCache.load;
-  const loadDrawingRevision = useCallback<LoadDrawingRevision>((messageId, analysisRevisionId) => {
-    if (session === null) return Promise.reject(new Error("老板登录已失效。"));
-    return gateway.loadDrawingAnalysisRevision(session.accessToken, {
-      messageId,
-      analysisRevisionId,
-    });
-  }, [gateway, session]);
   if (!session) return <Login gateway={gateway} ready={setSession} />;
   const exec = async (work: () => Promise<TrialSnapshot>, message: string) => { const operationId = workspaceWritesRef.current.begin(); let ownsUi = false; setBusy(true); setError(""); try { const snapshot = await work(); ownsUi = workspaceWritesRef.current.finish(operationId); if (ownsUi) { setData(snapshot); setNotice(message); } return true; } catch (e) { ownsUi = workspaceWritesRef.current.finish(operationId); if (ownsUi) setError(e instanceof Error ? e.message : "操作失败"); return false; } finally { if (ownsUi) setBusy(false); } };
   const selectInquiry = (conversationId: string | null) => {
@@ -1278,12 +1278,36 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       drawingDecisionSubmissionsRef.current.finish(pendingKey, submission.commandId, succeeded);
     });
   };
-  const requestDrawingReanalysis = (revision: DrawingAnalysisRevisionSummary) => {
-    void exec(() => gateway.requestDrawingReanalysis(session.accessToken, {
-      commandId: id(),
-      messageId: revision.messageId,
-      expectedAnalysisRevisionId: revision.id,
-    }), "图纸重新解析任务已提交");
+  const decideDrawingReviews = async (submissions: QuoteReviewSubmission[]) => {
+    if (submissions.length === 0 || workspaceWritesRef.current.inFlight) return;
+    const operationId = workspaceWritesRef.current.begin();
+    let ownsUi = false;
+    setBusy(true);
+    setError("");
+    try {
+      let snapshot: TrialSnapshot | null = null;
+      for (const submission of submissions) {
+        const analysisRevisionId = submission.analysis.analysisRevisionId;
+        if (analysisRevisionId === null) throw new Error("图纸分析版本缺失，请刷新页面后重试。");
+        snapshot = await gateway.decideDrawingReview(session.accessToken, {
+          commandId: id(),
+          messageId: submission.analysis.messageId,
+          reviewItemId: submission.item.id,
+          expectedAnalysisRevisionId: analysisRevisionId,
+          ...submission.decision,
+        });
+      }
+      ownsUi = workspaceWritesRef.current.finish(operationId);
+      if (ownsUi && snapshot) {
+        setData(snapshot);
+        setNotice(`已采纳 ${submissions.length} 项常规工艺要求`);
+      }
+    } catch (cause) {
+      ownsUi = workspaceWritesRef.current.finish(operationId);
+      if (ownsUi) setError(cause instanceof Error ? cause.message : "批量复核失败");
+    } finally {
+      if (ownsUi) setBusy(false);
+    }
   };
   const confirmCandidate = (candidate: CandidateRequirement) => {
     const inquiry = requireInquiry();
@@ -1294,6 +1318,58 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       expectedVersion: inquiry.version,
     }), "候选要求已确认");
   };
+  const logout = () => {
+    setSession(null);
+    setData(EMPTY);
+    setPinnedId(null);
+    pinnedRef.current = null;
+    setManualQuoteOpen(false);
+  };
+  const sendRecommendedReply = (workspace: OwnerQuoteWorkspace, body: string) => {
+    const inquiry = requireInquiry();
+    return exec(() => gateway.sendOwnerReply(session.accessToken, {
+      commandId: id(),
+      conversationId: inquiry.conversationId,
+      manufacturingAnalysisId: workspace.analysisId,
+      expectedCaseFingerprint: workspace.caseFingerprint,
+      body,
+      ownerConfirmed: true,
+    }), "推荐回复已发送给客户");
+  };
+  if (view === "inquiry") {
+    const workspace = current?.ownerQuoteWorkspace ?? null;
+    return workspace && current
+      ? <QuoteAssistantWorkspace
+          key={`${workspace.analysisId}:${workspace.caseFingerprint}:${workspace.recommendedReply}`}
+          inquiry={current}
+          workspace={workspace}
+          busy={busy}
+          error={error}
+          notice={notice}
+          ownerName={session.ownerName}
+          openReview={() => { setManualQuoteOpen(false); setView("owner"); }}
+          openQuote={() => { setManualQuoteOpen(true); setView("owner"); }}
+          logout={logout}
+          sendReply={(body) => sendRecommendedReply(workspace, body)}
+        />
+      : <QuoteAssistantEmpty inquiry={current} ownerName={session.ownerName} logout={logout} />;
+  }
+  if (view === "owner" && !manualQuoteOpen) {
+    return <QuoteReviewWorkbench
+      inquiry={current}
+      workspace={current?.ownerQuoteWorkspace ?? null}
+      busy={busy}
+      error={error}
+      notice={notice}
+      ownerName={session.ownerName}
+      back={() => setView("inquiry")}
+      logout={logout}
+      confirmCandidate={confirmCandidate}
+      decideDrawingReview={decideDrawingReview}
+      decideDrawingReviews={decideDrawingReviews}
+      loadDrawingEvidence={loadDrawingEvidence}
+    />;
+  }
   let content;
   if (view === "conversation") {
     content = <Conversation
@@ -1304,25 +1380,8 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       send={(body, attachmentIds, commandId) => exec(() => gateway.sendCustomerMessage(session.accessToken, { commandId, conversationId: current?.conversationId ?? null, body, attachmentIds }), "客户消息和图纸已进入处理链路")}
       evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })}
     />;
-  } else if (view === "inquiry") {
-    content = <InquiryView
-      inquiry={current}
-      busy={busy}
-      openManualQuote={() => setView("owner")}
-      sendOwnerReply={(workspace, body) => {
-        const inquiry = requireInquiry();
-        return exec(() => gateway.sendOwnerReply(session.accessToken, {
-          commandId: id(),
-          conversationId: inquiry.conversationId,
-          manufacturingAnalysisId: workspace.analysisId,
-          expectedCaseFingerprint: workspace.caseFingerprint,
-          body,
-          ownerConfirmed: true,
-        }), "推荐回复已发送给客户");
-      }}
-    />;
   } else if (view === "owner") {
-    content = <div className="tc-stack"><OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /><InquiryReviewWorkspace inquiry={current} ownerTasks={data.ownerTasks} busy={busy} confirm={confirmCandidate} openManualQuote={() => setView("owner")} decideDrawingReview={decideDrawingReview} requestDrawingReanalysis={requestDrawingReanalysis} loadDrawingEvidence={loadDrawingEvidence} loadDrawingRevision={loadDrawingRevision} /></div>;
+    content = <div className="tc-stack"><OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /></div>;
   } else if (view === "runs") {
     content = <RunsView
       runs={data.runs}
@@ -1370,7 +1429,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
 <small>老板后台 · 单老板模式</small>
 <h1>{title}</h1>
 </div>
-<button onClick={() => { setSession(null); setData(EMPTY); setPinnedId(null); pinnedRef.current = null; }}>{session.ownerName} · 退出</button>
+<button onClick={logout}>{session.ownerName} · 退出</button>
 </header>
 <nav className="tc-mobile">{NAV.map((n) => <button className={view === n.key ? "active" : ""} key={n.key} onClick={() => setView(n.key)}>{n.label}</button>)}</nav>
 <div className="tc-content"><InquiryList inquiries={data.inquiries} selectedId={pinnedId ?? data.selectedConversationId} busy={busy} onSelect={selectInquiry} />{isCustomerDemo && <section className="tc-channel-warning" role="status"><strong>测试渠道询单</strong><span>仅用于验证正式处理链路，禁止真实外发和生产放行。</span></section>}{error && <div className="tc-alert error" role="alert">{error}<button onClick={() => setError("")}>×</button>

@@ -27,6 +27,24 @@ async function loadOwnerModule() {
     readableModule,
     readableModule.exports,
   );
+  const quoteUrl = new URL("../app/owner/quote-assistant-workbench.tsx", import.meta.url);
+  const quoteSource = await readFile(quoteUrl, "utf8");
+  const quoteCompiled = ts.transpileModule(quoteSource, {
+    compilerOptions: {
+      esModuleInterop: true,
+      jsx: ts.JsxEmit.ReactJSX,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+    fileName: fileURLToPath(quoteUrl),
+  });
+  const quoteModule = { exports: {} };
+  const quoteRequire = createRequire(quoteUrl);
+  new Function("require", "module", "exports", quoteCompiled.outputText)(
+    (specifier) => specifier === "../drawing-readable" ? readableModule.exports : quoteRequire(specifier),
+    quoteModule,
+    quoteModule.exports,
+  );
   const source = await readFile(componentUrl, "utf8");
   const compiled = ts.transpileModule(source, {
     compilerOptions: {
@@ -41,6 +59,7 @@ async function loadOwnerModule() {
   const localRequire = createRequire(componentUrl);
   const testRequire = (specifier) => {
     if (specifier === "../drawing-readable") return readableModule.exports;
+    if (specifier === "./quote-assistant-workbench") return quoteModule.exports;
     if (specifier === "./owner-usage") {
       return {
         OwnerUsagePanel: () => React.createElement("section", null, "Token 用量面板"),
@@ -144,7 +163,7 @@ test("/owner 未登录时呈现固定老板登录而不是客户输入框", asyn
   assert.doesNotMatch(html, /模仿客户发送文字询盘|上传并分析图纸/);
 });
 
-test("老板登录后在同一后台看到询单、待办、运行记录、Token 和 RAG 导航", async () => {
+test("老板登录后默认只呈现报价助手工作台，不再套旧后台导航", async () => {
   const TrialConsole = await loadOwnerConsole();
   const html = renderToStaticMarkup(React.createElement(TrialConsole, {
     gateway: trialGateway,
@@ -153,18 +172,9 @@ test("老板登录后在同一后台看到询单、待办、运行记录、Token
     initialSnapshot: emptySnapshot,
   }));
 
-  for (const label of [
-    "询单老板后台",
-    "询单确认",
-    "老板待办",
-    "运行记录 / 评价重放",
-    "Token 用量",
-    "RAG 知识资料",
-    "客户询单入口",
-    "候选要求",
-  ]) assert.match(html, new RegExp(label));
-  assert.match(html, /href="\/knowledge"/);
-  assert.match(html, /href="\/demo"/);
+  assert.match(html, /报价助手 · 老板工作台/);
+  assert.match(html, /等待客户询单/);
+  assert.doesNotMatch(html, /询单老板后台|询单确认|老板待办|运行记录 \/ 评价重放|Token 用量|RAG 知识资料|客户询单入口|候选要求/);
   assert.doesNotMatch(html, /owner-secret-must-not-render|模仿客户发送文字询盘/);
 });
 
@@ -246,21 +256,18 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /图纸待复核/);
+  assert.match(html, /报价助手 · 集中复核/);
+  assert.match(html, /影响报价/);
   assert.match(html, /螺纹/);
-  assert.match(html, /M42×4-6g/);
-  assert.match(html, /查看图纸证据/);
+  assert.match(html, /M42，螺距 4；公差 6g/);
+  assert.match(html, />证据</);
   assert.doesNotMatch(html, /正在加载原图证据/);
   assert.doesNotMatch(html, /查看整页上下文/);
   assert.match(html, /置信度 74%/);
-  assert.match(html, /报价前必须处理/);
   assert.match(html, /尚无法确定这些值是否属于同一特征/);
-  assert.match(html, /确认此值/);
-  assert.match(html, /其他处理/);
-  assert.match(html, /忽略误报/);
-  assert.match(html, /手动填写/);
-  assert.match(html, /暂时无法判断/);
-  assert.match(html, /高级：指定候选所属特征/);
+  assert.match(html, />采纳</);
+  assert.match(html, />修改</);
+  assert.doesNotMatch(html, /unresolved_annotation|dimension text cluster/);
 });
 
 test("scope uncertain 多候选按非互斥事实展示并提供一次性全部保留动作", async () => {
@@ -313,13 +320,10 @@ test("scope uncertain 多候选按非互斥事实展示并提供一次性全部�
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /不是三选一/);
-  assert.match(html, /确认这 3 项都要保留/);
-  assert.match(html, /右侧螺纹孔 · AI 位置提示/);
-  assert.match(html, /位置待确认/);
+  assert.match(html, /全部保留/);
   for (const token of ["M42", "M2.5", "M43"]) assert.match(html, new RegExp(token.replace(".", "\\.")));
-  assert.match(html, /查看图纸证据/);
-  assert.doesNotMatch(html, /确认此值|采用 AI 建议|AI 建议/);
+  assert.match(html, />证据</);
+  assert.doesNotMatch(html, /三选一/);
   const source = await readFile(new URL("../app/owner/trial-console.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /submit\("manual_value"[\s\S]{0,240}candidates\.map[\s\S]{0,160}\.join\(/);
 });
@@ -364,14 +368,14 @@ test("没有报价工作区时默认页不回退展示制造分析噪声", async
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /报价摘要尚未完成/);
+  assert.match(html, /报价摘要正在生成/);
   assert.doesNotMatch(html, /建议工艺路线|主要成本驱动|阳极后螺纹配合可能变紧|推荐客户回复|报价阻塞/);
   assert.doesNotMatch(html, /CNC 车削为主（AI 推断）/);
   const source = await readFile(new URL("../app/owner/trial-console.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /function DrawingQuoteBrief|function dimensionDigest|function machiningGradeText/);
 });
 
-test("询单确认使用批准的报价助手布局并保留订单选择与真实待办", async () => {
+test("询单确认使用 index.html 的报价助手布局和真实待办", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);
   snapshot.inquiry.ownerQuoteWorkspace = {
@@ -507,37 +511,91 @@ test("询单确认使用批准的报价助手布局并保留订单选择与真�
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /询单列表/);
-  assert.match(html, /订单甲/);
-  assert.match(html, /订单乙/);
+  assert.doesNotMatch(html, /询单列表|订单甲|订单乙/);
   assert.doesNotMatch(html, /100件，15天，材料和表面按图|另一个询盘/);
   assert.match(html, /报价助手 · 老板工作台/);
+  assert.match(html, /建议单价/);
+  assert.match(html, /总价/);
+  assert.match(html, /预计毛利/);
+  assert.match(html, /报价状态/);
   assert.match(html, /100 件/);
   assert.match(html, /15天/);
   assert.match(html, /待核价/);
-  assert.match(html, /目标毛利待配置/);
+  assert.match(html, /有可靠成本后计算/);
   assert.match(html, /PTV\.073\.320\.501/);
   assert.match(html, /Ocular Lens Casing/);
   assert.match(html, /客户聊天 · 1 张图纸/);
   assert.match(html, /待办清单/);
+  assert.match(html, /集中复核工作台/);
   assert.match(html, /报价阻塞 1/);
-  assert.match(html, /还有 6 项待办/);
-  assert.match(html, /图纸识别结果/);
-  assert.match(html, /共 1 页 · 3 项事实 · 0 项复核/);
+  assert.match(html, /零件事实卡/);
   assert.match(html, /约 46.8 × 46.5 mm/);
   assert.match(html, /M42，螺距 4（P1）；公差 6g/);
   assert.match(html, /黑色硬质阳极氧化/);
   assert.match(html, /预计毛坯/);
   assert.match(html, /工艺路线/);
   assert.match(html, /复杂特征/);
-  assert.match(html, /AI建议·待确认/);
+  assert.match(html, /待人工评估/);
   assert.doesNotMatch(html, /询盘关键数据|图纸已核验/);
   assert.match(html, /推荐客户回复/);
   assert.match(html, /图纸已分析，请补充STEP模型/);
-  assert.match(html, /预览并确认发送/);
+  assert.match(html, />复制</);
+  assert.match(html, />发送</);
   assert.match(html, /技术追溯/);
+  assert.doesNotMatch(html, /询单老板后台|老板待办|运行记录 \/ 评价重放|Token 用量/);
   assert.equal((html.match(/M42，螺距 4（P1）；公差 6g/g) ?? []).length, 1);
   assert.doesNotMatch(html, /核心结论|主要成本驱动|主要制造风险|Agent 节点日志/);
+});
+
+test("集中复核使用 review.html 的两级复核工作台结构", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-surface-treatment",
+    reviewType: "uncertain",
+    code: "drawing_fact_requires_review",
+    severity: "warning",
+    affectedField: "surface_treatment",
+    relation: "scope_uncertain",
+    resolutionMode: "confirm_candidate",
+    candidates: [{
+      id: "candidate-hard-anodize",
+      value: "黑色硬质阳极氧化",
+      confidence: 0.96,
+      subjectRef: null,
+      subjectLabel: null,
+      subjectStatus: "unknown",
+      evidence: [],
+    }],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: 1,
+    reasonCodes: ["same_field_scope_not_proven"],
+    state: "open",
+    affectsQuote: false,
+    blocksQuote: false,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /报价助手 · 集中复核/);
+  assert.match(html, /关键工艺要求 · 集中复核/);
+  assert.match(html, /影响报价/);
+  assert.match(html, /常规工艺项/);
+  assert.match(html, /可批量采纳/);
+  assert.match(html, /黑色硬质阳极氧化/);
+  assert.match(html, />证据</);
+  assert.match(html, />采纳</);
+  assert.match(html, />修改</);
+  assert.match(html, /完成复核/);
+  assert.doesNotMatch(html, /老板报价流程|手工录入测试报价|完整候选要求/);
 });
 
 test("老板默认页不渲染遗留快照中的 OCR 与内部字段串", async () => {
@@ -647,9 +705,10 @@ test("true conflict 多候选仍要求排他选择", async () => {
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /以哪个为准/);
-  assert.match(html, /确认此值/);
-  assert.doesNotMatch(html, /不是三选一|全部保留/);
+  assert.match(html, /同一特征出现不能同时成立的值/);
+  assert.match(html, /AI 建议：采用：M42/);
+  assert.match(html, />采纳</);
+  assert.doesNotMatch(html, /全部保留/);
 });
 
 test("legacy scope uncertain 的全局单值字段不会显示批量保留", async () => {
@@ -690,8 +749,9 @@ test("legacy scope uncertain 的全局单值字段不会显示批量保留", asy
     initialSnapshot: snapshot,
   }));
 
-  assert.doesNotMatch(html, /不是三选一|确认这 2 项都要保留/);
-  assert.match(html, /确认此值/);
+  assert.doesNotMatch(html, /三选一|全部保留/);
+  assert.match(html, /AI 建议：采用：6061-T6/);
+  assert.match(html, />采纳</);
 });
 
 test("相同不可变图纸证据只读取一次，清空会话缓存后才重新读取", async () => {
@@ -717,7 +777,7 @@ test("相同不可变图纸证据只读取一次，清空会话缓存后才重�
   assert.equal(calls.length, 2);
 });
 
-test("老板后台突出当前图纸分析版本和沿用结果但不展开历史证据", async () => {
+test("集中复核默认不混入图纸分析版本和历史证据", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);
   const firstRevision = {
@@ -775,17 +835,12 @@ test("老板后台突出当前图纸分析版本和沿用结果但不展开历�
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /第 2 次分析/);
-  assert.match(html, /自动沿用 3 项/);
-  assert.match(html, /需重新确认 1 项/);
-  assert.match(html, /分析历史（2）/);
-  assert.match(html, /只读查看此版/);
-  assert.match(html, /vision-v2/);
-  assert.match(html, /\u91cd\u65b0\u89e3\u6790\u56fe\u7eb8/);
+  assert.match(html, /报价助手 · 集中复核/);
+  assert.doesNotMatch(html, /第 2 次分析|自动沿用 3 项|需重新确认 1 项|分析历史（2）|只读查看此版|vision-v2|\u91cd\u65b0\u89e3\u6790\u56fe\u7eb8/);
   assert.doesNotMatch(html, /SHOULD_NOT_RENDER_HISTORICAL_EVIDENCE/);
 });
 
-test("owner drawing revision shows a disabled pending state during reanalysis", async () => {
+test("集中复核不在默认页面展示重新解析控件", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);
   snapshot.inquiry = {
@@ -825,8 +880,8 @@ test("owner drawing revision shows a disabled pending state during reanalysis", 
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /<button[^>]*disabled=""[^>]*>\u6b63\u5728\u91cd\u65b0\u89e3\u6790<\/button>/);
-  assert.doesNotMatch(html, />\u91cd\u65b0\u89e3\u6790\u56fe\u7eb8<\/button>/);
+  assert.match(html, /报价助手 · 集中复核/);
+  assert.doesNotMatch(html, /\u6b63\u5728\u91cd\u65b0\u89e3\u6790|\u91cd\u65b0\u89e3\u6790\u56fe\u7eb8/);
 });
 
 test("owner inquiry upload archives drawings but leaves visual analysis to the backend worker", async () => {
@@ -850,7 +905,7 @@ test("owner inquiry upload archives drawings but leaves visual analysis to the b
   assert.match(apiClientSource, /async analyzeDrawing\(token, input\)/);
 });
 
-test("无法判断会停止自动报价并复用现有人工报价入口", async () => {
+test("已转人工的无法判断项不再重复进入集中复核", async () => {
   const TrialConsole = await loadOwnerConsole();
   const unable = {
     id: "review-unable-material",
@@ -898,13 +953,12 @@ test("无法判断会停止自动报价并复用现有人工报价入口", async
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /自动报价已停止/);
-  assert.match(html, /转到人工报价/);
-  assert.match(html, /后续仍需报价审批/);
-  assert.doesNotMatch(html, /已自动向客户发送/);
+  assert.match(html, /影响报价 <b>0<\/b> 项/);
+  assert.match(html, /常规 <b>0<\/b> 项/);
+  assert.doesNotMatch(html, /图纸区域模糊|已自动向客户发送/);
 });
 
-test("无法判断且仍有开放复核时只给安全澄清指引", async () => {
+test("无法判断项隐藏后仍保留开放复核项", async () => {
   const TrialConsole = await loadOwnerConsole();
   const base = {
     reviewType: "uncertain",
@@ -933,13 +987,12 @@ test("无法判断且仍有开放复核时只给安全澄清指引", async () =>
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /自动报价仍被 1 项图纸要求阻断/);
-  assert.match(html, /请通过现有客户渠道澄清/);
-  assert.match(html, /系统不会擅自向客户发送消息/);
-  assert.doesNotMatch(html, /转到人工报价/);
+  assert.match(html, /形位公差/);
+  assert.match(html, /影响报价 <b>1<\/b> 项/);
+  assert.doesNotMatch(html, /自动报价仍被|系统不会擅自向客户发送消息|转到人工报价/);
 });
 
-test("老板已裁决的图纸项显示当前结果和追加式历史，同时保留原证据", async () => {
+test("已裁决图纸项退出集中复核默认列表", async () => {
   const TrialConsole = await loadOwnerConsole();
   const sha = "e".repeat(64);
   const reference = `drawing:${sha}:page:2:line:12`;
@@ -1033,12 +1086,9 @@ test("老板已裁决的图纸项显示当前结果和追加式历史，同时�
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /已处理/);
-  assert.match(html, /老板已确认：M42，螺距 4；公差 6g/);
-  assert.match(html, /处理历史（2）/);
-  assert.match(html, /指定特征 · 所属特征：右上角螺纹孔/);
-  assert.match(html, /已对照图纸确认/);
-  assert.match(html, /查看图纸证据/);
+  assert.match(html, /影响报价 <b>0<\/b> 项/);
+  assert.match(html, /常规 <b>0<\/b> 项/);
+  assert.doesNotMatch(html, /处理历史|右上角螺纹孔|已对照图纸确认/);
 });
 
 test("图纸裁决提交在忙碌时拒绝重复，并在失败重试时复用同一幂等命令号", async () => {
@@ -1202,7 +1252,7 @@ test("裁决进行中启动并读到旧状态的刷新也不能在裁决完成�
   stop();
 });
 
-test("同类低置信图纸项默认折叠，避免老板面对几十张平铺卡片", async () => {
+test("同类低置信图纸项聚合成一行，避免老板面对几十张卡片", async () => {
   const TrialConsole = await loadOwnerConsole();
   const sha = "d".repeat(64);
   const reviewItems = Array.from({ length: 8 }, (_, index) => ({
@@ -1265,10 +1315,9 @@ test("同类低置信图纸项默认折叠，避免老板面对几十张平铺�
     initialSnapshot: snapshot,
   }));
 
-  assert.match(html, /tc-drawing-review-group/);
-  assert.match(html, /一般公差 · 8 项待确认/);
-  assert.match(html, /报价前必须处理 · 8 项/);
-  assert.match(html, /关键图纸信息置信度较低，请确认后用于报价/);
-  assert.doesNotMatch(html, /<details class="tc-drawing-review-secondary"/);
+  assert.match(html, /一般公差 · 8 项/);
+  assert.match(html, /影响报价 <b>1<\/b> 项/);
+  assert.equal((html.match(/AI 建议：采用：±0\.08 mm/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /tc-drawing-review-group|tc-drawing-review-secondary/);
   assert.doesNotMatch(html, /<details[^>]*tc-drawing-review-group[^>]*open/);
 });

@@ -266,6 +266,7 @@ class TrialOwnerReplyPayload(BaseModel):
     manufacturing_analysis_id: str = Field(min_length=1, max_length=200)
     expected_case_fingerprint: str = Field(min_length=1, max_length=128)
     body: str = Field(min_length=1, max_length=4_000)
+    owner_confirmed: Literal[True]
 
 
 class DrawingAnalysisPayload(BaseModel):
@@ -478,6 +479,7 @@ def create_app(
             owner_operations=owner_operations,
             replay_runner=replay_runner,
             drawing_analysis=package_analyzer,
+            inquiries=inquiry_module,
         )
         if trial_space is not None
         else None
@@ -609,6 +611,7 @@ def create_app(
         if isinstance(
             command,
             (
+                ConfirmRequirements,
                 CreateQuoteDraft,
                 SubmitQuoteDraft,
                 DecideQuoteReview,
@@ -922,6 +925,7 @@ def create_app(
                 manufacturing_analysis_id=payload.manufacturing_analysis_id,
                 expected_case_fingerprint=payload.expected_case_fingerprint,
                 body=payload.body,
+                owner_confirmed=payload.owner_confirmed,
             )
         except KeyError as error:
             raise HTTPException(status_code=404, detail="Trial conversation not found.") from error

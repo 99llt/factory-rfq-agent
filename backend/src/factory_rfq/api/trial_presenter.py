@@ -7,21 +7,25 @@ data so HTTP and future channel adapters share one contract.
 
 from __future__ import annotations
 
-import json
+import re
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
-from hashlib import sha256
 from math import ceil
 from typing import Protocol
 
 from factory_rfq.api.drawing_quote_presenter import present_drawing_quote_estimate
+from factory_rfq.api.owner_quote_workspace import (
+    CostDataCompleteness,
+    OwnerQuoteIssue,
+    OwnerQuoteWorkspace,
+    QuoteEstimate,
+    WorkspaceProjectionState,
+    project_owner_quote_workspace,
+)
 from factory_rfq.application.inquiry_module import InquiryNotFound
 from factory_rfq.domain.model import InquiryStatus, InquiryView, RequirementSet
 from factory_rfq.drawing.part_summary import PartSummaryCard, build_part_summary
-from factory_rfq.drawing.part_summary_ai import (
-    PartSummaryComposer,
-    PartSummarySuggestions,
-)
+from factory_rfq.drawing.part_summary_ai import PartSummaryComposer
 from factory_rfq.manufacturing import ManufacturingAnalysisSnapshot
 from factory_rfq.trial.contracts import (
     AgentNode,
@@ -39,6 +43,7 @@ from factory_rfq.trial.contracts import (
     OwnerTask,
     OwnerTaskKind,
     OwnerTaskStatus,
+    WorkStatus,
 )
 from factory_rfq.trial.drawing_review_policy import (
     DrawingReviewState,
@@ -47,6 +52,7 @@ from factory_rfq.trial.drawing_review_policy import (
     resolve_drawing_reviews,
 )
 from factory_rfq.trial.flow import active_drawing_package, authoritative_owner_task_id
+from factory_rfq.trial.inquiry_case import authoritative_inquiry_input_fingerprint
 from factory_rfq.trial.workspace import TrialWorkspace
 
 
@@ -138,10 +144,9 @@ class TrialPresenter:
         self._inquiries = inquiries
         self._clock = clock or (lambda: datetime.now(UTC))
         self._worker_stale_after = worker_stale_after
-        self._part_summary_composer = part_summary_composer
-        self._part_summary_suggestions_cache: dict[
-            str, PartSummarySuggestions | None
-        ] = {}
+        # Kept as a constructor compatibility seam for runtime wiring. Read
+        # presenters must remain pure and never invoke a model on page refresh.
+        del part_summary_composer
 
     def snapshot(self, *, conversation_id: str | None = None) -> dict[str, object]:
         conversations = self._workspace.list_conversations()
@@ -418,6 +423,102 @@ class TrialPresenter:
                 )
             ]
         )
+        manufacturing_analysis = self._workspace.latest_manufacturing_analysis(
+            conversation.id
+        )
+        owner_quote_workspace = None
+        if manufacturing_analysis is not None:
+            latest_accepted_message_id = next(
+                (
+                    message.id
+                    for message in reversed(conversation.messages)
+                    if message.accepted_for_processing
+                ),
+                None,
+            )
+            current_decision_ids = tuple(
+                decision.id for decision in active_package.decisions
+            )
+            inquiry_inputs_match = (
+                inquiry is None
+                or (
+                    manufacturing_analysis.source_inquiry_input_fingerprint
+                    == authoritative_inquiry_input_fingerprint(inquiry)
+                    if manufacturing_analysis.source_inquiry_input_fingerprint
+                    is not None
+                    else manufacturing_analysis.source_inquiry_version
+                    == inquiry.version
+                )
+            )
+            input_identity_matches = (
+                manufacturing_analysis.source_message_id
+                == latest_accepted_message_id
+                and manufacturing_analysis.source_analysis_revision_id
+                == active_package.analysis_revision_id
+                and manufacturing_analysis.source_decision_ids
+                == current_decision_ids
+                and inquiry_inputs_match
+            )
+            pending_message_ids = {
+                message_id
+                for message_id in (
+                    latest_accepted_message_id,
+                    active_package.message_id,
+                )
+                if message_id is not None
+            }
+            has_pending_work = any(
+                work.status in {WorkStatus.PENDING, WorkStatus.CLAIMED}
+                for message_id in pending_message_ids
+                for work in self._workspace.work_items_for_message(message_id)
+            )
+            recomputing = (
+                (not input_identity_matches and has_pending_work)
+                or active_package.pending
+            )
+            projection_state = WorkspaceProjectionState(
+                current_case_fingerprint=(
+                    manufacturing_analysis.case_fingerprint
+                    if input_identity_matches
+                    else f"changed:{manufacturing_analysis.case_fingerprint}"
+                ),
+                recomputing=recomputing,
+                reason=(
+                    "客户补充或图纸版本正在重新分析。"
+                    if recomputing
+                    else (
+                        "客户、图纸或老板裁决已经变化，当前摘要已失效。"
+                        if not input_identity_matches
+                        else None
+                    )
+                ),
+            )
+            requirements = inquiry.requirements if inquiry is not None else None
+            quantity = (
+                requirements.quantity
+                if requirements is not None
+                else _conversation_quantity(conversation)
+            )
+            requested_delivery = (
+                requirements.requested_delivery_date
+                if requirements is not None
+                else _conversation_requirement_value(
+                    conversation,
+                    "requested_delivery_date",
+                )
+            )
+            owner_quote_workspace = _present_owner_quote_workspace(
+                project_owner_quote_workspace(
+                    manufacturing_analysis,
+                    QuoteEstimate(
+                        case_fingerprint=manufacturing_analysis.case_fingerprint,
+                        quantity=quantity,
+                        requested_delivery=requested_delivery,
+                        cost_data_completeness=CostDataCompleteness.NONE,
+                    ),
+                    state=projection_state,
+                )
+            )
         return {
             "id": inquiry.id if inquiry is not None else conversation.id,
             "conversation_id": conversation.id,
@@ -437,8 +538,9 @@ class TrialPresenter:
             ),
             "drawing_analysis_revision_history": drawing_revision_history,
             "manufacturing_analysis": _present_manufacturing_analysis(
-                self._workspace.latest_manufacturing_analysis(conversation.id)
+                manufacturing_analysis
             ),
+            "owner_quote_workspace": owner_quote_workspace,
         }
 
     def _present_part_summary(
@@ -446,32 +548,7 @@ class TrialPresenter:
         analysis: DrawingAnalysisSnapshot,
     ) -> dict[str, object]:
         card = build_part_summary(analysis.facts)
-        suggestions = self._part_summary_suggestions(analysis)
-        suggestion_lines = {
-            "blank": suggestions.estimated_blank if suggestions else None,
-            "process_route": suggestions.process_route if suggestions else None,
-            "features": suggestions.complex_features if suggestions else None,
-        }
-        return _present_part_summary_card(card, suggestion_lines)
-
-    def _part_summary_suggestions(
-        self,
-        analysis: DrawingAnalysisSnapshot,
-    ) -> PartSummarySuggestions | None:
-        composer = self._part_summary_composer
-        if composer is None or not analysis.facts:
-            return None
-        cache_key = sha256(
-            json.dumps(
-                sorted((fact.kind, fact.value) for fact in analysis.facts),
-                ensure_ascii=False,
-            ).encode("utf-8")
-        ).hexdigest()
-        if cache_key not in self._part_summary_suggestions_cache:
-            self._part_summary_suggestions_cache[cache_key] = composer.compose(
-                facts=analysis.facts
-            )
-        return self._part_summary_suggestions_cache[cache_key]
+        return _present_part_summary_card(card, {})
 
     def _present_drawing_analyses(
         self,
@@ -1034,6 +1111,102 @@ def _present_part_summary_card(
     }
 
 
+def _conversation_requirement_value(
+    conversation: ConversationView,
+    field: str,
+) -> str | None:
+    requirement = next(
+        (item for item in conversation.requirements if item.field == field),
+        None,
+    )
+    return requirement.current_value if requirement is not None else None
+
+
+def _conversation_quantity(conversation: ConversationView) -> int | None:
+    value = _conversation_requirement_value(conversation, "quantity")
+    if value is None:
+        return None
+    match = re.search(r"\d+", value.replace(",", ""))
+    if match is None:
+        return None
+    quantity = int(match.group())
+    return quantity if quantity > 0 else None
+
+
+def _present_owner_quote_workspace(
+    workspace: OwnerQuoteWorkspace,
+) -> dict[str, object]:
+    def issue(item: OwnerQuoteIssue) -> dict[str, object]:
+        return {
+            "issue_key": str(item.issue_key),
+            "source_key": item.source_key,
+            "title": item.title,
+            "detail": item.detail,
+            "priority": item.priority,
+            "evidence_refs": list(item.evidence_refs),
+        }
+
+    return {
+        "analysis_id": workspace.analysis_id,
+        "conversation_id": workspace.conversation_id,
+        "inquiry_id": workspace.inquiry_id,
+        "case_fingerprint": workspace.case_fingerprint,
+        "freshness": workspace.freshness.value,
+        "freshness_reason": workspace.freshness_reason,
+        "quote_status": workspace.quote_status.value,
+        "quantity": workspace.quantity,
+        "requested_delivery": workspace.requested_delivery,
+        "currency": workspace.currency,
+        "suggested_unit_price": workspace.suggested_unit_price,
+        "suggested_total_price": workspace.suggested_total_price,
+        "target_margin_rate": workspace.target_margin_rate,
+        "expected_margin_rate": workspace.expected_margin_rate,
+        "cost_data_completeness": workspace.cost_data_completeness.value,
+        "process_summary": workspace.process_summary,
+        "delivery_impact": workspace.delivery_impact,
+        "core_conclusions": list(workspace.core_conclusions),
+        "missing_inputs": list(workspace.missing_inputs),
+        "cost_drivers": [
+            {
+                "issue_key": str(item.issue_key),
+                "source_key": item.source_key,
+                "label": item.label,
+                "reason": item.reason,
+                "impact": item.impact,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in workspace.cost_drivers
+        ],
+        "risks": [
+            {
+                "issue_key": str(item.issue_key),
+                "source_key": item.source_key,
+                "title": item.title,
+                "why_important": item.why_important,
+                "impact": item.impact,
+                "handling": item.handling,
+                "severity": item.severity,
+                "evidence_refs": list(item.evidence_refs),
+            }
+            for item in workspace.risks
+        ],
+        "quote_blockers": [issue(item) for item in workspace.quote_blockers],
+        "customer_questions": [issue(item) for item in workspace.customer_questions],
+        "internal_reviews": [issue(item) for item in workspace.internal_reviews],
+        "next_actions": [issue(item) for item in workspace.next_actions],
+        "recommended_reply": workspace.recommended_reply,
+        "technical_trace": {
+            "available": workspace.technical_trace.available,
+            "counts": {
+                key: value for key, value in workspace.technical_trace.counts
+            },
+        },
+        "can_send_recommended_reply": workspace.can_send_recommended_reply,
+        "can_generate_quote": workspace.can_generate_quote,
+        "can_approve_quote": workspace.can_approve_quote,
+    }
+
+
 def _present_manufacturing_analysis(
     snapshot: ManufacturingAnalysisSnapshot | None,
 ) -> dict[str, object] | None:
@@ -1095,6 +1268,9 @@ def _present_manufacturing_analysis(
                 "owner_action_required": item.owner_action_required,
                 "state": item.state.value,
                 "evidence_refs": list(item.evidence_refs),
+                "affected_field": item.affected_field,
+                "candidate_values": list(item.candidate_values),
+                "subject_ref": item.subject_ref,
             }
             for item in snapshot.manual_work_items
         ],

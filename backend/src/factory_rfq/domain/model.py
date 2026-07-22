@@ -108,6 +108,7 @@ class QuoteDraft:
     pricing_rule_version: str
     based_on_inquiry_version: int
     created_at: datetime
+    note: str = ""
 
 
 @dataclass(frozen=True, slots=True)

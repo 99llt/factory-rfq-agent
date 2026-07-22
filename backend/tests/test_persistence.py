@@ -372,6 +372,7 @@ class PersistenceTests(unittest.TestCase):
             pricing_rule_version="pricing-v1",
             based_on_inquiry_version=3,
             created_at=now,
+            note="老板说明：交期较紧，已计入加急核价。",
         )
         quote_review = ReviewRecord(
             id="review-quote-001",

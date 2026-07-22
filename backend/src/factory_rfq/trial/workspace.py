@@ -11,7 +11,7 @@ from threading import RLock
 from typing import cast
 from uuid import uuid4
 
-from factory_rfq.domain.model import ArchivedAttachmentRef
+from factory_rfq.domain.model import ArchivedAttachmentRef, InquiryView
 from factory_rfq.manufacturing.contracts import (
     ManufacturingAnalysisSnapshot,
     manufacturing_analysis_from_payload,
@@ -96,6 +96,8 @@ from factory_rfq.trial.drawing_review_policy import (
     plan_drawing_review_carry_forward,
     resolve_drawing_reviews,
 )
+from factory_rfq.trial.inquiry_case import authoritative_inquiry_input_fingerprint
+from factory_rfq.trial.owner_reply_policy import OwnerReplyPolicy
 
 
 class TrialConcurrencyError(RuntimeError):
@@ -252,6 +254,9 @@ class _State:
     manufacturing_analysis_ids_by_conversation: dict[str, list[str]] = field(
         default_factory=dict
     )
+    manufacturing_refresh_work_id_by_command: dict[str, str] = field(
+        default_factory=dict
+    )
     owner_reply_response_id_by_command: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self) -> _State:
@@ -349,6 +354,9 @@ class _State:
                 key: list(value)
                 for key, value in self.manufacturing_analysis_ids_by_conversation.items()
             },
+            manufacturing_refresh_work_id_by_command=dict(
+                self.manufacturing_refresh_work_id_by_command
+            ),
             owner_reply_response_id_by_command=dict(
                 self.owner_reply_response_id_by_command
             ),
@@ -585,7 +593,11 @@ class TrialWorkspace:
                 for work in state.work_items.values():
                     if (
                         work.conversation_id == conversation.id
-                        and work.trigger is WorkTrigger.DRAWING_ANALYSIS_COMPLETED
+                        and work.trigger
+                        in {
+                            WorkTrigger.DRAWING_ANALYSIS_COMPLETED,
+                            WorkTrigger.MANUFACTURING_INPUT_CHANGED,
+                        }
                         and work.status is WorkStatus.PENDING
                     ):
                         events.append(
@@ -595,7 +607,10 @@ class TrialWorkspace:
                                 {"work_item_id": work.id},
                             )
                         )
-                        if work.analysis_revision_id is not None:
+                        if (
+                            work.trigger is WorkTrigger.DRAWING_ANALYSIS_COMPLETED
+                            and work.analysis_revision_id is not None
+                        ):
                             pending_fusion_revision_ids.append(work.analysis_revision_id)
                 work_item_id = self._new_id()
                 fusion_revision_id = (
@@ -1537,20 +1552,20 @@ class TrialWorkspace:
                         },
                     )
                 )
+            conversation = state.conversations[
+                state.messages[command.message_id].conversation_id
+            ]
+            target_message_id = _latest_fusion_message_id(
+                state,
+                conversation,
+                command.message_id,
+            )
             if _drawing_review_decision_needs_followup(
                 state,
                 revision=active_revision,
                 review_item=review_item,
                 decision=decision,
             ):
-                conversation = state.conversations[
-                    state.messages[command.message_id].conversation_id
-                ]
-                target_message_id = _latest_fusion_message_id(
-                    state,
-                    conversation,
-                    command.message_id,
-                )
                 events.append(
                     _event(
                         "work_queued",
@@ -1563,6 +1578,26 @@ class TrialWorkspace:
                             "message_id": target_message_id,
                             "trigger": WorkTrigger.DRAWING_ANALYSIS_COMPLETED.value,
                             "analysis_revision_id": active_revision.id,
+                        },
+                    )
+                )
+            elif not any(
+                work.conversation_id == conversation.id
+                and work.status is WorkStatus.PENDING
+                for work in state.work_items.values()
+            ):
+                events.append(
+                    _event(
+                        "work_queued",
+                        command.decided_at,
+                        {
+                            "id": self._new_id(),
+                            "conversation_id": conversation.id,
+                            "message_id": target_message_id,
+                            "trigger": WorkTrigger.MANUFACTURING_INPUT_CHANGED.value,
+                            "refresh_command_id": (
+                                f"drawing-review:{decision.id}:manufacturing-refresh"
+                            ),
                         },
                     )
                 )
@@ -1919,6 +1954,9 @@ class TrialWorkspace:
         validated_by: str,
         validated_at: datetime,
         operation: Callable[[], None] | None = None,
+        validate_manufacturing_analysis: bool = False,
+        current_inquiry_version: int | None = None,
+        current_inquiry_input_fingerprint: str | None = None,
     ) -> DrawingQuoteBasisValidation:
         """CAS-linearize a drawing-basis check and optional local side effect.
 
@@ -1943,6 +1981,15 @@ class TrialWorkspace:
             if conversation.inquiry_id != inquiry_id:
                 raise ValueError(
                     "drawing quote basis validation does not match its inquiry"
+                )
+            if validate_manufacturing_analysis:
+                _require_current_manufacturing_analysis_state(
+                    state,
+                    conversation_id=conversation_id,
+                    current_inquiry_version=current_inquiry_version,
+                    current_inquiry_input_fingerprint=(
+                        current_inquiry_input_fingerprint
+                    ),
                 )
             basis = state.drawing_quote_bases.get(key)
             if basis is None:
@@ -2080,6 +2127,10 @@ class TrialWorkspace:
             work = self._work_item(state, run.work_item_id)
             if work.status is not WorkStatus.CLAIMED:
                 raise ValueError("the Agent work item is no longer claimed")
+            if work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED:
+                raise ValueError(
+                    "manufacturing refresh work cannot create a customer response"
+                )
             _require_work_not_superseded(state, work)
             _require_current_frozen_drawing_input(state, run.id)
             if work.analysis_revision_id is not None:
@@ -2175,6 +2226,50 @@ class TrialWorkspace:
                     {"work_item_id": work.id},
                 ),
             ]
+            if command.manufacturing_refresh_command_id is not None:
+                existing_refresh_id = (
+                    state.manufacturing_refresh_work_id_by_command.get(
+                        command.manufacturing_refresh_command_id
+                    )
+                )
+                if existing_refresh_id is not None:
+                    existing_refresh = state.work_items[existing_refresh_id]
+                    if existing_refresh.conversation_id != conversation.id:
+                        raise TrialIdempotencyConflict(
+                            "manufacturing refresh command id was reused"
+                        )
+                else:
+                    for pending_work in state.work_items.values():
+                        if (
+                            pending_work.conversation_id == conversation.id
+                            and pending_work.trigger
+                            is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+                            and pending_work.status is WorkStatus.PENDING
+                        ):
+                            events.append(
+                                _event(
+                                    "work_cancelled",
+                                    command.completed_at,
+                                    {"work_item_id": pending_work.id},
+                                )
+                            )
+                    events.append(
+                        _event(
+                            "work_queued",
+                            command.completed_at,
+                            {
+                                "id": self._new_id(),
+                                "conversation_id": conversation.id,
+                                "message_id": work.message_id,
+                                "trigger": (
+                                    WorkTrigger.MANUFACTURING_INPUT_CHANGED.value
+                                ),
+                                "refresh_command_id": (
+                                    command.manufacturing_refresh_command_id
+                                ),
+                            },
+                        )
+                    )
             if owner_task_kind is not None and owner_task_id is not None:
                 events.append(
                     _event(
@@ -2202,6 +2297,47 @@ class TrialWorkspace:
                     customer_intent=command.customer_intent,
                 )
         raise TrialConcurrencyError("Could not complete the Agent run after 20 retries.")
+
+    def complete_manufacturing_refresh_run(
+        self,
+        run_id: str,
+        *,
+        completed_at: datetime,
+    ) -> AgentRun:
+        """Complete a Worker run that refreshed state without customer output."""
+
+        _require_aware("completed_at", completed_at)
+        for _ in range(20):
+            state = self._load()
+            run = self._run(state, run_id)
+            if run.status is not AgentRunStatus.RUNNING:
+                raise ValueError("only a running manufacturing refresh can complete")
+            work = self._work_item(state, run.work_item_id)
+            if work.status is not WorkStatus.CLAIMED:
+                raise ValueError("the manufacturing refresh work is no longer claimed")
+            if work.trigger is not WorkTrigger.MANUFACTURING_INPUT_CHANGED:
+                raise ValueError("work item is not a manufacturing refresh")
+            events = (
+                _event(
+                    "run_completed_without_response",
+                    completed_at,
+                    {"run_id": run.id},
+                ),
+                _event(
+                    "work_completed",
+                    completed_at,
+                    {"work_item_id": work.id},
+                ),
+            )
+            if self._commit(state, events):
+                return replace(
+                    run,
+                    status=AgentRunStatus.COMPLETED,
+                    completed_at=completed_at,
+                )
+        raise TrialConcurrencyError(
+            "Could not complete the manufacturing refresh after 20 retries."
+        )
 
     def fail_agent_run(
         self,
@@ -2376,6 +2512,87 @@ class TrialWorkspace:
             guided_fields=tuple(sorted(conversation.guided_fields)),
         )
 
+    def queue_manufacturing_analysis_refresh(
+        self,
+        *,
+        conversation_id: str,
+        command_id: str,
+        requested_at: datetime,
+    ) -> WorkItem:
+        """Queue one idempotent, response-free manufacturing refresh.
+
+        Owner edits invalidate the persisted quote projection immediately.  The
+        existing Worker consumes this work without invoking the conversational
+        model or sending a customer message.
+        """
+
+        if not command_id.strip():
+            raise ValueError("manufacturing refresh command id must not be empty")
+        _require_aware("requested_at", requested_at)
+        for _ in range(20):
+            state = self._load()
+            conversation = self._conversation(state, conversation_id)
+            existing_id = state.manufacturing_refresh_work_id_by_command.get(
+                command_id
+            )
+            if existing_id is not None:
+                existing = state.work_items[existing_id]
+                if existing.conversation_id != conversation_id:
+                    raise TrialIdempotencyConflict(
+                        "manufacturing refresh command id was reused"
+                    )
+                return existing
+            message_id = next(
+                (
+                    message_id
+                    for message_id in reversed(conversation.message_ids)
+                    if state.messages[message_id].accepted_for_processing
+                ),
+                None,
+            )
+            if message_id is None:
+                raise ValueError("manufacturing refresh requires a customer message")
+            events: list[StoredTrialEvent] = []
+            for work in state.work_items.values():
+                if (
+                    work.conversation_id == conversation_id
+                    and work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+                    and work.status is WorkStatus.PENDING
+                ):
+                    events.append(
+                        _event(
+                            "work_cancelled",
+                            requested_at,
+                            {"work_item_id": work.id},
+                        )
+                    )
+            work_id = self._new_id()
+            events.append(
+                _event(
+                    "work_queued",
+                    requested_at,
+                    {
+                        "id": work_id,
+                        "conversation_id": conversation_id,
+                        "message_id": message_id,
+                        "trigger": WorkTrigger.MANUFACTURING_INPUT_CHANGED.value,
+                        "refresh_command_id": command_id,
+                    },
+                )
+            )
+            if self._commit(state, tuple(events)):
+                return WorkItem(
+                    id=work_id,
+                    conversation_id=conversation_id,
+                    message_id=message_id,
+                    status=WorkStatus.PENDING,
+                    created_at=requested_at,
+                    trigger=WorkTrigger.MANUFACTURING_INPUT_CHANGED,
+                )
+        raise TrialConcurrencyError(
+            "Could not queue a manufacturing analysis refresh after 20 retries."
+        )
+
     def record_manufacturing_analysis(
         self,
         analysis: ManufacturingAnalysisSnapshot,
@@ -2428,12 +2645,67 @@ class TrialWorkspace:
             )
         )
 
-    def send_owner_reply(self, command: SendOwnerReply) -> AgentResponse:
+    def require_current_manufacturing_analysis(
+        self,
+        conversation_id: str,
+        *,
+        current_inquiry_version: int | None,
+        current_inquiry_input_fingerprint: str | None,
+    ) -> ManufacturingAnalysisSnapshot | None:
+        """Reject quote mutations while a persisted manufacturing brief is stale.
+
+        Older trial conversations that predate manufacturing projections remain
+        usable. Once a projection exists, all quote mutations must bind to its
+        current message, drawing, decisions, and authoritative RFQ inputs.
+        """
+
+        return _require_current_manufacturing_analysis_state(
+            self._load(),
+            conversation_id=conversation_id,
+            current_inquiry_version=current_inquiry_version,
+            current_inquiry_input_fingerprint=current_inquiry_input_fingerprint,
+        )
+
+    def execute_if_manufacturing_analysis_current(
+        self,
+        conversation_id: str,
+        *,
+        current_inquiry_version: int | None,
+        current_inquiry_input_fingerprint: str | None,
+        operation: Callable[[], None],
+    ) -> ManufacturingAnalysisSnapshot | None:
+        """Linearize a quote mutation with the exact persisted RFQ input state."""
+
+        for _ in range(20):
+            state = self._load()
+            latest = _require_current_manufacturing_analysis_state(
+                state,
+                conversation_id=conversation_id,
+                current_inquiry_version=current_inquiry_version,
+                current_inquiry_input_fingerprint=(
+                    current_inquiry_input_fingerprint
+                ),
+            )
+            if self._event_store.append_and_execute_if_revision(
+                (),
+                expected_revision=state.revision,
+                operation=operation,
+            ):
+                return latest
+        raise TrialConcurrencyError(
+            "Could not linearize the quote mutation with manufacturing state."
+        )
+
+    def send_owner_reply(
+        self,
+        command: SendOwnerReply,
+        *,
+        authoritative_inquiry_reader: Callable[[str], InquiryView] | None = None,
+    ) -> AgentResponse:
         """Append an owner-approved customer reply bound to one persisted brief."""
 
         for _ in range(20):
             state = self._load()
-            conversation = self._conversation(state, command.conversation_id)
             existing_id = state.owner_reply_response_id_by_command.get(
                 command.command_id
             )
@@ -2444,6 +2716,15 @@ class TrialWorkspace:
                 raise TrialIdempotencyConflict(
                     "owner reply command id was reused with different content"
                 )
+            if not command.owner_confirmed:
+                raise ValueError("owner reply requires explicit final confirmation")
+            reply_policy = OwnerReplyPolicy().evaluate(command.redacted_text)
+            if reply_policy.requires_formal_quote:
+                raise ValueError(
+                    "owner reply contains commercial commitments; "
+                    "use the formal quote workflow"
+                )
+            conversation = self._conversation(state, command.conversation_id)
             if conversation.status is not ConversationStatus.OPEN:
                 raise ValueError("owner reply requires an open conversation")
             analysis_ids = state.manufacturing_analysis_ids_by_conversation.get(
@@ -2458,6 +2739,38 @@ class TrialWorkspace:
                 or latest.case_fingerprint != command.expected_case_fingerprint
             ):
                 raise ValueError("manufacturing analysis changed; refresh before sending")
+            _require_owner_reply_inquiry_freshness(
+                latest,
+                current_inquiry_version=command.current_inquiry_version,
+                current_inquiry_input_fingerprint=(
+                    command.current_inquiry_input_fingerprint
+                ),
+            )
+            latest_accepted_message_id = next(
+                (
+                    message_id
+                    for message_id in reversed(conversation.message_ids)
+                    if state.messages[message_id].accepted_for_processing
+                ),
+                None,
+            )
+            drawing_snapshot = _drawing_quote_snapshot(state, conversation.id)
+            if drawing_snapshot.pending:
+                raise ValueError(
+                    "drawing analysis is pending; wait for recomputation before sending"
+                )
+            current_decision_ids = tuple(
+                decision.id for decision in drawing_snapshot.decisions
+            )
+            if (
+                latest.source_message_id != latest_accepted_message_id
+                or latest.source_analysis_revision_id
+                != drawing_snapshot.active_analysis_revision_id
+                or latest.source_decision_ids != current_decision_ids
+            ):
+                raise ValueError(
+                    "manufacturing analysis is stale; wait for recomputation before sending"
+                )
             if not conversation.message_ids:
                 raise ValueError("owner reply requires a customer message")
             response_id = self._new_id()
@@ -2472,9 +2785,38 @@ class TrialWorkspace:
                     "redacted_text": command.redacted_text,
                     "manufacturing_analysis_id": command.manufacturing_analysis_id,
                     "sent_by": command.sent_by,
+                    "owner_confirmed": True,
                 },
             )
-            if self._commit(state, (event,)):
+            def validate_authoritative_inquiry(
+                analysis: ManufacturingAnalysisSnapshot = latest,
+                reader: Callable[[str], InquiryView] | None = (
+                    authoritative_inquiry_reader
+                ),
+            ) -> None:
+                current_inquiry_version = command.current_inquiry_version
+                current_inquiry_input_fingerprint = (
+                    command.current_inquiry_input_fingerprint
+                )
+                if analysis.inquiry_id is not None and reader:
+                    current_inquiry = reader(analysis.inquiry_id)
+                    current_inquiry_version = current_inquiry.version
+                    current_inquiry_input_fingerprint = (
+                        authoritative_inquiry_input_fingerprint(current_inquiry)
+                    )
+                _require_owner_reply_inquiry_freshness(
+                    analysis,
+                    current_inquiry_version=current_inquiry_version,
+                    current_inquiry_input_fingerprint=(
+                        current_inquiry_input_fingerprint
+                    ),
+                )
+
+            if self._event_store.validate_and_append_if_revision(
+                (event,),
+                expected_revision=state.revision,
+                validation=validate_authoritative_inquiry,
+            ):
                 return AgentResponse(
                     id=response_id,
                     run_id=f"owner-reply:{response_id}",
@@ -3316,6 +3658,13 @@ class TrialWorkspace:
                         state.drawing_followup_work_id_by_message[
                             revision.message_id
                         ] = work.id
+            elif work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED:
+                refresh_command_id = _text(payload, "refresh_command_id")
+                if refresh_command_id in state.manufacturing_refresh_work_id_by_command:
+                    raise ValueError("duplicate manufacturing refresh command id")
+                state.manufacturing_refresh_work_id_by_command[
+                    refresh_command_id
+                ] = work.id
             else:
                 state.work_id_by_message[work.message_id] = work.id
         elif event.kind == "work_claimed":
@@ -3452,6 +3801,14 @@ class TrialWorkspace:
                         entry.id,
                         ordinal,
                     )
+        elif event.kind == "run_completed_without_response":
+            run_id = _text(payload, "run_id")
+            run = state.runs[run_id]
+            state.runs[run_id] = replace(
+                run,
+                status=AgentRunStatus.COMPLETED,
+                completed_at=event.occurred_at,
+            )
         elif event.kind == "run_failed":
             run_id = _text(payload, "run_id")
             state.runs[run_id] = replace(
@@ -4071,6 +4428,85 @@ def _superseding_drawing_message_id(
         ),
         None,
     )
+
+
+def _require_current_manufacturing_analysis_state(
+    state: _State,
+    *,
+    conversation_id: str,
+    current_inquiry_version: int | None,
+    current_inquiry_input_fingerprint: str | None,
+) -> ManufacturingAnalysisSnapshot | None:
+    conversation = state.conversations.get(conversation_id)
+    if conversation is None:
+        raise KeyError(conversation_id)
+    analysis_ids = state.manufacturing_analysis_ids_by_conversation.get(
+        conversation_id,
+        (),
+    )
+    if not analysis_ids:
+        return None
+    latest = state.manufacturing_analyses[analysis_ids[-1]]
+    if any(
+        work.conversation_id == conversation_id
+        and work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+        and work.status in {WorkStatus.PENDING, WorkStatus.CLAIMED}
+        for work in state.work_items.values()
+    ):
+        raise ValueError("manufacturing analysis is recomputing; wait before quoting")
+    drawing_snapshot = _drawing_quote_snapshot(state, conversation_id)
+    if drawing_snapshot.pending:
+        raise ValueError("drawing analysis is pending; wait before quoting")
+    latest_message_id = next(
+        (
+            message_id
+            for message_id in reversed(conversation.message_ids)
+            if state.messages[message_id].accepted_for_processing
+        ),
+        None,
+    )
+    if (
+        latest.source_message_id != latest_message_id
+        or latest.source_analysis_revision_id
+        != drawing_snapshot.active_analysis_revision_id
+        or latest.source_decision_ids
+        != tuple(decision.id for decision in drawing_snapshot.decisions)
+    ):
+        raise ValueError("manufacturing analysis is stale; refresh before quoting")
+    if latest.inquiry_id is not None:
+        if latest.source_inquiry_input_fingerprint is not None:
+            if (
+                latest.source_inquiry_input_fingerprint
+                != current_inquiry_input_fingerprint
+            ):
+                raise ValueError(
+                    "manufacturing analysis inquiry inputs are stale; refresh before quoting"
+                )
+        elif latest.source_inquiry_version != current_inquiry_version:
+            raise ValueError(
+                "manufacturing analysis inquiry version is stale; refresh before quoting"
+            )
+    return latest
+
+
+def _require_owner_reply_inquiry_freshness(
+    analysis: ManufacturingAnalysisSnapshot,
+    *,
+    current_inquiry_version: int | None,
+    current_inquiry_input_fingerprint: str | None,
+) -> None:
+    if analysis.inquiry_id is None:
+        return
+    if analysis.source_inquiry_input_fingerprint is not None:
+        if analysis.source_inquiry_input_fingerprint != current_inquiry_input_fingerprint:
+            raise ValueError(
+                "manufacturing analysis inquiry inputs are stale; refresh before sending"
+            )
+        return
+    if analysis.source_inquiry_version != current_inquiry_version:
+        raise ValueError(
+            "manufacturing analysis inquiry version is stale; refresh before sending"
+        )
 
 
 def _drawing_quote_snapshot(

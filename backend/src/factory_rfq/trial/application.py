@@ -36,11 +36,13 @@ from factory_rfq.trial.contracts import (
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.flow import (
     InboundMessagePolicy,
+    InquiryApplication,
     TrialFlowError,
     TrialOwnerOperations,
     drawing_manual_quote_blockers,
     quote_amount_to_minor,
 )
+from factory_rfq.trial.inquiry_case import authoritative_inquiry_input_fingerprint
 from factory_rfq.trial.workspace import (
     TrialDrawingAnalysisRevisionStale,
     TrialIdempotencyConflict,
@@ -102,6 +104,7 @@ class TrialCommandService:
         owner_operations: TrialOwnerOperations | None = None,
         replay_runner: ReplayRunner | None = None,
         drawing_analysis: DrawingAnalysisModule | None = None,
+        inquiries: InquiryApplication | None = None,
     ) -> None:
         self._workspace = workspace
         self._inbound_policy = inbound_policy
@@ -110,6 +113,7 @@ class TrialCommandService:
         self._owner_operations = owner_operations
         self._replay_runner = replay_runner
         self._drawing_analysis = drawing_analysis
+        self._inquiries = inquiries
 
     def receive_message(
         self,
@@ -204,8 +208,20 @@ class TrialCommandService:
         manufacturing_analysis_id: str,
         expected_case_fingerprint: str,
         body: str,
+        owner_confirmed: bool,
     ) -> str:
         prepared = self._inbound_policy.prepare(body)
+        analysis = self._workspace.latest_manufacturing_analysis(conversation_id)
+        current_inquiry_version = None
+        current_inquiry_input_fingerprint = None
+        if analysis is not None and analysis.inquiry_id is not None:
+            if self._inquiries is None:
+                raise TrialFeatureUnavailable("inquiry freshness validation")
+            current_inquiry = self._inquiries.get(analysis.inquiry_id)
+            current_inquiry_version = current_inquiry.version
+            current_inquiry_input_fingerprint = (
+                authoritative_inquiry_input_fingerprint(current_inquiry)
+            )
         response = self._workspace.send_owner_reply(
             SendOwnerReply(
                 command_id=command_id,
@@ -215,7 +231,15 @@ class TrialCommandService:
                 redacted_text=prepared.redacted_text,
                 sent_by=actor.id,
                 sent_at=self._clock(),
-            )
+                current_inquiry_version=current_inquiry_version,
+                current_inquiry_input_fingerprint=(
+                    current_inquiry_input_fingerprint
+                ),
+                owner_confirmed=owner_confirmed,
+            ),
+            authoritative_inquiry_reader=(
+                self._inquiries.get if self._inquiries is not None else None
+            ),
         )
         return response.conversation_id
 
@@ -326,6 +350,11 @@ class TrialCommandService:
             source_message_id=source_message_id,
             expected_version=expected_version,
             command_id=command_id,
+        )
+        self._workspace.queue_manufacturing_analysis_refresh(
+            conversation_id=conversation.id,
+            command_id=f"{command_id}:manufacturing-refresh",
+            requested_at=self._clock(),
         )
         return conversation.id
 

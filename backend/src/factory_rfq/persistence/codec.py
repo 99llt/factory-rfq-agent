@@ -41,6 +41,7 @@ def _quote_to_dict(quote: QuoteDraft) -> dict[str, Any]:
         "pricing_rule_version": quote.pricing_rule_version,
         "based_on_inquiry_version": quote.based_on_inquiry_version,
         "created_at": _datetime(quote.created_at),
+        "note": quote.note,
     }
 
 
@@ -54,6 +55,7 @@ def _quote_from_dict(data: dict[str, Any]) -> QuoteDraft:
         pricing_rule_version=data["pricing_rule_version"],
         based_on_inquiry_version=data["based_on_inquiry_version"],
         created_at=datetime.fromisoformat(data["created_at"]),
+        note=str(data.get("note", "")),
     )
 
 

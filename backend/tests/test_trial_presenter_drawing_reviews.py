@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 
@@ -26,7 +27,10 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     SettleDrawingReanalysis,
 )
-from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
+from factory_rfq.trial.inquiry_case import (
+    authoritative_inquiry_input_fingerprint,
+    build_inquiry_case_snapshot,
+)
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
 
@@ -49,11 +53,17 @@ class FixedInquiries:
         return self._inquiry
 
 
+class ExplodingPartSummaryComposer:
+    def compose(self, *, facts):  # type: ignore[no-untyped-def]
+        raise AssertionError("GET presenter must not call a model-backed composer")
+
+
 class TrialPresenterDrawingReviewTests(unittest.TestCase):
     def test_owner_snapshot_exposes_the_persisted_manufacturing_analysis(self) -> None:
+        ids = count(1)
         workspace = TrialWorkspace(
             event_store=InMemoryTrialEventStore(),
-            id_factory=lambda: "generated-id",
+            id_factory=lambda: f"generated-{next(ids):03d}",
         )
         receipt = workspace.receive_customer_message(
             ReceiveCustomerMessage(
@@ -96,7 +106,30 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
             refreshed["inquiry"]["manufacturing_analysis"]["id"],
             analysis.id,
         )
+        quote_workspace = refreshed["inquiry"]["owner_quote_workspace"]
+        self.assertEqual(quote_workspace["analysis_id"], analysis.id)
+        self.assertEqual(quote_workspace["freshness"], "fresh")
+        self.assertIsNone(quote_workspace["suggested_unit_price"])
+        self.assertEqual(
+            len(quote_workspace["cost_drivers"]),
+            len(analysis.cost_drivers),
+        )
         self.assertEqual(len(workspace.manufacturing_analysis_history(receipt.conversation_id)), 1)
+
+        newer_receipt = workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-manufacturing-presenter-newer",
+                customer_ref="customer-001",
+                redacted_text="数量改成 200 件。",
+                received_at=NOW,
+            )
+        )
+        self.assertEqual(newer_receipt.conversation_id, receipt.conversation_id)
+        recomputing = presenter.snapshot(
+            conversation_id=receipt.conversation_id
+        )["inquiry"]["owner_quote_workspace"]
+        self.assertEqual(recomputing["freshness"], "recomputing")
+        self.assertFalse(recomputing["can_send_recommended_reply"])
 
     def test_drawing_presenter_exposes_a_blocked_quote_estimate_without_prices(self) -> None:
         workspace = TrialWorkspace(
@@ -123,7 +156,15 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
                         attachment_id=attachment.id,
                         attachment_sha256=attachment.sha256,
                         disposition="analyzed",
-                        facts=(),
+                        facts=(
+                            DrawingFactSnapshot(
+                                kind="material",
+                                value="6061-T6",
+                                confidence=0.99,
+                                evidence_ref=f"drawing:{SHA}:page:1:line:1",
+                                requires_owner_confirmation=False,
+                            ),
+                        ),
                         blocker_codes=(),
                         parser_version="fixture-v3",
                     ),
@@ -163,11 +204,29 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
             audit_events=(),
             operating_mode=OperatingMode.SIMULATION,
         )
+        case = build_inquiry_case_snapshot(
+            conversation=workspace.view_conversation(receipt.conversation_id),
+            drawing_package=workspace.active_drawing_package_snapshot(
+                receipt.conversation_id
+            ),
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+            inquiry_version=inquiry.version,
+            inquiry_input_fingerprint=(
+                authoritative_inquiry_input_fingerprint(inquiry)
+            ),
+        )
+        workspace.record_manufacturing_analysis(
+            ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+        )
 
         payload = TrialPresenter(
             workspace=workspace,
             inquiries=FixedInquiries(inquiry),
             clock=lambda: NOW,
+            part_summary_composer=ExplodingPartSummaryComposer(),
         ).snapshot()
 
         presented_inquiry = payload["inquiry"]
@@ -218,6 +277,41 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
                 }
                 for line in estimate["lines"]
             )
+        )
+        self.assertEqual(
+            presented_inquiry["owner_quote_workspace"]["freshness"],
+            "fresh",
+        )
+
+        workflow_only_payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=FixedInquiries(replace(inquiry, version=2)),
+            clock=lambda: NOW,
+        ).snapshot(conversation_id=receipt.conversation_id)
+        self.assertEqual(
+            workflow_only_payload["inquiry"]["owner_quote_workspace"]["freshness"],
+            "fresh",
+        )
+
+        assert inquiry.requirements is not None
+        changed_inquiry = replace(
+            inquiry,
+            version=2,
+            requirements=replace(inquiry.requirements, quantity=200),
+        )
+        stale_payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=FixedInquiries(changed_inquiry),
+            clock=lambda: NOW,
+        ).snapshot(conversation_id=receipt.conversation_id)
+        self.assertEqual(
+            stale_payload["inquiry"]["owner_quote_workspace"]["freshness"],
+            "recomputing",
+        )
+        self.assertFalse(
+            stale_payload["inquiry"]["owner_quote_workspace"][
+                "can_send_recommended_reply"
+            ]
         )
         self.assertEqual(
             estimate["missing_inputs"],

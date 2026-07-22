@@ -53,6 +53,7 @@ class CreateQuoteDraft:
     currency: str
     mode: QuoteMode
     pricing_rule_version: str
+    note: str = ""
 
 
 @dataclass(frozen=True, slots=True)

@@ -86,6 +86,61 @@ test("trial adapter maps drawing review items without losing candidate evidence"
           evidence_refs: [reference],
         }],
       },
+      owner_quote_workspace: {
+        analysis_id: "manufacturing-001",
+        conversation_id: "conversation-001",
+        inquiry_id: "inquiry-001",
+        case_fingerprint: "f".repeat(64),
+        freshness: "fresh",
+        freshness_reason: null,
+        quote_status: "preliminary_ready",
+        quantity: 100,
+        requested_delivery: "15天",
+        currency: "CNY",
+        suggested_unit_price: null,
+        suggested_total_price: null,
+        target_margin_rate: null,
+        expected_margin_rate: null,
+        cost_data_completeness: "none",
+        process_summary: "CNC车削 → 检验",
+        delivery_impact: "15天交期需要确认产能。",
+        core_conclusions: ["6061铝合金车削件。"],
+        missing_inputs: ["STEP模型"],
+        cost_drivers: [{
+          issue_key: "quote-issue:cost",
+          source_key: "machine_time",
+          label: "车削机时",
+          reason: "回转轮廓",
+          impact: "high",
+          evidence_refs: [reference],
+        }],
+        risks: [{
+          issue_key: "quote-issue:risk",
+          source_key: "thread",
+          title: "螺纹风险",
+          why_important: "影响配合",
+          impact: "质量",
+          handling: "量规检测",
+          severity: "high",
+          evidence_refs: [reference],
+        }],
+        quote_blockers: [{
+          issue_key: "quote-issue:blocker",
+          source_key: "drawing-review",
+          title: "图纸待复核",
+          detail: "仍有一项真冲突。",
+          priority: 100,
+          evidence_refs: [reference],
+        }],
+        customer_questions: [],
+        internal_reviews: [],
+        next_actions: [],
+        recommended_reply: "请提供STEP模型。",
+        technical_trace: { available: true, counts: { evidence: 1 } },
+        can_send_recommended_reply: true,
+        can_generate_quote: false,
+        can_approve_quote: false,
+      },
       active_drawing_analysis_revision: {
         id: "analysis-revision-002",
         message_id: "message-001",
@@ -216,6 +271,11 @@ test("trial adapter maps drawing review items without losing candidate evidence"
   assert.equal(mapped.inquiry.manufacturingAnalysis.risks[0].handling, "量规检测");
   assert.equal(mapped.inquiry.manufacturingAnalysis.ownerActionCount, 1);
   assert.equal(mapped.inquiry.manufacturingAnalysis.manualWorkItems[0].workType, "quote_blocker");
+  assert.equal(mapped.inquiry.ownerQuoteWorkspace.analysisId, "manufacturing-001");
+  assert.equal(mapped.inquiry.ownerQuoteWorkspace.quantity, 100);
+  assert.equal(mapped.inquiry.ownerQuoteWorkspace.costDrivers[0].label, "车削机时");
+  assert.equal(mapped.inquiry.ownerQuoteWorkspace.quoteBlockers[0].priority, 100);
+  assert.equal(mapped.inquiry.ownerQuoteWorkspace.canSendRecommendedReply, true);
   assert.deepEqual(
     review.candidates[0].evidence[0].normalizedBoundingBox,
     [0.7, 0.4, 0.1, 0.03],
@@ -242,6 +302,7 @@ test("trial adapter sends an edited persisted manufacturing reply idempotently",
     manufacturingAnalysisId: "manufacturing-001",
     expectedCaseFingerprint: "f".repeat(64),
     body: "请补充STEP模型。",
+    ownerConfirmed: true,
   });
 
   assert.equal(calls[0].input, "https://factory.example/api/v1/trial/conversations/conversation%2F001/owner-replies");
@@ -250,6 +311,7 @@ test("trial adapter sends an edited persisted manufacturing reply idempotently",
     manufacturing_analysis_id: "manufacturing-001",
     expected_case_fingerprint: "f".repeat(64),
     body: "请补充STEP模型。",
+    owner_confirmed: true,
   });
 });
 

@@ -40,6 +40,9 @@ class ManualWorkItem:
     owner_action_required: bool
     state: ManualWorkState
     evidence_refs: tuple[str, ...] = ()
+    affected_field: str | None = None
+    candidate_values: tuple[str, ...] = ()
+    subject_ref: str | None = None
 
     def __post_init__(self) -> None:
         if not self.key.strip() or not self.title.strip() or not self.detail.strip():
@@ -48,6 +51,12 @@ class ManualWorkItem:
             raise ValueError("manual work item priority must be between zero and 100")
         if self.owner_action_required and self.state is not ManualWorkState.OPEN:
             raise ValueError("owner work must remain open until the owner handles it")
+        if self.affected_field is not None and not self.affected_field.strip():
+            raise ValueError("manual work affected field must not be empty")
+        if any(not value.strip() for value in self.candidate_values):
+            raise ValueError("manual work candidate values must not be empty")
+        if self.subject_ref is not None and not self.subject_ref.strip():
+            raise ValueError("manual work subject ref must not be empty")
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,14 +108,29 @@ class ManufacturingAnalysisSnapshot:
     recommended_reply: str
     evidence_refs: tuple[str, ...]
     manual_work_items: tuple[ManualWorkItem, ...] = ()
+    source_message_id: str | None = None
+    source_analysis_revision_id: str | None = None
+    source_decision_ids: tuple[str, ...] = ()
+    source_inquiry_version: int | None = None
+    source_inquiry_input_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
-        if not 3 <= len(self.cost_drivers) <= 5:
-            raise ValueError("manufacturing analysis requires three to five cost drivers")
-        if len(self.customer_questions) > 2:
-            raise ValueError("manufacturing analysis may ask at most two customer questions")
+        if len(self.cost_drivers) < 3:
+            raise ValueError("manufacturing analysis requires at least three cost drivers")
         if not self.recommended_reply.strip():
             raise ValueError("manufacturing analysis requires a recommended reply")
+        if self.source_inquiry_version is not None and self.source_inquiry_version < 0:
+            raise ValueError("source inquiry version must not be negative")
+        if self.source_inquiry_input_fingerprint is not None and (
+            len(self.source_inquiry_input_fingerprint) != 64
+            or any(
+                char not in "0123456789abcdef"
+                for char in self.source_inquiry_input_fingerprint
+            )
+        ):
+            raise ValueError(
+                "source inquiry input fingerprint must be lowercase sha256"
+            )
 
     @property
     def owner_action_count(self) -> int:
@@ -165,6 +189,13 @@ def manufacturing_analysis_payload(
         "quote_status": snapshot.quote_status.value,
         "recommended_reply": snapshot.recommended_reply,
         "evidence_refs": list(snapshot.evidence_refs),
+        "source_message_id": snapshot.source_message_id,
+        "source_analysis_revision_id": snapshot.source_analysis_revision_id,
+        "source_decision_ids": list(snapshot.source_decision_ids),
+        "source_inquiry_version": snapshot.source_inquiry_version,
+        "source_inquiry_input_fingerprint": (
+            snapshot.source_inquiry_input_fingerprint
+        ),
         "manual_work_items": [
             {
                 "key": item.key,
@@ -175,6 +206,9 @@ def manufacturing_analysis_payload(
                 "owner_action_required": item.owner_action_required,
                 "state": item.state.value,
                 "evidence_refs": list(item.evidence_refs),
+                "affected_field": item.affected_field,
+                "candidate_values": list(item.candidate_values),
+                "subject_ref": item.subject_ref,
             }
             for item in snapshot.manual_work_items
         ],
@@ -204,10 +238,32 @@ def manufacturing_analysis_from_payload(
             raise ValueError("manufacturing analysis evidence refs must be a string list")
         return tuple(value)
 
+    def row_texts(item: dict[str, object], name: str) -> tuple[str, ...]:
+        value = item.get(name, [])
+        if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
+            raise ValueError(f"manufacturing analysis {name} must be a string list")
+        return tuple(value)
+
+    def optional_text(name: str) -> str | None:
+        value = payload.get(name)
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError(f"manufacturing analysis {name} must be text or null")
+        return value
+
     def integer(item: dict[str, object], name: str) -> int:
         value = item.get(name)
         if not isinstance(value, int) or isinstance(value, bool):
             raise ValueError(f"manufacturing analysis {name} must be an integer")
+        return value
+
+    def optional_integer(name: str) -> int | None:
+        value = payload.get(name)
+        if value is None:
+            return None
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise ValueError(f"manufacturing analysis {name} must be an integer or null")
         return value
 
     def boolean(item: dict[str, object], name: str) -> bool:
@@ -265,6 +321,13 @@ def manufacturing_analysis_from_payload(
         quote_status=QuoteAnalysisStatus(str(payload["quote_status"])),
         recommended_reply=str(payload["recommended_reply"]),
         evidence_refs=texts("evidence_refs"),
+        source_message_id=optional_text("source_message_id"),
+        source_analysis_revision_id=optional_text("source_analysis_revision_id"),
+        source_decision_ids=texts("source_decision_ids"),
+        source_inquiry_version=optional_integer("source_inquiry_version"),
+        source_inquiry_input_fingerprint=optional_text(
+            "source_inquiry_input_fingerprint"
+        ),
         manual_work_items=tuple(
             ManualWorkItem(
                 key=str(item["key"]),
@@ -275,6 +338,17 @@ def manufacturing_analysis_from_payload(
                 owner_action_required=boolean(item, "owner_action_required"),
                 state=ManualWorkState(str(item["state"])),
                 evidence_refs=refs(item),
+                affected_field=(
+                    str(item["affected_field"])
+                    if item.get("affected_field") is not None
+                    else None
+                ),
+                candidate_values=row_texts(item, "candidate_values"),
+                subject_ref=(
+                    str(item["subject_ref"])
+                    if item.get("subject_ref") is not None
+                    else None
+                ),
             )
             for item in rows("manual_work_items")
         ),

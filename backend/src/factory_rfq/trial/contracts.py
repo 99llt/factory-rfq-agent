@@ -51,6 +51,7 @@ class WorkStatus(StrEnum):
 class WorkTrigger(StrEnum):
     CUSTOMER_MESSAGE = "customer_message"
     DRAWING_ANALYSIS_COMPLETED = "drawing_analysis_completed"
+    MANUFACTURING_INPUT_CHANGED = "manufacturing_input_changed"
 
 
 class AgentRunStatus(StrEnum):
@@ -522,6 +523,7 @@ class CompleteAgentRun:
     guided_fields: tuple[str, ...]
     completed_at: datetime
     customer_intent: CustomerIntent | None = None
+    manufacturing_refresh_command_id: str | None = None
 
     def __post_init__(self) -> None:
         _required("run_id", self.run_id)
@@ -532,7 +534,12 @@ class CompleteAgentRun:
         if len(set(self.requested_fields)) != len(self.requested_fields):
             raise ValueError("requested_fields must not contain duplicates")
         if len(set(self.guided_fields)) != len(self.guided_fields):
-                raise ValueError("guided_fields must not contain duplicates")
+            raise ValueError("guided_fields must not contain duplicates")
+        if self.manufacturing_refresh_command_id is not None:
+            _required(
+                "manufacturing refresh command id",
+                self.manufacturing_refresh_command_id,
+            )
 
 
 class ResponseOrigin(StrEnum):
@@ -549,6 +556,9 @@ class SendOwnerReply:
     redacted_text: str
     sent_by: str
     sent_at: datetime
+    current_inquiry_version: int | None = None
+    current_inquiry_input_fingerprint: str | None = None
+    owner_confirmed: bool = False
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -563,6 +573,16 @@ class SendOwnerReply:
         _aware("sent_at", self.sent_at)
         if len(self.redacted_text) > 4_000:
             raise ValueError("owner reply must not exceed 4000 characters")
+        if self.current_inquiry_version is not None and self.current_inquiry_version < 0:
+            raise ValueError("current inquiry version must not be negative")
+        if self.current_inquiry_input_fingerprint is not None and (
+            len(self.current_inquiry_input_fingerprint) != 64
+            or any(
+                char not in "0123456789abcdef"
+                for char in self.current_inquiry_input_fingerprint
+            )
+        ):
+            raise ValueError("current inquiry input fingerprint must be lowercase sha256")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1463,6 +1483,16 @@ class TrialEventStore(Protocol):
         operation: Callable[[], None],
     ) -> bool:
         """Append a permit and execute its local side effect under one store lock."""
+        ...
+
+    def validate_and_append_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+        validation: Callable[[], None],
+    ) -> bool:
+        """Run a read-only validation and then append under one store lock."""
         ...
 
 

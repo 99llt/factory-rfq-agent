@@ -62,6 +62,7 @@ export interface TrialInquiry {
   activeDrawingAnalysisRevision: DrawingAnalysisRevisionSummary | null;
   drawingAnalysisRevisionHistory: DrawingAnalysisRevisionSummary[];
   manufacturingAnalysis: ManufacturingAnalysis | null;
+  ownerQuoteWorkspace: OwnerQuoteWorkspace | null;
 }
 
 export type ManufacturingQuoteStatus =
@@ -133,6 +134,74 @@ export interface ManufacturingAnalysis {
   evidenceRefs: string[];
   ownerActionCount: number;
   manualWorkItems: ManualWorkItem[];
+}
+
+export type OwnerWorkspaceFreshness = "fresh" | "recomputing" | "stale";
+export type CostDataCompleteness = "none" | "partial" | "complete";
+
+export interface OwnerQuoteIssue {
+  issueKey: string;
+  sourceKey: string;
+  title: string;
+  detail: string;
+  priority: number;
+  evidenceRefs: string[];
+}
+
+export interface OwnerQuoteCostDriver {
+  issueKey: string;
+  sourceKey: string;
+  label: string;
+  reason: string;
+  impact: string;
+  evidenceRefs: string[];
+}
+
+export interface OwnerQuoteRisk {
+  issueKey: string;
+  sourceKey: string;
+  title: string;
+  whyImportant: string;
+  impact: string;
+  handling: string;
+  severity: string;
+  evidenceRefs: string[];
+}
+
+export interface OwnerQuoteWorkspace {
+  analysisId: string;
+  conversationId: string;
+  inquiryId: string | null;
+  caseFingerprint: string;
+  freshness: OwnerWorkspaceFreshness;
+  freshnessReason: string | null;
+  quoteStatus: ManufacturingQuoteStatus;
+  quantity: number | null;
+  requestedDelivery: string | null;
+  currency: string;
+  suggestedUnitPrice: number | null;
+  suggestedTotalPrice: number | null;
+  targetMarginRate: number | null;
+  expectedMarginRate: number | null;
+  costDataCompleteness: CostDataCompleteness;
+  processSummary: string;
+  deliveryImpact: string;
+  coreConclusions: string[];
+  missingInputs: string[];
+  costDrivers: OwnerQuoteCostDriver[];
+  risks: OwnerQuoteRisk[];
+  quoteBlockers: OwnerQuoteIssue[];
+  customerQuestions: OwnerQuoteIssue[];
+  internalReviews: OwnerQuoteIssue[];
+  nextActions: OwnerQuoteIssue[];
+  recommendedReply: string;
+  technicalTrace: {
+    available: boolean;
+    counts: Record<string, number>;
+  };
+  canSendRecommendedReply: boolean;
+  canGenerateQuote: boolean;
+  canApproveQuote: boolean;
 }
 
 export interface DrawingAnalysisRevisionProvenance {
@@ -484,7 +553,7 @@ export interface TrialConsoleGateway {
   uploadAttachment(token: string, input: { file: File; customerRef: string }): Promise<UploadedAttachment>;
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
-  sendOwnerReply(token: string, input: { commandId: string; conversationId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; body: string }): Promise<TrialSnapshot>;
+  sendOwnerReply(token: string, input: { commandId: string; conversationId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; body: string; ownerConfirmed: true }): Promise<TrialSnapshot>;
   decideDrawingReview(token: string, input: DrawingReviewDecisionInput): Promise<TrialSnapshot>;
   requestDrawingReanalysis(token: string, input: { commandId: string; messageId: string; expectedAnalysisRevisionId: string }): Promise<TrialSnapshot>;
   fetchDrawingEvidenceImage(token: string, input: { messageId: string; analysisRevisionId: string; evidenceReference: string; mode: "crop" | "page" }): Promise<Blob>;

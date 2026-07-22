@@ -134,6 +134,7 @@ from factory_rfq.trial.drawing_review_policy import (
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
 from factory_rfq.trial.inquiry_case import (
     InquiryCaseSnapshot,
+    authoritative_inquiry_input_fingerprint,
     build_inquiry_case_snapshot,
 )
 from factory_rfq.trial.workspace import (
@@ -404,6 +405,64 @@ class TrialWorker:
                 ),
                 evidence_refs=(f"inquiry:{inquiry.id}",),
             )
+            if work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED:
+                if self._manufacturing_analysis is None:
+                    raise TrialFlowError("manufacturing analysis is not configured")
+                refresh_case = build_inquiry_case_snapshot(
+                    conversation=self._workspace.view_conversation(
+                        work.conversation_id
+                    ),
+                    drawing_package=self._workspace.active_drawing_package_snapshot(
+                        work.conversation_id,
+                        include_history=True,
+                    ),
+                    model_version=self._versions.model,
+                    rule_version=self._versions.rules,
+                    knowledge_version=self._versions.knowledge,
+                    captured_at=self._clock(),
+                    through_message_id=work.message_id,
+                    inquiry_version=inquiry.version,
+                    inquiry_input_fingerprint=(
+                        authoritative_inquiry_input_fingerprint(inquiry)
+                    ),
+                    authoritative_inquiry=inquiry,
+                )
+                self._record_worker_node(
+                    run.id,
+                    "inquiry_case_snapshot_frozen",
+                    output_summary=(
+                        ("latest_message_id", refresh_case.latest_message_id),
+                        (
+                            "analysis_revision_id",
+                            refresh_case.analysis_revision_id or "none",
+                        ),
+                        ("field_observation_count", str(len(refresh_case.fields))),
+                        ("input_fingerprint", refresh_case.input_fingerprint),
+                    ),
+                    evidence_refs=(f"message:{refresh_case.latest_message_id}",),
+                )
+                refreshed = self._manufacturing_analysis.analyze(refresh_case)
+                self._workspace.record_manufacturing_analysis(refreshed)
+                self._record_worker_node(
+                    run.id,
+                    "manufacturing_analysis_completed",
+                    output_summary=(
+                        ("analysis_id", refreshed.id),
+                        ("quote_status", refreshed.quote_status.value),
+                        ("mode", "state_refresh_only"),
+                    ),
+                    evidence_refs=refreshed.evidence_refs,
+                )
+                self._workspace.complete_manufacturing_refresh_run(
+                    run.id,
+                    completed_at=self._clock(),
+                )
+                return ProcessedTrialWork(
+                    work_item_id=work.id,
+                    run_id=run.id,
+                    status="completed",
+                    response_id=None,
+                )
             drawing_processing = work.trigger is WorkTrigger.CUSTOMER_MESSAGE and any(
                 message.id == work.message_id
                 and message.pending_drawing_analysis_task_id is not None
@@ -505,6 +564,11 @@ class TrialWorker:
                 knowledge_version=self._versions.knowledge,
                 captured_at=self._clock(),
                 through_message_id=work.message_id,
+                inquiry_version=inquiry.version,
+                inquiry_input_fingerprint=(
+                    authoritative_inquiry_input_fingerprint(inquiry)
+                ),
+                authoritative_inquiry=inquiry,
             )
             self._record_worker_node(
                 run.id,
@@ -532,7 +596,6 @@ class TrialWorker:
                 manufacturing_snapshot = self._manufacturing_analysis.analyze(
                     case_snapshot
                 )
-                self._workspace.record_manufacturing_analysis(manufacturing_snapshot)
                 manufacturing_context = _manufacturing_context(manufacturing_snapshot)
                 self._record_worker_node(
                     run.id,
@@ -605,15 +668,29 @@ class TrialWorker:
                 completed_at=self._clock(),
                 existing=self._workspace.context_for_agent(work.conversation_id).requirements,
             )
+            if self._manufacturing_analysis is not None:
+                completion = replace(
+                    completion,
+                    manufacturing_refresh_command_id=(
+                        f"post-response-manufacturing-refresh:{run.id}"
+                    ),
+                )
             response = self._workspace.complete_agent_run(completion)
             if (
                 self._routine_auto_confirmer is not None
                 and completion.action is TrialAgentAction.READY_FOR_MANUAL_QUOTE
             ):
-                self._routine_auto_confirmer(
-                    conversation_id=work.conversation_id,
-                    command_id_prefix=f"auto-confirm:{run.id}",
-                )
+                try:
+                    self._routine_auto_confirmer(
+                        conversation_id=work.conversation_id,
+                        command_id_prefix=f"auto-confirm:{run.id}",
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        "Routine candidate auto-confirmation failed for run %s; "
+                        "the durable manufacturing refresh remains queued",
+                        run.id,
+                    )
             return ProcessedTrialWork(
                 work_item_id=work.id,
                 run_id=run.id,
@@ -786,6 +863,11 @@ class TrialWorker:
             rule_version=self._versions.rules,
             knowledge_version=self._versions.knowledge,
             captured_at=self._clock(),
+            inquiry_version=inquiry.version,
+            inquiry_input_fingerprint=(
+                authoritative_inquiry_input_fingerprint(inquiry)
+            ),
+            authoritative_inquiry=inquiry,
         )
         paused_runs = tuple(
             view
@@ -1501,7 +1583,6 @@ class TrialOwnerOperations:
         expected_version: int,
         command_id: str,
     ) -> InquiryView:
-        del note  # The existing QuoteDraft contract intentionally has no free-text field.
         if not 1 <= valid_days <= 365:
             raise ValueError("valid_days must be between 1 and 365")
         conversation = self._workspace.view_conversation(conversation_id)
@@ -1514,6 +1595,16 @@ class TrialOwnerOperations:
                 + ", ".join(blocking_review_ids)
             )
         inquiry = self._linked_inquiry(conversation_id)
+        try:
+            self._workspace.require_current_manufacturing_analysis(
+                conversation_id,
+                current_inquiry_version=inquiry.version,
+                current_inquiry_input_fingerprint=(
+                    authoritative_inquiry_input_fingerprint(inquiry)
+                ),
+            )
+        except ValueError as error:
+            raise TrialFlowError(str(error)) from error
         if (
             inquiry.status is InquiryStatus.QUOTE_REVIEW_PENDING
             and inquiry.quote_draft is not None
@@ -1531,6 +1622,7 @@ class TrialOwnerOperations:
                     inquiry.quote_draft.total_minor != total_minor
                     or inquiry.quote_draft.currency != currency
                     or inquiry.quote_draft.pricing_rule_version != expected_rule
+                    or inquiry.quote_draft.note != note
                 ):
                     raise TrialIdempotencyConflict(
                         "manual quote command id was reused with different content"
@@ -1607,6 +1699,7 @@ class TrialOwnerOperations:
                     currency=currency,
                     mode=QuoteMode.MANUAL,
                     pricing_rule_version=f"manual-trial-v1:valid-{valid_days}-days",
+                    note=note,
                 ),
                 actor=self._owner,
                 command_id=f"{command_id}:draft",
@@ -1614,10 +1707,11 @@ class TrialOwnerOperations:
             )
         )
         assert drafted.quote_draft is not None
+        drafted_quote_version = drafted.quote_draft.version
         try:
             self._workspace.record_drawing_quote_basis(
                 inquiry_id=inquiry.id,
-                quote_version=drafted.quote_draft.version,
+                quote_version=drafted_quote_version,
                 gate=quote_gate,
                 command_id=f"{command_id}:drawing-basis",
                 recorded_at=self._clock(),
@@ -1626,17 +1720,34 @@ class TrialOwnerOperations:
             raise TrialFlowError(
                 "drawing changed while preparing the quote; requote required"
             ) from error
-        submitted = _applied(
-            self._inquiries.execute(
-                SubmitQuoteDraft(
-                    inquiry_id=inquiry.id,
-                    quote_version=drafted.quote_draft.version,
-                ),
-                actor=self._owner,
-                command_id=f"{command_id}:submit",
-                expected_version=drafted.version,
+        submitted: InquiryView | None = None
+
+        def submit_current_quote() -> None:
+            nonlocal submitted
+            submitted = _applied(
+                self._inquiries.execute(
+                    SubmitQuoteDraft(
+                        inquiry_id=inquiry.id,
+                        quote_version=drafted_quote_version,
+                    ),
+                    actor=self._owner,
+                    command_id=f"{command_id}:submit",
+                    expected_version=drafted.version,
+                )
             )
-        )
+
+        try:
+            self._workspace.execute_if_manufacturing_analysis_current(
+                conversation_id,
+                current_inquiry_version=drafted.version,
+                current_inquiry_input_fingerprint=(
+                    authoritative_inquiry_input_fingerprint(drafted)
+                ),
+                operation=submit_current_quote,
+            )
+        except (TrialConcurrencyError, ValueError) as error:
+            raise TrialFlowError(str(error)) from error
+        assert submitted is not None
         self._workspace.resolve_drawing_review_manual_quote_tasks(
             conversation_id=conversation_id,
             decision_ids=quote_gate.decision_ids,
@@ -1655,6 +1766,16 @@ class TrialOwnerOperations:
         note: str,
     ) -> InquiryView:
         inquiry = self._linked_inquiry(conversation_id)
+        try:
+            self._workspace.require_current_manufacturing_analysis(
+                conversation_id,
+                current_inquiry_version=inquiry.version,
+                current_inquiry_input_fingerprint=(
+                    authoritative_inquiry_input_fingerprint(inquiry)
+                ),
+            )
+        except ValueError as error:
+            raise TrialFlowError(str(error)) from error
         if inquiry.quote_draft is None:
             raise TrialFlowError("quote draft is required")
         quote_version = inquiry.quote_draft.version
@@ -1691,6 +1812,11 @@ class TrialOwnerOperations:
                     command_id=f"{command_id}:drawing-basis-validation",
                     validated_by=self._owner.id,
                     validated_at=self._clock(),
+                    validate_manufacturing_analysis=True,
+                    current_inquiry_version=inquiry.version,
+                    current_inquiry_input_fingerprint=(
+                        authoritative_inquiry_input_fingerprint(inquiry)
+                    ),
                 )
             except (
                 TrialConcurrencyError,
@@ -1752,6 +1878,11 @@ class TrialOwnerOperations:
                 validated_by=self._owner.id,
                 validated_at=self._clock(),
                 operation=present_quote,
+                validate_manufacturing_analysis=True,
+                current_inquiry_version=reviewed.version,
+                current_inquiry_input_fingerprint=(
+                    authoritative_inquiry_input_fingerprint(reviewed)
+                ),
             )
         except (
             TrialConcurrencyError,

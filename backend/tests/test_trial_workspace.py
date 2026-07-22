@@ -725,6 +725,35 @@ class TrialWorkspaceTests(unittest.TestCase):
                     self.assertEqual(operations, ["presented"])
                     self.assertEqual(store.read_all(), (event,))
 
+    def test_event_store_validates_before_appending_at_matching_revision(self) -> None:
+        event = StoredTrialEvent(
+            kind="owner_reply_sent",
+            occurred_at=NOW,
+            payload_json='{"conversation_id":"conversation-001"}',
+        )
+        with TemporaryDirectory() as directory:
+            stores = (
+                InMemoryTrialEventStore(),
+                JsonlTrialEventStore(Path(directory) / "validated-events.jsonl"),
+            )
+            for store in stores:
+                with self.subTest(store=type(store).__name__):
+                    validations: list[str] = []
+
+                    def reject(validations: list[str] = validations) -> None:
+                        validations.append("checked")
+                        raise ValueError("authoritative inquiry changed")
+
+                    with self.assertRaisesRegex(ValueError, "inquiry changed"):
+                        store.validate_and_append_if_revision(
+                            (event,),
+                            expected_revision=0,
+                            validation=reject,
+                        )
+
+                    self.assertEqual(validations, ["checked"])
+                    self.assertEqual(store.read_all(), ())
+
     def test_two_jsonl_store_instances_cannot_claim_the_same_work_twice(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "trial-events.jsonl"

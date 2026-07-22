@@ -89,6 +89,7 @@ def _quote_from_dict(data: dict[str, Any]) -> QuoteDraft:
         pricing_rule_version=str(data["pricing_rule_version"]),
         based_on_inquiry_version=int(data["based_on_inquiry_version"]),
         created_at=datetime.fromisoformat(str(data["created_at"])),
+        note=str(data.get("note", "")),
     )
 
 

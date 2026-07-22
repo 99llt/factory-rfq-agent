@@ -21,6 +21,7 @@ from factory_rfq.drawing.evidence_images import (
     DrawingEvidenceImageMode,
     DrawingEvidenceImageRegion,
 )
+from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.trial.contracts import (
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
@@ -31,6 +32,7 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     SettleDrawingReanalysis,
 )
+from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
 from factory_rfq.trial.memory import InMemoryTrialEventStore
 from factory_rfq.trial.workspace import TrialWorkspace
 
@@ -350,6 +352,50 @@ class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
             ).manual_blocker_ids,
             (f"drawing_analysis_pending:{self.message_id}",),
         )
+
+    def test_owner_cannot_send_a_stale_reply_while_reanalysis_is_pending(
+        self,
+    ) -> None:
+        conversation = self.workspace.list_conversations()[0]
+        case = build_inquiry_case_snapshot(
+            conversation=conversation,
+            drawing_package=self.workspace.active_drawing_package_snapshot(
+                conversation.id,
+                include_history=True,
+            ),
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+        analysis = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+        self.workspace.record_manufacturing_analysis(analysis)
+        requested = self.client.post(
+            f"/api/v1/trial/drawing-messages/{self.message_id}/reanalysis",
+            headers={
+                "Authorization": "Bearer owner",
+                "Idempotency-Key": "request-reanalysis-before-owner-reply",
+            },
+            json={"expected_analysis_revision_id": self.analysis_revision_id},
+        )
+        self.assertEqual(requested.status_code, 202, requested.text)
+
+        response = self.client.post(
+            f"/api/v1/trial/conversations/{conversation.id}/owner-replies",
+            headers={
+                "Authorization": "Bearer owner",
+                "Idempotency-Key": "owner-reply-during-reanalysis",
+            },
+            json={
+                "manufacturing_analysis_id": analysis.id,
+                "expected_case_fingerprint": analysis.case_fingerprint,
+                "body": "图纸仍在复核，请稍等。",
+                "owner_confirmed": True,
+            },
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("drawing analysis is pending", response.json()["detail"])
 
     def test_owner_cannot_decide_the_old_revision_while_reanalysis_is_pending(
         self,

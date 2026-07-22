@@ -480,6 +480,7 @@ class InquiryModule:
             pricing_rule_version=command.pricing_rule_version,
             based_on_inquiry_version=inquiry.version,
             created_at=now,
+            note=command.note,
         )
         inquiry.quote_draft = quote_draft
         inquiry.quote_history.append(quote_draft)

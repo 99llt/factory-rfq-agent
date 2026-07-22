@@ -8,10 +8,13 @@ remains in the append-only trial workspace and the inquiry aggregate.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from hashlib import sha256
+
+from factory_rfq.domain.model import InquiryView
 
 from .contracts import ConversationView, DrawingAnalysisSnapshot, DrawingPackageSnapshot
 from .drawing_review_policy import drawing_review_items, resolve_drawing_reviews
@@ -70,12 +73,42 @@ class InquiryCaseSnapshot:
     captured_at: datetime
     attachments: tuple[InquiryAttachmentSnapshot, ...] = ()
     open_quote_review_ids: tuple[str, ...] = ()
+    inquiry_version: int | None = None
+    inquiry_input_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.input_fingerprint) != 64 or any(
             char not in "0123456789abcdef" for char in self.input_fingerprint
         ):
             raise ValueError("inquiry case fingerprint must be lowercase sha256")
+        if self.inquiry_version is not None and self.inquiry_version < 0:
+            raise ValueError("inquiry version must not be negative")
+        if self.inquiry_input_fingerprint is not None and (
+            len(self.inquiry_input_fingerprint) != 64
+            or any(
+                char not in "0123456789abcdef"
+                for char in self.inquiry_input_fingerprint
+            )
+        ):
+            raise ValueError("inquiry input fingerprint must be lowercase sha256")
+
+
+def is_authoritative_inquiry_requirement(field: InquiryFieldSnapshot) -> bool:
+    """Return whether a field is the current Inquiry aggregate requirement.
+
+    Owner drawing decisions and confirmed chat candidates remain valuable facts,
+    but only the versioned ``inquiry:...:requirements:v...`` evidence marker is
+    emitted from the authoritative InquiryView merge below.
+    """
+
+    return (
+        field.source is InquiryFieldSource.OWNER
+        and field.status is InquiryFieldStatus.CONFIRMED
+        and any(
+            ref.startswith("inquiry:") and ":requirements:v" in ref
+            for ref in field.evidence_refs
+        )
+    )
 
 
 _DRAWING_FIELD_MAP = {
@@ -105,6 +138,9 @@ def build_inquiry_case_snapshot(
     knowledge_version: str,
     captured_at: datetime,
     through_message_id: str | None = None,
+    inquiry_version: int | None = None,
+    inquiry_input_fingerprint: str | None = None,
+    authoritative_inquiry: InquiryView | None = None,
 ) -> InquiryCaseSnapshot:
     """Build one deterministic Agent input identity from already persisted facts."""
 
@@ -235,10 +271,63 @@ def build_inquiry_case_snapshot(
                     )
                 )
 
+    if authoritative_inquiry is not None and authoritative_inquiry.requirements is not None:
+        authoritative_values: dict[str, object | None] = {
+            "part_name_or_use": authoritative_inquiry.requirements.part_name_or_use,
+            "material": authoritative_inquiry.requirements.material,
+            "quantity": authoritative_inquiry.requirements.quantity,
+            "process": authoritative_inquiry.requirements.process,
+            "tolerance": authoritative_inquiry.requirements.tolerance,
+            "surface_treatment": (
+                authoritative_inquiry.requirements.surface_treatment
+            ),
+            "requested_delivery_date": (
+                authoritative_inquiry.requirements.requested_delivery_date
+            ),
+        }
+        for field_name, raw_value in authoritative_values.items():
+            if raw_value is None:
+                continue
+            authoritative_value = str(raw_value)
+            fields = [
+                (
+                    replace(field, status=InquiryFieldStatus.CONFLICT)
+                    if field.field == field_name
+                    and field.value is not None
+                    and _is_drawing_derived(field)
+                    and _normalized_field_value(field.value)
+                    != _normalized_field_value(authoritative_value)
+                    else field
+                )
+                for field in fields
+                if not (
+                    field.field == field_name
+                    and field.source
+                    in {InquiryFieldSource.CUSTOMER, InquiryFieldSource.OWNER}
+                    and any(
+                        ref.startswith("message:") for ref in field.evidence_refs
+                    )
+                )
+            ]
+            fields.append(
+                InquiryFieldSnapshot(
+                    field=field_name,
+                    value=authoritative_value,
+                    source=InquiryFieldSource.OWNER,
+                    status=InquiryFieldStatus.CONFIRMED,
+                    evidence_refs=(
+                        f"inquiry:{authoritative_inquiry.id}:requirements:"
+                        f"v{authoritative_inquiry.version}",
+                    ),
+                    updated_at=authoritative_inquiry.updated_at,
+                )
+            )
+
     known_fields = {
         field.field
         for field in fields
-        if field.value is not None and field.status is not InquiryFieldStatus.CONFLICT
+        if field.value is not None
+        and field.status in {InquiryFieldStatus.OBSERVED, InquiryFieldStatus.CONFIRMED}
     }
     fields.extend(
         InquiryFieldSnapshot(
@@ -306,6 +395,8 @@ def build_inquiry_case_snapshot(
         "knowledge_version": knowledge_version,
         "rule_version": rule_version,
         "model_version": model_version,
+        "inquiry_version": inquiry_version,
+        "inquiry_input_fingerprint": inquiry_input_fingerprint,
         "attachments": [
             {
                 "filename": item.filename,
@@ -355,4 +446,59 @@ def build_inquiry_case_snapshot(
         captured_at=captured_at,
         attachments=attachments,
         open_quote_review_ids=open_quote_review_ids,
+        inquiry_version=inquiry_version,
+        inquiry_input_fingerprint=inquiry_input_fingerprint,
     )
+
+
+def _is_drawing_derived(field: InquiryFieldSnapshot) -> bool:
+    return field.source is InquiryFieldSource.DRAWING or any(
+        ref.startswith("drawing-review-decision:") for ref in field.evidence_refs
+    )
+
+
+def _normalized_field_value(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def authoritative_inquiry_input_fingerprint(inquiry: InquiryView) -> str:
+    """Identify only authoritative inputs that may change manufacturing/price.
+
+    Workflow-only changes such as creating or approving a quote deliberately do
+    not invalidate a manufacturing analysis. Requirement, missing-field, or
+    attachment changes do.
+    """
+
+    requirements = inquiry.requirements
+    payload = {
+        "requirements": (
+            None
+            if requirements is None
+            else {
+                "part_name_or_use": requirements.part_name_or_use,
+                "material": requirements.material,
+                "quantity": requirements.quantity,
+                "process": requirements.process,
+                "tolerance": requirements.tolerance,
+                "surface_treatment": requirements.surface_treatment,
+                "requested_delivery_date": requirements.requested_delivery_date,
+            }
+        ),
+        "missing_fields": sorted(inquiry.missing_fields),
+        "attachments": sorted(
+            (
+                attachment.id,
+                attachment.filename,
+                attachment.sha256,
+            )
+            for attachment in inquiry.attachments
+        ),
+    }
+    return sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()

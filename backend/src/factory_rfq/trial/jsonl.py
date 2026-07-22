@@ -94,6 +94,23 @@ class JsonlTrialEventStore:
             operation()
             return True
 
+    def validate_and_append_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+        validation: Callable[[], None],
+    ) -> bool:
+        """Validate external read state immediately before the durable append."""
+
+        with self._lock, self._exclusive_file_lock():
+            existing = self._read_unlocked()
+            if len(existing) != expected_revision:
+                return False
+            validation()
+            self._append_unlocked(events)
+            return True
+
     def _append_unlocked(self, events: tuple[StoredTrialEvent, ...]) -> None:
         if not events:
             return

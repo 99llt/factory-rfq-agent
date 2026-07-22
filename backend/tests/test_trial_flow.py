@@ -4,6 +4,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Event, Thread
+from unittest.mock import patch
 
 from langgraph.checkpoint.memory import InMemorySaver
 
@@ -77,7 +78,6 @@ from factory_rfq.trial.contracts import (
 from factory_rfq.trial.contracts import ConversationTurn as TrialConversationTurn
 from factory_rfq.trial.contracts import ConversationView as TrialConversationView
 from factory_rfq.trial.flow import (
-    _SETTLE_MAX_FAILURES,
     ConversationReplayRunner,
     InboundMessagePolicy,
     TrialCommandRejected,
@@ -89,7 +89,7 @@ from factory_rfq.trial.flow import (
     authoritative_owner_task_id,
 )
 from factory_rfq.trial.memory import InMemoryTrialEventStore
-from factory_rfq.trial.workspace import TrialWorkspace
+from factory_rfq.trial.workspace import TrialIdempotencyConflict, TrialWorkspace
 
 NOW = datetime(2026, 7, 14, 10, 0, tzinfo=UTC)
 
@@ -110,6 +110,18 @@ class MutableClock:
     def __call__(self) -> datetime:
         self.now += timedelta(milliseconds=10)
         return self.now
+
+
+class FailSecondManufacturingAnalysis(ManufacturingAnalysisModule):
+    def __init__(self, *, clock) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(clock=clock)
+        self.calls = 0
+
+    def analyze(self, case):  # type: ignore[no-untyped-def]
+        self.calls += 1
+        if self.calls == 2:
+            raise RuntimeError("synthetic post-response refresh failure")
+        return super().analyze(case)
 
 
 class ScriptedConversationAgent:
@@ -310,6 +322,267 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(run.total_output_tokens, 30)
         self.assertNotIn("13800138000", repr(agent.turns[0]))
         self.assertIn("[PHONE]", agent.turns[0].message_text)
+
+    def test_manufacturing_refresh_work_updates_state_without_customer_reply(self) -> None:
+        receipt = self.receive("source-refresh", "Need 100 pieces in 6061-T6.")
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "candidates": (
+                        ("part_name_or_use", "fixture block"),
+                        ("material", "6061-T6"),
+                        ("quantity", "100"),
+                    ),
+                    "questions": ("Please confirm tolerance.",),
+                    "draft": "Please confirm tolerance.",
+                }
+            ]
+        )
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-refresh",
+            manufacturing_analysis=manufacturing,
+        )
+        first = worker.run_once()
+        assert first is not None
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        assert conversation.inquiry_id is not None
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        material = next(
+            item
+            for requirement in conversation.requirements
+            if requirement.field == "material"
+            for item in requirement.history
+            if item.value == "6061-T6"
+        )
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        operations.confirm_candidate(
+            conversation_id=conversation.id,
+            field="material",
+            value=material.value,
+            source_message_id=material.source_message_id,
+            expected_version=inquiry.version,
+            command_id="confirm-material-for-refresh",
+        )
+        refresh = self.workspace.queue_manufacturing_analysis_refresh(
+            conversation_id=conversation.id,
+            command_id="confirm-material-for-refresh:manufacturing-refresh",
+            requested_at=self.clock(),
+        )
+        response_count = len(
+            self.workspace.view_conversation(conversation.id).responses
+        )
+
+        result = worker.run_once()
+
+        assert result is not None
+        self.assertEqual(result.work_item_id, refresh.id)
+        self.assertIsNone(result.response_id)
+        self.assertEqual(
+            len(self.workspace.view_conversation(conversation.id).responses),
+            response_count,
+        )
+        latest = self.workspace.latest_manufacturing_analysis(conversation.id)
+        assert latest is not None
+        self.assertEqual(
+            latest.source_inquiry_version,
+            self.inquiries.get(conversation.inquiry_id).version,
+        )
+        run = self.workspace.view_run(result.run_id)
+        self.assertEqual(run.run.status.value, "completed")
+        self.assertEqual(
+            [node.name for node in run.nodes],
+            [
+                "work_claimed",
+                "authoritative_inquiry_linked",
+                "inquiry_case_snapshot_frozen",
+                "manufacturing_analysis_completed",
+            ],
+        )
+
+    def test_manufacturing_refresh_command_id_cannot_cross_conversations(self) -> None:
+        first = self.receive("source-refresh-first", "First inquiry.")
+        second = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-refresh-second",
+                customer_ref="different-trial-customer",
+                redacted_text="Second inquiry.",
+                received_at=self.clock(),
+            )
+        )
+        self.workspace.queue_manufacturing_analysis_refresh(
+            conversation_id=first.conversation_id,
+            command_id="shared-refresh-command",
+            requested_at=self.clock(),
+        )
+
+        with self.assertRaises(TrialIdempotencyConflict):
+            self.workspace.queue_manufacturing_analysis_refresh(
+                conversation_id=second.conversation_id,
+                command_id="shared-refresh-command",
+                requested_at=self.clock(),
+            )
+
+    def test_post_response_refresh_is_durable_when_auto_confirmer_fails(self) -> None:
+        receipt = self.receive("source-refresh-recovery", "Need 25 pieces.")
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+
+        def exploding_auto_confirmer(**_: object) -> int:
+            raise RuntimeError("synthetic auto-confirm failure")
+
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [
+                    {
+                        "action": ConversationAction.NO_REPLY,
+                        "candidates": (
+                            ("part_name_or_use", "fixture block"),
+                            ("material", "6061-T6"),
+                            ("quantity", "25"),
+                            ("tolerance", "±0.05 mm"),
+                            ("surface_treatment", "none"),
+                            ("requested_delivery_date", "2026-08-15"),
+                        ),
+                        "questions": (),
+                        "draft": None,
+                        "send_policy": SendPolicyDisposition.SUPPRESSED,
+                    }
+                ]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-refresh-recovery",
+            manufacturing_analysis=manufacturing,
+            routine_auto_confirmer=exploding_auto_confirmer,
+        )
+
+        completed = worker.run_once()
+
+        assert completed is not None
+        self.assertEqual(completed.status, "completed")
+        self.assertIsNotNone(completed.response_id)
+        self.assertEqual(
+            self.workspace.view_run(completed.run_id).run.status.value,
+            "completed",
+        )
+        self.assertEqual(
+            len(self.workspace.view_conversation(receipt.conversation_id).responses),
+            1,
+        )
+        pending = tuple(
+            work
+            for work in self.workspace.work_items_for_message(receipt.message_id)
+            if work.status is WorkStatus.PENDING
+            and work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+        )
+        self.assertEqual(len(pending), 1)
+
+        recovered = worker.run_once()
+
+        assert recovered is not None
+        self.assertIsNone(recovered.response_id)
+        self.assertIsNotNone(
+            self.workspace.latest_manufacturing_analysis(receipt.conversation_id)
+        )
+        self.assertEqual(
+            len(self.workspace.view_conversation(receipt.conversation_id).responses),
+            1,
+        )
+
+    def test_new_customer_message_cannot_race_manual_quote_submission(self) -> None:
+        receipt = self.receive("source-quote-race", "资料齐全，请报价。")
+        fields = (
+            ("part_name_or_use", "fixture block"),
+            ("material", "6061-T6"),
+            ("quantity", "100"),
+            ("tolerance", "±0.05 mm"),
+            ("surface_treatment", "none"),
+            ("requested_delivery_date", "2026-08-15"),
+        )
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [
+                    {
+                        "action": ConversationAction.NO_REPLY,
+                        "candidates": fields,
+                        "questions": (),
+                        "draft": None,
+                        "send_policy": SendPolicyDisposition.SUPPRESSED,
+                    }
+                ]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-quote-race",
+            manufacturing_analysis=ManufacturingAnalysisModule(clock=self.clock),
+            routine_auto_confirmer=operations.auto_confirm_ready_candidates,
+        )
+        completed = worker.run_once()
+        assert completed is not None
+        refreshed = worker.run_once()
+        assert refreshed is not None
+        self.assertIsNone(refreshed.response_id)
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        assert conversation.inquiry_id is not None
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        original_record_basis = self.workspace.record_drawing_quote_basis
+
+        def record_basis_then_receive_message(**kwargs):  # type: ignore[no-untyped-def]
+            basis = original_record_basis(**kwargs)
+            self.workspace.receive_customer_message(
+                ReceiveCustomerMessage(
+                    source_message_id="source-quote-race-late",
+                    customer_ref="trial-customer",
+                    redacted_text="数量改成 250 件。",
+                    received_at=self.clock(),
+                )
+            )
+            return basis
+
+        with (
+            patch.object(
+                self.workspace,
+                "record_drawing_quote_basis",
+                side_effect=record_basis_then_receive_message,
+            ),
+            self.assertRaisesRegex(TrialFlowError, "stale|recomputing|refresh"),
+        ):
+            operations.submit_manual_quote(
+                conversation_id=conversation.id,
+                total_minor=128_800,
+                currency="CNY",
+                valid_days=7,
+                note="",
+                expected_version=inquiry.version,
+                command_id="manual-quote-race",
+            )
+
+        self.assertNotEqual(
+            self.inquiries.get(conversation.inquiry_id).status,
+            InquiryStatus.QUOTE_REVIEW_PENDING,
+        )
 
     def test_shadow_graph_cannot_duplicate_the_primary_response_or_owner_tasks(self) -> None:
         receipt = self.receive("source-shadow", "6061-T6，100件，15天交付。")
@@ -536,6 +809,8 @@ class TrialFlowTests(unittest.TestCase):
             command_id="manual-quote-001",
         )
         self.assertEqual(inquiry.status, InquiryStatus.QUOTE_REVIEW_PENDING)
+        assert inquiry.quote_draft is not None
+        self.assertEqual(inquiry.quote_draft.note, "测试报价")
         repeated_quote = operations.submit_manual_quote(
             conversation_id=conversation.id,
             total_minor=128_800,
@@ -546,6 +821,16 @@ class TrialFlowTests(unittest.TestCase):
             command_id="manual-quote-001",
         )
         self.assertEqual(repeated_quote, inquiry)
+        with self.assertRaises(TrialIdempotencyConflict):
+            operations.submit_manual_quote(
+                conversation_id=conversation.id,
+                total_minor=128_800,
+                currency="CNY",
+                valid_days=7,
+                note="同一命令却换了报价说明",
+                expected_version=quote_input_version,
+                command_id="manual-quote-001",
+            )
         inquiry = operations.approve_quote(
             conversation_id=conversation.id,
             owner_task_id=authoritative_owner_task_id(inquiry, "quote_review"),
@@ -1181,7 +1466,7 @@ class TrialFlowTests(unittest.TestCase):
             total_minor=138_800,
             currency="CNY",
             valid_days=7,
-            note="owner manual quote retry",
+            note="老板依据线下工艺经验报价",
             expected_version=inquiry.version,
             command_id="manual-quote-unable-thread",
         )
@@ -2430,6 +2715,7 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
                 {
                     "draft": "图纸仍在分析中。",
                     "candidates": (
+                        ("material", "6061-T6"),
                         ("quantity", "1000"),
                         ("requested_delivery_date", "15天左右"),
                     ),
@@ -2448,11 +2734,20 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             ReceiveCustomerMessage(
                 source_message_id="source-async-followup",
                 customer_ref="trial-customer",
-                redacted_text="数量1000件，交期15天左右。",
+                redacted_text="材料6061-T6，数量1000件，交期15天左右。",
                 received_at=self.clock(),
             )
         )
         self.assertEqual(worker.run_once().status, "completed")  # type: ignore[union-attr]
+        text_refresh = worker.run_once()
+        self.assertIsNotNone(text_refresh)
+        assert text_refresh is not None
+        self.assertIsNone(text_refresh.response_id)
+        text_analysis = self.workspace.latest_manufacturing_analysis(
+            latest.conversation_id
+        )
+        assert text_analysis is not None
+        self.assertNotIn("材料要求", text_analysis.missing_inputs)
 
         succeeded = StaticDrawingAnalysisModule(
             _drawing_receipt(DrawingTaskStatus.SUCCEEDED),
@@ -2469,7 +2764,11 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertEqual(agent.turns[-1].drawing_analyses[0].facts[0].value, "6061-T6")
         self.assertEqual(
             {candidate.field.value: candidate.value for candidate in agent.turns[-1].candidates},
-            {"quantity": "1000", "requested_delivery_date": "15天左右"},
+            {
+                "material": "6061-T6",
+                "quantity": "1000",
+                "requested_delivery_date": "15天左右",
+            },
         )
         frozen = self.workspace.frozen_drawing_input_for_run(fused.run_id)
         assert frozen is not None
@@ -2481,6 +2780,10 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
             if item.id == fused.work_item_id
         )
         self.assertEqual(fused_work.trigger, WorkTrigger.DRAWING_ANALYSIS_COMPLETED)
+        final_refresh = self.make_worker(succeeded, agent).run_once()
+        self.assertIsNotNone(final_refresh)
+        assert final_refresh is not None
+        self.assertIsNone(final_refresh.response_id)
         fused_run = next(
             view for view in self.workspace.list_run_views() if view.run.id == fused.run_id
         )
@@ -2497,14 +2800,11 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         assert manufacturing is not None
         manufacturing_context = agent.turns[-1].manufacturing_analysis
         assert manufacturing_context is not None
-        self.assertEqual(
-            manufacturing_context.analysis_id,
-            manufacturing.id,
+        self.assertTrue(
+            manufacturing_context.analysis_id.startswith("manufacturing-analysis:")
         )
-        self.assertEqual(
-            manufacturing_context.quote_status,
-            manufacturing.quote_status.value,
-        )
+        self.assertEqual(manufacturing.source_message_id, latest.message_id)
+        self.assertNotIn("材料要求", manufacturing.missing_inputs)
 
     def test_worker_settles_a_registered_reanalysis_task_as_version_two(self) -> None:
         agent = ScriptedConversationAgent(
@@ -2650,6 +2950,10 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertIsNotNone(second)
         assert second is not None
         self.assertEqual(second.status, "completed")
+        refresh = worker.run_once()
+        self.assertIsNotNone(refresh)
+        assert refresh is not None
+        self.assertIsNone(refresh.response_id)
         self.assertIsNone(worker.run_once())
         self.assertEqual(analysis.report_requests, ["drawing-task-async"])
         self.assertEqual(len(agent.turns), 2)
@@ -2702,11 +3006,16 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
 
         self.assertIsNotNone(worker.run_once())
         self.assertIsNotNone(worker.run_once())
+        refresh = worker.run_once()
+        self.assertIsNotNone(refresh)
+        assert refresh is not None
+        self.assertIsNone(refresh.response_id)
         self.assertIsNone(worker.run_once())
 
         self.assertEqual(
             analysis.receipt_requests,
             [
+                "drawing-task-replacement",
                 "drawing-task-replacement",
                 "drawing-task-replacement",
                 "drawing-task-replacement",
@@ -2812,6 +3121,10 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
 
         self.assertIsNotNone(worker.run_once())
         self.assertIsNotNone(worker.run_once())
+        refresh = worker.run_once()
+        self.assertIsNotNone(refresh)
+        assert refresh is not None
+        self.assertIsNone(refresh.response_id)
         self.assertIsNone(worker.run_once())
 
         self.assertNotIn(request.source_task_id, analysis.receipt_requests)
@@ -2871,15 +3184,10 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         initial = worker.run_once()
         self.assertIsNotNone(initial)
         self.assertEqual(len(agent.turns), 1)
-        for _ in range(_SETTLE_MAX_FAILURES - 2):
-            self.assertIsNone(worker.run_once())
-            self.assertEqual(
-                self.workspace.drawing_analyses_for_message(
-                    self.receipt_message.message_id
-                ),
-                (),
-            )
-
+        initial_refresh = worker.run_once()
+        self.assertIsNotNone(initial_refresh)
+        assert initial_refresh is not None
+        self.assertIsNone(initial_refresh.response_id)
         processed = worker.run_once()
 
         self.assertIsNotNone(processed)

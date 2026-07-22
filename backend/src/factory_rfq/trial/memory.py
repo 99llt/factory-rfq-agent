@@ -46,3 +46,17 @@ class InMemoryTrialEventStore:
             self._events.extend(events)
             operation()
             return True
+
+    def validate_and_append_if_revision(
+        self,
+        events: tuple[StoredTrialEvent, ...],
+        *,
+        expected_revision: int,
+        validation: Callable[[], None],
+    ) -> bool:
+        with self._lock:
+            if len(self._events) != expected_revision:
+                return False
+            validation()
+            self._events.extend(events)
+            return True

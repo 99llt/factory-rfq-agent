@@ -29,6 +29,8 @@ from factory_rfq.trial.contracts import (
     ReplayInput,
     ReplayOutput,
     TrialAgentAction,
+    WorkStatus,
+    WorkTrigger,
 )
 from factory_rfq.trial.flow import InboundMessagePolicy, TrialOwnerOperations
 from factory_rfq.trial.inquiry_case import build_inquiry_case_snapshot
@@ -333,6 +335,18 @@ class ApiTrialTests(unittest.TestCase):
         analysis = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
         self.workspace.record_manufacturing_analysis(analysis)
 
+        unconfirmed = self.client.post(
+            f"/api/v1/trial/conversations/{receipt.conversation_id}/owner-replies",
+            headers=self._headers("owner-reply-api-unconfirmed"),
+            json={
+                "manufacturing_analysis_id": analysis.id,
+                "expected_case_fingerprint": analysis.case_fingerprint,
+                "body": "已完成初步分析，请补充材料要求。",
+                "owner_confirmed": False,
+            },
+        )
+        self.assertEqual(unconfirmed.status_code, 422, unconfirmed.text)
+
         response = self.client.post(
             f"/api/v1/trial/conversations/{receipt.conversation_id}/owner-replies",
             headers=self._headers("owner-reply-api-001"),
@@ -340,6 +354,7 @@ class ApiTrialTests(unittest.TestCase):
                 "manufacturing_analysis_id": analysis.id,
                 "expected_case_fingerprint": analysis.case_fingerprint,
                 "body": "已完成初步分析，请补充材料要求。",
+                "owner_confirmed": True,
             },
         )
 
@@ -529,6 +544,14 @@ class ApiTrialTests(unittest.TestCase):
         self.assertEqual(snapshot["runs"][0]["duration_ms"], 25)
         self.assertEqual(snapshot["metrics"]["p95_latency_ms"], 25)
         self.assertEqual(snapshot["runs"][0]["nodes"][0]["node_name"], "model_completed")
+        message_id = self.workspace.view_conversation(conversation_id).messages[-1].id
+        refreshes = tuple(
+            work
+            for work in self.workspace.work_items_for_message(message_id)
+            if work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+            and work.status is WorkStatus.PENDING
+        )
+        self.assertEqual(len(refreshes), 1)
 
     def test_application_rejects_a_candidate_outside_the_linked_conversation(self) -> None:
         _, inquiry_id, _, version, _ = self._seed_candidate_conversation()
@@ -632,6 +655,31 @@ class ApiTrialTests(unittest.TestCase):
             response.json()["detail"]["code"],
             "trial_inquiry_requires_trial_workflow",
         )
+
+    def test_generic_requirements_api_cannot_leave_trial_analysis_stale(self) -> None:
+        _, inquiry_id, _, version, _ = self._seed_candidate_conversation()
+
+        response = self.client.post(
+            f"/api/v1/inquiries/{inquiry_id}/requirements",
+            headers={
+                **self._headers("generic-requirements-bypass"),
+                "If-Match": str(version),
+            },
+            json={
+                "requirements": {
+                    "material": "7075-T6",
+                    "quantity": 250,
+                },
+                "missing_fields": ["tolerance"],
+            },
+        )
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "trial_inquiry_requires_trial_workflow",
+        )
+        self.assertEqual(self.inquiries.get(inquiry_id).version, version)
 
     def test_generic_quote_api_uses_inquiry_provenance_when_trial_link_is_absent(self) -> None:
         created = self.inquiries.execute(

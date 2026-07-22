@@ -15,7 +15,9 @@ from hashlib import sha256
 from factory_rfq.trial.inquiry_case import (
     InquiryCaseSnapshot,
     InquiryFieldSnapshot,
+    InquiryFieldSource,
     InquiryFieldStatus,
+    is_authoritative_inquiry_requirement,
 )
 
 from .contracts import (
@@ -37,13 +39,34 @@ class ManufacturingAnalysisModule:
         self._clock = clock
 
     def analyze(self, case: InquiryCaseSnapshot) -> ManufacturingAnalysisSnapshot:
-        active = tuple(
+        active_candidates = tuple(
             field
             for field in case.fields
             if field.value is not None
-            and field.status not in {InquiryFieldStatus.MISSING, InquiryFieldStatus.CONFLICT}
+            and field.status
+            in {InquiryFieldStatus.OBSERVED, InquiryFieldStatus.CONFIRMED}
+        )
+        authoritative_by_field: dict[str, InquiryFieldSnapshot] = {}
+        for field in active_candidates:
+            if not is_authoritative_inquiry_requirement(field):
+                continue
+            previous_authoritative = authoritative_by_field.get(field.field)
+            if previous_authoritative is None or (
+                field.updated_at,
+                field.evidence_refs,
+            ) > (
+                previous_authoritative.updated_at,
+                previous_authoritative.evidence_refs,
+            ):
+                authoritative_by_field[field.field] = field
+        active = tuple(
+            field
+            for field in active_candidates
+            if field.field not in authoritative_by_field
+            or field is authoritative_by_field[field.field]
         )
         material = _values(active, field="material")
+        deliveries = _values(active, field="requested_delivery_date")
         threads = _values(active, kind="thread", fallback_field="thread")
         surfaces = _values(
             active,
@@ -81,6 +104,7 @@ class ManufacturingAnalysisModule:
             threads=threads,
             surfaces=surfaces,
             tolerances=tolerances,
+            deliveries=deliveries,
             fields=active,
         )
         risks = _risks(
@@ -97,6 +121,14 @@ class ManufacturingAnalysisModule:
             for field in case.fields
             if field.status is InquiryFieldStatus.MISSING
         }
+        drawing_review_fields = {
+            field.field
+            for field in case.fields
+            if field.source is InquiryFieldSource.DRAWING
+            and field.status
+            in {InquiryFieldStatus.UNCERTAIN, InquiryFieldStatus.CONFLICT}
+        }
+        explicit_missing -= drawing_review_fields
         missing_labels = {
             "part_name_or_use": "零件名称或用途",
             "material": "材料要求",
@@ -153,7 +185,7 @@ class ManufacturingAnalysisModule:
             question = _question_for(item)
             if question is not None:
                 questions.append(question)
-        customer_questions = tuple(questions[:2])
+        customer_questions = tuple(questions)
         has_material = bool(material)
         has_quantity = any(
             field.field == "quantity" and field.value for field in active
@@ -199,7 +231,7 @@ class ManufacturingAnalysisModule:
         )
         recommended_reply = _recommended_reply(
             quote_status=quote_status,
-            questions=customer_questions,
+            questions=customer_questions[:2],
             has_internal_reviews=bool(internal_reviews),
         )
         manual_work_items = _manual_work_items(
@@ -234,6 +266,11 @@ class ManufacturingAnalysisModule:
             recommended_reply=recommended_reply,
             evidence_refs=evidence,
             manual_work_items=manual_work_items,
+            source_message_id=case.latest_message_id,
+            source_analysis_revision_id=case.analysis_revision_id,
+            source_decision_ids=case.decision_ids,
+            source_inquiry_version=case.inquiry_version,
+            source_inquiry_input_fingerprint=case.inquiry_input_fingerprint,
         )
 
 
@@ -259,6 +296,9 @@ def _manual_work_items(
         owner_action_required: bool,
         state: ManualWorkState = ManualWorkState.OPEN,
         refs: tuple[str, ...] = (),
+        affected_field: str | None = None,
+        candidate_values: tuple[str, ...] = (),
+        subject_ref: str | None = None,
     ) -> None:
         items.append(
             ManualWorkItem(
@@ -270,6 +310,9 @@ def _manual_work_items(
                 owner_action_required=owner_action_required,
                 state=state,
                 evidence_refs=refs,
+                affected_field=affected_field,
+                candidate_values=candidate_values,
+                subject_ref=subject_ref,
             )
         )
 
@@ -347,17 +390,65 @@ def _manual_work_items(
         )
 
     if case.open_quote_review_ids:
-        add(
-            ManualWorkType.QUOTE_BLOCKER,
-            "quote-blocker:drawing-review",
-            "报价关键图纸项尚未解决",
-            f"仍有 {len(case.open_quote_review_ids)} 项影响报价的图纸事实需要确认。",
-            priority=100,
-            owner_action_required=True,
-            refs=tuple(
-                f"drawing-review:{item_id}" for item_id in case.open_quote_review_ids
-            ),
-        )
+        review_items_by_id = {
+            review_item.id: review_item
+            for analysis in case.drawing_analyses
+            for review_item in analysis.review_items
+        }
+        for review_id in case.open_quote_review_ids:
+            review_item = review_items_by_id.get(review_id)
+            if review_item is None:
+                add(
+                    ManualWorkType.QUOTE_BLOCKER,
+                    f"quote-blocker:drawing-review:{review_id}",
+                    "报价关键图纸项尚未解决",
+                    "该图纸复核项会影响报价，需确认后再继续。",
+                    priority=100,
+                    owner_action_required=True,
+                    refs=(f"drawing-review:{review_id}",),
+                )
+                continue
+            candidate_values = tuple(
+                dict.fromkeys(candidate.value for candidate in review_item.candidates)
+            )
+            subject_refs = tuple(
+                dict.fromkeys(
+                    candidate.subject_ref
+                    for candidate in review_item.candidates
+                    if candidate.subject_ref is not None
+                )
+            )
+            affected_field = review_item.affected_field or review_item.code
+            detail = (
+                f"{affected_field}：{' / '.join(candidate_values)}"
+                if candidate_values
+                else f"{affected_field} 尚无可安全采用的候选值。"
+            )
+            refs = tuple(
+                dict.fromkeys(
+                    (
+                        f"drawing-review:{review_id}",
+                        *review_item.evidence_refs,
+                        *(
+                            evidence.ref
+                            for candidate in review_item.candidates
+                            for evidence in candidate.evidence
+                        ),
+                    )
+                )
+            )
+            add(
+                ManualWorkType.QUOTE_BLOCKER,
+                f"quote-blocker:drawing-review:{review_id}",
+                "报价关键图纸项待确认",
+                detail,
+                priority=100,
+                owner_action_required=True,
+                refs=refs,
+                affected_field=affected_field,
+                candidate_values=candidate_values,
+                subject_ref=subject_refs[0] if len(subject_refs) == 1 else None,
+            )
     elif quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED:
         add(
             ManualWorkType.QUOTE_BLOCKER,
@@ -502,6 +593,7 @@ def _cost_drivers(
     threads: tuple[str, ...],
     surfaces: tuple[str, ...],
     tolerances: tuple[InquiryFieldSnapshot, ...],
+    deliveries: tuple[str, ...],
     fields: tuple[InquiryFieldSnapshot, ...],
 ) -> tuple[ManufacturingCostDriver, ...]:
     drivers = [
@@ -553,7 +645,22 @@ def _cost_drivers(
             evidence_refs=_refs(tolerances),
         )
     )
-    return tuple(drivers[:5])
+    if deliveries:
+        drivers.append(
+            ManufacturingCostDriver(
+                key="delivery_capacity",
+                label="交期与产能",
+                reason=(
+                    f"目标交期为{'、'.join(deliveries)}，需结合材料采购、机台负载和"
+                    "外协周期确认是否产生加急或外协成本"
+                ),
+                impact="medium",
+                evidence_refs=_refs(
+                    _matching_fields(fields, "requested_delivery_date")
+                ),
+            )
+        )
+    return tuple(drivers)
 
 
 def _risks(

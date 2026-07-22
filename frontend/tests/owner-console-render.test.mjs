@@ -368,11 +368,108 @@ test("老板后台优先展示持久化制造分析而不是前端硬编码工�
   assert.match(html, /阳极后螺纹配合可能变紧/);
   assert.match(html, /推荐客户回复/);
   assert.match(html, /报价阻塞 · 优先处理/);
-  assert.match(html, /发送给客户/);
+  assert.match(html, /预览并确认发送/);
   assert.match(html, /完整图纸识别、OCR 与分析版本/);
   assert.doesNotMatch(html, /CNC 车削为主（AI 推断）/);
   const source = await readFile(new URL("../app/owner/trial-console.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(source, /function DrawingQuoteBrief|function dimensionDigest|function machiningGradeText/);
+});
+
+test("报价工作台默认只显示报价结论并完整折叠溢出项", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  snapshot.inquiry.ownerQuoteWorkspace = {
+    analysisId: "manufacturing-quote-first",
+    conversationId: snapshot.inquiry.conversationId,
+    inquiryId: snapshot.inquiry.id,
+    caseFingerprint: "a".repeat(64),
+    freshness: "fresh",
+    freshnessReason: null,
+    quoteStatus: "preliminary_ready",
+    quantity: 100,
+    requestedDelivery: "15天",
+    currency: "CNY",
+    suggestedUnitPrice: null,
+    suggestedTotalPrice: null,
+    targetMarginRate: null,
+    expectedMarginRate: null,
+    costDataCompleteness: "none",
+    processSummary: "下料 → CNC车削 → 表面处理 → 检验",
+    deliveryImpact: "15天交期需确认机台与外协产能。",
+    coreConclusions: [
+      "6061铝合金车削件",
+      "特殊螺纹影响工时",
+      "阳极后需要复检",
+      "外观面需要保护",
+      "交期取决于外协产能",
+    ],
+    missingInputs: ["STEP模型", "硬质阳极膜厚"],
+    costDrivers: Array.from({ length: 7 }, (_, index) => ({
+      issueKey: `cost-${index + 1}`,
+      sourceKey: `cost-${index + 1}`,
+      label: `成本项 ${index + 1}`,
+      reason: `成本原因 ${index + 1}`,
+      impact: index < 2 ? "high" : "medium",
+      evidenceRefs: [],
+    })),
+    risks: Array.from({ length: 4 }, (_, index) => ({
+      issueKey: `risk-${index + 1}`,
+      sourceKey: `risk-${index + 1}`,
+      title: `制造风险 ${index + 1}`,
+      whyImportant: `风险原因 ${index + 1}`,
+      impact: "报价与质量",
+      handling: `处理建议 ${index + 1}`,
+      severity: index === 0 ? "high" : "medium",
+      evidenceRefs: [],
+    })),
+    quoteBlockers: Array.from({ length: 5 }, (_, index) => ({
+      issueKey: `blocker-${index + 1}`,
+      sourceKey: `blocker-${index + 1}`,
+      title: `报价阻塞 ${index + 1}`,
+      detail: `阻塞详情 ${index + 1}`,
+      priority: 100 - index,
+      evidenceRefs: [],
+    })),
+    customerQuestions: [],
+    internalReviews: [],
+    nextActions: Array.from({ length: 5 }, (_, index) => ({
+      issueKey: `action-${index + 1}`,
+      sourceKey: `action-${index + 1}`,
+      title: `下一步行动 ${index + 1}`,
+      detail: `行动说明 ${index + 1}`,
+      priority: 90 - index,
+      evidenceRefs: [],
+    })),
+    recommendedReply: "图纸已分析，请补充STEP模型。",
+    technicalTrace: { available: true, counts: { evidence: 17, risks: 4 } },
+    canSendRecommendedReply: true,
+    canGenerateQuote: false,
+    canApproveQuote: false,
+  };
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /报价工作台/);
+  assert.match(html, /100 件/);
+  assert.match(html, /15天/);
+  assert.match(html, /待核价/);
+  assert.match(html, /目标毛利待配置/);
+  assert.match(html, /还有 2 项报价阻塞/);
+  assert.match(html, /报价阻塞 5/);
+  assert.match(html, /还有 2 项成本驱动/);
+  assert.match(html, /成本项 7/);
+  assert.match(html, /还有 2 项核心结论/);
+  assert.match(html, /交期取决于外协产能/);
+  assert.match(html, /还有 2 项下一步行动/);
+  assert.match(html, /下一步行动 5/);
+  assert.match(html, /预览并确认发送/);
+  assert.doesNotMatch(html, />确认发送</);
+  assert.match(html, /完整技术追溯/);
 });
 
 test("true conflict 多候选仍要求排他选择", async () => {

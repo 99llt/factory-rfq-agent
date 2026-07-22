@@ -12,6 +12,7 @@ import type {
   InquirySummary,
   ManufacturingAnalysis,
   NodeObservation,
+  OwnerQuoteWorkspace,
   OwnerSession,
   OwnerTask,
   QuoteEstimate,
@@ -100,6 +101,7 @@ interface BackendTrialInquiry {
   active_drawing_analysis_revision?: BackendDrawingAnalysisRevisionSummary | null;
   drawing_analysis_revision_history?: BackendDrawingAnalysisRevisionSummary[];
   manufacturing_analysis?: BackendManufacturingAnalysis | null;
+  owner_quote_workspace?: BackendOwnerQuoteWorkspace | null;
 }
 
 interface BackendManufacturingAnalysis {
@@ -130,6 +132,48 @@ interface BackendManufacturingAnalysis {
     state: ManufacturingAnalysis["manualWorkItems"][number]["state"];
     evidence_refs: string[];
   }>;
+}
+
+interface BackendOwnerQuoteWorkspace {
+  analysis_id: string;
+  conversation_id: string;
+  inquiry_id: string | null;
+  case_fingerprint: string;
+  freshness: OwnerQuoteWorkspace["freshness"];
+  freshness_reason: string | null;
+  quote_status: OwnerQuoteWorkspace["quoteStatus"];
+  quantity: number | null;
+  requested_delivery: string | null;
+  currency: string;
+  suggested_unit_price: number | null;
+  suggested_total_price: number | null;
+  target_margin_rate: number | null;
+  expected_margin_rate: number | null;
+  cost_data_completeness: OwnerQuoteWorkspace["costDataCompleteness"];
+  process_summary: string;
+  delivery_impact: string;
+  core_conclusions: string[];
+  missing_inputs: string[];
+  cost_drivers: Array<{ issue_key: string; source_key: string; label: string; reason: string; impact: string; evidence_refs: string[] }>;
+  risks: Array<{ issue_key: string; source_key: string; title: string; why_important: string; impact: string; handling: string; severity: string; evidence_refs: string[] }>;
+  quote_blockers: BackendOwnerQuoteIssue[];
+  customer_questions: BackendOwnerQuoteIssue[];
+  internal_reviews: BackendOwnerQuoteIssue[];
+  next_actions: BackendOwnerQuoteIssue[];
+  recommended_reply: string;
+  technical_trace: { available: boolean; counts: Record<string, number> };
+  can_send_recommended_reply: boolean;
+  can_generate_quote: boolean;
+  can_approve_quote: boolean;
+}
+
+interface BackendOwnerQuoteIssue {
+  issue_key: string;
+  source_key: string;
+  title: string;
+  detail: string;
+  priority: number;
+  evidence_refs: string[];
 }
 
 interface BackendDrawingAnalysisRevisionSummary {
@@ -736,6 +780,70 @@ function mapInquiry(value: BackendTrialInquiry): TrialInquiry {
     manufacturingAnalysis: value.manufacturing_analysis
       ? mapManufacturingAnalysis(value.manufacturing_analysis)
       : null,
+    ownerQuoteWorkspace: value.owner_quote_workspace
+      ? mapOwnerQuoteWorkspace(value.owner_quote_workspace)
+      : null,
+  };
+}
+
+function mapOwnerQuoteWorkspace(
+  value: BackendOwnerQuoteWorkspace,
+): OwnerQuoteWorkspace {
+  const issue = (item: BackendOwnerQuoteIssue) => ({
+    issueKey: item.issue_key,
+    sourceKey: item.source_key,
+    title: item.title,
+    detail: item.detail,
+    priority: item.priority,
+    evidenceRefs: item.evidence_refs,
+  });
+  return {
+    analysisId: value.analysis_id,
+    conversationId: value.conversation_id,
+    inquiryId: value.inquiry_id,
+    caseFingerprint: value.case_fingerprint,
+    freshness: value.freshness,
+    freshnessReason: value.freshness_reason,
+    quoteStatus: value.quote_status,
+    quantity: value.quantity,
+    requestedDelivery: value.requested_delivery,
+    currency: value.currency,
+    suggestedUnitPrice: value.suggested_unit_price,
+    suggestedTotalPrice: value.suggested_total_price,
+    targetMarginRate: value.target_margin_rate,
+    expectedMarginRate: value.expected_margin_rate,
+    costDataCompleteness: value.cost_data_completeness,
+    processSummary: value.process_summary,
+    deliveryImpact: value.delivery_impact,
+    coreConclusions: value.core_conclusions,
+    missingInputs: value.missing_inputs,
+    costDrivers: value.cost_drivers.map((item) => ({
+      issueKey: item.issue_key,
+      sourceKey: item.source_key,
+      label: item.label,
+      reason: item.reason,
+      impact: item.impact,
+      evidenceRefs: item.evidence_refs,
+    })),
+    risks: value.risks.map((item) => ({
+      issueKey: item.issue_key,
+      sourceKey: item.source_key,
+      title: item.title,
+      whyImportant: item.why_important,
+      impact: item.impact,
+      handling: item.handling,
+      severity: item.severity,
+      evidenceRefs: item.evidence_refs,
+    })),
+    quoteBlockers: value.quote_blockers.map(issue),
+    customerQuestions: value.customer_questions.map(issue),
+    internalReviews: value.internal_reviews.map(issue),
+    nextActions: value.next_actions.map(issue),
+    recommendedReply: value.recommended_reply,
+    technicalTrace: value.technical_trace,
+    canSendRecommendedReply: value.can_send_recommended_reply,
+    canGenerateQuote: value.can_generate_quote,
+    canApproveQuote: value.can_approve_quote,
   };
 }
 
@@ -1088,6 +1196,7 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
           manufacturing_analysis_id: input.manufacturingAnalysisId,
           expected_case_fingerprint: input.expectedCaseFingerprint,
           body: input.body,
+          owner_confirmed: input.ownerConfirmed,
         },
       );
     },

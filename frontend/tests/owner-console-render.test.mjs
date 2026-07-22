@@ -511,7 +511,10 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
     initialSnapshot: snapshot,
   }));
 
-  assert.doesNotMatch(html, /询单列表|订单甲|订单乙/);
+  assert.doesNotMatch(html, /询单列表/);
+  assert.match(html, /aria-label="切换询单"/);
+  assert.match(html, /订单甲 · inquiry-/);
+  assert.match(html, /订单乙 · inquiry-other/);
   assert.doesNotMatch(html, /100件，15天，材料和表面按图|另一个询盘/);
   assert.match(html, /报价助手 · 老板工作台/);
   assert.match(html, /建议单价/);

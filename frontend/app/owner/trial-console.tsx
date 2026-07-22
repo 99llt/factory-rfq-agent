@@ -1347,12 +1347,15 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
           error={error}
           notice={notice}
           ownerName={session.ownerName}
+          inquiries={data.inquiries}
+          selectedConversationId={pinnedId ?? data.selectedConversationId ?? current.conversationId}
+          selectInquiry={selectInquiry}
           openReview={() => { setManualQuoteOpen(false); setView("owner"); }}
           openQuote={() => { setManualQuoteOpen(true); setView("owner"); }}
           logout={logout}
           sendReply={(body) => sendRecommendedReply(workspace, body)}
         />
-      : <QuoteAssistantEmpty inquiry={current} ownerName={session.ownerName} logout={logout} />;
+      : <QuoteAssistantEmpty inquiry={current} inquiries={data.inquiries} selectedConversationId={pinnedId ?? data.selectedConversationId ?? current?.conversationId ?? null} busy={busy} ownerName={session.ownerName} selectInquiry={selectInquiry} logout={logout} />;
   }
   if (view === "owner" && !manualQuoteOpen) {
     return <QuoteReviewWorkbench

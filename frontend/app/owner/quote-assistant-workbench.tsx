@@ -6,6 +6,7 @@ import type {
   CandidateRequirement,
   DrawingReviewAcceptedCandidate,
   DrawingReviewDecisionInput,
+  InquirySummary,
   OwnerQuoteIssue,
   OwnerQuoteWorkspace,
   PartSummary,
@@ -37,6 +38,7 @@ type LoadDrawingEvidence = (
 
 type TodoKind = "blocker" | "customer" | "internal" | "action";
 type TodoItem = { issue: OwnerQuoteIssue; kind: TodoKind };
+type InquiryChoice = Pick<InquirySummary, "conversationId" | "inquiryId" | "customerLabel">;
 
 const TECHNICAL_COPY = /unresolved_annotation|dimension text cluster|possible control-frame text cluster|drawing_requires_3d_model|drawing_unit_not_declared/i;
 const REVIEW_REASON_LABELS: Record<string, string> = {
@@ -123,6 +125,24 @@ function formatMoney(value: number | null, currency: string) {
   return new Intl.NumberFormat("zh-CN", { style: "currency", currency, maximumFractionDigits: 2 }).format(value);
 }
 
+function InquirySwitcher({ inquiries, inquiry, selectedConversationId, busy, selectInquiry }: {
+  inquiries: InquiryChoice[];
+  inquiry: TrialInquiry | null;
+  selectedConversationId: string | null;
+  busy: boolean;
+  selectInquiry: (conversationId: string) => void;
+}) {
+  const choices: InquiryChoice[] = inquiries.length > 0 ? inquiries : inquiry ? [{
+    conversationId: inquiry.conversationId,
+    inquiryId: inquiry.id,
+    customerLabel: inquiry.customerLabel,
+  }] : [];
+  if (choices.length === 0) return null;
+  return <label className="qa-inquiry-switch"><span>切换询单</span><select aria-label="切换询单" value={selectedConversationId ?? inquiry?.conversationId ?? choices[0].conversationId} disabled={busy} onChange={(event) => selectInquiry(event.currentTarget.value)}>
+    {choices.map((choice) => <option value={choice.conversationId} key={choice.conversationId}>{choice.customerLabel} · {choice.inquiryId ?? "单号待生成"}</option>)}
+  </select></label>;
+}
+
 function QuoteFacts({ summary, openReview }: { summary: PartSummary; openReview: () => void }) {
   const sections = new Map(summary.sections.map((section) => [section.key, section]));
   return <section className="qa-card qa-facts">
@@ -154,6 +174,9 @@ export function QuoteAssistantWorkspace({
   error,
   notice,
   ownerName,
+  inquiries,
+  selectedConversationId,
+  selectInquiry,
   openReview,
   openQuote,
   logout,
@@ -165,6 +188,9 @@ export function QuoteAssistantWorkspace({
   error: string;
   notice: string;
   ownerName: string;
+  inquiries: InquirySummary[];
+  selectedConversationId: string | null;
+  selectInquiry: (conversationId: string) => void;
   openReview: () => void;
   openQuote: () => void;
   logout: () => void;
@@ -203,7 +229,7 @@ export function QuoteAssistantWorkspace({
   return <div className="quote-assistant-page">
     <style>{QUOTE_ASSISTANT_CSS}</style>
     <div className="qa-wrap">
-      <div className="qa-brand"><div className="qa-name">报价助手 · 老板工作台</div><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div>
+      <div className="qa-brand"><div className="qa-name">报价助手 · 老板工作台</div><div className="qa-brand-actions"><InquirySwitcher inquiries={inquiries} inquiry={inquiry} selectedConversationId={selectedConversationId} busy={busy} selectInquiry={selectInquiry} /><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div></div>
 
       <section className="qa-card qa-rfq-head">
         <div className="qa-rfq-title"><span className="qa-pn">{summary?.drawingNumber ?? "图号待确认"}</span><span>{summary?.partName ?? inquiry.customerLabel}</span></div>
@@ -250,8 +276,8 @@ export function QuoteAssistantWorkspace({
   </div>;
 }
 
-export function QuoteAssistantEmpty({ inquiry, ownerName, logout }: { inquiry: TrialInquiry | null; ownerName: string; logout: () => void }) {
-  return <div className="quote-assistant-page"><style>{QUOTE_ASSISTANT_CSS}</style><div className="qa-wrap"><div className="qa-brand"><div className="qa-name">报价助手 · 老板工作台</div><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div><section className="qa-card qa-rfq-head"><div className="qa-rfq-title"><span>{inquiry ? "报价摘要正在生成" : "等待客户询单"}</span></div><div className="qa-rfq-meta"><span className="qa-chip">{inquiry?.customerLabel ?? "客户消息进入处理链路后显示"}</span></div></section></div></div>;
+export function QuoteAssistantEmpty({ inquiry, inquiries, selectedConversationId, busy, ownerName, selectInquiry, logout }: { inquiry: TrialInquiry | null; inquiries: InquirySummary[]; selectedConversationId: string | null; busy: boolean; ownerName: string; selectInquiry: (conversationId: string) => void; logout: () => void }) {
+  return <div className="quote-assistant-page"><style>{QUOTE_ASSISTANT_CSS}</style><div className="qa-wrap"><div className="qa-brand"><div className="qa-name">报价助手 · 老板工作台</div><div className="qa-brand-actions"><InquirySwitcher inquiries={inquiries} inquiry={inquiry} selectedConversationId={selectedConversationId} busy={busy} selectInquiry={selectInquiry} /><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div></div><section className="qa-card qa-rfq-head"><div className="qa-rfq-title"><span>{inquiry ? "报价摘要正在生成" : "等待客户询单"}</span></div><div className="qa-rfq-meta"><span className="qa-chip">{inquiry?.customerLabel ?? "客户消息进入处理链路后显示"}</span></div></section></div></div>;
 }
 
 type ReviewEntry =
@@ -454,7 +480,7 @@ export function QuoteReviewWorkbench({
 const QUOTE_ASSISTANT_CSS = String.raw`
 .quote-assistant-page{--bg:#f5f6f8;--card:#fff;--line:#e6e8ec;--line-soft:#eef0f3;--ink:#1f2329;--ink-2:#646a73;--ink-3:#9aa0a8;--amber:#b45309;--amber-bg:#fdf6ec;--amber-line:#f0dfc2;--green:#16803c;--green-bg:#f0f9f2;--red:#c03434;--red-bg:#fdf1f1;--blue:#1d5fd1;--radius:12px;--shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.06);min-height:100vh;padding:24px 16px 64px;background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;font-size:14px;line-height:1.6}
 .quote-assistant-page *{box-sizing:border-box;margin:0;padding:0}.qa-wrap{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:14px}.qa-card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
-.qa-brand{display:flex;align-items:center;justify-content:space-between;padding:0 4px}.qa-name{font-weight:700;font-size:15px}.qa-badge-demo{font:inherit;font-size:12px;color:var(--amber);background:var(--amber-bg);border:1px solid var(--amber-line);border-radius:999px;padding:2px 10px;cursor:pointer}.qa-back{margin-right:12px;border:0;color:var(--blue);background:transparent;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+.qa-brand{display:flex;align-items:center;justify-content:space-between;padding:0 4px;gap:12px}.qa-name{font-weight:700;font-size:15px}.qa-brand-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}.qa-inquiry-switch{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-3)}.qa-inquiry-switch select{max-width:280px;height:30px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);padding:0 30px 0 10px;font:inherit;font-size:12.5px;cursor:pointer}.qa-inquiry-switch select:focus{outline:2px solid #d8dee9}.qa-inquiry-switch select:disabled{color:var(--ink-3);background:#f4f5f7;cursor:wait}.qa-badge-demo{font:inherit;font-size:12px;color:var(--amber);background:var(--amber-bg);border:1px solid var(--amber-line);border-radius:999px;padding:2px 10px;cursor:pointer;white-space:nowrap}.qa-back{margin-right:12px;border:0;color:var(--blue);background:transparent;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .qa-rfq-head{padding:16px 20px}.qa-rfq-title{font-size:17px;font-weight:700;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.qa-pn{color:var(--ink-2);font-weight:600}.qa-rfq-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.qa-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 12px;font-size:13px;color:var(--ink-2);background:#fafbfc}.qa-chip b{color:var(--ink);font-weight:600}.qa-chip.qa-need{border-color:var(--amber-line);background:var(--amber-bg);color:var(--amber)}.qa-chip input{width:72px;border:1px solid var(--amber-line);border-radius:6px;padding:1px 6px;font-size:13px;background:#fff;color:var(--ink)}.qa-chip input:focus{outline:none}.qa-chip input::placeholder{color:var(--ink-3)}
 .qa-quote-bar{padding:16px 20px}.qa-quote-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.qa-qcell{border:1px solid var(--line-soft);border-radius:10px;padding:10px 14px;background:#fcfcfd}.qa-lab{font-size:12px;color:var(--ink-3);margin-bottom:2px}.qa-val{font-size:18px;font-weight:700}.qa-sub{font-size:12px;color:var(--ink-3)}.qa-qcell.qa-pending .qa-val{color:var(--amber);font-size:15px}.qa-qcell.qa-state-ok{border-color:#cbe7d3;background:var(--green-bg)}.qa-qcell.qa-state-ok .qa-val{color:var(--green);font-size:15px}.qa-qcell.qa-state-no{border-color:#f0d5d5;background:var(--red-bg)}.qa-qcell.qa-state-no .qa-val{color:var(--red);font-size:15px}.qa-quote-actions{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}
 .qa-btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:7px 16px;font-size:13.5px;cursor:pointer;transition:.15s;font-family:inherit}.qa-btn:hover{border-color:#c9cdd4;background:#fafbfc}.qa-btn.qa-primary{background:var(--ink);color:#fff;border-color:var(--ink)}.qa-btn.qa-primary:hover{background:#333a45}.qa-btn:disabled{background:#d3d6db;border-color:#d3d6db;color:#8a8f98;cursor:not-allowed}.qa-btn.qa-small{padding:4px 12px;font-size:12.5px;border-radius:7px}.qa-btn.qa-warn{border-color:var(--amber-line);color:var(--amber);background:var(--amber-bg)}.qa-hint{font-size:12.5px;color:var(--ink-3)}
@@ -465,5 +491,5 @@ const QUOTE_ASSISTANT_CSS = String.raw`
 .qa-review-page{padding-bottom:96px}.qa-head{padding:16px 20px}.qa-head h1{font-size:17px;margin-bottom:4px}.qa-head .qa-sub{font-size:13px;color:var(--ink-2)}.qa-head .qa-sub b{color:var(--ink)}.qa-principle{margin-top:12px;border:1px solid #dbe6f8;background:#f5f9ff;border-radius:10px;padding:10px 14px;font-size:12.5px;color:#3c5a86;line-height:1.7}.qa-progress{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}.qa-pchip{border:1px solid var(--line);border-radius:999px;padding:4px 14px;font-size:12.5px;color:var(--ink-2);background:#fafbfc}.qa-pchip b{color:var(--ink)}.qa-pchip.qa-ok{border-color:#cbe7d3;background:var(--green-bg);color:var(--green)}
 .qa-group{padding:6px 20px 16px}.qa-g-title{font-size:14px;font-weight:700;padding:12px 0 4px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.qa-tag{font-size:11px;border-radius:5px;padding:1px 8px;font-weight:600}.qa-tag.qa-hot{color:var(--red);background:var(--red-bg);border:1px solid #f0d5d5}.qa-tag.qa-calm{color:var(--ink-2);background:#f4f5f7;border:1px solid var(--line)}.qa-spacer{flex:1}.qa-row{display:grid;grid-template-columns:minmax(180px,1.1fr) minmax(150px,.9fr) minmax(200px,1.2fr) auto;gap:12px;align-items:center;padding:12px 4px;border-bottom:1px dashed var(--line-soft)}.qa-row:last-child{border-bottom:none}.qa-c1{font-size:13.5px;font-weight:600}.qa-cat{display:block;font-size:11.5px;color:var(--ink-3);font-weight:400;margin-top:1px}.qa-c2{font-size:12.5px;color:var(--amber)}.qa-c3{font-size:13px;color:var(--ink-2)}.qa-ai{font-size:11px;color:var(--ink-3);display:block}.qa-c4{display:flex;gap:8px;align-items:center;justify-content:flex-end}.qa-c4 .qa-ops{display:flex;gap:8px}.qa-evi{border:0;color:var(--blue);background:transparent;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}.qa-done-row{display:block;color:var(--ink-3)}.qa-foot{position:sticky;bottom:16px;display:flex;align-items:center;gap:14px;padding:12px 18px;border-radius:var(--radius);box-shadow:0 4px 16px rgba(16,24,40,.12)}.qa-foot-txt{font-size:13px;color:var(--ink-2)}.qa-foot-txt b{color:var(--ink)}
 .qa-modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.4);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}.qa-modal-mask.qa-show{display:flex}.qa-modal{background:#fff;border-radius:14px;max-width:620px;width:100%;max-height:80vh;overflow:auto;padding:20px 22px;box-shadow:0 12px 40px rgba(0,0,0,.2)}.qa-modal h3{font-size:15px;margin-bottom:4px}.qa-m-sub{font-size:12px;color:var(--ink-3);margin-bottom:12px}.qa-modal pre{background:#fafbfc;border:1px solid var(--line-soft);border-radius:8px;padding:12px 14px;font-size:12.5px;line-height:1.8;white-space:pre-wrap;color:var(--ink-2)}.qa-drawing{margin-top:10px;border:1px dashed var(--line);border-radius:8px;min-height:150px;display:flex;align-items:center;justify-content:center;color:var(--ink-3);font-size:12.5px;background:#fcfcfd;overflow:hidden}.qa-drawing img{display:block;max-width:100%;max-height:420px}.qa-m-ops{text-align:right;margin-top:14px}
-@media(max-width:860px){.qa-row{grid-template-columns:1fr;gap:6px}.qa-c4{justify-content:flex-start}}@media(max-width:760px){.qa-quote-grid{grid-template-columns:repeat(2,1fr)}.qa-todo-item{flex-direction:column}.qa-todo-item>.qa-ops{align-self:flex-start}}
+@media(max-width:860px){.qa-row{grid-template-columns:1fr;gap:6px}.qa-c4{justify-content:flex-start}}@media(max-width:760px){.qa-brand{align-items:flex-start}.qa-brand-actions{align-items:flex-end;flex-direction:column}.qa-inquiry-switch span{display:none}.qa-inquiry-switch select{max-width:210px}.qa-quote-grid{grid-template-columns:repeat(2,1fr)}.qa-todo-item{flex-direction:column}.qa-todo-item>.qa-ops{align-self:flex-start}}
 `;

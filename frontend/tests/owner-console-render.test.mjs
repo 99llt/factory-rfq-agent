@@ -765,9 +765,10 @@ test("true conflict 多候选仍要求排他选择", async () => {
   assert.doesNotMatch(html, /全部保留/);
 });
 
-test("scope uncertain 仍服从服务端 choose_one，不会误提交全部候选", async () => {
+test("未分类 OCR 批次不会被当成 45 选 1 的老板复核题", async () => {
+  const TrialConsole = await loadOwnerConsole();
   const { drawingReviewDecision } = await loadQuoteModule();
-  const decision = drawingReviewDecision({
+  const review = {
     id: "review-dimensions",
     reviewType: "uncertain",
     code: "drawing_fact_scope_uncertain",
@@ -801,13 +802,29 @@ test("scope uncertain 仍服从服务端 choose_one，不会误提交全部候�
     blocksQuote: true,
     currentDecision: null,
     decisionHistory: [],
-  });
+  };
 
-  assert.deepEqual(decision, {
-    action: "choose",
-    candidateId: "candidate-dimension-1",
-    note: "集中复核：采纳识别结果",
-  });
+  assert.equal(drawingReviewDecision(review), null);
+
+  const snapshot = snapshotWithDrawingReviews([review]);
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+  assert.doesNotMatch(html, /Ø39\.5 ±0\.1|Ø46\.8 ±0\.1|待确认尺寸标注/);
+});
+
+test("修改复核使用页面内编辑框，不依赖运行环境的 prompt", async () => {
+  const source = await readFile(
+    new URL("../app/owner/quote-assistant-workbench.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.doesNotMatch(source, /\bglobalThis\.prompt\s*\(/);
+  assert.match(source, /ReviewEditModal/);
 });
 
 test("客户补充与报价阻塞合并为一条，同时保留阻塞和问客户动作", async () => {

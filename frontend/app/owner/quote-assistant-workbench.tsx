@@ -343,6 +343,8 @@ type ReviewEntry =
   | { key: string; kind: "drawing"; hot: boolean; analysis: StoredDrawingAnalysis; item: StoredDrawingReviewItem; members: { analysis: StoredDrawingAnalysis; item: StoredDrawingReviewItem }[] }
   | { key: string; kind: "candidate"; hot: boolean; candidate: CandidateRequirement };
 
+type DrawingReviewEntry = Extract<ReviewEntry, { kind: "drawing" }>;
+
 function candidateDisplay(candidate: StoredDrawingReviewCandidate, field: string | null) {
   return field ? readableDrawingValue(field, candidate.value) : candidate.value;
 }
@@ -360,6 +362,7 @@ function acceptedCandidates(item: StoredDrawingReviewItem): DrawingReviewAccepte
 }
 
 export function drawingReviewDecision(item: StoredDrawingReviewItem): DrawingReviewDecisionDraft | null {
+  if (item.affectedField === "unresolved_annotation") return null;
   if (acceptsAll(item)) return { action: "accept_candidates", acceptedCandidates: acceptedCandidates(item), note: "集中复核：采纳全部候选" };
   const best = item.candidates.reduce<StoredDrawingReviewCandidate | null>((current, candidate) => !current || (candidate.confidence ?? 0) > (current.confidence ?? 0) ? candidate : current, null);
   if (!best) return null;
@@ -426,6 +429,65 @@ function ReviewEvidenceModal({ entry, close, loadEvidence }: { entry: ReviewEntr
   return <div className="qa-modal-mask qa-show" onClick={(event) => { if (event.target === event.currentTarget) close(); }}><div className="qa-modal"><h3>{text.title}</h3><div className="qa-m-sub">{evidence ? `第 ${evidence.page} 页 · ${text.basis}` : text.basis}</div><pre>{evidenceText || "没有可显示的原图文字。"}</pre><EvidencePreview analysis={entry.analysis} evidence={evidence} loadEvidence={loadEvidence} /><div className="qa-m-ops"><button className="qa-btn" type="button" onClick={close}>关闭</button></div></div></div>;
 }
 
+function reviewEditInitialValue(entry: DrawingReviewEntry) {
+  const suggestion = reviewEntryText(entry).suggestion;
+  if (suggestion === "需要人工填写正确值") return "";
+  return suggestion.replace(/^(?:采用|全部保留)：/, "");
+}
+
+function ReviewEditModal({
+  entry,
+  value,
+  busy,
+  setValue,
+  close,
+  submit,
+}: {
+  entry: DrawingReviewEntry;
+  value: string;
+  busy: boolean;
+  setValue: (value: string) => void;
+  close: () => void;
+  submit: () => void;
+}) {
+  const text = reviewEntryText(entry);
+  return <div
+    className="qa-modal-mask qa-show"
+    role="presentation"
+    onClick={(event) => {
+      if (!busy && event.target === event.currentTarget) close();
+    }}
+  >
+    <form
+      className="qa-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="qa-review-edit-title"
+      onSubmit={(event) => {
+        event.preventDefault();
+        submit();
+      }}
+    >
+      <h3 id="qa-review-edit-title">修改识别结果</h3>
+      <div className="qa-m-sub">{text.category} · 修改后将作为老板确认值，原识别记录仍会保留</div>
+      <label className="qa-edit-label" htmlFor="qa-review-edit-value">正确值</label>
+      <textarea
+        id="qa-review-edit-value"
+        className="qa-edit-input"
+        value={value}
+        disabled={busy}
+        autoFocus
+        onChange={(event) => setValue(event.currentTarget.value)}
+        placeholder="请输入图纸上的正确值"
+      />
+      <div className="qa-m-ops">
+        <button className="qa-btn" type="button" disabled={busy} onClick={close}>取消</button>
+        <button className="qa-btn qa-primary" type="submit" disabled={busy || !value.trim()}>确认修改</button>
+      </div>
+    </form>
+  </div>;
+}
+
 function ReviewRow({ entry, busy, showEvidence, adopt, modify }: { entry: ReviewEntry; busy: boolean; showEvidence: () => void; adopt: () => void; modify: () => void }) {
   const text = reviewEntryText(entry);
   const canAdopt = entry.kind === "candidate" || drawingReviewDecision(entry.item) !== null;
@@ -465,11 +527,17 @@ export function QuoteReviewWorkbench({
   loadDrawingEvidence: LoadDrawingEvidence;
 }) {
   const [evidenceEntry, setEvidenceEntry] = useState<ReviewEntry | null>(null);
+  const [editEntry, setEditEntry] = useState<DrawingReviewEntry | null>(null);
+  const [editValue, setEditValue] = useState("");
   const entries = useMemo(() => {
     if (!inquiry) return [];
     const drawingGroups = new Map<string, { analysis: StoredDrawingAnalysis; item: StoredDrawingReviewItem }[]>();
     for (const analysis of inquiry.drawingAnalyses) {
-      for (const item of analysis.reviewItems.filter((candidate) => candidate.state === "open" && (candidate.candidates.length > 0 || candidate.affectsQuote || candidate.blocksQuote))) {
+      for (const item of analysis.reviewItems.filter((candidate) => (
+        candidate.state === "open"
+        && candidate.affectedField !== "unresolved_annotation"
+        && (candidate.candidates.length > 0 || candidate.affectsQuote || candidate.blocksQuote)
+      ))) {
         const key = [analysis.analysisRevisionId ?? "legacy", item.affectsQuote || item.blocksQuote ? "hot" : "calm", item.affectedField ?? "drawing", item.code, item.relation ?? "", item.resolutionMode ?? ""].join(":");
         drawingGroups.set(key, [...(drawingGroups.get(key) ?? []), { analysis, item }]);
       }
@@ -502,10 +570,20 @@ export function QuoteReviewWorkbench({
   };
   const modify = (entry: ReviewEntry) => {
     if (entry.kind === "candidate") return confirmCandidate(entry.candidate);
-    const current = reviewEntryText(entry).suggestion.replace(/^采用：/, "");
-    const value = globalThis.prompt("修改为（留空取消）：", current);
-    if (!value?.trim()) return;
-    const submissions = entry.members.map(({ analysis, item }) => ({ analysis, item, decision: { action: "manual_value" as const, manualValue: value.trim(), note: "集中复核：人工修改" } }));
+    setEditEntry(entry);
+    setEditValue(reviewEditInitialValue(entry));
+  };
+  const closeEdit = () => {
+    if (busy) return;
+    setEditEntry(null);
+    setEditValue("");
+  };
+  const submitEdit = () => {
+    const value = editValue.trim();
+    if (!editEntry || !value || busy) return;
+    const submissions = editEntry.members.map(({ analysis, item }) => ({ analysis, item, decision: { action: "manual_value" as const, manualValue: value, note: "集中复核：人工修改" } }));
+    setEditEntry(null);
+    setEditValue("");
     if (submissions.length === 1) decideDrawingReview(submissions[0].analysis, submissions[0].item, submissions[0].decision);
     else void decideDrawingReviews(submissions);
   };
@@ -532,6 +610,7 @@ export function QuoteReviewWorkbench({
       <div className="qa-card qa-foot"><div className="qa-foot-txt">还需确认：影响报价 <b>{hot.length}</b> 项 · 常规 <b>{calm.length}</b> 项</div><div className="qa-spacer" /><button className="qa-btn" type="button" onClick={back}>返回工作台</button><button className="qa-btn qa-primary" type="button" disabled={busy || entries.length > 0} onClick={back}>完成复核</button></div>
     </div>
     {evidenceEntry && <ReviewEvidenceModal entry={evidenceEntry} close={() => setEvidenceEntry(null)} loadEvidence={loadDrawingEvidence} />}
+    {editEntry && <ReviewEditModal entry={editEntry} value={editValue} busy={busy} setValue={setEditValue} close={closeEdit} submit={submitEdit} />}
     <div className={`qa-toast${error || notice || busy ? " qa-show" : ""}`}>{error || notice || (busy ? "正在等待服务端处理…" : "")}</div>
   </div>;
 }
@@ -549,6 +628,6 @@ const QUOTE_ASSISTANT_CSS = String.raw`
 .qa-veil{position:relative}.qa-veil.qa-recomputing .qa-quote-grid,.qa-veil.qa-recomputing .qa-quote-actions{opacity:.35;pointer-events:none;filter:grayscale(.4)}.qa-veil-msg{display:none;position:absolute;inset:0;align-items:center;justify-content:center;font-size:13.5px;color:var(--ink-2);background:rgba(255,255,255,.55);border-radius:var(--radius);z-index:2}.qa-recomputing .qa-veil-msg{display:flex}.qa-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%) translateY(20px);background:var(--ink);color:#fff;font-size:13.5px;padding:10px 18px;border-radius:10px;opacity:0;transition:.25s;pointer-events:none;z-index:99;max-width:80vw}.qa-toast.qa-show{opacity:1;transform:translateX(-50%) translateY(0)}
 .qa-review-page{padding-bottom:96px}.qa-head{padding:16px 20px}.qa-head h1{font-size:17px;margin-bottom:4px}.qa-head .qa-sub{font-size:13px;color:var(--ink-2)}.qa-head .qa-sub b{color:var(--ink)}.qa-principle{margin-top:12px;border:1px solid #dbe6f8;background:#f5f9ff;border-radius:10px;padding:10px 14px;font-size:12.5px;color:#3c5a86;line-height:1.7}.qa-progress{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}.qa-pchip{border:1px solid var(--line);border-radius:999px;padding:4px 14px;font-size:12.5px;color:var(--ink-2);background:#fafbfc}.qa-pchip b{color:var(--ink)}.qa-pchip.qa-ok{border-color:#cbe7d3;background:var(--green-bg);color:var(--green)}
 .qa-group{padding:6px 20px 16px}.qa-g-title{font-size:14px;font-weight:700;padding:12px 0 4px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.qa-tag{font-size:11px;border-radius:5px;padding:1px 8px;font-weight:600}.qa-tag.qa-hot{color:var(--red);background:var(--red-bg);border:1px solid #f0d5d5}.qa-tag.qa-calm{color:var(--ink-2);background:#f4f5f7;border:1px solid var(--line)}.qa-spacer{flex:1}.qa-row{display:grid;grid-template-columns:minmax(180px,1.1fr) minmax(150px,.9fr) minmax(200px,1.2fr) auto;gap:12px;align-items:center;padding:12px 4px;border-bottom:1px dashed var(--line-soft)}.qa-row:last-child{border-bottom:none}.qa-c1{font-size:13.5px;font-weight:600}.qa-cat{display:block;font-size:11.5px;color:var(--ink-3);font-weight:400;margin-top:1px}.qa-c2{font-size:12.5px;color:var(--amber)}.qa-c3{font-size:13px;color:var(--ink-2)}.qa-ai{font-size:11px;color:var(--ink-3);display:block}.qa-c4{display:flex;gap:8px;align-items:center;justify-content:flex-end}.qa-c4 .qa-ops{display:flex;gap:8px}.qa-evi{border:0;color:var(--blue);background:transparent;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}.qa-done-row{display:block;color:var(--ink-3)}.qa-foot{position:sticky;bottom:16px;display:flex;align-items:center;gap:14px;padding:12px 18px;border-radius:var(--radius);box-shadow:0 4px 16px rgba(16,24,40,.12)}.qa-foot-txt{font-size:13px;color:var(--ink-2)}.qa-foot-txt b{color:var(--ink)}
-.qa-modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.4);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}.qa-modal-mask.qa-show{display:flex}.qa-modal{background:#fff;border-radius:14px;max-width:620px;width:100%;max-height:80vh;overflow:auto;padding:20px 22px;box-shadow:0 12px 40px rgba(0,0,0,.2)}.qa-modal h3{font-size:15px;margin-bottom:4px}.qa-m-sub{font-size:12px;color:var(--ink-3);margin-bottom:12px}.qa-modal pre{background:#fafbfc;border:1px solid var(--line-soft);border-radius:8px;padding:12px 14px;font-size:12.5px;line-height:1.8;white-space:pre-wrap;color:var(--ink-2)}.qa-drawing{margin-top:10px;border:1px dashed var(--line);border-radius:8px;min-height:150px;display:flex;align-items:center;justify-content:center;color:var(--ink-3);font-size:12.5px;background:#fcfcfd;overflow:hidden}.qa-drawing img{display:block;max-width:100%;max-height:420px}.qa-m-ops{text-align:right;margin-top:14px}
+.qa-modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.4);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}.qa-modal-mask.qa-show{display:flex}.qa-modal{background:#fff;border-radius:14px;max-width:620px;width:100%;max-height:80vh;overflow:auto;padding:20px 22px;box-shadow:0 12px 40px rgba(0,0,0,.2)}.qa-modal h3{font-size:15px;margin-bottom:4px}.qa-m-sub{font-size:12px;color:var(--ink-3);margin-bottom:12px}.qa-modal pre{background:#fafbfc;border:1px solid var(--line-soft);border-radius:8px;padding:12px 14px;font-size:12.5px;line-height:1.8;white-space:pre-wrap;color:var(--ink-2)}.qa-edit-label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin-bottom:5px}.qa-edit-input{width:100%;min-height:96px;border:1px solid var(--line);border-radius:9px;padding:10px 12px;font:inherit;font-size:13.5px;line-height:1.65;color:var(--ink);background:#fcfcfd;resize:vertical}.qa-edit-input:focus{outline:2px solid #d8dee9;border-color:#c9cdd4}.qa-edit-input:disabled{background:#f4f5f7;color:var(--ink-3)}.qa-drawing{margin-top:10px;border:1px dashed var(--line);border-radius:8px;min-height:150px;display:flex;align-items:center;justify-content:center;color:var(--ink-3);font-size:12.5px;background:#fcfcfd;overflow:hidden}.qa-drawing img{display:block;max-width:100%;max-height:420px}.qa-m-ops{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 @media(max-width:860px){.qa-row{grid-template-columns:1fr;gap:6px}.qa-c4{justify-content:flex-start}}@media(max-width:760px){.qa-brand{align-items:flex-start}.qa-brand-actions{align-items:flex-end;flex-direction:column}.qa-inquiry-switch span{display:none}.qa-inquiry-switch select{max-width:210px}.qa-quote-grid{grid-template-columns:repeat(2,1fr)}.qa-todo-item{flex-direction:column}.qa-todo-item>.qa-ops{align-self:flex-start}}
 `;

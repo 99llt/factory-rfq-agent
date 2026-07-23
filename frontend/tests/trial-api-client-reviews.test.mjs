@@ -315,6 +315,40 @@ test("trial adapter sends an edited persisted manufacturing reply idempotently",
   });
 });
 
+test("trial adapter resolves typed internal engineering work idempotently", async () => {
+  const { createTrialConsoleGateway } = await loadApiClient();
+  const calls = [];
+  const gateway = createTrialConsoleGateway({
+    baseUrl: "https://factory.example/",
+    fetch: async (input, init) => {
+      calls.push({ input: String(input), init });
+      return new Response(JSON.stringify(emptyBackendSnapshot), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+
+  await gateway.resolveManufacturingWork("owner-token", {
+    commandId: "resolve-work-command-001",
+    manufacturingAnalysisId: "manufacturing/001",
+    expectedCaseFingerprint: "f".repeat(64),
+    workItemKeys: ["internal-engineering:fixture", "internal-engineering:gauge"],
+    note: "已确认工艺与检测能力",
+  });
+
+  assert.equal(
+    calls[0].input,
+    "https://factory.example/api/v1/trial/manufacturing-analyses/manufacturing%2F001/work-items/resolve",
+  );
+  assert.equal(calls[0].init.headers["Idempotency-Key"], "resolve-work-command-001");
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    expected_case_fingerprint: "f".repeat(64),
+    work_item_keys: ["internal-engineering:fixture", "internal-engineering:gauge"],
+    note: "已确认工艺与检测能力",
+  });
+});
+
 test("trial adapter maps the drawing quote estimate without changing money units", async () => {
   const { mapTrialSnapshot } = await loadApiClient();
   const sha = "d".repeat(64);

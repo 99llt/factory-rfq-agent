@@ -83,8 +83,14 @@ class ManufacturingAnalysisModule:
             }
         )
         notes = _values(active, kind="technical_note", fallback_field="technical_note")
+        inspections = _values(
+            active,
+            kind="inspection_requirement",
+            fallback_field="inspection_requirement",
+        )
         combined_surface = "；".join(surfaces)
         combined_notes = "；".join(notes)
+        combined_inspections = "；".join(inspections)
         combined_threads = "；".join(threads)
         anodized = bool(re.search(r"anodiz|阳极|氧化", combined_surface, re.IGNORECASE))
         hard_anodized = bool(re.search(r"hard|硬质", combined_surface, re.IGNORECASE))
@@ -160,7 +166,7 @@ class ManufacturingAnalysisModule:
             missing_inputs.append("STEP模型")
         if hard_anodized and not re.search(
             r"膜厚|\d+(?:\.\d+)?\s*(?:μm|um|微米)",
-            f"{combined_surface}；{combined_notes}",
+            f"{combined_surface}；{combined_notes}；{combined_inspections}",
             re.IGNORECASE,
         ):
             missing_inputs.append("硬质阳极膜厚")

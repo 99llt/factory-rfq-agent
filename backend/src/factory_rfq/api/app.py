@@ -269,6 +269,14 @@ class TrialOwnerReplyPayload(BaseModel):
     owner_confirmed: Literal[True]
 
 
+class TrialManufacturingWorkResolutionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_case_fingerprint: str = Field(min_length=1, max_length=128)
+    work_item_keys: list[str] = Field(min_length=1, max_length=100)
+    note: str = Field(default="", max_length=4_000)
+
+
 class DrawingAnalysisPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -935,6 +943,45 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=selected_conversation_id)
+        )
+
+    @api.post(
+        (
+            "/api/v1/trial/manufacturing-analyses/{manufacturing_analysis_id}"
+            "/work-items/resolve"
+        ),
+        tags=["trial"],
+    )
+    def resolve_trial_manufacturing_work(
+        manufacturing_analysis_id: str,
+        payload: TrialManufacturingWorkResolutionPayload,
+        context: CommandContext = Depends(authenticated_owner_command),
+    ) -> object:
+        if trial_commands is None or trial_presenter is None:
+            raise HTTPException(
+                status_code=503,
+                detail="Trial workspace is not configured.",
+            )
+        try:
+            conversation_id = trial_commands.resolve_manufacturing_work(
+                command_id=context.command_id,
+                actor=context.actor,
+                manufacturing_analysis_id=manufacturing_analysis_id,
+                expected_case_fingerprint=payload.expected_case_fingerprint,
+                work_item_keys=tuple(payload.work_item_keys),
+                note=payload.note,
+            )
+        except KeyError as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Manufacturing analysis not found.",
+            ) from error
+        except TrialIdempotencyConflict as error:
+            raise _trial_idempotency_conflict() from error
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from error
+        return jsonable_encoder(
+            trial_presenter.snapshot(conversation_id=conversation_id)
         )
 
     @api.get("/api/v1/trial/workspace", tags=["trial"])

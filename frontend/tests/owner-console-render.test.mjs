@@ -85,6 +85,46 @@ async function loadOwnerModule() {
   return loaded.exports;
 }
 
+async function loadQuoteModule() {
+  const readableUrl = new URL("../app/drawing-readable.ts", import.meta.url);
+  const readableSource = await readFile(readableUrl, "utf8");
+  const readableCompiled = ts.transpileModule(readableSource, {
+    compilerOptions: {
+      esModuleInterop: true,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+    fileName: fileURLToPath(readableUrl),
+  });
+  const readableModule = { exports: {} };
+  const readableRequire = createRequire(readableUrl);
+  new Function("require", "module", "exports", readableCompiled.outputText)(
+    readableRequire,
+    readableModule,
+    readableModule.exports,
+  );
+
+  const quoteUrl = new URL("../app/owner/quote-assistant-workbench.tsx", import.meta.url);
+  const quoteSource = await readFile(quoteUrl, "utf8");
+  const quoteCompiled = ts.transpileModule(quoteSource, {
+    compilerOptions: {
+      esModuleInterop: true,
+      jsx: ts.JsxEmit.ReactJSX,
+      module: ts.ModuleKind.CommonJS,
+      target: ts.ScriptTarget.ES2022,
+    },
+    fileName: fileURLToPath(quoteUrl),
+  });
+  const quoteModule = { exports: {} };
+  const quoteRequire = createRequire(quoteUrl);
+  new Function("require", "module", "exports", quoteCompiled.outputText)(
+    (specifier) => specifier === "../drawing-readable" ? readableModule.exports : quoteRequire(specifier),
+    quoteModule,
+    quoteModule.exports,
+  );
+  return quoteModule.exports;
+}
+
 async function loadOwnerConsole() {
   return (await loadOwnerModule()).TrialConsole;
 }
@@ -440,13 +480,22 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
     quoteBlockers: Array.from({ length: 5 }, (_, index) => ({
       issueKey: `blocker-${index + 1}`,
       sourceKey: `blocker-${index + 1}`,
+      sourceKeys: index === 0 ? ["internal-engineering:thread-gauge"] : [],
       title: `报价阻塞 ${index + 1}`,
       detail: `阻塞详情 ${index + 1}`,
       priority: 100 - index,
       evidenceRefs: [],
     })),
     customerQuestions: [],
-    internalReviews: [],
+    internalReviews: [{
+      issueKey: "internal-fixture-review",
+      sourceKey: "internal-engineering:fixture",
+      sourceKeys: ["internal-engineering:fixture"],
+      title: "内部工程复核",
+      detail: "确认装夹和检测能力",
+      priority: 80,
+      evidenceRefs: [],
+    }],
     nextActions: Array.from({ length: 5 }, (_, index) => ({
       issueKey: `action-${index + 1}`,
       sourceKey: `action-${index + 1}`,
@@ -541,6 +590,8 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
   assert.match(html, /待人工评估/);
   assert.doesNotMatch(html, /询盘关键数据|图纸已核验/);
   assert.match(html, /推荐客户回复/);
+  assert.match(html, /确认已复核/);
+  assert.match(html, /确认工程已复核/);
   assert.match(html, /图纸已分析，请补充STEP模型/);
   assert.match(html, />复制</);
   assert.match(html, />发送</);
@@ -712,6 +763,102 @@ test("true conflict 多候选仍要求排他选择", async () => {
   assert.match(html, /AI 建议：采用：M42/);
   assert.match(html, />采纳</);
   assert.doesNotMatch(html, /全部保留/);
+});
+
+test("scope uncertain 仍服从服务端 choose_one，不会误提交全部候选", async () => {
+  const { drawingReviewDecision } = await loadQuoteModule();
+  const decision = drawingReviewDecision({
+    id: "review-dimensions",
+    reviewType: "uncertain",
+    code: "drawing_fact_scope_uncertain",
+    severity: "blocker",
+    affectedField: "unresolved_annotation",
+    relation: "scope_uncertain",
+    resolutionMode: "choose_one",
+    candidates: [{
+      id: "candidate-dimension-1",
+      value: "Ø39.5 ±0.1",
+      confidence: 0.98,
+      subjectRef: null,
+      subjectLabel: null,
+      subjectStatus: "unknown",
+      evidence: [],
+    }, {
+      id: "candidate-dimension-2",
+      value: "Ø46.8 ±0.1",
+      confidence: 0.91,
+      subjectRef: null,
+      subjectLabel: null,
+      subjectStatus: "unknown",
+      evidence: [],
+    }],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: 2,
+    reasonCodes: ["same_field_scope_not_proven"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  });
+
+  assert.deepEqual(decision, {
+    action: "choose",
+    candidateId: "candidate-dimension-1",
+    note: "集中复核：采纳识别结果",
+  });
+});
+
+test("客户补充与报价阻塞合并为一条，同时保留阻塞和问客户动作", async () => {
+  const { quoteTodos } = await loadQuoteModule();
+  const shared = {
+    issueKey: "customer-input-shared",
+    sourceKey: "customer-question:group",
+    sourceKeys: ["customer-question:step"],
+    title: "向客户确认",
+    detail: "请提供与当前图纸版本一致的 STEP 模型。",
+    priority: 70,
+    evidenceRefs: [],
+  };
+
+  const todos = quoteTodos({
+    quoteBlockers: [{
+      ...shared,
+      sourceKey: "quote-blocker:customer-input",
+      priority: 100,
+    }],
+    customerQuestions: [shared],
+    internalReviews: [],
+    nextActions: [shared],
+  });
+
+  assert.equal(todos.length, 1);
+  assert.equal(todos[0].kind, "customer");
+  assert.equal(todos[0].blocksQuote, true);
+});
+
+test("折叠后的图纸阻塞仍暴露内部工程关闭键", async () => {
+  const { internalWorkKeys, quoteTodos } = await loadQuoteModule();
+  const todos = quoteTodos({
+    quoteBlockers: [{
+      issueKey: "folded-engineering",
+      sourceKey: "quote-blocker:drawing-engineering-review",
+      sourceKeys: ["internal-engineering:thread-gauge"],
+      title: "关键工艺要求待集中复核",
+      detail: "复核图纸标注并确认螺纹检测方案",
+      priority: 100,
+      evidenceRefs: [],
+    }],
+    customerQuestions: [],
+    internalReviews: [],
+    nextActions: [],
+  });
+
+  assert.deepEqual(
+    internalWorkKeys(todos[0]),
+    ["internal-engineering:thread-gauge"],
+  );
 });
 
 test("legacy scope uncertain 的全局单值字段不会显示批量保留", async () => {

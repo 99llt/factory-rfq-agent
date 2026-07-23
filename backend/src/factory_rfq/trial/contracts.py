@@ -586,6 +586,65 @@ class SendOwnerReply:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolveManufacturingWork:
+    command_id: str
+    conversation_id: str
+    manufacturing_analysis_id: str
+    expected_case_fingerprint: str
+    work_item_keys: tuple[str, ...]
+    note: str
+    resolved_by: str
+    resolved_at: datetime
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("command_id", self.command_id),
+            ("conversation_id", self.conversation_id),
+            ("manufacturing_analysis_id", self.manufacturing_analysis_id),
+            ("expected_case_fingerprint", self.expected_case_fingerprint),
+            ("resolved_by", self.resolved_by),
+        ):
+            _required(name, value)
+        _aware("manufacturing work resolution time", self.resolved_at)
+        if not self.work_item_keys:
+            raise ValueError("manufacturing work resolution requires at least one item")
+        for key in self.work_item_keys:
+            _required("manufacturing work item key", key)
+        if len(set(self.work_item_keys)) != len(self.work_item_keys):
+            raise ValueError("manufacturing work item keys must be unique")
+        if len(self.work_item_keys) > 100:
+            raise ValueError("manufacturing work resolution exceeds 100 items")
+        if len(self.note) > 4_000:
+            raise ValueError("manufacturing work resolution note is too long")
+
+
+@dataclass(frozen=True, slots=True)
+class ManufacturingWorkResolution:
+    id: str
+    command_id: str
+    conversation_id: str
+    manufacturing_analysis_id: str
+    expected_case_fingerprint: str
+    work_item_keys: tuple[str, ...]
+    note: str
+    resolved_by: str
+    resolved_at: datetime
+
+    def __post_init__(self) -> None:
+        _required("manufacturing work resolution id", self.id)
+        ResolveManufacturingWork(
+            command_id=self.command_id,
+            conversation_id=self.conversation_id,
+            manufacturing_analysis_id=self.manufacturing_analysis_id,
+            expected_case_fingerprint=self.expected_case_fingerprint,
+            work_item_keys=self.work_item_keys,
+            note=self.note,
+            resolved_by=self.resolved_by,
+            resolved_at=self.resolved_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AgentResponse:
     id: str
     run_id: str

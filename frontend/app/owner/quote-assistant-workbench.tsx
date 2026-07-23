@@ -37,7 +37,7 @@ type LoadDrawingEvidence = (
 ) => Promise<Blob>;
 
 type TodoKind = "blocker" | "customer" | "internal" | "action";
-type TodoItem = { issue: OwnerQuoteIssue; kind: TodoKind };
+type TodoItem = { issue: OwnerQuoteIssue; kind: TodoKind; blocksQuote: boolean };
 type InquiryChoice = Pick<InquirySummary, "conversationId" | "inquiryId" | "customerLabel">;
 
 const TECHNICAL_COPY = /unresolved_annotation|dimension text cluster|possible control-frame text cluster|drawing_requires_3d_model|drawing_unit_not_declared/i;
@@ -97,18 +97,37 @@ function safeIssue(issue: OwnerQuoteIssue): OwnerQuoteIssue {
   return { ...issue, title: "图纸关键信息需要集中复核", detail: "原图证据和识别明细已保留在集中复核工作台。" };
 }
 
-function quoteTodos(workspace: OwnerQuoteWorkspace): TodoItem[] {
+export function quoteTodos(workspace: OwnerQuoteWorkspace): TodoItem[] {
   const items = new Map<string, TodoItem>();
-  const add = (issues: OwnerQuoteIssue[], kind: TodoKind) => {
+  const add = (issues: OwnerQuoteIssue[], kind: TodoKind, blocksQuote = false) => {
     for (const issue of issues) {
-      if (!items.has(issue.issueKey)) items.set(issue.issueKey, { issue: safeIssue(issue), kind });
+      const existing = items.get(issue.issueKey);
+      if (existing === undefined) {
+        items.set(issue.issueKey, {
+          issue: safeIssue(issue),
+          kind,
+          blocksQuote,
+        });
+        continue;
+      }
+      items.set(issue.issueKey, {
+        ...existing,
+        kind: kind === "customer" ? "customer" : existing.kind,
+        blocksQuote: existing.blocksQuote || blocksQuote,
+      });
     }
   };
-  add(workspace.quoteBlockers, "blocker");
+  add(workspace.quoteBlockers, "blocker", true);
   add(workspace.customerQuestions, "customer");
   add(workspace.internalReviews, "internal");
   add(workspace.nextActions, "action");
   return [...items.values()].sort((left, right) => right.issue.priority - left.issue.priority);
+}
+
+export function internalWorkKeys(todo: TodoItem): string[] {
+  return (todo.issue.sourceKeys ?? []).filter((key) => (
+    key.startsWith("internal-engineering:")
+  ));
 }
 
 function partSummaryFor(inquiry: TrialInquiry, workspace: OwnerQuoteWorkspace): PartSummary | null {
@@ -181,6 +200,7 @@ export function QuoteAssistantWorkspace({
   openQuote,
   logout,
   sendReply,
+  resolveInternalWork,
 }: {
   inquiry: TrialInquiry;
   workspace: OwnerQuoteWorkspace;
@@ -195,6 +215,7 @@ export function QuoteAssistantWorkspace({
   openQuote: () => void;
   logout: () => void;
   sendReply: (body: string) => Promise<boolean>;
+  resolveInternalWork: (workItemKeys: string[], note: string) => Promise<boolean>;
 }) {
   const summary = partSummaryFor(inquiry, workspace);
   const material = summary?.sections.find((section) => section.key === "material")?.lines[0] ?? "待确认";
@@ -204,14 +225,20 @@ export function QuoteAssistantWorkspace({
   const todoRef = useRef<HTMLElement | null>(null);
   const replyRef = useRef<HTMLElement | null>(null);
   const quoteReady = workspace.canGenerateQuote && workspace.freshness === "fresh";
+  const quantityComplete = workspace.quantity !== null && workspace.requestedDelivery !== null;
+  const openActionCount = todos.length + (quantityComplete ? 0 : 1);
+  const blockedDetail = openActionCount > 0
+    ? `还差 ${openActionCount} 个动作`
+    : workspace.costDataCompleteness !== "complete"
+      ? "真实材料、机时和外协费率尚未齐全"
+      : "等待报价条件检查";
   const quoteStatus = workspace.freshness === "recomputing"
     ? { value: "正在重新核算", detail: workspace.freshnessReason ?? "等待最新数据合流" }
     : workspace.freshness === "stale"
       ? { value: "报价信息需更新", detail: workspace.freshnessReason ?? "等待重新分析" }
       : quoteReady
         ? { value: "可生成报价草案", detail: "报价条件已经齐全" }
-        : { value: "尚不可正式报价", detail: `还差 ${todos.length} 个动作` };
-  const quantityComplete = workspace.quantity !== null && workspace.requestedDelivery !== null;
+        : { value: "尚不可正式报价", detail: blockedDetail };
   const total = workspace.suggestedTotalPrice;
   const expectedMargin = workspace.expectedMarginRate === null ? "—" : `${Math.round(workspace.expectedMarginRate * 1000) / 10}%`;
   const marginDetail = workspace.targetMarginRate === null ? "有可靠成本后计算" : `目标毛利 ${Math.round(workspace.targetMarginRate * 1000) / 10}%`;
@@ -225,7 +252,39 @@ export function QuoteAssistantWorkspace({
   const copyReply = () => {
     void globalThis.navigator?.clipboard?.writeText(reply);
   };
-  const todoAction = (kind: TodoKind) => kind === "customer" ? goToReply() : openReview();
+  const todoAction = (todo: TodoItem) => {
+    if (todo.kind === "customer") {
+      goToReply();
+      return;
+    }
+    const workItemKeys = internalWorkKeys(todo);
+    if (todo.kind !== "internal" || workItemKeys.length === 0) {
+      openReview();
+      return;
+    }
+    if (!globalThis.confirm("确认内部工程已经完成复核？此操作会记录处理人和时间。")) {
+      return;
+    }
+    void resolveInternalWork(
+      workItemKeys,
+      `老板确认：${todo.issue.detail}`,
+    );
+  };
+  const resolveFoldedInternalWork = (todo: TodoItem) => {
+    const workItemKeys = internalWorkKeys(todo);
+    if (
+      workItemKeys.length === 0
+      || !globalThis.confirm(
+        "确认内部工程已经完成复核？图纸识别复核仍需单独完成。",
+      )
+    ) {
+      return;
+    }
+    void resolveInternalWork(
+      workItemKeys,
+      `老板确认：${todo.issue.detail}`,
+    );
+  };
   return <div className="quote-assistant-page">
     <style>{QUOTE_ASSISTANT_CSS}</style>
     <div className="qa-wrap">
@@ -249,7 +308,7 @@ export function QuoteAssistantWorkspace({
           <div className="qa-qcell"><div className="qa-lab">预计毛利</div><div className="qa-val">{expectedMargin}</div><div className="qa-sub">{marginDetail}</div></div>
           <div className={`qa-qcell ${quoteReady ? "qa-state-ok" : "qa-state-no"}`}><div className="qa-lab">报价状态</div><div className="qa-val">{quoteStatus.value}</div><div className="qa-sub">{quoteStatus.detail}</div></div>
         </div>
-        <div className="qa-quote-actions"><button className="qa-btn qa-primary" type="button" disabled={!quoteReady || busy} onClick={openQuote}>生成报价草案</button><button className="qa-btn" type="button" onClick={goToTodo}>先处理待办 ↓</button><span className="qa-hint">{quoteReady ? "报价条件已齐，可以生成草案" : "完成全部待办后可生成草案"}</span></div>
+        <div className="qa-quote-actions"><button className="qa-btn qa-primary" type="button" disabled={!quoteReady || busy} onClick={openQuote}>生成报价草案</button><button className="qa-btn" type="button" onClick={goToTodo}>先处理待办 ↓</button><span className="qa-hint">{quoteReady ? "报价条件已齐，可以生成草案" : openActionCount > 0 ? "完成全部待办后可继续核价" : "待真实成本数据齐全后可生成草案"}</span></div>
       </section>
 
       <section className="qa-card qa-todo" ref={todoRef}>
@@ -258,7 +317,7 @@ export function QuoteAssistantWorkspace({
           <div className="qa-idx">{quantityComplete ? "✓" : "1"}</div><div className="qa-body"><div className="qa-txt">确认数量与目标交期<span className="qa-tag-price">报价乘数</span></div><div className="qa-impact">{workspace.quantity === null ? "数量待确认" : `${workspace.quantity} 件`} · {workspace.requestedDelivery ?? "目标交期待确认"}</div><span className="qa-done-mark">✓ 已填写</span></div>{!quantityComplete && <div className="qa-ops"><button className="qa-btn qa-small qa-warn" type="button" onClick={goToReply}>使用推荐回复</button></div>}
         </div>
         {todos.map((todo, index) => <div className="qa-todo-item" key={todo.issue.issueKey}>
-          <div className="qa-idx">{index + (quantityComplete ? 1 : 2)}</div><div className="qa-body"><div className="qa-txt">{todo.issue.title}<span className="qa-tag-price">{todo.kind === "blocker" ? "阻塞核价" : todo.kind === "customer" ? "客户补充" : todo.kind === "internal" ? "影响报价" : "待处理"}</span></div><div className="qa-impact">{todo.issue.detail}</div></div><div className="qa-ops"><button className={`qa-btn qa-small${todo.kind === "customer" ? " qa-warn" : ""}`} type="button" onClick={() => todoAction(todo.kind)}>{todo.kind === "customer" ? "问客户 · 已备好话术" : "去处理"}</button></div>
+          <div className="qa-idx">{index + (quantityComplete ? 1 : 2)}</div><div className="qa-body"><div className="qa-txt">{todo.issue.title}<span className="qa-tag-price">{todo.blocksQuote ? "阻塞核价" : todo.kind === "customer" ? "客户补充" : todo.kind === "internal" ? "影响报价" : "待处理"}</span></div><div className="qa-impact">{todo.issue.detail}</div></div><div className="qa-ops"><button className={`qa-btn qa-small${todo.kind === "customer" ? " qa-warn" : ""}`} type="button" onClick={() => todoAction(todo)}>{todo.kind === "customer" ? "问客户 · 已备好话术" : todo.kind === "internal" && internalWorkKeys(todo).length > 0 ? "确认已复核" : internalWorkKeys(todo).length > 0 ? "复核图纸" : "去处理"}</button>{todo.kind === "blocker" && internalWorkKeys(todo).length > 0 && <button className="qa-btn qa-small" type="button" onClick={() => resolveFoldedInternalWork(todo)}>确认工程已复核</button>}</div>
         </div>)}
       </section>
 
@@ -289,7 +348,7 @@ function candidateDisplay(candidate: StoredDrawingReviewCandidate, field: string
 }
 
 function acceptsAll(item: StoredDrawingReviewItem) {
-  return item.candidates.length > 1 && (item.resolutionMode === "accept_candidates" || item.relation === "different_subject" || item.relation === "scope_uncertain");
+  return item.candidates.length > 1 && item.resolutionMode === "accept_candidates";
 }
 
 function acceptedCandidates(item: StoredDrawingReviewItem): DrawingReviewAcceptedCandidate[] {
@@ -300,7 +359,7 @@ function acceptedCandidates(item: StoredDrawingReviewItem): DrawingReviewAccepte
   }));
 }
 
-function drawingDecision(item: StoredDrawingReviewItem): DrawingReviewDecisionDraft | null {
+export function drawingReviewDecision(item: StoredDrawingReviewItem): DrawingReviewDecisionDraft | null {
   if (acceptsAll(item)) return { action: "accept_candidates", acceptedCandidates: acceptedCandidates(item), note: "集中复核：采纳全部候选" };
   const best = item.candidates.reduce<StoredDrawingReviewCandidate | null>((current, candidate) => !current || (candidate.confidence ?? 0) > (current.confidence ?? 0) ? candidate : current, null);
   if (!best) return null;
@@ -369,7 +428,7 @@ function ReviewEvidenceModal({ entry, close, loadEvidence }: { entry: ReviewEntr
 
 function ReviewRow({ entry, busy, showEvidence, adopt, modify }: { entry: ReviewEntry; busy: boolean; showEvidence: () => void; adopt: () => void; modify: () => void }) {
   const text = reviewEntryText(entry);
-  const canAdopt = entry.kind === "candidate" || drawingDecision(entry.item) !== null;
+  const canAdopt = entry.kind === "candidate" || drawingReviewDecision(entry.item) !== null;
   return <div className="qa-row">
     <div className="qa-c1">{text.title}<span className="qa-cat">{text.category}</span></div>
     <div className="qa-c2">{text.impact}</div>
@@ -435,7 +494,7 @@ export function QuoteReviewWorkbench({
   const adopt = (entry: ReviewEntry) => {
     if (entry.kind === "candidate") return confirmCandidate(entry.candidate);
     const submissions = entry.members.flatMap(({ analysis, item }): QuoteReviewSubmission[] => {
-      const decision = drawingDecision(item);
+      const decision = drawingReviewDecision(item);
       return decision ? [{ analysis, item, decision }] : [];
     });
     if (submissions.length === 1) decideDrawingReview(submissions[0].analysis, submissions[0].item, submissions[0].decision);
@@ -454,7 +513,7 @@ export function QuoteReviewWorkbench({
     const submissions = calm.flatMap((entry): QuoteReviewSubmission[] => {
       if (entry.kind !== "drawing") return [];
       return entry.members.flatMap(({ analysis, item }): QuoteReviewSubmission[] => {
-        const decision = drawingDecision(item);
+        const decision = drawingReviewDecision(item);
         return decision ? [{ analysis, item, decision }] : [];
       });
     });

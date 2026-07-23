@@ -170,6 +170,7 @@ interface BackendOwnerQuoteWorkspace {
 interface BackendOwnerQuoteIssue {
   issue_key: string;
   source_key: string;
+  source_keys?: string[];
   title: string;
   detail: string;
   priority: number;
@@ -792,6 +793,7 @@ function mapOwnerQuoteWorkspace(
   const issue = (item: BackendOwnerQuoteIssue) => ({
     issueKey: item.issue_key,
     sourceKey: item.source_key,
+    sourceKeys: item.source_keys ?? [],
     title: item.title,
     detail: item.detail,
     priority: item.priority,
@@ -1197,6 +1199,22 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
           expected_case_fingerprint: input.expectedCaseFingerprint,
           body: input.body,
           owner_confirmed: input.ownerConfirmed,
+        },
+      );
+    },
+
+    resolveManufacturingWork(token, input) {
+      return mutation(
+        (
+          `/manufacturing-analyses/${encodeURIComponent(input.manufacturingAnalysisId)}`
+          + "/work-items/resolve"
+        ),
+        token,
+        input.commandId,
+        {
+          expected_case_fingerprint: input.expectedCaseFingerprint,
+          work_item_keys: input.workItemKeys,
+          note: input.note,
         },
       );
     },

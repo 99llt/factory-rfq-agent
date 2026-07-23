@@ -526,6 +526,11 @@ class TrialPresenter:
                         else None
                     ),
                     state=projection_state,
+                    resolved_manual_work_keys=(
+                        self._workspace.resolved_manufacturing_work_keys(
+                            manufacturing_analysis.id
+                        )
+                    ),
                 )
             )
         return {
@@ -1176,6 +1181,7 @@ def _present_owner_quote_workspace(
             "detail": item.detail,
             "priority": item.priority,
             "evidence_refs": list(item.evidence_refs),
+            "source_keys": list(item.source_keys),
         }
 
     return {

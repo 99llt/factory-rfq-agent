@@ -279,6 +279,55 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertNotIn("STEP模型", result.missing_inputs)
         self.assertFalse(any("M42" in item for item in result.internal_reviews))
 
+    def test_verified_inspection_requirement_satisfies_anodize_thickness_input(self) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-anodize-thickness",
+            inquiry_id="inquiry-anodize-thickness",
+            latest_message_id="message-anodize-thickness",
+            latest_message_text="100 件，表面处理按图。",
+            fields=(
+                _field(
+                    "material",
+                    "6061-T6",
+                    kind="material",
+                    evidence="drawing:material",
+                ),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:anodize-thickness",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "surface_treatment",
+                    "黑色硬质阳极氧化",
+                    kind="surface_treatment",
+                    evidence="drawing:surface",
+                ),
+                _field(
+                    "inspection_requirement",
+                    "硬质阳极膜厚 20±2 μm，按 ISO 2360 检验",
+                    kind="inspection_requirement",
+                    evidence="drawing:inspection",
+                ),
+            ),
+            drawing_message_id="message-anodize-thickness",
+            analysis_revision_id="revision-anodize-thickness",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="deepseek-v4-pro",
+            input_fingerprint="7" * 64,
+            captured_at=NOW,
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertNotIn("硬质阳极膜厚", result.missing_inputs)
+        self.assertFalse(any("膜厚" in item for item in result.customer_questions))
+
     def test_authoritative_inquiry_fact_supersedes_legacy_drawing_observation(
         self,
     ) -> None:

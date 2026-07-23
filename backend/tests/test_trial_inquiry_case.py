@@ -18,6 +18,9 @@ from factory_rfq.trial.contracts import (
     DrawingAnalysisSnapshot,
     DrawingFactSnapshot,
     DrawingPackageSnapshot,
+    DrawingReviewCandidateSnapshot,
+    DrawingReviewItemSnapshot,
+    DrawingReviewType,
 )
 from factory_rfq.trial.inquiry_case import (
     InquiryFieldSource,
@@ -187,6 +190,84 @@ class InquiryCaseSnapshotTests(unittest.TestCase):
         self.assertEqual(
             {item.status for item in material_rows},
             {InquiryFieldStatus.UNCERTAIN, InquiryFieldStatus.MISSING},
+        )
+
+    def test_review_candidate_uses_the_same_quote_field_mapping_as_verified_facts(self) -> None:
+        message = CustomerMessage(
+            id="message-tolerance-review",
+            conversation_id="conversation-tolerance-review",
+            source_message_id="source-tolerance-review",
+            redacted_text="请按图报价，数量 100 件。",
+            received_at=NOW,
+            accepted_for_processing=True,
+        )
+        conversation = ConversationView(
+            id="conversation-tolerance-review",
+            inquiry_id="inquiry-tolerance-review",
+            customer_ref="customer-tolerance-review",
+            status=ConversationStatus.OPEN,
+            closure_reason=None,
+            reopened_from_conversation_id=None,
+            messages=(message,),
+            responses=(),
+            requirements=(),
+            evaluations=(),
+            guided_fields=(),
+            owner_tasks=(),
+        )
+        sha256 = "c" * 64
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-tolerance-review",
+            attachment_sha256=sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_low_confidence:dimensional_tolerance",),
+            parser_version="fixture-v1",
+            review_items=(
+                DrawingReviewItemSnapshot(
+                    id="review-dimensional-tolerance",
+                    review_type=DrawingReviewType.UNCERTAIN,
+                    code="drawing_fact_low_confidence",
+                    severity="blocker",
+                    affected_field="dimensional_tolerance",
+                    candidates=(
+                        DrawingReviewCandidateSnapshot(
+                            id="candidate-dimensional-tolerance",
+                            value="Ø39.5 ±0.1 mm",
+                            confidence=0.82,
+                        ),
+                    ),
+                    relation="scope_uncertain",
+                    resolution_mode="choose_one",
+                ),
+            ),
+        )
+
+        snapshot = build_inquiry_case_snapshot(
+            conversation=conversation,
+            drawing_package=DrawingPackageSnapshot(
+                message_id=message.id,
+                analysis_revision_id="drawing-revision-tolerance-review",
+                analyses=(analysis,),
+                decisions=(),
+                pending=False,
+            ),
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+
+        self.assertTrue(
+            any(
+                item.field == "tolerance"
+                and item.status is InquiryFieldStatus.UNCERTAIN
+                and item.value == "Ø39.5 ±0.1 mm"
+                for item in snapshot.fields
+            )
+        )
+        self.assertFalse(
+            any(item.field == "dimensional_tolerance" for item in snapshot.fields)
         )
 
     def test_authoritative_requirements_override_stale_trial_candidates(self) -> None:

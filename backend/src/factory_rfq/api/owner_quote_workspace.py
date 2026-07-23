@@ -133,6 +133,7 @@ class OwnerQuoteIssue:
     detail: str
     priority: int
     evidence_refs: tuple[str, ...]
+    source_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +183,7 @@ def project_owner_quote_workspace(
     *,
     part_summary: PartSummaryCard | None = None,
     state: WorkspaceProjectionState | None = None,
+    resolved_manual_work_keys: tuple[str, ...] = (),
 ) -> OwnerQuoteWorkspace:
     """Project the persisted manufacturing result without doing any I/O."""
 
@@ -190,18 +192,37 @@ def project_owner_quote_workspace(
         quote_estimate=quote_estimate,
         state=state,
     )
-    quote_blockers = _quote_blockers(analysis)
     customer_questions = _text_issues(
         analysis.customer_questions,
         title="向客户确认",
         impact_code=ManualWorkType.CUSTOMER_QUESTION.value,
         starting_priority=70,
+        work_items=tuple(
+            item
+            for item in analysis.manual_work_items
+            if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        ),
     )
-    internal_reviews = _text_issues(
+    projected_internal_reviews = _text_issues(
         analysis.internal_reviews,
         title="内部工程复核",
         impact_code=ManualWorkType.INTERNAL_ENGINEERING.value,
         starting_priority=80,
+        work_items=tuple(
+            item
+            for item in analysis.manual_work_items
+            if item.work_type is ManualWorkType.INTERNAL_ENGINEERING
+            and item.key not in resolved_manual_work_keys
+        ),
+        suppress_fallback=bool(resolved_manual_work_keys),
+    )
+    quote_blockers = _quote_blockers(
+        analysis,
+        customer_questions=customer_questions,
+    )
+    quote_blockers, internal_reviews = _fold_internal_reviews_into_drawing_blocker(
+        quote_blockers,
+        projected_internal_reviews,
     )
     trusted_quote = (
         quote_estimate
@@ -212,10 +233,18 @@ def project_owner_quote_workspace(
         else None
     )
     reliable_costs = trusted_quote is not None
+    effective_quote_status = analysis.quote_status
+    if (
+        effective_quote_status is QuoteAnalysisStatus.PRELIMINARY_READY
+        and not analysis.missing_inputs
+        and not internal_reviews
+        and not quote_blockers
+    ):
+        effective_quote_status = QuoteAnalysisStatus.FORMAL_READY
     quote_actions_allowed = (
         freshness is WorkspaceFreshness.FRESH
         and reliable_costs
-        and analysis.quote_status is QuoteAnalysisStatus.FORMAL_READY
+        and effective_quote_status is QuoteAnalysisStatus.FORMAL_READY
         and not quote_blockers
     )
     return OwnerQuoteWorkspace(
@@ -225,7 +254,7 @@ def project_owner_quote_workspace(
         case_fingerprint=analysis.case_fingerprint,
         freshness=freshness,
         freshness_reason=freshness_reason,
-        quote_status=analysis.quote_status,
+        quote_status=effective_quote_status,
         quantity=quote_estimate.quantity if quote_estimate is not None else None,
         requested_delivery=(
             quote_estimate.requested_delivery if quote_estimate is not None else None
@@ -282,28 +311,76 @@ def _text_issues(
     title: str,
     impact_code: str,
     starting_priority: int,
+    work_items: tuple[ManualWorkItem, ...] = (),
+    suppress_fallback: bool = False,
 ) -> tuple[OwnerQuoteIssue, ...]:
-    return _merge_issues(
-        tuple(
-            OwnerQuoteIssue(
-                issue_key=QuoteIssueKey.from_parts(
-                    field=title,
-                    candidate_values=(value,),
-                    impact_code=impact_code,
-                ),
-                source_key=f"{impact_code}:{index}",
-                title=title,
-                detail=value,
-                priority=max(0, starting_priority - index),
-                evidence_refs=(),
+    active_items = tuple(
+        item
+        for item in work_items
+        if item.state is ManualWorkState.OPEN
+    )
+    unique_values = tuple(
+        dict.fromkeys(
+            (
+                item.detail.strip()
+                for item in active_items
+                if item.detail.strip()
             )
-            for index, value in enumerate(values)
+            if active_items
+            else (
+                value.strip()
+                for value in (() if suppress_fallback else values)
+                if value.strip()
+            )
         )
+    )
+    if not unique_values:
+        return ()
+    source_keys = tuple(dict.fromkeys(item.key for item in active_items))
+    subject_scope = "|".join(
+        sorted(
+            {
+                _normalized_text(item.subject_ref)
+                for item in active_items
+                if item.subject_ref is not None
+            }
+        )
+    )
+    return (
+        OwnerQuoteIssue(
+            issue_key=QuoteIssueKey.from_parts(
+                field=title,
+                candidate_values=unique_values,
+                subject_ref=subject_scope or None,
+                impact_code=impact_code,
+            ),
+            source_key=(
+                source_keys[0]
+                if len(source_keys) == 1
+                else f"{impact_code}:group"
+            ),
+            title=title,
+            detail="；".join(unique_values),
+            priority=max(
+                (item.priority for item in active_items),
+                default=starting_priority,
+            ),
+            evidence_refs=tuple(
+                dict.fromkeys(
+                    ref
+                    for item in active_items
+                    for ref in item.evidence_refs
+                )
+            ),
+            source_keys=source_keys,
+        ),
     )
 
 
 def _quote_blockers(
     analysis: ManufacturingAnalysisSnapshot,
+    *,
+    customer_questions: tuple[OwnerQuoteIssue, ...] = (),
 ) -> tuple[OwnerQuoteIssue, ...]:
     open_blockers = tuple(
         item
@@ -311,15 +388,39 @@ def _quote_blockers(
         if item.work_type is ManualWorkType.QUOTE_BLOCKER
         and item.state is ManualWorkState.OPEN
     )
+    covered_customer_blockers = tuple(
+        item
+        for item in open_blockers
+        if item.key.startswith("quote-blocker:drawing-review:")
+        and _drawing_customer_blocker_is_covered(item, customer_questions)
+    )
     drawing_blockers = tuple(
         item
         for item in open_blockers
         if item.key.startswith("quote-blocker:drawing-review:")
+        and item not in covered_customer_blockers
     )
-    direct_blockers = tuple(item for item in open_blockers if item not in drawing_blockers)
+    generic_customer_blockers = tuple(
+        item
+        for item in open_blockers
+        if item.key == "quote-blocker:customer-input"
+        and customer_questions
+    )
+    direct_blockers = tuple(
+        item
+        for item in open_blockers
+        if item not in drawing_blockers
+        and item not in covered_customer_blockers
+        and item not in generic_customer_blockers
+    )
+    customer_blocker = _customer_question_blocker(
+        customer_questions,
+        (*covered_customer_blockers, *generic_customer_blockers),
+    )
     return _merge_issues(
         (
             *_business_drawing_blockers(drawing_blockers),
+            *((customer_blocker,) if customer_blocker is not None else ()),
             *(
             OwnerQuoteIssue(
                 issue_key=QuoteIssueKey.from_parts(
@@ -342,11 +443,46 @@ def _quote_blockers(
     )
 
 
+def _customer_question_blocker(
+    customer_questions: tuple[OwnerQuoteIssue, ...],
+    source_blockers: tuple[ManualWorkItem, ...],
+) -> OwnerQuoteIssue | None:
+    if not customer_questions or not source_blockers:
+        return None
+    question = customer_questions[0]
+    return OwnerQuoteIssue(
+        issue_key=question.issue_key,
+        source_key=min(item.key for item in source_blockers),
+        title=question.title,
+        detail=question.detail,
+        priority=max(item.priority for item in source_blockers),
+        evidence_refs=tuple(
+            dict.fromkeys(
+                (
+                    *question.evidence_refs,
+                    *(
+                        ref
+                        for item in source_blockers
+                        for ref in item.evidence_refs
+                    ),
+                )
+            )
+        ),
+        source_keys=question.source_keys,
+    )
+
+
 _DRAWING_CUSTOMER_INPUT_LABELS = {
     "drawing_requires_3d_model": "与图纸版本一致的 STEP 模型",
     "drawing_unit_not_declared": "图纸单位",
     "declared_unit": "图纸标注单位",
     "cad_unit": "3D 模型单位",
+}
+_DRAWING_CUSTOMER_INPUT_KEYWORDS = {
+    "drawing_requires_3d_model": ("step", "3d 模型", "三维模型"),
+    "drawing_unit_not_declared": ("单位",),
+    "declared_unit": ("单位",),
+    "cad_unit": ("单位",),
 }
 
 _DRAWING_ENGINEERING_LABELS = {
@@ -363,6 +499,21 @@ _DRAWING_ENGINEERING_LABELS = {
     "heat_treatment": "热处理要求",
     "inspection_requirement": "检验要求",
 }
+
+
+def _drawing_customer_blocker_is_covered(
+    item: ManualWorkItem,
+    customer_questions: tuple[OwnerQuoteIssue, ...],
+) -> bool:
+    keywords = _DRAWING_CUSTOMER_INPUT_KEYWORDS.get(
+        _normalized_text(item.affected_field or "")
+    )
+    if not keywords:
+        return False
+    question_text = _normalized_text(
+        " ".join(question.detail for question in customer_questions)
+    )
+    return any(_normalized_text(keyword) in question_text for keyword in keywords)
 
 
 def _business_drawing_blockers(
@@ -432,6 +583,64 @@ def _business_drawing_blockers(
             )
         )
     return tuple(grouped)
+
+
+def _fold_internal_reviews_into_drawing_blocker(
+    quote_blockers: tuple[OwnerQuoteIssue, ...],
+    internal_reviews: tuple[OwnerQuoteIssue, ...],
+) -> tuple[tuple[OwnerQuoteIssue, ...], tuple[OwnerQuoteIssue, ...]]:
+    if not internal_reviews:
+        return quote_blockers, internal_reviews
+    drawing_engineering_index = next(
+        (
+            index
+            for index, item in enumerate(quote_blockers)
+            if item.source_key == "quote-blocker:drawing-engineering-review"
+        ),
+        None,
+    )
+    if drawing_engineering_index is None:
+        return quote_blockers, internal_reviews
+    engineering = quote_blockers[drawing_engineering_index]
+    internal_detail = "；".join(
+        dict.fromkeys(item.detail for item in internal_reviews)
+    )
+    consolidated = OwnerQuoteIssue(
+        issue_key=QuoteIssueKey.from_parts(
+            field="drawing_engineering_review",
+            candidate_values=(
+                engineering.detail,
+                *(str(item.issue_key) for item in internal_reviews),
+            ),
+            impact_code=ManualWorkType.QUOTE_BLOCKER.value,
+        ),
+        source_key=engineering.source_key,
+        title=engineering.title,
+        detail=f"{engineering.detail}；内部工程同时复核：{internal_detail}",
+        priority=max(
+            engineering.priority,
+            *(item.priority for item in internal_reviews),
+        ),
+        evidence_refs=tuple(
+            dict.fromkeys(
+                (
+                    *engineering.evidence_refs,
+                    *(ref for item in internal_reviews for ref in item.evidence_refs),
+                )
+            )
+        ),
+        source_keys=tuple(
+            dict.fromkeys(
+                (
+                    *engineering.source_keys,
+                    *(key for item in internal_reviews for key in item.source_keys),
+                )
+            )
+        ),
+    )
+    updated = list(quote_blockers)
+    updated[drawing_engineering_index] = consolidated
+    return tuple(updated), ()
 
 
 def _cost_drivers(
@@ -580,5 +789,8 @@ def _merge_issues(items: tuple[OwnerQuoteIssue, ...]) -> tuple[OwnerQuoteIssue, 
             detail=existing.detail,
             priority=max(existing.priority, item.priority),
             evidence_refs=tuple(dict.fromkeys((*existing.evidence_refs, *item.evidence_refs))),
+            source_keys=tuple(
+                dict.fromkeys((*existing.source_keys, *item.source_keys))
+            ),
         )
     return tuple(sorted(merged.values(), key=lambda item: (-item.priority, item.source_key)))

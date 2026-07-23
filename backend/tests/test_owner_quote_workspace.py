@@ -165,8 +165,12 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(workspace.cost_drivers), 3)
         self.assertEqual(len(workspace.risks), 5)
         self.assertEqual(len(workspace.quote_blockers), 4)
-        self.assertEqual(len(workspace.customer_questions), 2)
-        self.assertEqual(len(workspace.internal_reviews), 4)
+        self.assertEqual(len(workspace.customer_questions), 1)
+        self.assertEqual(len(workspace.internal_reviews), 1)
+        self.assertIn("确认数量", workspace.customer_questions[0].detail)
+        self.assertIn("确认交期", workspace.customer_questions[0].detail)
+        for review in ("复核A", "复核B", "复核C", "复核D"):
+            self.assertIn(review, workspace.internal_reviews[0].detail)
         self.assertEqual(
             [item.source_key for item in workspace.quote_blockers],
             ["blocker-2", "blocker-4", "blocker-3", "blocker-1"],
@@ -175,6 +179,35 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
             [item.source_key for item in workspace.risks],
             ["risk-2", "risk-4", "risk-3", "risk-1", "risk-5"],
         )
+
+    def test_resolved_internal_work_is_removed_and_readiness_is_recomputed(self) -> None:
+        internal_work = ManualWorkItem(
+            key="internal-engineering:thread-gauge",
+            work_type=ManualWorkType.INTERNAL_ENGINEERING,
+            title="内部工程复核",
+            detail="确认特殊螺纹刀具与检测方式",
+            priority=80,
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+        )
+        analysis = replace(
+            _analysis(),
+            missing_inputs=(),
+            internal_reviews=(internal_work.detail,),
+            manual_work_items=(internal_work,),
+            quote_status=QuoteAnalysisStatus.PRELIMINARY_READY,
+        )
+
+        before = project_owner_quote_workspace(analysis)
+        after = project_owner_quote_workspace(
+            analysis,
+            resolved_manual_work_keys=(internal_work.key,),
+        )
+
+        self.assertEqual(before.internal_reviews[0].source_keys, (internal_work.key,))
+        self.assertEqual(after.internal_reviews, ())
+        self.assertEqual(after.next_actions, ())
+        self.assertEqual(after.quote_status, QuoteAnalysisStatus.FORMAL_READY)
 
     def test_same_quote_issue_merges_evidence_instead_of_creating_duplicates(self) -> None:
         shared = {
@@ -402,6 +435,175 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(workspace.internal_reviews), 1)
         self.assertEqual(len(workspace.next_actions), 2)
 
+    def test_customer_and_internal_actions_are_grouped_without_parent_blocker_duplicates(
+        self,
+    ) -> None:
+        customer_blocker = ManualWorkItem(
+            key="quote-blocker:customer-input",
+            work_type=ManualWorkType.QUOTE_BLOCKER,
+            title="报价条件尚未齐全",
+            detail="等待客户补充：STEP模型、硬质阳极膜厚",
+            priority=100,
+            owner_action_required=False,
+            state=ManualWorkState.OPEN,
+        )
+        analysis = replace(
+            _analysis(),
+            customer_questions=(
+                "请提供与当前图纸版本一致的 STEP 模型。",
+                "请确认硬质阳极的膜厚要求。",
+            ),
+            internal_reviews=(
+                "确认 M42×4(P1) 的螺纹定义、刀具与检测方式",
+                "确认阳极前螺纹预留量、遮蔽和通止规方案",
+            ),
+            manual_work_items=(customer_blocker,),
+        )
+
+        workspace = project_owner_quote_workspace(analysis)
+
+        self.assertEqual(len(workspace.customer_questions), 1)
+        self.assertEqual(len(workspace.internal_reviews), 1)
+        self.assertEqual(len(workspace.next_actions), 2)
+        self.assertEqual(len(workspace.quote_blockers), 1)
+        self.assertEqual(
+            workspace.quote_blockers[0].issue_key,
+            workspace.customer_questions[0].issue_key,
+        )
+        self.assertIn("STEP", workspace.customer_questions[0].detail)
+        self.assertIn("膜厚", workspace.customer_questions[0].detail)
+        self.assertIn("M42", workspace.internal_reviews[0].detail)
+        self.assertIn("预留量", workspace.internal_reviews[0].detail)
+
+    def test_drawing_customer_blocker_is_not_repeated_when_reply_already_asks_for_it(
+        self,
+    ) -> None:
+        drawing_step_blocker = ManualWorkItem(
+            key="quote-blocker:drawing-review:step-model",
+            work_type=ManualWorkType.QUOTE_BLOCKER,
+            title="报价关键图纸项待确认",
+            detail="drawing_requires_3d_model 尚无可安全采用的候选值",
+            priority=100,
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+            affected_field="drawing_requires_3d_model",
+            evidence_refs=("drawing:step-note",),
+        )
+        workspace = project_owner_quote_workspace(
+            replace(
+                _analysis(),
+                customer_questions=("请提供与当前图纸版本一致的 STEP 模型。",),
+                manual_work_items=(drawing_step_blocker,),
+            )
+        )
+
+        self.assertEqual(len(workspace.customer_questions), 1)
+        self.assertEqual(len(workspace.quote_blockers), 1)
+        self.assertEqual(
+            workspace.quote_blockers[0].issue_key,
+            workspace.customer_questions[0].issue_key,
+        )
+        self.assertEqual(workspace.quote_blockers[0].priority, 100)
+        self.assertEqual(len(workspace.next_actions), 1)
+        self.assertIn("STEP", workspace.next_actions[0].detail)
+
+    def test_grouped_work_issue_key_changes_when_subject_scope_changes(self) -> None:
+        def projected(subject_ref: str):
+            item = ManualWorkItem(
+                key=f"internal-engineering:{subject_ref}",
+                work_type=ManualWorkType.INTERNAL_ENGINEERING,
+                title="内部工程复核",
+                detail="确认螺纹检测方案",
+                priority=80,
+                owner_action_required=True,
+                state=ManualWorkState.OPEN,
+                subject_ref=subject_ref,
+            )
+            return project_owner_quote_workspace(
+                replace(
+                    _analysis(),
+                    internal_reviews=(item.detail,),
+                    manual_work_items=(item,),
+                )
+            ).internal_reviews[0]
+
+        self.assertNotEqual(
+            projected("main-thread").issue_key,
+            projected("side-thread").issue_key,
+        )
+
+    def test_drawing_engineering_blocker_folds_internal_review_into_one_todo(
+        self,
+    ) -> None:
+        drawing_blocker = ManualWorkItem(
+            key="quote-blocker:drawing-review:thread",
+            work_type=ManualWorkType.QUOTE_BLOCKER,
+            title="报价关键图纸项待确认",
+            detail="thread：M42×4(P1)-6g",
+            priority=100,
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+            affected_field="thread",
+        )
+        internal = ManualWorkItem(
+            key="internal-engineering:thread-gauge",
+            work_type=ManualWorkType.INTERNAL_ENGINEERING,
+            title="内部工程复核",
+            detail="确认特殊螺纹刀具与检测方式",
+            priority=80,
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+        )
+
+        workspace = project_owner_quote_workspace(
+            replace(
+                _analysis(),
+                internal_reviews=(internal.detail,),
+                manual_work_items=(drawing_blocker, internal),
+            )
+        )
+
+        self.assertEqual(len(workspace.quote_blockers), 1)
+        self.assertEqual(workspace.internal_reviews, ())
+        self.assertEqual(workspace.next_actions, ())
+        self.assertIn(internal.detail, workspace.quote_blockers[0].detail)
+
+    def test_folded_engineering_issue_key_keeps_internal_subject_scope(self) -> None:
+        drawing_blocker = ManualWorkItem(
+            key="quote-blocker:drawing-review:thread",
+            work_type=ManualWorkType.QUOTE_BLOCKER,
+            title="报价关键图纸项待确认",
+            detail="thread 尚需核对",
+            priority=100,
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+            affected_field="thread",
+        )
+
+        def projected(subject_ref: str):
+            internal = ManualWorkItem(
+                key=f"internal-engineering:{subject_ref}",
+                work_type=ManualWorkType.INTERNAL_ENGINEERING,
+                title="内部工程复核",
+                detail="确认螺纹检测方案",
+                priority=80,
+                owner_action_required=True,
+                state=ManualWorkState.OPEN,
+                subject_ref=subject_ref,
+            )
+            return project_owner_quote_workspace(
+                replace(
+                    _analysis(),
+                    internal_reviews=(internal.detail,),
+                    manual_work_items=(drawing_blocker, internal),
+                )
+            ).quote_blockers[0]
+
+        self.assertNotEqual(
+            projected("main-thread").issue_key,
+            projected("side-thread").issue_key,
+        )
+
     def test_partial_cost_estimate_cannot_leak_unreliable_price_or_margin(self) -> None:
         estimate = QuoteEstimate(
             case_fingerprint="a" * 64,
@@ -507,7 +709,7 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
         self.assertEqual(workspace.core_conclusions, analysis.core_conclusions)
         self.assertEqual(workspace.missing_inputs, analysis.missing_inputs)
         self.assertEqual(workspace.recommended_reply, analysis.recommended_reply)
-        self.assertEqual(len(workspace.next_actions), 3)
+        self.assertEqual(len(workspace.next_actions), 2)
         self.assertTrue(workspace.technical_trace.available)
         self.assertEqual(
             dict(workspace.technical_trace.counts),

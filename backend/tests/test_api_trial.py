@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from itertools import count
 
@@ -12,7 +13,13 @@ from factory_rfq.application.inquiry_module import InquiryModule
 from factory_rfq.domain.commands import ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied
 from factory_rfq.domain.risk import ManualOnlyRiskPolicy
-from factory_rfq.manufacturing import ManufacturingAnalysisModule
+from factory_rfq.manufacturing import (
+    ManualWorkItem,
+    ManualWorkState,
+    ManualWorkType,
+    ManufacturingAnalysisModule,
+    QuoteAnalysisStatus,
+)
 from factory_rfq.trial.application import (
     TrialCommandService,
     TrialReplayRequiresEvaluation,
@@ -277,6 +284,60 @@ class ApiTrialTests(unittest.TestCase):
             )
         )
         return run.id
+
+    def test_owner_can_resolve_grouped_internal_engineering_work(self) -> None:
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-internal-review",
+                customer_ref="trial-customer",
+                redacted_text="6061 铝件，100件，请报价。",
+                received_at=NOW,
+            )
+        )
+        case = build_inquiry_case_snapshot(
+            conversation=self.workspace.view_conversation(receipt.conversation_id),
+            drawing_package=None,
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+        base = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+        work = ManualWorkItem(
+            key="internal-engineering:fixture",
+            work_type=ManualWorkType.INTERNAL_ENGINEERING,
+            title="内部工程复核",
+            detail="确认装夹和检测能力",
+            priority=80,
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+        )
+        analysis = replace(
+            base,
+            missing_inputs=(),
+            internal_reviews=(work.detail,),
+            manual_work_items=(work,),
+            quote_status=QuoteAnalysisStatus.PRELIMINARY_READY,
+        )
+        self.workspace.record_manufacturing_analysis(analysis)
+
+        response = self.client.post(
+            (
+                f"/api/v1/trial/manufacturing-analyses/{analysis.id}"
+                "/work-items/resolve"
+            ),
+            headers=self._headers("resolve-internal-review"),
+            json={
+                "expected_case_fingerprint": analysis.case_fingerprint,
+                "work_item_keys": [work.key],
+                "note": "已确认工厂能力可满足",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        projected = response.json()["inquiry"]["owner_quote_workspace"]
+        self.assertEqual(projected["internal_reviews"], [])
+        self.assertEqual(projected["quote_status"], "formal_ready")
 
     def test_owner_message_is_redacted_and_queued_without_running_agent(self) -> None:
         response = self.client.post(

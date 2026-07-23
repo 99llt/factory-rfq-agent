@@ -9,7 +9,12 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from factory_rfq.domain.model import ArchivedAttachmentRef
-from factory_rfq.manufacturing import ManufacturingAnalysisModule
+from factory_rfq.manufacturing import (
+    ManualWorkState,
+    ManualWorkType,
+    ManufacturingAnalysisModule,
+    QuoteAnalysisStatus,
+)
 from factory_rfq.trial.contracts import (
     AgentRunSpec,
     CandidateRequirementInput,
@@ -33,6 +38,7 @@ from factory_rfq.trial.contracts import (
     NodeStatus,
     ReceiveCustomerMessage,
     ReplayOutput,
+    ResolveManufacturingWork,
     ResponseEvaluationInput,
     SettleDrawingReanalysis,
     SettleInitialDrawingAnalysis,
@@ -153,6 +159,83 @@ class TrialWorkspaceTests(unittest.TestCase):
             reloaded.latest_manufacturing_analysis(receipt.conversation_id),
             analysis,
         )
+
+    def test_manufacturing_work_resolution_is_append_only_idempotent_and_reloads(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        receipt = self.receive(
+            workspace,
+            source_message_id="source-manufacturing-resolution",
+            text="请报价100件。",
+        )
+        case = build_inquiry_case_snapshot(
+            conversation=workspace.view_conversation(receipt.conversation_id),
+            drawing_package=None,
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW,
+        )
+        base = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+        work = replace(
+            base.manual_work_items[0],
+            key="internal-engineering:fixture",
+            work_type=ManualWorkType.INTERNAL_ENGINEERING,
+            title="内部工程复核",
+            detail="确认装夹方案",
+            owner_action_required=True,
+            state=ManualWorkState.OPEN,
+        )
+        analysis = replace(
+            base,
+            internal_reviews=(work.detail,),
+            manual_work_items=(work,),
+            quote_status=QuoteAnalysisStatus.PRELIMINARY_READY,
+        )
+        workspace.record_manufacturing_analysis(analysis)
+        command = ResolveManufacturingWork(
+            command_id="resolve-manufacturing-001",
+            conversation_id=receipt.conversation_id,
+            manufacturing_analysis_id=analysis.id,
+            expected_case_fingerprint=analysis.case_fingerprint,
+            work_item_keys=(work.key,),
+            note="夹具与检测方案可行",
+            resolved_by="owner",
+            resolved_at=NOW + timedelta(minutes=1),
+        )
+
+        first = workspace.resolve_manufacturing_work(command)
+        duplicate = workspace.resolve_manufacturing_work(
+            replace(command, resolved_at=command.resolved_at + timedelta(seconds=5))
+        )
+        reloaded = self.make_workspace(store)
+
+        self.assertEqual(first, duplicate)
+        self.assertEqual(
+            reloaded.resolved_manufacturing_work_keys(analysis.id),
+            (work.key,),
+        )
+        carried_work = replace(
+            work,
+            key="internal-engineering:fixture-v2",
+        )
+        refreshed_analysis = replace(
+            analysis,
+            id="manufacturing-analysis:refreshed",
+            case_fingerprint="b" * 64,
+            manual_work_items=(carried_work,),
+        )
+        workspace.record_manufacturing_analysis(refreshed_analysis)
+        self.assertEqual(
+            workspace.resolved_manufacturing_work_keys(refreshed_analysis.id),
+            (carried_work.key,),
+        )
+        with self.assertRaises(TrialIdempotencyConflict):
+            workspace.resolve_manufacturing_work(
+                replace(command, note="复用命令但修改说明")
+            )
 
     def test_public_channel_to_worker_interface_preserves_only_recent_four_turns(self) -> None:
         workspace = self.make_workspace()

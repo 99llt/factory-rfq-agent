@@ -29,6 +29,7 @@ from factory_rfq.trial.contracts import (
     ReceiveCustomerMessage,
     ReplayRunner,
     RequestDrawingReanalysis,
+    ResolveManufacturingWork,
     ResponseEvaluationInput,
     SendOwnerReply,
     TrialAgentAction,
@@ -242,6 +243,33 @@ class TrialCommandService:
             ),
         )
         return response.conversation_id
+
+    def resolve_manufacturing_work(
+        self,
+        *,
+        command_id: str,
+        actor: Actor,
+        manufacturing_analysis_id: str,
+        expected_case_fingerprint: str,
+        work_item_keys: tuple[str, ...],
+        note: str,
+    ) -> str:
+        analysis = self._workspace.manufacturing_analysis(
+            manufacturing_analysis_id
+        )
+        resolution = self._workspace.resolve_manufacturing_work(
+            ResolveManufacturingWork(
+                command_id=command_id,
+                conversation_id=analysis.conversation_id,
+                manufacturing_analysis_id=analysis.id,
+                expected_case_fingerprint=expected_case_fingerprint,
+                work_item_keys=work_item_keys,
+                note=note,
+                resolved_by=actor.id,
+                resolved_at=self._clock(),
+            )
+        )
+        return resolution.conversation_id
 
     def _submit_initial_drawing_analysis(
         self,

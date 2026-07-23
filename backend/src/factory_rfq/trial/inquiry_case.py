@@ -207,7 +207,7 @@ def build_inquiry_case_snapshot(
             for fact in analysis.facts:
                 fields.append(
                     InquiryFieldSnapshot(
-                        field=_DRAWING_FIELD_MAP.get(fact.kind, fact.kind),
+                        field=_quote_field_for_drawing_kind(fact.kind),
                         value=fact.value,
                         source=InquiryFieldSource.DRAWING,
                         status=(
@@ -232,7 +232,9 @@ def build_inquiry_case_snapshot(
                 for candidate in review.candidates:
                     fields.append(
                         InquiryFieldSnapshot(
-                            field=review.affected_field or review.code,
+                            field=_quote_field_for_drawing_kind(
+                                review.affected_field or review.code
+                            ),
                             value=candidate.value,
                             source=InquiryFieldSource.DRAWING,
                             status=(
@@ -262,7 +264,9 @@ def build_inquiry_case_snapshot(
             for value in resolved_values:
                 fields.append(
                     InquiryFieldSnapshot(
-                        field=affected_field or decision.review_item_id,
+                        field=_quote_field_for_drawing_kind(
+                            affected_field or decision.review_item_id
+                        ),
                         value=value,
                         source=InquiryFieldSource.OWNER,
                         status=InquiryFieldStatus.CONFIRMED,
@@ -455,6 +459,10 @@ def _is_drawing_derived(field: InquiryFieldSnapshot) -> bool:
     return field.source is InquiryFieldSource.DRAWING or any(
         ref.startswith("drawing-review-decision:") for ref in field.evidence_refs
     )
+
+
+def _quote_field_for_drawing_kind(kind: str) -> str:
+    return _DRAWING_FIELD_MAP.get(kind, kind)
 
 
 def _normalized_field_value(value: str) -> str:

@@ -142,6 +142,7 @@ export type CostDataCompleteness = "none" | "partial" | "complete";
 export interface OwnerQuoteIssue {
   issueKey: string;
   sourceKey: string;
+  sourceKeys: string[];
   title: string;
   detail: string;
   priority: number;
@@ -555,6 +556,7 @@ export interface TrialConsoleGateway {
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
   sendOwnerReply(token: string, input: { commandId: string; conversationId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; body: string; ownerConfirmed: true }): Promise<TrialSnapshot>;
+  resolveManufacturingWork(token: string, input: { commandId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; workItemKeys: string[]; note: string }): Promise<TrialSnapshot>;
   decideDrawingReview(token: string, input: DrawingReviewDecisionInput): Promise<TrialSnapshot>;
   requestDrawingReanalysis(token: string, input: { commandId: string; messageId: string; expectedAnalysisRevisionId: string }): Promise<TrialSnapshot>;
   fetchDrawingEvidenceImage(token: string, input: { messageId: string; analysisRevisionId: string; evidenceReference: string; mode: "crop" | "page" }): Promise<Blob>;

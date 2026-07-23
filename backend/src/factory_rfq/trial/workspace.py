@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -13,6 +14,9 @@ from uuid import uuid4
 
 from factory_rfq.domain.model import ArchivedAttachmentRef, InquiryView
 from factory_rfq.manufacturing.contracts import (
+    ManualWorkItem,
+    ManualWorkState,
+    ManualWorkType,
     ManufacturingAnalysisSnapshot,
     manufacturing_analysis_from_payload,
     manufacturing_analysis_payload,
@@ -58,6 +62,7 @@ from factory_rfq.trial.contracts import (
     EvaluationVerdict,
     FrozenDrawingInput,
     InboundChannel,
+    ManufacturingWorkResolution,
     MessageReceipt,
     MessageSafety,
     NodeObservation,
@@ -70,6 +75,7 @@ from factory_rfq.trial.contracts import (
     ReplayReport,
     ReplayRunner,
     RequestDrawingReanalysis,
+    ResolveManufacturingWork,
     ResponseEvaluation,
     ResponseEvaluationInput,
     ResponseOrigin,
@@ -257,6 +263,15 @@ class _State:
     manufacturing_refresh_work_id_by_command: dict[str, str] = field(
         default_factory=dict
     )
+    manufacturing_work_resolutions: dict[str, ManufacturingWorkResolution] = field(
+        default_factory=dict
+    )
+    manufacturing_work_resolution_ids_by_analysis: dict[str, list[str]] = field(
+        default_factory=dict
+    )
+    manufacturing_work_resolution_id_by_command: dict[str, str] = field(
+        default_factory=dict
+    )
     owner_reply_response_id_by_command: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self) -> _State:
@@ -356,6 +371,18 @@ class _State:
             },
             manufacturing_refresh_work_id_by_command=dict(
                 self.manufacturing_refresh_work_id_by_command
+            ),
+            manufacturing_work_resolutions=dict(
+                self.manufacturing_work_resolutions
+            ),
+            manufacturing_work_resolution_ids_by_analysis={
+                key: list(value)
+                for key, value in (
+                    self.manufacturing_work_resolution_ids_by_analysis.items()
+                )
+            },
+            manufacturing_work_resolution_id_by_command=dict(
+                self.manufacturing_work_resolution_id_by_command
             ),
             owner_reply_response_id_by_command=dict(
                 self.owner_reply_response_id_by_command
@@ -2631,6 +2658,16 @@ class TrialWorkspace:
         ids = state.manufacturing_analysis_ids_by_conversation.get(conversation_id, ())
         return state.manufacturing_analyses[ids[-1]] if ids else None
 
+    def manufacturing_analysis(
+        self,
+        manufacturing_analysis_id: str,
+    ) -> ManufacturingAnalysisSnapshot:
+        state = self._load()
+        analysis = state.manufacturing_analyses.get(manufacturing_analysis_id)
+        if analysis is None:
+            raise KeyError(manufacturing_analysis_id)
+        return analysis
+
     def manufacturing_analysis_history(
         self,
         conversation_id: str,
@@ -2643,6 +2680,106 @@ class TrialWorkspace:
                 conversation_id,
                 (),
             )
+        )
+
+    def resolve_manufacturing_work(
+        self,
+        command: ResolveManufacturingWork,
+    ) -> ManufacturingWorkResolution:
+        """Resolve typed internal-engineering work without mutating its analysis."""
+
+        for _ in range(20):
+            state = self._load()
+            self._conversation(state, command.conversation_id)
+            existing_id = state.manufacturing_work_resolution_id_by_command.get(
+                command.command_id
+            )
+            if existing_id is not None:
+                existing = state.manufacturing_work_resolutions[existing_id]
+                if _same_manufacturing_work_resolution(existing, command):
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "manufacturing work resolution command id was reused "
+                    "with different content"
+                )
+            analysis = state.manufacturing_analyses.get(
+                command.manufacturing_analysis_id
+            )
+            if (
+                analysis is None
+                or analysis.conversation_id != command.conversation_id
+            ):
+                raise KeyError(command.manufacturing_analysis_id)
+            analysis_ids = state.manufacturing_analysis_ids_by_conversation.get(
+                command.conversation_id,
+                (),
+            )
+            if not analysis_ids or analysis_ids[-1] != analysis.id:
+                raise ValueError(
+                    "manufacturing work belongs to an outdated analysis"
+                )
+            if analysis.case_fingerprint != command.expected_case_fingerprint:
+                raise ValueError("manufacturing analysis fingerprint changed")
+            work_by_key = {item.key: item for item in analysis.manual_work_items}
+            for key in command.work_item_keys:
+                item = work_by_key.get(key)
+                if (
+                    item is None
+                    or item.work_type is not ManualWorkType.INTERNAL_ENGINEERING
+                    or item.state is not ManualWorkState.OPEN
+                    or not item.owner_action_required
+                ):
+                    raise ValueError(
+                        "only open internal-engineering work can be resolved"
+                    )
+            resolved_keys = _resolved_manufacturing_work_keys(state, analysis.id)
+            if any(key in resolved_keys for key in command.work_item_keys):
+                raise ValueError("manufacturing work item is already resolved")
+            resolution = ManufacturingWorkResolution(
+                id=self._new_id(),
+                command_id=command.command_id,
+                conversation_id=command.conversation_id,
+                manufacturing_analysis_id=command.manufacturing_analysis_id,
+                expected_case_fingerprint=command.expected_case_fingerprint,
+                work_item_keys=command.work_item_keys,
+                note=command.note,
+                resolved_by=command.resolved_by,
+                resolved_at=command.resolved_at,
+            )
+            event = _event(
+                "manufacturing_work_resolved",
+                command.resolved_at,
+                {
+                    "id": resolution.id,
+                    "command_id": resolution.command_id,
+                    "conversation_id": resolution.conversation_id,
+                    "manufacturing_analysis_id": (
+                        resolution.manufacturing_analysis_id
+                    ),
+                    "expected_case_fingerprint": (
+                        resolution.expected_case_fingerprint
+                    ),
+                    "work_item_keys": list(resolution.work_item_keys),
+                    "note": resolution.note,
+                    "resolved_by": resolution.resolved_by,
+                },
+            )
+            if self._commit(state, (event,)):
+                return resolution
+        raise TrialConcurrencyError(
+            "Could not resolve manufacturing work after 20 retries."
+        )
+
+    def resolved_manufacturing_work_keys(
+        self,
+        manufacturing_analysis_id: str,
+    ) -> tuple[str, ...]:
+        state = self._load()
+        if manufacturing_analysis_id not in state.manufacturing_analyses:
+            raise KeyError(manufacturing_analysis_id)
+        return _resolved_manufacturing_work_keys(
+            state,
+            manufacturing_analysis_id,
         )
 
     def require_current_manufacturing_analysis(
@@ -3577,6 +3714,77 @@ class TrialWorkspace:
                     manufacturing_analysis.conversation_id,
                     [],
                 ).append(manufacturing_analysis.id)
+        elif event.kind == "manufacturing_work_resolved":
+            resolution = ManufacturingWorkResolution(
+                id=_text(payload, "id"),
+                command_id=_text(payload, "command_id"),
+                conversation_id=_text(payload, "conversation_id"),
+                manufacturing_analysis_id=_text(
+                    payload,
+                    "manufacturing_analysis_id",
+                ),
+                expected_case_fingerprint=_text(
+                    payload,
+                    "expected_case_fingerprint",
+                ),
+                work_item_keys=_strings(payload, "work_item_keys"),
+                note=_text_allow_empty(payload, "note"),
+                resolved_by=_text(payload, "resolved_by"),
+                resolved_at=event.occurred_at,
+            )
+            resolved_analysis = state.manufacturing_analyses.get(
+                resolution.manufacturing_analysis_id
+            )
+            if (
+                resolved_analysis is None
+                or resolved_analysis.conversation_id != resolution.conversation_id
+            ):
+                raise ValueError(
+                    "manufacturing work resolution references an invalid analysis"
+                )
+            if (
+                resolved_analysis.case_fingerprint
+                != resolution.expected_case_fingerprint
+            ):
+                raise ValueError(
+                    "manufacturing work resolution fingerprint changed"
+                )
+            resolved_items = {
+                item.key: item for item in resolved_analysis.manual_work_items
+            }
+            if any(
+                key not in resolved_items
+                or resolved_items[key].work_type
+                is not ManualWorkType.INTERNAL_ENGINEERING
+                or resolved_items[key].state is not ManualWorkState.OPEN
+                or not resolved_items[key].owner_action_required
+                for key in resolution.work_item_keys
+            ):
+                raise ValueError(
+                    "manufacturing work resolution references invalid work"
+                )
+            if any(
+                key in _resolved_manufacturing_work_keys(
+                    state,
+                    resolution.manufacturing_analysis_id,
+                )
+                for key in resolution.work_item_keys
+            ):
+                raise ValueError("manufacturing work item is already resolved")
+            if (
+                resolution.id in state.manufacturing_work_resolutions
+                or resolution.command_id
+                in state.manufacturing_work_resolution_id_by_command
+            ):
+                raise ValueError("duplicate manufacturing work resolution")
+            state.manufacturing_work_resolutions[resolution.id] = resolution
+            state.manufacturing_work_resolution_ids_by_analysis.setdefault(
+                resolution.manufacturing_analysis_id,
+                [],
+            ).append(resolution.id)
+            state.manufacturing_work_resolution_id_by_command[
+                resolution.command_id
+            ] = resolution.id
         elif event.kind == "owner_reply_sent":
             conversation_id = _text(payload, "conversation_id")
             message_id = _text(payload, "message_id")
@@ -4557,6 +4765,76 @@ def _drawing_quote_snapshot(
         attachment_sha256s=(),
         analyses=(),
         decisions=(),
+    )
+
+
+def _same_manufacturing_work_resolution(
+    existing: ManufacturingWorkResolution,
+    command: ResolveManufacturingWork,
+) -> bool:
+    return (
+        existing.conversation_id == command.conversation_id
+        and existing.manufacturing_analysis_id
+        == command.manufacturing_analysis_id
+        and existing.expected_case_fingerprint
+        == command.expected_case_fingerprint
+        and existing.work_item_keys == command.work_item_keys
+        and existing.note == command.note
+        and existing.resolved_by == command.resolved_by
+    )
+
+
+def _resolved_manufacturing_work_keys(
+    state: _State,
+    manufacturing_analysis_id: str,
+) -> tuple[str, ...]:
+    target = state.manufacturing_analyses.get(manufacturing_analysis_id)
+    if target is None:
+        return ()
+    analysis_ids = state.manufacturing_analysis_ids_by_conversation.get(
+        target.conversation_id,
+        (),
+    )
+    try:
+        target_index = analysis_ids.index(manufacturing_analysis_id)
+    except ValueError:
+        return ()
+    resolved_signatures: set[tuple[str, str, str]] = set()
+    for source_analysis_id in analysis_ids[: target_index + 1]:
+        source = state.manufacturing_analyses[source_analysis_id]
+        source_items = {item.key: item for item in source.manual_work_items}
+        for resolution_id in (
+            state.manufacturing_work_resolution_ids_by_analysis.get(
+                source_analysis_id,
+                (),
+            )
+        ):
+            resolution = state.manufacturing_work_resolutions[resolution_id]
+            resolved_signatures.update(
+                _manufacturing_work_signature(source_items[key])
+                for key in resolution.work_item_keys
+                if key in source_items
+            )
+    return tuple(
+        item.key
+        for item in target.manual_work_items
+        if item.work_type is ManualWorkType.INTERNAL_ENGINEERING
+        and _manufacturing_work_signature(item) in resolved_signatures
+    )
+
+
+def _manufacturing_work_signature(
+    item: ManualWorkItem,
+) -> tuple[str, str, str]:
+    def normalized(value: str | None) -> str:
+        return " ".join(
+            unicodedata.normalize("NFKC", value or "").casefold().split()
+        )
+
+    return (
+        normalized(item.detail),
+        normalized(item.affected_field),
+        normalized(item.subject_ref),
     )
 
 

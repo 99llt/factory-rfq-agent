@@ -48,6 +48,7 @@ from factory_rfq.drawing.vision import (
     DrawingVisionCandidate,
     DrawingVisionCompletion,
     DrawingVisionConfig,
+    DrawingVisionExtractionMode,
     DrawingVisionProviderError,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
@@ -60,6 +61,7 @@ from factory_rfq.drawing.vision import (
     _completion,
     _coordinate_final_fact_set,
     _fact_observation,
+    _is_scan_placeholder_candidate,
     _merge_completion,
 )
 from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
@@ -298,6 +300,631 @@ def _nist_package(package_id: str) -> DrawingPackage:
 
 
 class DrawingAnalysisModuleTests(unittest.TestCase):
+    def test_scan_fallback_prompt_requests_compact_quote_dimensions_and_features(
+        self,
+    ) -> None:
+        transport = StaticVisionTransport({"candidates": []})
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="scan-attachment",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+            extraction_mode=DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+
+        model.analyze(page)
+
+        outbound = json.loads(transport.requests[0].body)
+        prompt = outbound["messages"][1]["content"][1]["text"]
+        self.assertIn("overall size | <width> x <height> x <depth> mm", prompt)
+        self.assertIn("quote feature | <count and visible feature type>", prompt)
+        self.assertIn("quote-relevant envelope dimensions", prompt)
+        self.assertIn("deburring and edge-break requirements", prompt)
+        self.assertIn("Never return placeholder values", prompt)
+        self.assertIn("concise Simplified Chinese", prompt)
+        self.assertNotIn("Do NOT enumerate individual dimensions", prompt)
+
+    def test_processor_enables_scan_fallback_when_only_title_facts_exist(
+        self,
+    ) -> None:
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=iter(("task-scan",)).__next__,
+            analyzer_version="package-analysis-v2",
+            model_version="vision-test",
+            prompt_version="drawing-vision-v2",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        vision = CountingVisionModel()
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=LegacyDrawingPackageProcessor(
+                    FixedLegacyAnalyzer(
+                        DrawingAnalysisResult(
+                            attachment_id="scan-attachment",
+                            attachment_sha256="a" * 64,
+                            disposition=DrawingDisposition.REVIEW_REQUIRED,
+                            facts=(
+                                DrawingFact(
+                                    kind=DrawingFactKind.DRAWING_NUMBER,
+                                    value="SCAN-001",
+                                    confidence=0.98,
+                                    evidence=DrawingEvidence(
+                                        attachment_id="scan-attachment",
+                                        attachment_sha256="a" * 64,
+                                        page=1,
+                                        line=1,
+                                        text="Drawing No: SCAN-001",
+                                        kind=DrawingEvidenceKind.OCR_TEXT,
+                                    ),
+                                ),
+                            ),
+                            blocker_codes=("no_machining_facts_detected",),
+                            warnings=("pdf_pages_ocr_fallback",),
+                            parser_version="scan-parser-test",
+                            pages_processed=1,
+                        )
+                    )
+                ),
+                renderer=ValidSinglePageRenderer(),
+                vision=vision,
+            ),
+            clock=lambda: NOW,
+            id_factory=iter(("report-scan",)).__next__,
+        )
+        package = DrawingPackage(
+            package_id="scan-fallback-package",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=1,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="scan-attachment",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename="scan.pdf",
+                    media_type="application/pdf",
+                    size_bytes=100,
+                    sha256="a" * 64,
+                    storage_key="accepted/scan.pdf",
+                ),
+            ),
+        )
+
+        module.submit(package)
+        report = worker.run_once()
+
+        assert report is not None
+        self.assertEqual(len(vision.images), 1)
+        self.assertIs(
+            vision.images[0].extraction_mode,
+            DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+
+    def test_processor_keeps_empty_vector_pdf_on_standard_prompt(self) -> None:
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=iter(("task-vector-empty",)).__next__,
+            analyzer_version="package-analysis-v2",
+            model_version="vision-test",
+            prompt_version="drawing-vision-v2",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        vision = CountingVisionModel()
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=LegacyDrawingPackageProcessor(
+                    FixedLegacyAnalyzer(
+                        DrawingAnalysisResult(
+                            attachment_id="vector-attachment",
+                            attachment_sha256="b" * 64,
+                            disposition=DrawingDisposition.REVIEW_REQUIRED,
+                            facts=(),
+                            blocker_codes=("no_machining_facts_detected",),
+                            warnings=("graphical_geometry_not_interpreted",),
+                            parser_version="universal-drawing-v4+pypdf",
+                            pages_processed=1,
+                        )
+                    )
+                ),
+                renderer=ValidSinglePageRenderer(),
+                vision=vision,
+            ),
+            clock=lambda: NOW,
+            id_factory=iter(("report-vector-empty",)).__next__,
+        )
+        package = DrawingPackage(
+            package_id="vector-empty-package",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=1,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="vector-attachment",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename="vector.pdf",
+                    media_type="application/pdf",
+                    size_bytes=100,
+                    sha256="b" * 64,
+                    storage_key="accepted/vector.pdf",
+                ),
+            ),
+        )
+
+        module.submit(package)
+        report = worker.run_once()
+
+        assert report is not None
+        self.assertEqual(len(vision.images), 1)
+        self.assertIs(
+            vision.images[0].extraction_mode,
+            DrawingVisionExtractionMode.STANDARD,
+        )
+
+    def test_scan_fallback_rechecks_overall_size_but_keeps_it_uncertain(self) -> None:
+        repository = InMemoryDrawingAnalysisRepository()
+        module = DrawingAnalysisModule(
+            repository=repository,
+            clock=lambda: NOW,
+            id_factory=iter(("task-scan-recheck",)).__next__,
+            analyzer_version="package-analysis-v2",
+            model_version="vision-test",
+            prompt_version="drawing-vision-v2",
+            verifier_version="drawing-verifier-v2",
+            policy_version="drawing-review-policy-v1",
+        )
+        overall_size = "overall size | 70 x 100 x 30 mm"
+        vision = ScriptedVisionModel(
+            (
+                DrawingVisionCompletion(
+                    model_id="vision-test",
+                    candidates=(
+                        DrawingVisionCandidate(
+                            kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                            value=overall_size,
+                            visible_text="70 100 30",
+                            page=1,
+                            normalized_bbox=(0.1, 0.1, 0.8, 0.6),
+                            confidence=0.94,
+                            needs_recheck=True,
+                        ),
+                    ),
+                ),
+                DrawingVisionCompletion(
+                    model_id="vision-test",
+                    candidates=(
+                        DrawingVisionCandidate(
+                            kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                            value=overall_size,
+                            visible_text="70 100 30",
+                            page=1,
+                            normalized_bbox=(0.1, 0.1, 0.8, 0.8),
+                            confidence=0.96,
+                        ),
+                    ),
+                ),
+            )
+        )
+        worker = DrawingAnalysisWorker(
+            repository=repository,
+            processor=EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=LegacyDrawingPackageProcessor(
+                    FixedLegacyAnalyzer(
+                        DrawingAnalysisResult(
+                            attachment_id="scan-attachment",
+                            attachment_sha256="a" * 64,
+                            disposition=DrawingDisposition.REVIEW_REQUIRED,
+                            facts=(),
+                            blocker_codes=("no_machining_facts_detected",),
+                            warnings=("pdf_pages_ocr_fallback",),
+                            parser_version="scan-parser-test",
+                            pages_processed=1,
+                        )
+                    )
+                ),
+                renderer=ValidSinglePageRenderer(),
+                vision=vision,
+                max_rechecks_per_task=1,
+            ),
+            clock=lambda: NOW,
+            id_factory=iter(("report-scan-recheck",)).__next__,
+        )
+        package = DrawingPackage(
+            package_id="scan-recheck-package",
+            package_version=1,
+            customer_ref="customer-001",
+            inquiry_id="inquiry-001",
+            inquiry_version=1,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="scan-attachment",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename="scan.pdf",
+                    media_type="application/pdf",
+                    size_bytes=100,
+                    sha256="a" * 64,
+                    storage_key="accepted/scan.pdf",
+                ),
+            ),
+        )
+
+        module.submit(package)
+        report = worker.run_once()
+
+        assert report is not None
+        self.assertEqual(len(vision.images), 2)
+        self.assertIsNotNone(vision.images[1].source_region)
+        fact = next(item for item in report.facts if item.value == overall_size)
+        self.assertIs(fact.technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertEqual(len(fact.evidence), 2)
+
+    def test_scan_fallback_keeps_first_candidate_when_optional_recheck_fails(
+        self,
+    ) -> None:
+        class FailingRecheckVision:
+            def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+                del image
+                raise DrawingVisionProviderError("invalid optional recheck response")
+
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="scan-attachment",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+            extraction_mode=DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+        overall_size = "overall size | 70 x 100 x 30 mm"
+        facts: list[PackageDrawingFact] = []
+        issues: list[DrawingAnalysisIssue] = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="vision-test",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value=overall_size,
+                        visible_text="70 100 30",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.8, 0.6),
+                        confidence=0.94,
+                        needs_recheck=True,
+                    ),
+                ),
+            ),
+            page=page,
+            vision=FailingRecheckVision(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].value, overall_size)
+        self.assertIs(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertEqual(len(facts[0].evidence), 1)
+        failure = next(item for item in issues if item.code == "visual_recheck_failed")
+        self.assertIs(failure.technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertIs(failure.severity, DrawingIssueSeverity.BLOCKER)
+
+    def test_scan_fallback_does_not_recheck_grouped_quote_features(self) -> None:
+        class UnexpectedRecheckVision:
+            def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+                del image
+                raise AssertionError("grouped quote features must not consume recheck budget")
+
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="scan-attachment",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+            extraction_mode=DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+        quote_feature = "quote feature | 4 oblong slots"
+        facts: list[PackageDrawingFact] = []
+        issues: list[DrawingAnalysisIssue] = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="vision-test",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value=quote_feature,
+                        visible_text="4 oblong slots",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.8, 0.6),
+                        confidence=0.75,
+                        needs_recheck=True,
+                    ),
+                ),
+            ),
+            page=page,
+            vision=UnexpectedRecheckVision(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].value, quote_feature)
+        self.assertFalse(any(item.code == "visual_recheck_failed" for item in issues))
+
+    def test_scan_fallback_duplicate_visual_candidates_remain_uncertain(self) -> None:
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="scan-attachment",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+            extraction_mode=DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+        facts = [
+            PackageDrawingFact(
+                kind=DrawingFactKind.MATERIAL,
+                value="6061-T6",
+                confidence=0.85,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                evidence=(
+                    DrawingEvidence(
+                        attachment_id="scan-attachment",
+                        attachment_sha256="a" * 64,
+                        page=1,
+                        text="6061-T6",
+                        kind=DrawingEvidenceKind.VISION_REGION,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                    ),
+                ),
+            )
+        ]
+        issues: list[DrawingAnalysisIssue] = []
+        completion = DrawingVisionCompletion(
+            model_id="vision-test",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.MATERIAL,
+                    value="6061-T6",
+                    visible_text="6061-T6",
+                    page=2,
+                    normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                    confidence=0.80,
+                ),
+            ),
+        )
+
+        _merge_completion(
+            completion=completion,
+            page=replace(page, page=2),
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(len(facts), 1)
+        self.assertIs(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertEqual(len(facts[0].evidence), 2)
+
+    def test_scan_fallback_rejects_placeholder_candidates(self) -> None:
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="scan-attachment",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+            extraction_mode=DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+        facts: list[PackageDrawingFact] = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="vision-test",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.SURFACE_TREATMENT,
+                        value="None",
+                        visible_text="None",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                        confidence=0.85,
+                    ),
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="overall size | unknown x 100 x 30 mm",
+                        visible_text="unknown x 100 x 30 mm",
+                        page=1,
+                        normalized_bbox=(0.2, 0.2, 0.3, 0.1),
+                        confidence=0.85,
+                    ),
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="quote feature | 4 slots, material unknown",
+                        visible_text="4 slots, material unknown",
+                        page=1,
+                        normalized_bbox=(0.3, 0.3, 0.3, 0.1),
+                        confidence=0.85,
+                    ),
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="overall size | n/a x 100 x 30 mm",
+                        visible_text="n/a x 100 x 30 mm",
+                        page=1,
+                        normalized_bbox=(0.4, 0.4, 0.3, 0.1),
+                        confidence=0.85,
+                    ),
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="overall size | blank x 100 x 30 mm",
+                        visible_text="blank x 100 x 30 mm",
+                        page=1,
+                        normalized_bbox=(0.5, 0.5, 0.3, 0.1),
+                        confidence=0.85,
+                    ),
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="quote feature | material absent, 4 slots",
+                        visible_text="material absent, 4 slots",
+                        page=1,
+                        normalized_bbox=(0.6, 0.6, 0.3, 0.1),
+                        confidence=0.85,
+                    ),
+                ),
+            ),
+            page=page,
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=[],
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts, [])
+
+    def test_scan_placeholder_filter_preserves_legitimate_hyphenated_values(
+        self,
+    ) -> None:
+        candidates = (
+            DrawingVisionCandidate(
+                kind=DrawingFactKind.DRAWING_NUMBER,
+                value="NA-123",
+                visible_text="NA-123",
+                page=1,
+                normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                confidence=0.90,
+            ),
+            DrawingVisionCandidate(
+                kind=DrawingFactKind.PART_NAME,
+                value="UNKNOWN-ARM",
+                visible_text="UNKNOWN-ARM",
+                page=1,
+                normalized_bbox=(0.2, 0.2, 0.2, 0.1),
+                confidence=0.90,
+            ),
+            DrawingVisionCandidate(
+                kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                value="quote feature | 4 blank-holding tabs",
+                visible_text="4 blank-holding tabs",
+                page=1,
+                normalized_bbox=(0.3, 0.3, 0.2, 0.1),
+                confidence=0.90,
+            ),
+        )
+
+        self.assertEqual(
+            [_is_scan_placeholder_candidate(candidate) for candidate in candidates],
+            [False, False, False],
+        )
+
+    def test_scan_fallback_thread_marker_survives_into_review_candidate(self) -> None:
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="scan-attachment",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+            extraction_mode=DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+        )
+        facts: list[PackageDrawingFact] = []
+        issues = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="vision-test",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.THREAD,
+                        value="M5x0.8",
+                        visible_text="M5x0.8",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                        confidence=0.90,
+                    ),
+                ),
+            ),
+            page=page,
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=issues,
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(facts[0].value, "scan thread | M5x0.8")
+        self.assertEqual(issues[0].candidate_values, ("scan thread | M5x0.8",))
+
+    def test_standard_unresolved_candidates_keep_legacy_prefix(self) -> None:
+        rendered = BytesIO()
+        Image.new("RGB", (1_200, 1_600), "white").save(rendered, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="vector-attachment",
+            attachment_sha256="b" * 64,
+            page=1,
+            png_bytes=rendered.getvalue(),
+            width=1_200,
+            height=1_600,
+        )
+        facts: list[PackageDrawingFact] = []
+
+        _merge_completion(
+            completion=DrawingVisionCompletion(
+                model_id="vision-test",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="visible custom note",
+                        visible_text="visible custom note",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+                        confidence=0.85,
+                    ),
+                ),
+            ),
+            page=page,
+            vision=UnexpectedVisionModel(),
+            facts=facts,
+            issues=[],
+            agreed_fields=set(),
+        )
+
+        self.assertEqual(
+            facts[0].value,
+            "unresolved_annotation: visible custom note",
+        )
+
     def test_drawing_vision_config_caps_output_at_6000_tokens(self) -> None:
         with self.assertRaisesRegex(ValueError, "between 1 and 6000"):
             DrawingVisionConfig(
@@ -984,6 +1611,12 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(
             [image.attachment_id for image in model.images],
             ["attachment-nist", "attachment-nist", "attachment-supplement"],
+        )
+        self.assertTrue(
+            all(
+                image.extraction_mode is DrawingVisionExtractionMode.STANDARD
+                for image in model.images
+            )
         )
         budget_issue = next(
             issue

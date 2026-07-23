@@ -29,6 +29,123 @@ def _fact(
 
 
 class DrawingPartSummaryTests(unittest.TestCase):
+    def test_scan_fallback_candidates_fill_quote_relevant_fact_card_sections(self) -> None:
+        card = build_quote_part_summary(
+            (),
+            (
+                PartSummaryCandidate(
+                    "unresolved_annotation",
+                    "overall size | 70 x 100 x 30 mm",
+                    0.94,
+                    "drawing:scan:overall-size",
+                ),
+                PartSummaryCandidate(
+                    "unresolved_annotation",
+                    "quote feature | three curved slots and a six-hole pattern",
+                    0.91,
+                    "drawing:scan:features",
+                ),
+                PartSummaryCandidate(
+                    "thread",
+                    "scan thread | M5x0.8",
+                    0.90,
+                    "drawing:scan:thread",
+                ),
+                PartSummaryCandidate(
+                    "general_tolerance",
+                    "ISO 2768-1 Middle",
+                    0.90,
+                    "drawing:scan:tolerance",
+                ),
+                PartSummaryCandidate(
+                    "dimensional_tolerance",
+                    "±0.2 to ±4 mm (radii/chamfers), ±0.1 to ±1.2 mm (linear)",
+                    0.76,
+                    "drawing:scan:tolerance-range",
+                ),
+                PartSummaryCandidate(
+                    "technical_note",
+                    "Deburr 0.2X45°",
+                    0.95,
+                    "drawing:scan:note",
+                ),
+            ),
+        )
+
+        overall_size = card.section("overall_size")
+        features = card.section("features")
+        threads = card.section("threads")
+        tolerances = card.section("tolerances")
+        special = card.section("special_requirements")
+        assert all(
+            section is not None
+            for section in (overall_size, features, threads, tolerances, special)
+        )
+        assert overall_size is not None
+        assert features is not None
+        assert threads is not None
+        assert tolerances is not None
+        assert special is not None
+        self.assertEqual(
+            overall_size.lines,
+            ("约 70 × 100 × 30 mm（扫描图视觉候选，待确认）",),
+        )
+        self.assertEqual(
+            features.lines,
+            ("three curved slots and a six-hole pattern（待确认）",),
+        )
+        self.assertEqual(threads.lines, ("M5×0.8（待确认）",))
+        self.assertEqual(
+            tolerances.lines,
+            (
+                "±0.2 to ±4 mm (radii/chamfers), ±0.1 to ±1.2 mm (linear)"
+                "（待确认）",
+                "ISO 2768-1 Middle（待确认）",
+            ),
+        )
+        self.assertEqual(special.lines, ("去毛刺要求（待确认）",))
+
+    def test_standard_bare_thread_candidate_keeps_legacy_summary_behavior(self) -> None:
+        card = build_quote_part_summary(
+            (),
+            (
+                PartSummaryCandidate(
+                    "thread",
+                    "M5x0.8",
+                    0.90,
+                    "drawing:vector:thread",
+                ),
+            ),
+        )
+
+        threads = card.section("threads")
+        assert threads is not None
+        self.assertEqual(threads.lines, ())
+
+    def test_verified_dimensions_take_precedence_over_scan_fallback_size(self) -> None:
+        card = build_quote_part_summary(
+            (
+                _fact("dimensional_tolerance", "Ø80 mm"),
+                _fact("dimensional_tolerance", "50 mm"),
+            ),
+            (
+                PartSummaryCandidate(
+                    "unresolved_annotation",
+                    "overall size | 70 x 100 x 30 mm",
+                    0.94,
+                    "drawing:scan:overall-size",
+                ),
+            ),
+        )
+
+        overall_size = card.section("overall_size")
+        assert overall_size is not None
+        self.assertEqual(overall_size.lines, ("约Ø80 × 50 mm",))
+        self.assertEqual(
+            overall_size.evidence_refs,
+            ("drawing:test:page:1:line:1",),
+        )
+
     def test_quote_summary_compresses_raw_review_candidates_into_pricing_facts(self) -> None:
         candidates = (
             PartSummaryCandidate(

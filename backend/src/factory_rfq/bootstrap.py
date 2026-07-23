@@ -794,7 +794,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             else "external-vision-not-configured"
         )
     drawing_policy_version = (
-            "drawing-review-policy-v4:vision-budget-"
+            "drawing-review-policy-v5:scan-fallback:vision-budget-"
             f"{resolved.drawing_vision_max_pages_per_task}-"
             f"{resolved.drawing_vision_max_rechecks_per_task}-"
             f"{resolved.drawing_vision_max_provider_calls_per_task}:"
@@ -806,8 +806,8 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
     drawing_revision_versions = DrawingAnalysisRevisionVersions(
         analyzer="package-analysis-v2",
         model=drawing_model_version,
-        prompt="drawing-vision-v5",
-        verifier="drawing-verifier-v3",
+        prompt="drawing-vision-v8",
+        verifier="drawing-verifier-v4",
         policy=drawing_policy_version,
     )
     drawing_analysis = DrawingAnalysisModule(

@@ -59,6 +59,80 @@ class ExplodingPartSummaryComposer:
 
 
 class TrialPresenterDrawingReviewTests(unittest.TestCase):
+    def test_scan_thread_review_candidate_reaches_presented_part_summary(self) -> None:
+        workspace = TrialWorkspace(
+            event_store=InMemoryTrialEventStore(),
+            id_factory=lambda: "generated-id",
+        )
+        attachment = ArchivedAttachmentRef(
+            id="attachment-scan-thread",
+            filename="scan.png",
+            media_type="image/png",
+            size_bytes=100,
+            sha256=SHA,
+            storage_key="accepted/attachment-scan-thread",
+        )
+        evidence_ref = f"drawing:{SHA}:page:1:bbox:1000,1000,2000,1000"
+        evidence = DrawingEvidenceSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            ref=evidence_ref,
+            page=1,
+            kind="vision",
+            excerpt="M5x0.8",
+            normalized_bbox=(0.1, 0.1, 0.2, 0.1),
+        )
+        thread_review = DrawingReviewItemSnapshot(
+            id="drawing-review-item:scan-thread",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="unverified_visual_candidate",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="drawing-review-candidate:scan-thread",
+                    value="scan thread | M5x0.8",
+                    confidence=0.90,
+                    evidence=(evidence,),
+                ),
+            ),
+            evidence_refs=(evidence_ref,),
+        )
+        workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-scan-thread",
+                customer_ref="customer-001",
+                redacted_text="请按扫描图报价",
+                received_at=NOW,
+                attachments=(attachment,),
+                drawing_analyses=(
+                    DrawingAnalysisSnapshot(
+                        attachment_id=attachment.id,
+                        attachment_sha256=attachment.sha256,
+                        disposition="review_required",
+                        facts=(),
+                        blocker_codes=(),
+                        parser_version="vision:kimi-k2.6",
+                        review_items=(thread_review,),
+                    ),
+                ),
+            )
+        )
+
+        payload = TrialPresenter(
+            workspace=workspace,
+            inquiries=NoInquiries(),
+            clock=lambda: NOW,
+        ).snapshot()
+
+        inquiry = payload["inquiry"]
+        assert isinstance(inquiry, dict)
+        part_summary = inquiry["drawing_analyses"][0]["part_summary"]
+        threads = next(
+            section for section in part_summary["sections"] if section["key"] == "threads"
+        )
+        self.assertEqual(threads["lines"], ["M5×0.8（待确认）"])
+
     def test_owner_snapshot_exposes_the_persisted_manufacturing_analysis(self) -> None:
         ids = count(1)
         workspace = TrialWorkspace(

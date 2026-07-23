@@ -106,10 +106,28 @@ _CONTROL_FRAME_CLUSTER = re.compile(
     re.IGNORECASE,
 )
 _WEIGHT_CANDIDATE = re.compile(r"^weight\s*:\s*(?P<value>.+)$", re.IGNORECASE)
+_OVERALL_SIZE_CANDIDATE = re.compile(
+    r"^overall size\s*\|\s*(?P<dimensions>"
+    r"\d+(?:[.,]\d+)?(?:\s*[x×X*]\s*\d+(?:[.,]\d+)?){1,2})"
+    r"\s*(?P<unit>mm)$",
+    re.IGNORECASE,
+)
+_QUOTE_FEATURE_CANDIDATE = re.compile(
+    r"^quote feature\s*\|\s*(?P<value>.+)$",
+    re.IGNORECASE,
+)
 _THREAD_VALUE = re.compile(
     r"(?<!\w)(?:\d+\s*[x×X*]\s*)?M\d+(?:[.,]\d+)?"
     r"(?:\s*[x×X*]\s*\d+(?:[.,]\d+)?)?"
     r"(?:\s*\(\s*P\s*\d+(?:[.,]\d+)?\s*\))?\s*-\s*\d+[HhGg]"
+)
+_SCAN_THREAD_CANDIDATE = re.compile(
+    r"^scan thread\s*\|\s*(?P<value>"
+    r"(?:\d+\s*[x×X*]\s*)?M\d+(?:[.,]\d+)?"
+    r"(?:\s*[x×X*]\s*\d+(?:[.,]\d+)?)?"
+    r"(?:\s*\(\s*P\s*\d+(?:[.,]\d+)?\s*\))?"
+    r"(?:\s*-\s*\d+[HhGg])?)$",
+    re.IGNORECASE,
 )
 _DIRECT_QUOTE_CANDIDATE_KINDS = frozenset(
     {
@@ -172,12 +190,54 @@ def build_quote_part_summary(
     candidate_facts: list[_CandidateFact] = []
     dimensions: list[_DimensionCandidate] = []
     control_frames: list[_ControlFrameCandidate] = []
+    scan_overall_sizes: list[tuple[str, str]] = []
+    quote_features: list[tuple[str, str]] = []
     for candidate in candidates:
         try:
             kind = DrawingFactKind(candidate.kind)
         except ValueError:
             continue
         if kind is DrawingFactKind.UNRESOLVED_ANNOTATION:
+            overall_size_match = _OVERALL_SIZE_CANDIDATE.fullmatch(
+                candidate.value.strip()
+            )
+            if overall_size_match is not None:
+                dimensions_text = re.sub(
+                    r"\s*[xX*]\s*",
+                    " × ",
+                    overall_size_match.group("dimensions").replace(",", "."),
+                )
+                scan_overall_sizes.append(
+                    (
+                        f"约 {dimensions_text} {overall_size_match.group('unit').lower()}"
+                        "（扫描图视觉候选，待确认）",
+                        candidate.evidence_ref,
+                    )
+                )
+                continue
+            feature_match = _QUOTE_FEATURE_CANDIDATE.fullmatch(
+                candidate.value.strip()
+            )
+            if feature_match is not None:
+                quote_features.append(
+                    (feature_match.group("value").strip(), candidate.evidence_ref)
+                )
+                continue
+            scan_thread_match = _SCAN_THREAD_CANDIDATE.fullmatch(
+                candidate.value.strip()
+            )
+            if scan_thread_match is not None:
+                candidate_facts.append(
+                    _CandidateFact(
+                        kind=DrawingFactKind.THREAD.value,
+                        value=_normalize_thread_value(
+                            scan_thread_match.group("value")
+                        ),
+                        confidence=candidate.confidence,
+                        evidence_ref=candidate.evidence_ref,
+                    )
+                )
+                continue
             weight_match = _WEIGHT_CANDIDATE.fullmatch(candidate.value.strip())
             if weight_match is not None:
                 candidate_facts.append(
@@ -201,7 +261,12 @@ def build_quote_part_summary(
             continue
         value = candidate.value.strip()
         if kind is DrawingFactKind.THREAD:
-            value = _quote_thread_value(value)
+            scan_thread_match = _SCAN_THREAD_CANDIDATE.fullmatch(value)
+            value = (
+                _normalize_thread_value(scan_thread_match.group("value"))
+                if scan_thread_match is not None
+                else _quote_thread_value(value)
+            )
         if not value:
             continue
         candidate_facts.append(
@@ -219,8 +284,35 @@ def build_quote_part_summary(
     overall_index = next(
         index for index, section in enumerate(sections) if section.key == "overall_size"
     )
-    if not sections[overall_index].lines and dimensions:
+    verified_overall_size = _overall_size_section(facts)
+    if verified_overall_size.lines:
+        sections[overall_index] = verified_overall_size
+    elif scan_overall_sizes:
+        sections[overall_index] = PartSummarySection(
+            key="overall_size",
+            title="成品尺寸",
+            lines=tuple(dict.fromkeys(line for line, _ in scan_overall_sizes)),
+            evidence_refs=tuple(
+                dict.fromkeys(reference for _, reference in scan_overall_sizes)
+            ),
+        )
+    elif not sections[overall_index].lines and dimensions:
         sections[overall_index] = _candidate_overall_size_section(dimensions)
+    feature_index = next(
+        index for index, section in enumerate(sections) if section.key == "features"
+    )
+    if quote_features:
+        sections[feature_index] = PartSummarySection(
+            key="features",
+            title="复杂特征",
+            lines=tuple(
+                dict.fromkeys(f"{line}（待确认）" for line, _ in quote_features)
+            ),
+            suggested=True,
+            evidence_refs=tuple(
+                dict.fromkeys(reference for _, reference in quote_features)
+            ),
+        )
     tolerance_index = next(
         index for index, section in enumerate(sections) if section.key == "tolerances"
     )
@@ -278,7 +370,11 @@ def _quote_thread_value(value: str) -> str:
     match = _THREAD_VALUE.search(value)
     if match is None:
         return ""
-    normalized = " ".join(match.group().split()).replace(",", ".")
+    return _normalize_thread_value(match.group())
+
+
+def _normalize_thread_value(value: str) -> str:
+    normalized = " ".join(value.split()).replace(",", ".")
     normalized = re.sub(r"(?<=\d)\s*[xX*]\s*(?=M|\d)", "×", normalized)
     normalized = re.sub(r"\s*-\s*", "-", normalized)
     normalized = re.sub(r"\s*\(\s*P\s*", "(P", normalized, flags=re.IGNORECASE)
@@ -441,6 +537,7 @@ def _quote_special_requirements_section(
     )
     patterns = (
         (r"sharp edges?.{0,20}blunted|锐边.{0,8}(?:倒钝|去毛刺)", "锐边倒钝"),
+        (r"\bdeburr\b|去毛刺", "去毛刺要求"),
         (
             r"cover all m2[,.]?5 threads?.{0,24}(?:coating|anodiz)|"
             r"m2[,.]?5.{0,20}(?:遮蔽|保护)",

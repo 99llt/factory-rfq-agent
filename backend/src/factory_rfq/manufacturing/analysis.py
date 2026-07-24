@@ -249,8 +249,14 @@ class ManufacturingAnalysisModule:
             auto_handled=auto_handled,
             evidence_refs=evidence,
         )
+        analysis_identity = f"{case.input_fingerprint}:{self.module_version}"
+        if case.analysis_context_fingerprint is not None:
+            analysis_identity = (
+                f"{case.input_fingerprint}:{case.analysis_context_fingerprint}:"
+                f"{self.module_version}"
+            )
         analysis_id = "manufacturing-analysis:" + sha256(
-            f"{case.input_fingerprint}:{self.module_version}".encode()
+            analysis_identity.encode()
         ).hexdigest()
         return ManufacturingAnalysisSnapshot(
             id=analysis_id,

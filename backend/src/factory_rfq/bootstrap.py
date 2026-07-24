@@ -103,12 +103,17 @@ from factory_rfq.manufacturing import ManufacturingAnalysisModule
 from factory_rfq.orchestration import (
     CurrentOrchestratorAdapter,
     InquiryOrchestrator,
+    LangGraphPrimaryOrchestratorAdapter,
     OrchestratorMode,
     OrchestratorUnavailableError,
     ShadowOrchestratorAdapter,
     select_orchestrator,
 )
 from factory_rfq.orchestration.checkpoints import CheckpointerHandle, open_checkpointer
+from factory_rfq.orchestration.context_management import ContextAssembler
+from factory_rfq.orchestration.langgraph_primary_runtime import (
+    LangGraphPrimaryExecution,
+)
 from factory_rfq.orchestration.langgraph_runtime import LangGraphShadowExecution
 from factory_rfq.persistence import (
     SqlAlchemyAttachmentRegistry,
@@ -871,7 +876,11 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
     manufacturing_analysis = ManufacturingAnalysisModule(clock=clock)
     langgraph_checkpoints: CheckpointerHandle | None = None
     shadow_execution: LangGraphShadowExecution | None = None
-    if resolved.trial_orchestrator_mode is OrchestratorMode.SHADOW:
+    primary_execution: LangGraphPrimaryExecution | None = None
+    if resolved.trial_orchestrator_mode in {
+        OrchestratorMode.SHADOW,
+        OrchestratorMode.LANGGRAPH,
+    }:
         try:
             langgraph_checkpoints = open_checkpointer(
                 resolved.langgraph_checkpoint_url
@@ -880,10 +889,22 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             raise ConfigurationError(
                 "FACTORY_LANGGRAPH_CHECKPOINT_URL could not be initialized."
             ) from error
+    context_assembler = ContextAssembler(clock=clock)
+    if resolved.trial_orchestrator_mode is OrchestratorMode.SHADOW:
+        assert langgraph_checkpoints is not None
         shadow_execution = LangGraphShadowExecution(
             checkpointer=langgraph_checkpoints.saver,
             manufacturing=manufacturing_analysis,
             agent=conversation_agent,
+            context_assembler=context_assembler,
+        )
+    elif resolved.trial_orchestrator_mode is OrchestratorMode.LANGGRAPH:
+        assert langgraph_checkpoints is not None
+        primary_execution = LangGraphPrimaryExecution(
+            checkpointer=langgraph_checkpoints.saver,
+            manufacturing=manufacturing_analysis,
+            agent=conversation_agent,
+            context_assembler=context_assembler,
         )
     trial_worker = TrialWorker(
         workspace=trial_workspace,
@@ -915,6 +936,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             else None
         ),
         manufacturing_analysis=manufacturing_analysis,
+        primary_execution=primary_execution,
         shadow_execution=shadow_execution,
     )
     current_orchestrator = CurrentOrchestratorAdapter(trial_worker)
@@ -923,11 +945,17 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         if shadow_execution is not None
         else None
     )
+    langgraph_orchestrator = (
+        LangGraphPrimaryOrchestratorAdapter(trial_worker)
+        if primary_execution is not None
+        else None
+    )
     try:
         trial_orchestrator = select_orchestrator(
             mode=resolved.trial_orchestrator_mode,
             current=current_orchestrator,
             shadow=shadow_orchestrator,
+            langgraph=langgraph_orchestrator,
         )
     except OrchestratorUnavailableError as error:
         raise ConfigurationError(

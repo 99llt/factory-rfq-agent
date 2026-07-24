@@ -34,6 +34,16 @@ class ShadowOrchestratorAdapter:
         return self.worker.run_once()
 
 
+@dataclass(frozen=True, slots=True)
+class LangGraphPrimaryOrchestratorAdapter:
+    """Expose a TrialWorker whose decision path is owned by the formal graph."""
+
+    worker: InquiryWorkRunner
+
+    def run_once(self) -> ProcessedTrialWork | None:
+        return self.worker.run_once()
+
+
 def select_orchestrator(
     *,
     mode: OrchestratorMode,

@@ -18,6 +18,7 @@ from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, R
 from factory_rfq.drawing.vision import DrawingVisionApiProfile
 from factory_rfq.orchestration import (
     CurrentOrchestratorAdapter,
+    LangGraphPrimaryOrchestratorAdapter,
     OrchestratorMode,
     ShadowOrchestratorAdapter,
 )
@@ -89,22 +90,29 @@ class BootstrapTests(unittest.TestCase):
             finally:
                 runtime.close()
 
-    def test_runtime_rejects_an_unconfigured_formal_langgraph_mode(self) -> None:
+    def test_runtime_configures_the_formal_langgraph_primary_adapter(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            database = Path(directory) / "unavailable-orchestrator.db"
+            database = Path(directory) / "langgraph-primary.db"
             settings = AppSettings(
                 environment="test",
                 database_url=f"sqlite+pysqlite:///{database.as_posix()}",
                 owner_actor_id="owner-001",
                 local_archive_path=str(Path(directory) / "attachments"),
                 trial_orchestrator_mode=OrchestratorMode.LANGGRAPH,
+                langgraph_checkpoint_url=(
+                    f"sqlite:///{(Path(directory) / 'langgraph.db').as_posix()}"
+                ),
             )
 
-            with self.assertRaisesRegex(
-                ConfigurationError,
-                "unavailable runtime: langgraph",
-            ):
-                build_runtime(settings)
+            runtime = build_runtime(settings)
+            try:
+                self.assertIsInstance(
+                    runtime.trial_orchestrator,
+                    LangGraphPrimaryOrchestratorAdapter,
+                )
+                self.assertIsNotNone(runtime.langgraph_checkpoints)
+            finally:
+                runtime.close()
 
     def test_drawing_vision_api_profile_is_loaded_from_environment(self) -> None:
         settings = AppSettings.from_mapping(

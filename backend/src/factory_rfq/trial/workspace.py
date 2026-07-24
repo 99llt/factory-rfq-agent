@@ -32,6 +32,7 @@ from factory_rfq.trial.contracts import (
     AgentTrialContext,
     CandidateHistoryEntry,
     CandidateRequirement,
+    CandidateRequirementInput,
     CompleteAgentRun,
     ConfirmCandidate,
     ConversationClosureReason,
@@ -70,6 +71,7 @@ from factory_rfq.trial.contracts import (
     OwnerTask,
     OwnerTaskKind,
     OwnerTaskStatus,
+    PreparedAgentCompletion,
     ReceiveCustomerMessage,
     ReplayInput,
     ReplayReport,
@@ -272,6 +274,13 @@ class _State:
     manufacturing_work_resolution_id_by_command: dict[str, str] = field(
         default_factory=dict
     )
+    prepared_agent_completions: dict[str, PreparedAgentCompletion] = field(
+        default_factory=dict
+    )
+    prepared_agent_completion_id_by_run: dict[str, str] = field(
+        default_factory=dict
+    )
+    settled_primary_graph_recovery_ids: set[str] = field(default_factory=set)
     owner_reply_response_id_by_command: dict[str, str] = field(default_factory=dict)
 
     def snapshot(self) -> _State:
@@ -383,6 +392,13 @@ class _State:
             },
             manufacturing_work_resolution_id_by_command=dict(
                 self.manufacturing_work_resolution_id_by_command
+            ),
+            prepared_agent_completions=dict(self.prepared_agent_completions),
+            prepared_agent_completion_id_by_run=dict(
+                self.prepared_agent_completion_id_by_run
+            ),
+            settled_primary_graph_recovery_ids=set(
+                self.settled_primary_graph_recovery_ids
             ),
             owner_reply_response_id_by_command=dict(
                 self.owner_reply_response_id_by_command
@@ -2140,6 +2156,115 @@ class TrialWorkspace:
                     error_code=observation.error_code,
                 )
         raise TrialConcurrencyError("Could not record an Agent node after 20 retries.")
+
+    def prepare_agent_completion(
+        self,
+        preparation: PreparedAgentCompletion,
+    ) -> PreparedAgentCompletion:
+        """Durably freeze one redacted Graph result before its business commit."""
+
+        for _ in range(20):
+            state = self._load()
+            run = self._run(state, preparation.run_id)
+            if run.status is not AgentRunStatus.RUNNING:
+                raise ValueError(
+                    "only a running Agent run can prepare a completion"
+                )
+            existing_id = state.prepared_agent_completion_id_by_run.get(
+                preparation.run_id
+            )
+            if existing_id is not None:
+                existing = state.prepared_agent_completions[existing_id]
+                normalized = replace(
+                    preparation,
+                    prepared_at=existing.prepared_at,
+                    command=replace(
+                        preparation.command,
+                        completed_at=existing.command.completed_at,
+                    ),
+                )
+                if existing == normalized:
+                    return existing
+                raise TrialIdempotencyConflict(
+                    "Agent run already has a different prepared completion"
+                )
+            event = _event(
+                "agent_completion_prepared",
+                preparation.prepared_at,
+                _prepared_agent_completion_payload(preparation),
+            )
+            if self._commit(state, (event,)):
+                return preparation
+        raise TrialConcurrencyError(
+            "Could not prepare an Agent completion after 20 retries."
+        )
+
+    def prepared_agent_completion_for_run(
+        self,
+        run_id: str,
+    ) -> PreparedAgentCompletion | None:
+        state = self._load()
+        self._run(state, run_id)
+        preparation_id = state.prepared_agent_completion_id_by_run.get(run_id)
+        return (
+            state.prepared_agent_completions[preparation_id]
+            if preparation_id is not None
+            else None
+        )
+
+    def prepared_agent_completion(
+        self,
+        preparation_id: str,
+    ) -> PreparedAgentCompletion:
+        state = self._load()
+        preparation = state.prepared_agent_completions.get(preparation_id)
+        if preparation is None:
+            raise KeyError(preparation_id)
+        return preparation
+
+    def pending_primary_graph_recoveries(
+        self,
+    ) -> tuple[PreparedAgentCompletion, ...]:
+        """Return durable preparations whose Graph has not reached pause/terminal."""
+
+        state = self._load()
+        return tuple(
+            preparation
+            for preparation in sorted(
+                state.prepared_agent_completions.values(),
+                key=lambda item: (item.prepared_at, item.id),
+            )
+            if preparation.id not in state.settled_primary_graph_recovery_ids
+        )
+
+    def settle_primary_graph_recovery(
+        self,
+        preparation_id: str,
+        *,
+        status: str,
+        settled_at: datetime,
+    ) -> None:
+        if status not in {"completed", "paused", "stale"}:
+            raise ValueError("primary Graph recovery status is invalid")
+        for _ in range(20):
+            state = self._load()
+            if preparation_id not in state.prepared_agent_completions:
+                raise KeyError(preparation_id)
+            if preparation_id in state.settled_primary_graph_recovery_ids:
+                return
+            event = _event(
+                "primary_graph_recovery_settled",
+                settled_at,
+                {
+                    "preparation_id": preparation_id,
+                    "status": status,
+                },
+            )
+            if self._commit(state, (event,)):
+                return
+        raise TrialConcurrencyError(
+            "Could not settle primary Graph recovery after 20 retries."
+        )
 
     def complete_agent_run(self, command: CompleteAgentRun) -> AgentResponse:
         if len(command.requested_fields) > 3:
@@ -3946,6 +4071,38 @@ class TrialWorkspace:
                 raise ValueError("duplicate frozen drawing input for Agent run")
             _validate_frozen_drawing_input(state, frozen)
             state.frozen_drawing_input_by_run[frozen.run_id] = frozen
+        elif event.kind == "agent_completion_prepared":
+            preparation = _prepared_agent_completion_from_payload(
+                payload,
+                prepared_at=event.occurred_at,
+            )
+            prepared_run = state.runs.get(preparation.run_id)
+            if prepared_run is None:
+                raise ValueError(
+                    "prepared completion references an unknown Agent run"
+                )
+            if prepared_run.status is not AgentRunStatus.RUNNING:
+                raise ValueError(
+                    "prepared completion references a finished Agent run"
+                )
+            if preparation.run_id in state.prepared_agent_completion_id_by_run:
+                raise ValueError("duplicate prepared completion for Agent run")
+            state.prepared_agent_completions[preparation.id] = preparation
+            state.prepared_agent_completion_id_by_run[
+                preparation.run_id
+            ] = preparation.id
+        elif event.kind == "primary_graph_recovery_settled":
+            preparation_id = _text(payload, "preparation_id")
+            if preparation_id not in state.prepared_agent_completions:
+                raise ValueError(
+                    "primary Graph recovery references an unknown preparation"
+                )
+            status = _text(payload, "status")
+            if status not in {"completed", "paused", "stale"}:
+                raise ValueError("primary Graph recovery status is invalid")
+            if preparation_id in state.settled_primary_graph_recovery_ids:
+                raise ValueError("duplicate primary Graph recovery settlement")
+            state.settled_primary_graph_recovery_ids.add(preparation_id)
         elif event.kind == "node_recorded":
             node = AgentNode(
                 sequence=_integer(payload, "sequence"),
@@ -4885,6 +5042,98 @@ def _drawing_quote_basis_validation_by_id(
             if item.id == validation_id
         ),
         None,
+    )
+
+
+def _prepared_agent_completion_payload(
+    preparation: PreparedAgentCompletion,
+) -> dict[str, object]:
+    command = preparation.command
+    return {
+        "id": preparation.id,
+        "graph_run_id": preparation.graph_run_id,
+        "run_id": preparation.run_id,
+        "case_fingerprint": preparation.case_fingerprint,
+        "context_manifest_id": preparation.context_manifest_id,
+        "context_summary": [list(item) for item in preparation.context_summary],
+        "context_source_refs": list(preparation.context_source_refs),
+        "action": command.action.value,
+        "redacted_response_text": command.redacted_response_text,
+        "candidates": [
+            {
+                "field": candidate.field,
+                "value": candidate.value,
+                "source_message_id": candidate.source_message_id,
+                "confirmed": candidate.confirmed,
+                "evidence_ref": candidate.evidence_ref,
+            }
+            for candidate in command.candidates
+        ],
+        "requested_fields": list(command.requested_fields),
+        "guided_fields": list(command.guided_fields),
+        "customer_intent": (
+            command.customer_intent.value
+            if command.customer_intent is not None
+            else None
+        ),
+        "manufacturing_refresh_command_id": (
+            command.manufacturing_refresh_command_id
+        ),
+        "outcome_action": preparation.outcome_action,
+        "outcome_send_policy": preparation.outcome_send_policy,
+        "model_call_count": preparation.model_call_count,
+        "input_tokens": preparation.input_tokens,
+        "output_tokens": preparation.output_tokens,
+    }
+
+
+def _prepared_agent_completion_from_payload(
+    payload: dict[str, object],
+    *,
+    prepared_at: datetime,
+) -> PreparedAgentCompletion:
+    command = CompleteAgentRun(
+        run_id=_text(payload, "run_id"),
+        action=TrialAgentAction(_text(payload, "action")),
+        redacted_response_text=_text(payload, "redacted_response_text"),
+        candidates=tuple(
+            CandidateRequirementInput(
+                field=_text(candidate, "field"),
+                value=_text(candidate, "value"),
+                source_message_id=_text(candidate, "source_message_id"),
+                confirmed=_boolean(candidate, "confirmed"),
+                evidence_ref=_optional_text(candidate, "evidence_ref"),
+            )
+            for candidate in _object_list(payload, "candidates")
+        ),
+        requested_fields=_strings(payload, "requested_fields"),
+        guided_fields=_strings(payload, "guided_fields"),
+        completed_at=prepared_at,
+        customer_intent=_optional_enum(
+            payload,
+            "customer_intent",
+            CustomerIntent,
+        ),
+        manufacturing_refresh_command_id=_optional_text(
+            payload,
+            "manufacturing_refresh_command_id",
+        ),
+    )
+    return PreparedAgentCompletion(
+        id=_text(payload, "id"),
+        graph_run_id=_text(payload, "graph_run_id"),
+        run_id=command.run_id,
+        case_fingerprint=_text(payload, "case_fingerprint"),
+        context_manifest_id=_text(payload, "context_manifest_id"),
+        context_summary=_summary(payload, "context_summary"),
+        context_source_refs=_strings(payload, "context_source_refs"),
+        command=command,
+        outcome_action=_text(payload, "outcome_action"),
+        outcome_send_policy=_text(payload, "outcome_send_policy"),
+        model_call_count=_integer(payload, "model_call_count"),
+        input_tokens=_integer(payload, "input_tokens"),
+        output_tokens=_integer(payload, "output_tokens"),
+        prepared_at=prepared_at,
     )
 
 

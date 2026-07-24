@@ -5,6 +5,7 @@ import unittest
 from factory_rfq.orchestration import (
     CurrentOrchestratorAdapter,
     InquiryOrchestrator,
+    LangGraphPrimaryOrchestratorAdapter,
     OrchestratorMode,
     OrchestratorUnavailableError,
     ShadowOrchestratorAdapter,
@@ -58,6 +59,20 @@ class InquiryOrchestratorTests(unittest.TestCase):
         worker = _Worker(expected)
 
         result = ShadowOrchestratorAdapter(worker).run_once()
+
+        self.assertIs(result, expected)
+        self.assertEqual(worker.calls, 1)
+
+    def test_langgraph_primary_adapter_uses_the_graph_configured_worker(self) -> None:
+        expected = ProcessedTrialWork(
+            work_item_id="work-primary",
+            run_id="run-primary",
+            status="completed",
+            response_id="response-primary",
+        )
+        worker = _Worker(expected)
+
+        result = LangGraphPrimaryOrchestratorAdapter(worker).run_once()
 
         self.assertIs(result, expected)
         self.assertEqual(worker.calls, 1)

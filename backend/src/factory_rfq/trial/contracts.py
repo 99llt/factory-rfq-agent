@@ -542,6 +542,53 @@ class CompleteAgentRun:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class PreparedAgentCompletion:
+    """Durable, redacted command prepared before a primary Graph commits it."""
+
+    id: str
+    graph_run_id: str
+    run_id: str
+    case_fingerprint: str
+    context_manifest_id: str
+    context_summary: TraceSummary
+    context_source_refs: tuple[str, ...]
+    command: CompleteAgentRun
+    outcome_action: str
+    outcome_send_policy: str
+    model_call_count: int
+    input_tokens: int
+    output_tokens: int
+    prepared_at: datetime
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("prepared completion id", self.id),
+            ("prepared completion graph run id", self.graph_run_id),
+            ("prepared completion run id", self.run_id),
+            ("prepared completion outcome action", self.outcome_action),
+            ("prepared completion send policy", self.outcome_send_policy),
+        ):
+            _required(name, value)
+        _lower_hex_digest(
+            "prepared completion case fingerprint",
+            self.case_fingerprint,
+        )
+        _lower_hex_digest(
+            "prepared completion context manifest id",
+            self.context_manifest_id,
+        )
+        if self.command.run_id != self.run_id:
+            raise ValueError("prepared completion command targets a different run")
+        if min(self.model_call_count, self.input_tokens, self.output_tokens) < 0:
+            raise ValueError("prepared completion usage values must not be negative")
+        if any(not ref.strip() for ref in self.context_source_refs):
+            raise ValueError(
+                "prepared completion context references must not be empty"
+            )
+        _aware("prepared completion time", self.prepared_at)
+
+
 class ResponseOrigin(StrEnum):
     AGENT = "agent"
     OWNER = "owner"

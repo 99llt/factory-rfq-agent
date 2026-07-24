@@ -53,9 +53,13 @@ from factory_rfq.drawing.analysis_module import (
     PackageDrawingFact,
 )
 from factory_rfq.manufacturing import ManufacturingAnalysisModule
+from factory_rfq.orchestration.langgraph_primary_runtime import (
+    LangGraphPrimaryExecution,
+)
 from factory_rfq.orchestration.langgraph_runtime import LangGraphShadowExecution
 from factory_rfq.trial.contracts import (
     AcceptedDrawingReviewCandidate,
+    AgentRunStatus,
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
     DrawingFactSnapshot,
@@ -224,6 +228,125 @@ class BlockingConversationAgent(ScriptedConversationAgent):
         if not self.release.wait(timeout=2):
             raise TimeoutError("blocking Agent was not released")
         return super().handle(turn, observer=observer)
+
+
+class CrashAfterPrimaryCommitExecution:
+    def __init__(self, runtime: LangGraphPrimaryExecution) -> None:
+        self.runtime = runtime
+        self._persistence_by_run = {}
+        self.recovered_result = None
+
+    def run(self, request):  # type: ignore[no-untyped-def]
+        persistence = self._persistence_by_run.get(request.graph_run_id)
+        if persistence is None:
+            persistence = CrashAfterCommitPersistence(request.persistence)
+            self._persistence_by_run[request.graph_run_id] = persistence
+        result = self.runtime.run(replace(request, persistence=persistence))
+        self.recovered_result = result
+        return result
+
+    def resume(self, command):  # type: ignore[no-untyped-def]
+        return self.runtime.resume(command)
+
+    def recover(self, command):  # type: ignore[no-untyped-def]
+        return self.runtime.recover(command)
+
+
+class CrashAfterPrimaryPrepareExecution:
+    def __init__(self, runtime: LangGraphPrimaryExecution) -> None:
+        self.runtime = runtime
+        self._persistence_by_run = {}
+
+    def run(self, request):  # type: ignore[no-untyped-def]
+        persistence = self._persistence_by_run.get(request.graph_run_id)
+        if persistence is None:
+            persistence = CrashAfterPreparePersistence(request.persistence)
+            self._persistence_by_run[request.graph_run_id] = persistence
+        return self.runtime.run(replace(request, persistence=persistence))
+
+    def resume(self, command):  # type: ignore[no-untyped-def]
+        return self.runtime.resume(command)
+
+    def recover(self, command):  # type: ignore[no-untyped-def]
+        return self.runtime.recover(command)
+
+
+class CrashAfterCommitPersistence:
+    def __init__(self, delegate) -> None:  # type: ignore[no-untyped-def]
+        self.delegate = delegate
+        self.crashed = False
+
+    def completed_response_id(self, request):  # type: ignore[no-untyped-def]
+        return self.delegate.completed_response_id(request)
+
+    def record_manufacturing(  # type: ignore[no-untyped-def]
+        self,
+        request,
+        analysis,
+        manifest,
+    ):
+        return self.delegate.record_manufacturing(request, analysis, manifest)
+
+    def load_manufacturing(self, analysis_id):  # type: ignore[no-untyped-def]
+        return self.delegate.load_manufacturing(analysis_id)
+
+    def prepared(self, request):  # type: ignore[no-untyped-def]
+        return self.delegate.prepared(request)
+
+    def prepare(self, request, analysis, outcome, manifest):  # type: ignore[no-untyped-def]
+        return self.delegate.prepare(request, analysis, outcome, manifest)
+
+    def commit_prepared(self, request, preparation_id):  # type: ignore[no-untyped-def]
+        response_id = self.delegate.commit_prepared(request, preparation_id)
+        if not self.crashed:
+            self.crashed = True
+            raise RuntimeError("synthetic crash after primary business commit")
+        return response_id
+
+    def recover_prepared(self, **kwargs):  # type: ignore[no-untyped-def]
+        return self.delegate.recover_prepared(**kwargs)
+
+    def commit_recovered(self, **kwargs):  # type: ignore[no-untyped-def]
+        return self.delegate.commit_recovered(**kwargs)
+
+
+class CrashAfterPreparePersistence:
+    def __init__(self, delegate) -> None:  # type: ignore[no-untyped-def]
+        self.delegate = delegate
+        self.crashed = False
+
+    def completed_response_id(self, request):  # type: ignore[no-untyped-def]
+        return self.delegate.completed_response_id(request)
+
+    def record_manufacturing(  # type: ignore[no-untyped-def]
+        self,
+        request,
+        analysis,
+        manifest,
+    ):
+        return self.delegate.record_manufacturing(request, analysis, manifest)
+
+    def load_manufacturing(self, analysis_id):  # type: ignore[no-untyped-def]
+        return self.delegate.load_manufacturing(analysis_id)
+
+    def prepared(self, request):  # type: ignore[no-untyped-def]
+        return self.delegate.prepared(request)
+
+    def prepare(self, request, analysis, outcome, manifest):  # type: ignore[no-untyped-def]
+        prepared = self.delegate.prepare(request, analysis, outcome, manifest)
+        if not self.crashed:
+            self.crashed = True
+            raise RuntimeError("synthetic crash after primary preparation")
+        return prepared
+
+    def commit_prepared(self, request, preparation_id):  # type: ignore[no-untyped-def]
+        return self.delegate.commit_prepared(request, preparation_id)
+
+    def recover_prepared(self, **kwargs):  # type: ignore[no-untyped-def]
+        return self.delegate.recover_prepared(**kwargs)
+
+    def commit_recovered(self, **kwargs):  # type: ignore[no-untyped-def]
+        return self.delegate.commit_recovered(**kwargs)
 
 
 class TrialFlowTests(unittest.TestCase):
@@ -624,6 +747,236 @@ class TrialFlowTests(unittest.TestCase):
             node for node in run.nodes if node.name == "langgraph_shadow_completed"
         )
         self.assertIn(("business_side_effects", "none"), shadow_node.output_summary)
+
+    def test_langgraph_primary_graph_owns_the_decision_and_commits_one_response(
+        self,
+    ) -> None:
+        receipt = self.receive(
+            "source-langgraph-primary",
+            "6061-T6，100件，15天交付。",
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "candidates": (
+                        ("material", "6061-T6"),
+                        ("quantity", "100件"),
+                        ("requested_delivery_date", "15天"),
+                    ),
+                    "questions": ("请补充关键公差。",),
+                    "draft": "收到，请补充关键公差。",
+                }
+            ]
+        )
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        primary = LangGraphPrimaryExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-langgraph-primary",
+            manufacturing_analysis=manufacturing,
+            primary_execution=primary,
+        )
+
+        result = worker.run_once()
+
+        self.assertIsNotNone(result)
+        assert result is not None
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(len(conversation.responses), 1)
+        self.assertEqual(len(agent.turns), 1)
+        self.assertEqual(result.response_id, conversation.responses[0].id)
+        run = self.workspace.view_run(result.run_id)
+        manifest_nodes = tuple(
+            node for node in run.nodes if node.name.startswith("context_manifest_")
+        )
+        self.assertEqual(len(manifest_nodes), 2)
+        self.assertTrue(
+            any(
+                ("context_target", "conversation") in node.output_summary
+                for node in manifest_nodes
+            )
+        )
+        self.assertTrue(
+            any(
+                node.name == "langgraph_primary_commit_authorized"
+                for node in run.nodes
+            )
+        )
+        self.assertEqual(
+            self.workspace.pending_primary_graph_recoveries(),
+            (),
+        )
+
+    def test_owner_decision_resumes_the_formal_langgraph_pause(self) -> None:
+        receipt = self.receive(
+            "source-langgraph-primary-owner",
+            "请老板确认后回复我。",
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.HANDOFF,
+                    "questions": (),
+                    "draft": "已转交负责人确认。",
+                    "reasons": ("owner_approval_required",),
+                    "send_policy": SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+                }
+            ]
+        )
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        primary = LangGraphPrimaryExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-langgraph-primary-owner",
+            manufacturing_analysis=manufacturing,
+            primary_execution=primary,
+        )
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(len(conversation.owner_tasks), 1)
+        resumed = worker.resume_shadow_owner_review(
+            conversation_id=receipt.conversation_id,
+            decision_reference=f"owner-task:{conversation.owner_tasks[0].id}",
+            approved_by="owner-001",
+        )
+
+        self.assertIsNotNone(resumed)
+        assert resumed is not None
+        self.assertEqual(resumed.status.value, "completed")
+        self.assertEqual(len(agent.turns), 1)
+
+    def test_worker_advances_the_graph_after_a_crash_following_business_commit(
+        self,
+    ) -> None:
+        receipt = self.receive(
+            "source-langgraph-primary-commit-crash",
+            "请老板确认后回复我。",
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.HANDOFF,
+                    "questions": (),
+                    "draft": "已转交负责人确认。",
+                    "reasons": ("owner_approval_required",),
+                    "send_policy": SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+                }
+            ]
+        )
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        primary_runtime = LangGraphPrimaryExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        primary = CrashAfterPrimaryCommitExecution(primary_runtime)
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-langgraph-primary-commit-crash",
+            manufacturing_analysis=manufacturing,
+            primary_execution=primary,
+        )
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(len(conversation.responses), 1)
+        self.assertEqual(len(conversation.owner_tasks), 1)
+        self.assertEqual(len(agent.turns), 1)
+        self.assertIsNotNone(primary.recovered_result)
+        assert primary.recovered_result is not None
+        self.assertEqual(primary.recovered_result.status.value, "paused")
+        self.assertEqual(
+            self.workspace.pending_primary_graph_recoveries(),
+            (),
+        )
+
+        resumed = worker.resume_shadow_owner_review(
+            conversation_id=receipt.conversation_id,
+            decision_reference=f"owner-task:{conversation.owner_tasks[0].id}",
+            approved_by="owner-001",
+        )
+
+        self.assertIsNotNone(resumed)
+        assert resumed is not None
+        self.assertEqual(resumed.status.value, "completed")
+        self.assertEqual(len(agent.turns), 1)
+
+    def test_worker_recovers_a_durable_preparation_before_marking_the_run_failed(
+        self,
+    ) -> None:
+        receipt = self.receive(
+            "source-langgraph-primary-prepare-crash",
+            "6061-T6, 100 pieces, delivery in 15 days",
+        )
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "questions": ("Please provide the surface treatment.",),
+                    "draft": "Received. Please provide the surface treatment.",
+                }
+            ]
+        )
+        manufacturing = ManufacturingAnalysisModule(clock=self.clock)
+        primary_runtime = LangGraphPrimaryExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=manufacturing,
+            agent=agent,
+        )
+        primary = CrashAfterPrimaryPrepareExecution(primary_runtime)
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-langgraph-primary-prepare-crash",
+            manufacturing_analysis=manufacturing,
+            primary_execution=primary,
+        )
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        assert processed is not None
+        self.assertEqual(processed.status, "completed")
+        conversation = self.workspace.view_conversation(receipt.conversation_id)
+        self.assertEqual(len(conversation.responses), 1)
+        self.assertEqual(len(agent.turns), 1)
+        self.assertEqual(
+            self.workspace.view_run(processed.run_id).run.status,
+            AgentRunStatus.COMPLETED,
+        )
+        self.assertEqual(
+            self.workspace.pending_primary_graph_recoveries(),
+            (),
+        )
 
     def test_owner_decision_resumes_a_shadow_pause_without_repeating_the_agent(self) -> None:
         receipt = self.receive("source-shadow-owner", "请老板确认后回复我。")

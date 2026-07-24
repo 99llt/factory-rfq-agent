@@ -79,13 +79,20 @@ from factory_rfq.manufacturing import (
     ManufacturingAnalysisSnapshot,
 )
 from factory_rfq.orchestration.contracts import (
+    InquiryPrimaryExecution,
+    InquiryPrimaryRecovery,
+    InquiryPrimaryRequest,
+    InquiryPrimaryResult,
+    InquiryPrimaryResume,
     InquiryShadowExecution,
     InquiryShadowRequest,
     InquiryShadowResult,
     InquiryShadowResume,
 )
 from factory_rfq.trial.contracts import (
+    AgentResponse,
     AgentRunSpec,
+    AgentRunStatus,
     CandidateRequirementInput,
     CompleteAgentRun,
     ConfirmCandidate,
@@ -98,13 +105,12 @@ from factory_rfq.trial.contracts import (
     DrawingFactSnapshot,
     DrawingReviewCarryForwardEvaluation,
     DrawingReviewDecision,
-    DrawingReviewDecisionAction,
-    DrawingReviewItemSnapshot,
     MessageSafety,
     NodeObservation,
     NodeStatus,
     OwnerTaskKind,
     OwnerTaskStatus,
+    PreparedAgentCompletion,
     ProcessedTrialWork,
     ReplayInput,
     ReplayOutput,
@@ -129,6 +135,7 @@ from factory_rfq.trial.drawing_review_policy import (
     DrawingReviewState,
     EffectiveDrawingReview,
     drawing_review_items,
+    effective_drawing_facts,
     resolve_drawing_reviews,
 )
 from factory_rfq.trial.drawing_snapshots import drawing_analysis_snapshots
@@ -136,6 +143,9 @@ from factory_rfq.trial.inquiry_case import (
     InquiryCaseSnapshot,
     authoritative_inquiry_input_fingerprint,
     build_inquiry_case_snapshot,
+)
+from factory_rfq.trial.langgraph_primary_persistence import (
+    WorkspacePrimaryPersistence,
 )
 from factory_rfq.trial.workspace import (
     TrialConcurrencyError,
@@ -328,6 +338,7 @@ class TrialWorker:
         drawing_inline_versions: DrawingAnalysisRevisionVersions | None = None,
         routine_auto_confirmer: Callable[..., int] | None = None,
         manufacturing_analysis: ManufacturingAnalysisModule | None = None,
+        primary_execution: InquiryPrimaryExecution | None = None,
         shadow_execution: InquiryShadowExecution | None = None,
     ) -> None:
         if not worker_id.strip():
@@ -354,6 +365,7 @@ class TrialWorker:
         self._settle_failures: dict[str, int] = {}
         self._drawing_analysis = drawing_analysis
         self._manufacturing_analysis = manufacturing_analysis
+        self._primary_execution = primary_execution
         self._shadow_execution = shadow_execution
         self._last_heartbeat_at: datetime | None = None
 
@@ -370,6 +382,7 @@ class TrialWorker:
             self._last_heartbeat_at = heartbeat_at
         self._settle_pending_drawing_analyses()
         self._settle_pending_drawing_reanalyses()
+        self._settle_pending_primary_graph_recoveries()
         work = self._workspace.claim_next(worker_id=self._worker_id, claimed_at=self._clock())
         if work is None:
             return None
@@ -384,6 +397,7 @@ class TrialWorker:
                 started_at=self._clock(),
             )
         )
+        primary_request: InquiryPrimaryRequest | None = None
         self._record_worker_node(
             run.id,
             "work_claimed",
@@ -591,6 +605,79 @@ class TrialWorker:
                     )
                 ),
             )
+            if self._primary_execution is not None:
+                turn = self._turn_for(
+                    work.conversation_id,
+                    work.message_id,
+                    run.id,
+                    inquiry.id,
+                    inquiry.version,
+                    drawing_analyses=drawing_analyses,
+                    drawing_processing=drawing_processing,
+                )
+                self._record_worker_node(
+                    run.id,
+                    "conversation_context_assembly_requested",
+                    output_summary=(
+                        ("history_message_count", str(len(turn.history))),
+                        ("candidate_count", str(len(turn.candidates))),
+                        ("risk_signal_count", str(len(turn.risk_signals))),
+                        ("orchestrator", "langgraph"),
+                    ),
+                    evidence_refs=(f"message:{work.message_id}",),
+                )
+                primary_request = InquiryPrimaryRequest(
+                    graph_run_id=f"langgraph-primary:{run.id}",
+                    work_item_id=work.id,
+                    agent_run_id=run.id,
+                    conversation_id=work.conversation_id,
+                    message_id=work.message_id,
+                    inquiry_id=inquiry.id,
+                    inquiry_version=inquiry.version,
+                    case_snapshot=case_snapshot,
+                    turn=turn,
+                    persistence=WorkspacePrimaryPersistence(
+                        workspace=self._workspace,
+                        run_id=run.id,
+                        clock=self._clock,
+                        prepare_outcome=self._prepare_primary_completion,
+                    ),
+                    analysis_revision_id=frozen_input.analysis_revision_id,
+                    drawing_processing=drawing_processing,
+                    observer=_WorkspaceTraceObserver(
+                        workspace=self._workspace,
+                        run_id=run.id,
+                        clock=self._clock,
+                    ),
+                )
+                primary_result = self._primary_execution.run(primary_request)
+                preparation = self._workspace.prepared_agent_completion_for_run(
+                    run.id
+                )
+                if preparation is not None:
+                    self._workspace.settle_primary_graph_recovery(
+                        preparation.id,
+                        status=primary_result.status.value,
+                        settled_at=self._clock(),
+                    )
+                response = next(
+                    item
+                    for item in self._workspace.view_conversation(
+                        work.conversation_id
+                    ).responses
+                    if item.id == primary_result.response_id
+                )
+                self._auto_confirm_ready_response(
+                    response=response,
+                    conversation_id=work.conversation_id,
+                    run_id=run.id,
+                )
+                return ProcessedTrialWork(
+                    work_item_id=work.id,
+                    run_id=run.id,
+                    status="completed",
+                    response_id=primary_result.response_id,
+                )
             manufacturing_context: ManufacturingAnalysisContext | None = None
             if self._manufacturing_analysis is not None:
                 manufacturing_snapshot = self._manufacturing_analysis.analyze(
@@ -676,21 +763,11 @@ class TrialWorker:
                     ),
                 )
             response = self._workspace.complete_agent_run(completion)
-            if (
-                self._routine_auto_confirmer is not None
-                and completion.action is TrialAgentAction.READY_FOR_MANUAL_QUOTE
-            ):
-                try:
-                    self._routine_auto_confirmer(
-                        conversation_id=work.conversation_id,
-                        command_id_prefix=f"auto-confirm:{run.id}",
-                    )
-                except Exception:
-                    LOGGER.exception(
-                        "Routine candidate auto-confirmation failed for run %s; "
-                        "the durable manufacturing refresh remains queued",
-                        run.id,
-                    )
+            self._auto_confirm_ready_response(
+                response=response,
+                conversation_id=work.conversation_id,
+                run_id=run.id,
+            )
             return ProcessedTrialWork(
                 work_item_id=work.id,
                 run_id=run.id,
@@ -698,6 +775,75 @@ class TrialWorker:
                 response_id=response.id,
             )
         except Exception as error:  # process boundary: persist only a compact safe code
+            completed = self._completed_response_for_run(
+                conversation_id=work.conversation_id,
+                run_id=run.id,
+            )
+            if completed is not None:
+                if (
+                    primary_request is not None
+                    and self._primary_execution is not None
+                ):
+                    try:
+                        recovered = self._primary_execution.run(primary_request)
+                        preparation = (
+                            self._workspace.prepared_agent_completion_for_run(
+                                run.id
+                            )
+                        )
+                        if preparation is not None:
+                            self._workspace.settle_primary_graph_recovery(
+                                preparation.id,
+                                status=recovered.status.value,
+                                settled_at=self._clock(),
+                            )
+                    except Exception:
+                        LOGGER.warning(
+                            "Business response committed but LangGraph checkpoint "
+                            "recovery failed for run %s.",
+                            run.id,
+                            exc_info=True,
+                        )
+                return ProcessedTrialWork(
+                    work_item_id=work.id,
+                    run_id=run.id,
+                    status="completed",
+                    response_id=completed.id,
+                )
+            preparation = (
+                self._workspace.prepared_agent_completion_for_run(run.id)
+                if self._primary_execution is not None
+                else None
+            )
+            if preparation is not None:
+                try:
+                    recovery_result = self._recover_primary_preparation(
+                        preparation
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "Prepared LangGraph result remains pending for run %s.",
+                        run.id,
+                        exc_info=True,
+                    )
+                else:
+                    completed = self._completed_response_for_run(
+                        conversation_id=work.conversation_id,
+                        run_id=run.id,
+                    )
+                    if recovery_result is not None and completed is not None:
+                        return ProcessedTrialWork(
+                            work_item_id=work.id,
+                            run_id=run.id,
+                            status="completed",
+                            response_id=completed.id,
+                        )
+                return ProcessedTrialWork(
+                    work_item_id=work.id,
+                    run_id=run.id,
+                    status="recovery_pending",
+                    response_id=None,
+                )
             error_code = (
                 f"inquiry_{error.code}"
                 if isinstance(error, TrialCommandRejected)
@@ -735,6 +881,144 @@ class TrialWorker:
                 status="failed",
                 response_id=None,
             )
+
+    def _settle_pending_primary_graph_recoveries(self) -> None:
+        if self._primary_execution is None:
+            return
+        now = self._clock()
+        for preparation in self._workspace.pending_primary_graph_recoveries():
+            run = self._workspace.view_run(preparation.run_id).run
+            if (
+                run.status is AgentRunStatus.RUNNING
+                and now - preparation.prepared_at < timedelta(seconds=30)
+            ):
+                continue
+            if run.status is AgentRunStatus.FAILED:
+                continue
+            try:
+                recovered = self._recover_primary_preparation(preparation)
+            except Exception:
+                LOGGER.warning(
+                    "Durable LangGraph recovery remains pending for run %s.",
+                    run.id,
+                    exc_info=True,
+                )
+                continue
+            if recovered is None:
+                continue
+
+    def _recover_primary_preparation(
+        self,
+        preparation: PreparedAgentCompletion,
+    ) -> InquiryPrimaryResult | None:
+        if self._primary_execution is None:
+            return None
+        run = self._workspace.view_run(preparation.run_id).run
+        persistence = WorkspacePrimaryPersistence(
+            workspace=self._workspace,
+            run_id=run.id,
+            clock=self._clock,
+            prepare_outcome=self._prepare_primary_completion,
+        )
+        recovered = self._primary_execution.recover(
+            InquiryPrimaryRecovery(
+                graph_run_id=preparation.graph_run_id,
+                preparation_id=preparation.id,
+                agent_run_id=preparation.run_id,
+                case_fingerprint=preparation.case_fingerprint,
+                persistence=persistence,
+            )
+        )
+        if recovered is None:
+            return None
+        self._workspace.settle_primary_graph_recovery(
+            preparation.id,
+            status=recovered.status.value,
+            settled_at=self._clock(),
+        )
+        completed = self._completed_response_for_run(
+            conversation_id=run.conversation_id,
+            run_id=run.id,
+        )
+        if completed is not None:
+            self._auto_confirm_ready_response(
+                response=completed,
+                conversation_id=run.conversation_id,
+                run_id=run.id,
+            )
+        return recovered
+
+    def _prepare_primary_completion(
+        self,
+        request: InquiryPrimaryRequest,
+        analysis: ManufacturingAnalysisSnapshot,
+        outcome: ConversationOutcome,
+    ) -> CompleteAgentRun:
+        del analysis
+        completion = _completion_from_outcome(
+            outcome,
+            run_id=request.agent_run_id,
+            message_id=request.message_id,
+            completed_at=self._clock(),
+            existing=self._workspace.context_for_agent(
+                request.conversation_id
+            ).requirements,
+        )
+        if self._manufacturing_analysis is not None:
+            completion = replace(
+                completion,
+                manufacturing_refresh_command_id=(
+                    f"post-response-manufacturing-refresh:{request.agent_run_id}"
+                ),
+            )
+        return completion
+
+    def _auto_confirm_ready_response(
+        self,
+        *,
+        response: AgentResponse,
+        conversation_id: str,
+        run_id: str,
+    ) -> None:
+        if (
+            self._routine_auto_confirmer is None
+            or response.action is not TrialAgentAction.READY_FOR_MANUAL_QUOTE
+        ):
+            return
+        try:
+            self._routine_auto_confirmer(
+                conversation_id=conversation_id,
+                command_id_prefix=f"auto-confirm:{run_id}",
+            )
+        except Exception:
+            LOGGER.exception(
+                "Routine candidate auto-confirmation failed for run %s; "
+                "the durable manufacturing refresh remains queued",
+                run_id,
+            )
+
+    def _completed_response_for_run(
+        self,
+        *,
+        conversation_id: str,
+        run_id: str,
+    ) -> AgentResponse | None:
+        try:
+            view = self._workspace.view_run(run_id)
+        except KeyError:
+            return None
+        if view.run.status is not AgentRunStatus.COMPLETED:
+            return None
+        return next(
+            (
+                response
+                for response in self._workspace.view_conversation(
+                    conversation_id
+                ).responses
+                if response.run_id == run_id
+            ),
+            None,
+        )
 
     def _run_shadow_execution(
         self,
@@ -844,10 +1128,10 @@ class TrialWorker:
         conversation_id: str,
         decision_reference: str,
         approved_by: str,
-    ) -> InquiryShadowResult | None:
-        """Resume the newest matching graph pause after an append-only decision."""
+    ) -> InquiryPrimaryResult | InquiryShadowResult | None:
+        """Resume the newest formal or shadow graph pause after one decision."""
 
-        if self._shadow_execution is None:
+        if self._primary_execution is None and self._shadow_execution is None:
             return None
         conversation = self._workspace.view_conversation(conversation_id)
         if conversation.inquiry_id is None:
@@ -873,11 +1157,37 @@ class TrialWorker:
             view
             for view in self._workspace.list_run_views()
             if view.run.conversation_id == conversation_id
-            and any(node.name == "langgraph_shadow_paused" for node in view.nodes)
         )
+        if self._primary_execution is not None:
+            for view in paused_runs:
+                try:
+                    primary_result = self._primary_execution.resume(
+                        InquiryPrimaryResume(
+                            graph_run_id=f"langgraph-primary:{view.run.id}",
+                            approved_by=approved_by,
+                            decision_reference=decision_reference,
+                            current_inquiry_version=inquiry.version,
+                            current_case_snapshot=current_case,
+                        )
+                    )
+                except Exception:
+                    LOGGER.warning(
+                        "Formal LangGraph resume failed for run %s.",
+                        view.run.id,
+                        exc_info=True,
+                    )
+                    continue
+                if primary_result is not None:
+                    return primary_result
+        if self._shadow_execution is None:
+            return None
         for view in paused_runs:
+            if not any(
+                node.name == "langgraph_shadow_paused" for node in view.nodes
+            ):
+                continue
             try:
-                result = self._shadow_execution.resume(
+                shadow_result = self._shadow_execution.resume(
                     InquiryShadowResume(
                         graph_run_id=f"langgraph-shadow:{view.run.id}",
                         approved_by=approved_by,
@@ -893,8 +1203,8 @@ class TrialWorker:
                     exc_info=True,
                 )
                 continue
-            if result is not None:
-                return result
+            if shadow_result is not None:
+                return shadow_result
         return None
 
     def _settle_pending_drawing_analyses(self) -> None:
@@ -2340,106 +2650,17 @@ def _drawing_context_from_snapshot(
         if message_id is not None
         else {}
     )
-    resolved_review_items: list[DrawingReviewItemSnapshot] = []
-    owner_facts: list[DrawingFactCandidate] = []
-    snapshot_review_items = drawing_review_items(snapshot)
-    for review_item in snapshot_review_items:
-        effective = effective_by_id.get(review_item.id)
-        if (
-            effective is None
-            or effective.state is not DrawingReviewState.RESOLVED
-            or effective.current_decision is None
-        ):
-            continue
-        decision = effective.current_decision
-        resolved_review_items.append(review_item)
-        if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
-            try:
-                kind = DrawingFactKind(review_item.affected_field or "")
-            except ValueError:
-                requirement_field = None
-            else:
-                requirement_field = _DRAWING_REQUIREMENT_FIELDS.get(kind)
-            candidates = {item.id: item for item in review_item.candidates}
-            for assignment in decision.accepted_candidates:
-                candidate = candidates.get(assignment.candidate_id)
-                if candidate is None or assignment.subject_ref is None:
-                    continue
-                owner_facts.append(
-                    DrawingFactCandidate(
-                        kind=review_item.affected_field or "unknown",
-                        value=candidate.value,
-                        requirement_field=requirement_field,
-                        confidence=(
-                            candidate.confidence
-                            if candidate.confidence is not None
-                            else 1.0
-                        ),
-                        evidence_ref=(
-                            candidate.evidence[0].ref
-                            if candidate.evidence
-                            else f"drawing-review-decision:{decision.id}:{candidate.id}"
-                        ),
-                        requires_owner_confirmation=False,
-                        subject_ref=assignment.subject_ref,
-                        subject_label=assignment.subject_label,
-                    )
-                )
-            continue
-        if decision.action not in {
-            DrawingReviewDecisionAction.CHOOSE,
-            DrawingReviewDecisionAction.MANUAL_VALUE,
-            DrawingReviewDecisionAction.ASSIGN_SCOPE,
-        }:
-            continue
-        if review_item.affected_field is None or decision.resolved_value is None:
-            continue
-        selected_candidate = next(
-            (
-                candidate
-                for candidate in review_item.candidates
-                if candidate.id == decision.candidate_id
-            ),
-            None,
-        )
-        try:
-            kind = DrawingFactKind(review_item.affected_field)
-        except ValueError:
-            requirement_field = None
-        else:
-            requirement_field = _DRAWING_REQUIREMENT_FIELDS.get(kind)
-        owner_facts.append(
-            DrawingFactCandidate(
-                kind=review_item.affected_field,
-                value=decision.resolved_value,
-                requirement_field=requirement_field,
-                confidence=(
-                    selected_candidate.confidence
-                    if selected_candidate is not None
-                    and selected_candidate.confidence is not None
-                    else 1.0
-                ),
-                evidence_ref=(
-                    selected_candidate.evidence[0].ref
-                    if selected_candidate is not None
-                    and selected_candidate.evidence
-                    else f"drawing-review-decision:{decision.id}"
-                ),
-                requires_owner_confirmation=False,
-                subject_ref=decision.subject_ref,
-                subject_label=(
-                    selected_candidate.subject_label
-                    if selected_candidate is not None
-                    else None
-                ),
-            )
-        )
     facts: list[DrawingFactCandidate] = []
-    for fact in snapshot.facts:
-        if fact.requires_owner_confirmation and any(
-            _review_item_covers_fact(item, fact) for item in resolved_review_items
-        ):
-            continue
+    effective_facts = (
+        effective_drawing_facts(
+            snapshot,
+            message_id=message_id,
+            decisions=decisions,
+        )
+        if message_id is not None
+        else snapshot.facts
+    )
+    for fact in effective_facts:
         try:
             kind = DrawingFactKind(fact.kind)
         except ValueError:
@@ -2458,7 +2679,6 @@ def _drawing_context_from_snapshot(
                 subject_label=fact.subject_label,
             )
         )
-    facts.extend(owner_facts)
     blocker_codes = snapshot.blocker_codes
     disposition = snapshot.disposition
     if effective_by_id:
@@ -2515,21 +2735,6 @@ def _drawing_context_from_snapshot(
             for item in effective_by_id.values()
             if item.current_decision is not None
         ),
-    )
-
-
-def _review_item_covers_fact(
-    item: DrawingReviewItemSnapshot,
-    fact: DrawingFactSnapshot,
-) -> bool:
-    if item.affected_field != fact.kind:
-        return False
-    if not item.candidates or fact.evidence_ref in item.evidence_refs:
-        return True
-    value_key = " ".join(fact.value.casefold().split())
-    return any(
-        " ".join(candidate.value.casefold().split()) == value_key
-        for candidate in item.candidates
     )
 
 

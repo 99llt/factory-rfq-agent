@@ -11,7 +11,9 @@ from langgraph.checkpoint.memory import InMemorySaver
 
 from factory_rfq.agent.contracts import (
     ConversationAction,
+    ConversationMessage,
     ConversationOutcome,
+    ConversationRole,
     ConversationTurn,
     CustomerIntent,
     ModelMode,
@@ -23,6 +25,13 @@ from factory_rfq.manufacturing import (
     ManufacturingAnalysisSnapshot,
 )
 from factory_rfq.orchestration.checkpoints import open_checkpointer
+from factory_rfq.orchestration.context_management import (
+    AgentContextTarget,
+    ContextAssembler,
+    ContextPolicy,
+    ContextSourceKind,
+    default_context_policies,
+)
 from factory_rfq.orchestration.langgraph_runtime import (
     GraphFaultInjector,
     InquiryShadowRequest,
@@ -136,6 +145,80 @@ class _FailDrawingOnce(GraphFaultInjector):
 
 
 class LangGraphShadowRuntimeTests(unittest.TestCase):
+    def test_shadow_nodes_use_the_central_context_policy_and_checkpoint_only_manifests(
+        self,
+    ) -> None:
+        policies = default_context_policies()
+        policies[AgentContextTarget.CONVERSATION] = ContextPolicy(
+            target=AgentContextTarget.CONVERSATION,
+            policy_version="conversation-context-test-v1",
+            allowed_sources=frozenset(
+                {
+                    ContextSourceKind.LATEST_MESSAGE,
+                    ContextSourceKind.RECENT_MESSAGES,
+                    ContextSourceKind.REQUIREMENT_FIELDS,
+                    ContextSourceKind.DRAWING_FACTS,
+                    ContextSourceKind.MANUFACTURING_SUMMARY,
+                }
+            ),
+            max_recent_messages=2,
+            max_drawing_facts=24,
+            max_knowledge_chunks=0,
+            max_input_tokens=4_000,
+        )
+        agent = _EchoAgent(_outcome())
+        runtime = LangGraphShadowExecution(
+            checkpointer=InMemorySaver(),
+            manufacturing=_CountingManufacturing(),
+            agent=agent,
+            context_assembler=ContextAssembler(
+                policies=policies,
+                clock=lambda: NOW,
+            ),
+        )
+        history = tuple(
+            ConversationMessage(
+                message_id=f"history-{index}",
+                role=(
+                    ConversationRole.CUSTOMER
+                    if index % 2 == 0
+                    else ConversationRole.ASSISTANT
+                ),
+                text=f"不能写入 checkpoint 的原文 {index}",
+            )
+            for index in range(6)
+        )
+
+        runtime.run(
+            InquiryShadowRequest(
+                graph_run_id="shadow:bounded-context",
+                work_item_id="work-context",
+                agent_run_id="run-1",
+                conversation_id="conversation-1",
+                message_id="message-1",
+                inquiry_id="inquiry-1",
+                inquiry_version=3,
+                case_snapshot=_case(),
+                turn=replace(_turn(), history=history),
+                primary_outcome=_outcome(),
+                analysis_revision_id=None,
+                drawing_processing=False,
+            )
+        )
+
+        self.assertIsNotNone(agent.last_turn)
+        assert agent.last_turn is not None
+        self.assertEqual(len(agent.last_turn.history), 2)
+        state = runtime.inspect("shadow:bounded-context")
+        self.assertEqual(len(state["manufacturing_context_manifest_id"]), 64)
+        self.assertEqual(len(state["conversation_context_manifest_id"]), 64)
+        self.assertEqual(
+            state["conversation_context_policy_version"],
+            "conversation-context-test-v1",
+        )
+        self.assertEqual(state["conversation_context_omitted_history"], 4)
+        self.assertNotIn("不能写入 checkpoint 的原文", repr(state))
+
     def test_shadow_graph_runs_manufacturing_and_agent_without_raw_text_in_state(self) -> None:
         manufacturing = _CountingManufacturing()
         agent = _EchoAgent(_outcome())

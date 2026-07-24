@@ -24,6 +24,7 @@ from factory_rfq.agent.contracts import (
 from factory_rfq.manufacturing import ManufacturingAnalysisSnapshot
 from factory_rfq.trial.inquiry_case import InquiryCaseSnapshot
 
+from .context_management import ContextAssembler
 from .contracts import (
     InquiryShadowRequest,
     InquiryShadowResult,
@@ -72,6 +73,10 @@ class InquiryGraphState(TypedDict, total=False):
     manufacturing_analysis_id: str
     manufacturing_quote_status: str
     manufacturing_signature: str
+    manufacturing_context_manifest_id: str
+    manufacturing_context_input_fingerprint: str
+    manufacturing_context_policy_version: str
+    manufacturing_context_estimated_tokens: int
     primary_action: str
     shadow_action: str
     primary_send_policy: str
@@ -84,6 +89,13 @@ class InquiryGraphState(TypedDict, total=False):
     shadow_model_calls: int
     primary_input_tokens: int
     shadow_input_tokens: int
+    conversation_context_manifest_id: str
+    conversation_context_input_fingerprint: str
+    conversation_context_policy_version: str
+    conversation_context_estimated_tokens: int
+    conversation_context_actual_tokens: int
+    conversation_context_omitted_history: int
+    conversation_context_omitted_drawing_facts: int
     action_matches: bool
     send_policy_matches: bool
     candidate_fields_match: bool
@@ -131,10 +143,12 @@ class LangGraphShadowExecution:
         checkpointer: BaseCheckpointSaver[Any],
         manufacturing: ManufacturingAnalysisApplication,
         agent: ConversationApplication,
+        context_assembler: ContextAssembler | None = None,
         fault_injector: GraphFaultInjector | None = None,
     ) -> None:
         self._manufacturing = manufacturing
         self._agent = agent
+        self._context_assembler = context_assembler or ContextAssembler()
         self._fault_injector = fault_injector
         self._contexts: dict[str, _ExecutionContext] = {}
         self._lock = RLock()
@@ -315,7 +329,11 @@ class LangGraphShadowExecution:
                 + str(state["inquiry_version"])
             ).encode()
         ).hexdigest()
-        snapshot = self._manufacturing.analyze(context.request.case_snapshot)
+        assembled = self._context_assembler.assemble_manufacturing(
+            graph_run_id=state["graph_run_id"],
+            case_snapshot=context.request.case_snapshot,
+        )
+        snapshot = self._manufacturing.analyze(assembled.case_snapshot)
         if snapshot.case_fingerprint != state["case_fingerprint"]:
             raise ValueError("manufacturing analysis used a different case")
         context.manufacturing = snapshot
@@ -323,6 +341,16 @@ class LangGraphShadowExecution:
             "manufacturing_analysis_id": snapshot.id,
             "manufacturing_quote_status": snapshot.quote_status.value,
             "manufacturing_signature": _manufacturing_signature(snapshot),
+            "manufacturing_context_manifest_id": assembled.manifest.manifest_id,
+            "manufacturing_context_input_fingerprint": (
+                assembled.manifest.input_fingerprint
+            ),
+            "manufacturing_context_policy_version": (
+                assembled.manifest.policy_version
+            ),
+            "manufacturing_context_estimated_tokens": (
+                assembled.manifest.estimated_input_tokens
+            ),
             "joined_input_fingerprint": joined_input_fingerprint,
         }
 
@@ -386,7 +414,12 @@ class LangGraphShadowExecution:
             context.request.turn,
             manufacturing_analysis=_manufacturing_context(manufacturing),
         )
-        outcome = self._agent.handle(turn)
+        assembled = self._context_assembler.assemble_conversation(
+            graph_run_id=state["graph_run_id"],
+            case_snapshot=context.request.case_snapshot,
+            turn=turn,
+        )
+        outcome = self._agent.handle(assembled.turn)
         context.shadow_outcome = outcome
         return {
             "shadow_action": outcome.action.value,
@@ -395,6 +428,21 @@ class LangGraphShadowExecution:
             "shadow_question_count": len(outcome.questions),
             "shadow_model_calls": outcome.model_call_count,
             "shadow_input_tokens": outcome.token_usage.input_tokens,
+            "conversation_context_manifest_id": assembled.manifest.manifest_id,
+            "conversation_context_input_fingerprint": (
+                assembled.manifest.input_fingerprint
+            ),
+            "conversation_context_policy_version": assembled.manifest.policy_version,
+            "conversation_context_estimated_tokens": (
+                assembled.manifest.estimated_input_tokens
+            ),
+            "conversation_context_actual_tokens": outcome.token_usage.input_tokens,
+            "conversation_context_omitted_history": (
+                assembled.manifest.omitted_recent_messages
+            ),
+            "conversation_context_omitted_drawing_facts": (
+                assembled.manifest.omitted_drawing_facts
+            ),
         }
 
     def _inject(self, node_name: str, request: InquiryShadowRequest) -> None:

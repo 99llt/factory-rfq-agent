@@ -75,6 +75,7 @@ class InquiryCaseSnapshot:
     open_quote_review_ids: tuple[str, ...] = ()
     inquiry_version: int | None = None
     inquiry_input_fingerprint: str | None = None
+    analysis_context_fingerprint: str | None = None
 
     def __post_init__(self) -> None:
         if len(self.input_fingerprint) != 64 or any(
@@ -91,6 +92,14 @@ class InquiryCaseSnapshot:
             )
         ):
             raise ValueError("inquiry input fingerprint must be lowercase sha256")
+        if self.analysis_context_fingerprint is not None and (
+            len(self.analysis_context_fingerprint) != 64
+            or any(
+                char not in "0123456789abcdef"
+                for char in self.analysis_context_fingerprint
+            )
+        ):
+            raise ValueError("analysis context fingerprint must be lowercase sha256")
 
 
 def is_authoritative_inquiry_requirement(field: InquiryFieldSnapshot) -> bool:

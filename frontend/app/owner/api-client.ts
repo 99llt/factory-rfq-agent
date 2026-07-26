@@ -175,6 +175,7 @@ interface BackendOwnerQuoteIssue {
   detail: string;
   priority: number;
   evidence_refs: string[];
+  status?: "pending_send" | "waiting_customer" | null;
 }
 
 interface BackendDrawingAnalysisRevisionSummary {
@@ -798,6 +799,7 @@ function mapOwnerQuoteWorkspace(
     detail: item.detail,
     priority: item.priority,
     evidenceRefs: item.evidence_refs,
+    status: item.status ?? null,
   });
   return {
     analysisId: value.analysis_id,

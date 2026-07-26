@@ -652,6 +652,105 @@ test("集中复核使用 review.html 的两级复核工作台结构", async () =
   assert.doesNotMatch(html, /老板报价流程|手工录入测试报价|完整候选要求/);
 });
 
+test("无候选阻断项给出忽略与人工兜底而不是死按钮", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-no-facts",
+    reviewType: "unsupported",
+    code: "no_machining_facts_detected",
+    severity: "blocker",
+    affectedField: "drawing_analysis",
+    relation: null,
+    resolutionMode: "manual_only",
+    candidates: [],
+    evidenceRefs: [],
+    page: null,
+    occurrenceCount: null,
+    reasonCodes: ["analysis_blocker_without_candidate"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /未从图纸识别到加工信息/);
+  assert.match(html, />忽略误报</);
+  assert.match(html, />人工兜底报价</);
+  assert.doesNotMatch(html, /需要人工填写正确值/);
+  assert.doesNotMatch(html, /图纸要求 · 1 项/);
+});
+
+test("流程进度条在报价与待办页可见且为报价助手风格", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "quote",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /询盘理解/);
+  assert.match(html, /集中复核/);
+  assert.match(html, /手工报价/);
+  assert.match(html, /报价审批/);
+  assert.match(html, /报价助手 · 报价与待办/);
+  assert.match(html, /保存报价草案/);
+  assert.doesNotMatch(html, /老板报价流程|手工录入测试报价/);
+});
+
+test("新导航在运行记录页可见", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "runs",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /报价工作台/);
+  assert.match(html, /集中复核/);
+  assert.match(html, /报价与待办/);
+});
+
+test("集中复核为无冲突聊天候选提供批量采纳并显示流程条", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  snapshot.inquiry.candidates = [{
+    id: "candidate-material",
+    field: "material",
+    value: "6061铝合金",
+    status: "candidate",
+    confidence: 0.9,
+    version: 1,
+    conflictingValues: [],
+    evidence: [],
+  }];
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /采纳全部候选（1 项）/);
+  assert.match(html, /询盘理解/);
+  assert.match(html, /手工报价/);
+});
+
 test("老板默认页不渲染遗留快照中的 OCR 与内部字段串", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);

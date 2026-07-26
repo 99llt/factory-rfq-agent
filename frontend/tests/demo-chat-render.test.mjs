@@ -148,7 +148,7 @@ test("独立演示用客户能理解的对话说明处理状态", async () => {
     },
   }));
 
-  assert.match(html, /正在后台处理本条询盘/);
+  assert.match(html, /询单 Agent 正在理解询盘/);
   assert.doesNotMatch(html, /Worker|询单 inquiry-1|打开老板后台|同步老板后台|href="\/"/);
 });
 
@@ -267,7 +267,7 @@ test("即发即走时只显示非对话式处理状态并等待真实 Agent 回�
   }));
 
   assert.match(html, /请按图评估。/);
-  assert.match(html, /正在后台处理本条询盘/);
+  assert.match(html, /图纸解析中：文字询盘会先行整理/);
   assert.doesNotMatch(html, /图纸已经收到|我正在整理你的询盘和图纸信息/);
   assert.doesNotMatch(html, /DrawingVisionAgent|PDF \/ OCR \/ 视觉 \/ STEP|定位块.pdf|原文件已完成安全归档|Worker/);
 });

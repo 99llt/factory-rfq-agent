@@ -55,11 +55,32 @@ function newClientMessageId(): string {
 }
 
 function ProcessingMessage({ snapshot }: { snapshot: DemoClientSession["snapshot"] }) {
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    setElapsed(0);
+    const timer = window.setInterval(() => setElapsed((value) => value + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [snapshot.processingStatus]);
   if (snapshot.processingStatus === "idle" || snapshot.processingStatus === "completed") return null;
-  const statusText = snapshot.processingStatus === "failed"
-    ? "处理时遇到了一点问题，请稍后重试，或先用文字补充您的加工要求。"
-    : "正在后台处理本条询盘…";
-  return <aside className={`dc-processing ${snapshot.processingStatus}`} role="status">{statusText}</aside>;
+  if (snapshot.processingStatus === "failed") {
+    return <aside className="dc-processing failed" role="status">处理时遇到了一点问题，请稍后重试，或先用文字补充您的加工要求。</aside>;
+  }
+  const drawingPending = snapshot.messages.some(
+    (message) =>
+      message.attachments.length > 0
+      && message.drawingAnalysis !== null
+      && message.drawingAnalysis.status !== "succeeded"
+      && message.drawingAnalysis.status !== "failed",
+  );
+  const statusText = drawingPending
+    ? "图纸解析中：文字询盘会先行整理，识别完成后自动补充结论…"
+    : "询单 Agent 正在理解询盘…";
+  const hint = elapsed >= 10
+    ? drawingPending
+      ? "仍在处理，图纸解析通常需要 1-2 分钟，你可以先继续补充文字要求。"
+      : "仍在处理，请稍候…"
+    : "";
+  return <aside className={`dc-processing ${snapshot.processingStatus}`} role="status">{statusText}{hint && <small>{hint}</small>}</aside>;
 }
 
 export function DemoChat({ gateway, initialSession }: { gateway: DemoGateway; initialSession?: DemoClientSession }) {
@@ -349,6 +370,7 @@ const CSS = String.raw`
 .dc-message.customer>p{border-color:#cfe2d9;border-radius:16px 5px 16px 16px;background:#e7f3ed}
 .dc-message.welcome>p{border-left:3px solid var(--orange)}
 .dc-processing{width:max-content;margin:4px 0 16px;padding:9px 12px;border:1px solid #d8e3dd;border-radius:9px;color:#68776f;background:#f6faf8;font-size:11.5px}
+.dc-processing small{display:block;margin-top:4px;color:#8b9690;font-size:10.5px}
 .dc-processing.failed{color:#963f35;border-color:#efc9c3;background:#fff3f1}
 .dc-recovery{margin:0 0 14px;padding:11px 13px;display:flex;align-items:center;justify-content:space-between;gap:12px;border:1px solid #dfc291;border-radius:10px;color:#80551f;background:#fff7e8}
 .dc-recovery strong{font-size:11.5px}

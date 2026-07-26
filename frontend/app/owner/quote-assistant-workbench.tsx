@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { drawingFactLabel, readableDrawingValue } from "../drawing-readable";
 import type {
   CandidateRequirement,
@@ -9,6 +9,7 @@ import type {
   InquirySummary,
   OwnerQuoteIssue,
   OwnerQuoteWorkspace,
+  OwnerTask,
   PartSummary,
   PartSummarySection,
   StoredDrawingAnalysis,
@@ -64,6 +65,10 @@ const REVIEW_CODE_LABELS: Record<string, string> = {
   drawing_fact_requires_review: "图纸识别结果需要确认",
   critical_visual_recheck_inconclusive: "关键字段复查无结论",
   ocr_text_requires_owner_confirmation: "OCR 文字需要确认",
+  no_machining_facts_detected: "未从图纸识别到加工信息",
+  drawing_instruction_text_detected: "图纸含可疑指令文字（已拦截）",
+  drawing_analysis_failed: "图纸解析失败",
+  drawing_analysis_pending: "图纸正在解析",
 };
 
 const FACT_GROUPS = [
@@ -199,6 +204,7 @@ export function QuoteAssistantWorkspace({
   openReview,
   openQuote,
   logout,
+  flowBar,
   sendReply,
   resolveInternalWork,
 }: {
@@ -214,6 +220,7 @@ export function QuoteAssistantWorkspace({
   openReview: () => void;
   openQuote: () => void;
   logout: () => void;
+  flowBar?: ReactNode;
   sendReply: (body: string) => Promise<boolean>;
   resolveInternalWork: (workItemKeys: string[], note: string) => Promise<boolean>;
 }) {
@@ -289,6 +296,9 @@ export function QuoteAssistantWorkspace({
     <style>{QUOTE_ASSISTANT_CSS}</style>
     <div className="qa-wrap">
       <div className="qa-brand"><div className="qa-name">报价助手 · 老板工作台</div><div className="qa-brand-actions"><InquirySwitcher inquiries={inquiries} inquiry={inquiry} selectedConversationId={selectedConversationId} busy={busy} selectInquiry={selectInquiry} /><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div></div>
+      {flowBar}
+      {error && <div className="qa-alert error" role="alert">{error}</div>}
+      {notice && <div className="qa-alert" role="status">✓ {notice}</div>}
 
       <section className="qa-card qa-rfq-head">
         <div className="qa-rfq-title"><span className="qa-pn">{summary?.drawingNumber ?? "图号待确认"}</span><span>{summary?.partName ?? inquiry.customerLabel}</span></div>
@@ -316,9 +326,15 @@ export function QuoteAssistantWorkspace({
         <div className={`qa-todo-item${quantityComplete ? " qa-done" : ""}`}>
           <div className="qa-idx">{quantityComplete ? "✓" : "1"}</div><div className="qa-body"><div className="qa-txt">确认数量与目标交期<span className="qa-tag-price">报价乘数</span></div><div className="qa-impact">{workspace.quantity === null ? "数量待确认" : `${workspace.quantity} 件`} · {workspace.requestedDelivery ?? "目标交期待确认"}</div><span className="qa-done-mark">✓ 已填写</span></div>{!quantityComplete && <div className="qa-ops"><button className="qa-btn qa-small qa-warn" type="button" onClick={goToReply}>使用推荐回复</button></div>}
         </div>
-        {todos.map((todo, index) => <div className="qa-todo-item" key={todo.issue.issueKey}>
-          <div className="qa-idx">{index + (quantityComplete ? 1 : 2)}</div><div className="qa-body"><div className="qa-txt">{todo.issue.title}<span className="qa-tag-price">{todo.blocksQuote ? "阻塞核价" : todo.kind === "customer" ? "客户补充" : todo.kind === "internal" ? "影响报价" : "待处理"}</span></div><div className="qa-impact">{todo.issue.detail}</div></div><div className="qa-ops"><button className={`qa-btn qa-small${todo.kind === "customer" ? " qa-warn" : ""}`} type="button" onClick={() => todoAction(todo)}>{todo.kind === "customer" ? "问客户 · 已备好话术" : todo.kind === "internal" && internalWorkKeys(todo).length > 0 ? "确认已复核" : internalWorkKeys(todo).length > 0 ? "复核图纸" : "去处理"}</button>{todo.kind === "blocker" && internalWorkKeys(todo).length > 0 && <button className="qa-btn qa-small" type="button" onClick={() => resolveFoldedInternalWork(todo)}>确认工程已复核</button>}</div>
-        </div>)}
+        {todos.map((todo, index) => {
+          const waitingForCustomer = (
+            todo.kind === "customer"
+            && todo.issue.status === "waiting_customer"
+          );
+          return <div className="qa-todo-item" key={todo.issue.issueKey}>
+          <div className="qa-idx">{index + (quantityComplete ? 1 : 2)}</div><div className="qa-body"><div className="qa-txt">{todo.issue.title}<span className="qa-tag-price">{todo.blocksQuote ? "阻塞核价" : todo.kind === "customer" ? "客户补充" : todo.kind === "internal" ? "影响报价" : "待处理"}</span></div><div className="qa-impact">{todo.issue.detail}</div></div><div className="qa-ops"><button className={`qa-btn qa-small${todo.kind === "customer" ? " qa-warn" : ""}`} type="button" disabled={waitingForCustomer} onClick={() => todoAction(todo)}>{waitingForCustomer ? "已询问 · 等待客户" : todo.kind === "customer" ? "问客户 · 已备好话术" : todo.kind === "internal" && internalWorkKeys(todo).length > 0 ? "确认已复核" : internalWorkKeys(todo).length > 0 ? "复核图纸" : "去处理"}</button>{todo.kind === "blocker" && internalWorkKeys(todo).length > 0 && <button className="qa-btn qa-small" type="button" onClick={() => resolveFoldedInternalWork(todo)}>确认工程已复核</button>}</div>
+        </div>;
+        })}
       </section>
 
       {summary && <QuoteFacts summary={summary} openReview={openReview} />}
@@ -382,12 +398,18 @@ function reviewEntryText(entry: ReviewEntry) {
   }
   const { item } = entry;
   const values = item.candidates.map((candidate) => candidateDisplay(candidate, item.affectedField));
-  const title = values.length === 1 ? values[0] : `${item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求"} · ${Math.max(values.length, item.occurrenceCount ?? 1)} 项`;
+  const title = values.length === 1
+    ? values[0]
+    : values.length === 0
+      ? (REVIEW_CODE_LABELS[item.code] ?? "图纸要求")
+      : `${item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求"} · ${Math.max(values.length, item.occurrenceCount ?? 1)} 项`;
   const reasons = item.reasonCodes.map((reason) => REVIEW_REASON_LABELS[reason] ?? reason);
   const best = item.candidates.reduce<StoredDrawingReviewCandidate | null>((current, candidate) => !current || (candidate.confidence ?? 0) > (current.confidence ?? 0) ? candidate : current, null);
   const suggestion = acceptsAll(item)
     ? `全部保留：${values.join("；")}`
-    : best ? `采用：${candidateDisplay(best, item.affectedField)}` : "需要人工填写正确值";
+    : best
+      ? `采用：${candidateDisplay(best, item.affectedField)}`
+      : "无法给出候选值：确认是误报就忽略，确认识别不了就人工兜底后继续核价";
   const evidence = best?.evidence[0];
   return {
     title,
@@ -430,8 +452,8 @@ function ReviewEvidenceModal({ entry, close, loadEvidence }: { entry: ReviewEntr
 }
 
 function reviewEditInitialValue(entry: DrawingReviewEntry) {
+  if (entry.item.candidates.length === 0) return "";
   const suggestion = reviewEntryText(entry).suggestion;
-  if (suggestion === "需要人工填写正确值") return "";
   return suggestion.replace(/^(?:采用|全部保留)：/, "");
 }
 
@@ -488,14 +510,82 @@ function ReviewEditModal({
   </div>;
 }
 
-function ReviewRow({ entry, busy, showEvidence, adopt, modify }: { entry: ReviewEntry; busy: boolean; showEvidence: () => void; adopt: () => void; modify: () => void }) {
+function ReviewRow({ entry, busy, showEvidence, adopt, modify, decideSpecial }: { entry: ReviewEntry; busy: boolean; showEvidence: () => void; adopt: () => void; modify: () => void; decideSpecial: (action: "ignore" | "unable_to_determine") => void }) {
   const text = reviewEntryText(entry);
+  const systemItem = entry.kind === "drawing" && entry.item.candidates.length === 0;
   const canAdopt = entry.kind === "candidate" || drawingReviewDecision(entry.item) !== null;
   return <div className="qa-row">
     <div className="qa-c1">{text.title}<span className="qa-cat">{text.category}</span></div>
     <div className="qa-c2">{text.impact}</div>
     <div className="qa-c3">AI 建议：{text.suggestion}<span className="qa-ai">依据：{text.basis}</span></div>
-    <div className="qa-c4"><span className="qa-ops"><button type="button" className="qa-evi" onClick={showEvidence}>证据</button><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy || !canAdopt} onClick={adopt}>采纳</button><button className="qa-btn qa-small" type="button" disabled={busy} onClick={modify}>修改</button></span></div>
+    <div className="qa-c4"><span className="qa-ops"><button type="button" className="qa-evi" onClick={showEvidence}>证据</button>{systemItem ? (<><button className="qa-btn qa-small" type="button" disabled={busy} onClick={() => decideSpecial("ignore")}>忽略误报</button><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy} onClick={() => decideSpecial("unable_to_determine")}>人工兜底报价</button></>) : (<><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy || !canAdopt} onClick={adopt}>采纳</button><button className="qa-btn qa-small" type="button" disabled={busy} onClick={modify}>修改</button></>)}</span></div>
+  </div>;
+}
+
+export function QuoteTasksPage({
+  inquiry,
+  tasks,
+  busy,
+  error,
+  notice,
+  ownerName,
+  back,
+  openRuns,
+  logout,
+  command,
+  flowBar,
+}: {
+  inquiry: TrialInquiry | null;
+  tasks: OwnerTask[];
+  busy: boolean;
+  error: string;
+  notice: string;
+  ownerName: string;
+  back: () => void;
+  openRuns: () => void;
+  logout: () => void;
+  command: (kind: "quote" | "review" | "accept", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => void;
+  flowBar?: ReactNode;
+}) {
+  const [amount, setAmount] = useState("");
+  const [validDays, setValidDays] = useState(7);
+  const [note, setNote] = useState("");
+  const open = tasks.filter((task) => task.state === "open" && task.kind !== "production_review");
+  const canSubmit = Boolean(inquiry) && amount.trim().length > 0 && !busy;
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!canSubmit) return;
+    command("quote", { amount: amount.trim(), validDays, note: note.trim() });
+  };
+  return <div className="quote-assistant-page">
+    <style>{QUOTE_ASSISTANT_CSS}</style>
+    <div className="qa-wrap">
+      <div className="qa-brand"><div className="qa-name"><button type="button" className="qa-back" onClick={back}>← 返回工作台</button>报价助手 · 报价与待办</div><div className="qa-brand-actions"><button type="button" className="qa-badge-demo" onClick={openRuns}>运行记录</button><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div></div>
+      {flowBar}
+      {error && <div className="qa-alert error" role="alert">{error}</div>}
+      {notice && <div className="qa-alert" role="status">✓ {notice}</div>}
+      <section className="qa-card qa-group">
+        <div className="qa-g-title">手工报价 <span className="qa-note">价格由老板填写，AI 不会编造；保存后进入报价审批</span></div>
+        <form className="qa-quote-form" onSubmit={submit}>
+          <label>含税总价（CNY）<input inputMode="decimal" value={amount} onChange={(event) => setAmount(event.currentTarget.value)} placeholder="例如 12800.00" /></label>
+          <label>报价有效期（天）<input type="number" min={1} value={validDays} onChange={(event) => setValidDays(Number(event.currentTarget.value) || 7)} /></label>
+          <label>说明<textarea rows={3} value={note} onChange={(event) => setNote(event.currentTarget.value)} placeholder="给客户看的报价说明，可留空" /></label>
+          <button className="qa-btn qa-primary" type="submit" disabled={!canSubmit}>保存报价草案</button>
+        </form>
+      </section>
+      <section className="qa-card qa-group">
+        <div className="qa-g-title">老板待办 <span className="qa-note">审批报价、确认客户接受</span><span className="qa-spacer" /><span className="qa-note">{open.length} 项</span></div>
+        {open.length === 0 ? <div className="qa-row qa-done-row">当前没有待办，报价草案保存后审批任务会出现在这里</div> : open.map((task) => <div className="qa-row" key={task.id}>
+          <div className="qa-c1">{task.title}<span className="qa-cat">{task.manualWorkType}</span></div>
+          <div className="qa-c2">{task.reason}</div>
+          <div className="qa-c3"><span className="qa-ai">证据：{task.evidenceSummary}</span></div>
+          <div className="qa-c4"><span className="qa-ops">
+            {task.kind === "quote_review" && <button className="qa-btn qa-small qa-primary" type="button" disabled={busy} onClick={() => command("review", { taskId: task.id, note })}>批准报价</button>}
+            {task.kind === "customer_acceptance" && <button className="qa-btn qa-small qa-primary" type="button" disabled={busy} onClick={() => command("accept", { taskId: task.id })}>确认客户接受</button>}
+          </span></div>
+        </div>)}
+      </section>
+    </div>
   </div>;
 }
 
@@ -507,8 +597,11 @@ export function QuoteReviewWorkbench({
   notice,
   ownerName,
   back,
+  completeReview,
   logout,
+  flowBar,
   confirmCandidate,
+  confirmCandidates,
   decideDrawingReview,
   decideDrawingReviews,
   loadDrawingEvidence,
@@ -520,8 +613,11 @@ export function QuoteReviewWorkbench({
   notice: string;
   ownerName: string;
   back: () => void;
+  completeReview: () => void;
   logout: () => void;
+  flowBar?: ReactNode;
   confirmCandidate: (candidate: CandidateRequirement) => void;
+  confirmCandidates: (candidates: CandidateRequirement[]) => void;
   decideDrawingReview: (analysis: StoredDrawingAnalysis, item: StoredDrawingReviewItem, decision: DrawingReviewDecisionDraft) => void;
   decideDrawingReviews: (submissions: QuoteReviewSubmission[]) => Promise<void>;
   loadDrawingEvidence: LoadDrawingEvidence;
@@ -597,17 +693,34 @@ export function QuoteReviewWorkbench({
     });
     void decideDrawingReviews(submissions);
   };
+  const decideSpecial = (entry: ReviewEntry, action: "ignore" | "unable_to_determine") => {
+    if (entry.kind !== "drawing") return;
+    const note = action === "ignore" ? "集中复核：忽略误报" : "集中复核：人工兜底，转人工核价";
+    const submissions = entry.members.map(({ analysis, item }) => ({ analysis, item, decision: { action, note } }));
+    if (submissions.length === 1) decideDrawingReview(submissions[0].analysis, submissions[0].item, submissions[0].decision);
+    else void decideDrawingReviews(submissions);
+  };
+  const adoptableCandidates = hot.filter(
+    (entry): entry is Extract<ReviewEntry, { kind: "candidate" }> =>
+      entry.kind === "candidate" && entry.candidate.conflictingValues.length === 0,
+  );
+  const adoptAllCandidates = () => {
+    confirmCandidates(adoptableCandidates.map((entry) => entry.candidate));
+  };
   return <div className="quote-assistant-page qa-review-page">
     <style>{QUOTE_ASSISTANT_CSS}</style>
     <div className="qa-wrap">
       <div className="qa-brand"><div className="qa-name"><button type="button" className="qa-back" onClick={back}>← 返回工作台</button>报价助手 · 集中复核</div><button type="button" className="qa-badge-demo" onClick={logout}>{ownerName} · 退出</button></div>
+      {flowBar}
+      {error && <div className="qa-alert error" role="alert">{error}</div>}
+      {notice && <div className="qa-alert" role="status">✓ {notice}</div>}
       <section className="qa-card qa-head"><h1>关键工艺要求 · 集中复核</h1><div className="qa-sub">询单 <b>{summary?.drawingNumber ?? inquiry?.customerLabel ?? "等待询单"} {summary?.partName ?? ""}</b> · {material} · {workspace?.quantity ? `${workspace.quantity} 件` : "数量待确认"} · {workspace?.requestedDelivery ?? "交期待确认"}</div><div className="qa-principle">本页只列<b>需要确认的识别结果</b>。图纸能回答的问题不向客户反问；客户需要补充的内容在工作台客户回复面板单独处理。</div><div className="qa-progress"><span className={`qa-pchip${hot.length === 0 ? " qa-ok" : ""}`}>影响报价 <b>{hot.length}</b> 项 · 需逐项确认</span><span className={`qa-pchip${calm.length === 0 ? " qa-ok" : ""}`}>常规工艺项 <b>{calm.length}</b> 项 · 可批量采纳</span><span className="qa-pchip">客户补充 <b>{workspace?.customerQuestions.length ?? 0}</b> 项 · 工作台处理</span></div></section>
 
-      <section className="qa-card qa-group"><div className="qa-g-title">影响报价 <span className="qa-tag qa-hot">逐项确认</span><span className="qa-note">这些项目会改变工艺路线、成本或报价条件，确认后才进入核价</span></div>{hot.length === 0 ? <div className="qa-row qa-done-row">当前没有待确认的报价影响项</div> : hot.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} key={entry.key} />)}</section>
+      <section className="qa-card qa-group"><div className="qa-g-title">影响报价 <span className="qa-tag qa-hot">逐项确认</span><span className="qa-note">这些项目会改变工艺路线、成本或报价条件，确认后才进入核价</span><span className="qa-spacer" />{adoptableCandidates.length > 0 && <button className="qa-btn qa-small" type="button" disabled={busy} onClick={adoptAllCandidates}>采纳全部候选（{adoptableCandidates.length} 项）</button>}</div>{hot.length === 0 ? <div className="qa-row qa-done-row">当前没有待确认的报价影响项</div> : hot.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} decideSpecial={(action) => decideSpecial(entry, action)} key={entry.key} />)}</section>
 
-      <section className="qa-card qa-group"><div className="qa-g-title">常规工艺项 <span className="qa-tag qa-calm">可批量采纳</span><span className="qa-note">AI 已给出候选值，扫一眼没问题就整组放行</span><span className="qa-spacer" /><button className="qa-btn qa-small" type="button" disabled={busy || calm.length === 0} onClick={adoptAll}>全部采纳（{calm.length} 项）</button></div>{calm.length === 0 ? <div className="qa-row qa-done-row">当前没有常规确认项</div> : calm.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} key={entry.key} />)}</section>
+      <section className="qa-card qa-group"><div className="qa-g-title">常规工艺项 <span className="qa-tag qa-calm">可批量采纳</span><span className="qa-note">AI 已给出候选值，扫一眼没问题就整组放行</span><span className="qa-spacer" /><button className="qa-btn qa-small" type="button" disabled={busy || calm.length === 0} onClick={adoptAll}>全部采纳（{calm.length} 项）</button></div>{calm.length === 0 ? <div className="qa-row qa-done-row">当前没有常规确认项</div> : calm.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} decideSpecial={(action) => decideSpecial(entry, action)} key={entry.key} />)}</section>
 
-      <div className="qa-card qa-foot"><div className="qa-foot-txt">还需确认：影响报价 <b>{hot.length}</b> 项 · 常规 <b>{calm.length}</b> 项</div><div className="qa-spacer" /><button className="qa-btn" type="button" onClick={back}>返回工作台</button><button className="qa-btn qa-primary" type="button" disabled={busy || entries.length > 0} onClick={back}>完成复核</button></div>
+      <div className="qa-card qa-foot"><div className="qa-foot-txt">还需确认：影响报价 <b>{hot.length}</b> 项 · 常规 <b>{calm.length}</b> 项</div><div className="qa-spacer" /><button className="qa-btn" type="button" onClick={back}>返回工作台</button><button className="qa-btn qa-primary" type="button" disabled={busy || entries.length > 0} onClick={completeReview}>完成复核</button></div>
     </div>
     {evidenceEntry && <ReviewEvidenceModal entry={evidenceEntry} close={() => setEvidenceEntry(null)} loadEvidence={loadDrawingEvidence} />}
     {editEntry && <ReviewEditModal entry={editEntry} value={editValue} busy={busy} setValue={setEditValue} close={closeEdit} submit={submitEdit} />}
@@ -630,4 +743,7 @@ const QUOTE_ASSISTANT_CSS = String.raw`
 .qa-group{padding:6px 20px 16px}.qa-g-title{font-size:14px;font-weight:700;padding:12px 0 4px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.qa-tag{font-size:11px;border-radius:5px;padding:1px 8px;font-weight:600}.qa-tag.qa-hot{color:var(--red);background:var(--red-bg);border:1px solid #f0d5d5}.qa-tag.qa-calm{color:var(--ink-2);background:#f4f5f7;border:1px solid var(--line)}.qa-spacer{flex:1}.qa-row{display:grid;grid-template-columns:minmax(180px,1.1fr) minmax(150px,.9fr) minmax(200px,1.2fr) auto;gap:12px;align-items:center;padding:12px 4px;border-bottom:1px dashed var(--line-soft)}.qa-row:last-child{border-bottom:none}.qa-c1{font-size:13.5px;font-weight:600}.qa-cat{display:block;font-size:11.5px;color:var(--ink-3);font-weight:400;margin-top:1px}.qa-c2{font-size:12.5px;color:var(--amber)}.qa-c3{font-size:13px;color:var(--ink-2)}.qa-ai{font-size:11px;color:var(--ink-3);display:block}.qa-c4{display:flex;gap:8px;align-items:center;justify-content:flex-end}.qa-c4 .qa-ops{display:flex;gap:8px}.qa-evi{border:0;color:var(--blue);background:transparent;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}.qa-done-row{display:block;color:var(--ink-3)}.qa-foot{position:sticky;bottom:16px;display:flex;align-items:center;gap:14px;padding:12px 18px;border-radius:var(--radius);box-shadow:0 4px 16px rgba(16,24,40,.12)}.qa-foot-txt{font-size:13px;color:var(--ink-2)}.qa-foot-txt b{color:var(--ink)}
 .qa-modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.4);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}.qa-modal-mask.qa-show{display:flex}.qa-modal{background:#fff;border-radius:14px;max-width:620px;width:100%;max-height:80vh;overflow:auto;padding:20px 22px;box-shadow:0 12px 40px rgba(0,0,0,.2)}.qa-modal h3{font-size:15px;margin-bottom:4px}.qa-m-sub{font-size:12px;color:var(--ink-3);margin-bottom:12px}.qa-modal pre{background:#fafbfc;border:1px solid var(--line-soft);border-radius:8px;padding:12px 14px;font-size:12.5px;line-height:1.8;white-space:pre-wrap;color:var(--ink-2)}.qa-edit-label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin-bottom:5px}.qa-edit-input{width:100%;min-height:96px;border:1px solid var(--line);border-radius:9px;padding:10px 12px;font:inherit;font-size:13.5px;line-height:1.65;color:var(--ink);background:#fcfcfd;resize:vertical}.qa-edit-input:focus{outline:2px solid #d8dee9;border-color:#c9cdd4}.qa-edit-input:disabled{background:#f4f5f7;color:var(--ink-3)}.qa-drawing{margin-top:10px;border:1px dashed var(--line);border-radius:8px;min-height:150px;display:flex;align-items:center;justify-content:center;color:var(--ink-3);font-size:12.5px;background:#fcfcfd;overflow:hidden}.qa-drawing img{display:block;max-width:100%;max-height:420px}.qa-m-ops{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
 @media(max-width:860px){.qa-row{grid-template-columns:1fr;gap:6px}.qa-c4{justify-content:flex-start}}@media(max-width:760px){.qa-brand{align-items:flex-start}.qa-brand-actions{align-items:flex-end;flex-direction:column}.qa-inquiry-switch span{display:none}.qa-inquiry-switch select{max-width:210px}.qa-quote-grid{grid-template-columns:repeat(2,1fr)}.qa-todo-item{flex-direction:column}.qa-todo-item>.qa-ops{align-self:flex-start}}
+.qa-quote-form{display:grid;grid-template-columns:minmax(160px,.6fr) minmax(120px,.4fr) minmax(220px,1fr) auto;gap:10px;align-items:end;padding:8px 0 4px}.qa-quote-form label{display:flex;flex-direction:column;gap:4px;font-size:12.5px;font-weight:600;color:var(--ink-2)}.qa-quote-form input,.qa-quote-form textarea{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;font-size:13px;color:var(--ink);background:#fcfcfd}.qa-quote-form input:focus,.qa-quote-form textarea:focus{outline:2px solid #d8dee9;border-color:#c9cdd4}.qa-quote-form textarea{resize:vertical;min-height:38px}@media(max-width:860px){.qa-quote-form{grid-template-columns:1fr}}
+.qa-alert{border:1px solid #cbe7d3;border-radius:10px;padding:10px 14px;font-size:12.5px;color:var(--green);background:var(--green-bg)}
+.qa-alert.error{border-color:#f0d5d5;color:var(--red);background:var(--red-bg)}
 `;

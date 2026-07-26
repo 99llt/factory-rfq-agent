@@ -8,6 +8,7 @@ import {
   QuoteAssistantEmpty,
   QuoteAssistantWorkspace,
   QuoteReviewWorkbench,
+  QuoteTasksPage,
   type QuoteReviewSubmission,
 } from "./quote-assistant-workbench";
 import type {
@@ -48,9 +49,10 @@ const METRICS: EvaluationMetrics = { extractionAccuracy: null, duplicateQuestion
 const EMPTY: TrialSnapshot = { inquiry: null, inquiries: [], selectedConversationId: null, ownerTasks: [], runs: [], metrics: METRICS, workerState: "offline" };
 const FIELDS: Record<RequirementField, string> = { part_or_use: "零件名称或用途", material: "材料", quantity: "数量", process: "建议工艺", tolerance: "关键尺寸 / 公差", surface_treatment: "表面处理", delivery: "期望交期" };
 const NAV: { key: TrialView; label: string }[] = [
-  { key: "inquiry", label: "询单确认" },
-  { key: "owner", label: "老板待办" },
-  { key: "runs", label: "运行记录 / 评价重放" },
+  { key: "inquiry", label: "报价工作台" },
+  { key: "owner", label: "集中复核" },
+  { key: "quote", label: "报价与待办" },
+  { key: "runs", label: "运行记录" },
   { key: "usage", label: "Token 用量" },
 ];
 const TAGS = [["wrong_extraction", "字段提取错误"], ["missed_conflict", "遗漏冲突"], ["repeated_question", "重复追问"], ["wrong_handoff", "转人工错误"], ["poor_wording", "回复不合适"]] as const;
@@ -942,39 +944,6 @@ export function InquiryReviewWorkspace({ inquiry, ownerTasks, busy, confirm, dec
 </div>;
 }
 
-function OwnerView({ inquiry, tasks, busy, command }: { inquiry: TrialInquiry | null; tasks: OwnerTask[]; busy: boolean; command: (kind: "quote" | "review" | "accept", input: { taskId?: string; amount?: string; validDays?: number; note?: string }) => void }) {
-  const [amount, setAmount] = useState(""); const [note, setNote] = useState("");
-  const open = tasks.filter((t) => t.state === "open" && t.kind !== "production_review");
-  return <div className="tc-stack">
-<Panel title="老板报价流程" detail="当前阶段止于报价与客户回复，不进入生产放行。" aside={<Badge tone="violet">固定老板</Badge>}>
-<ol className="tc-flow">{["AI 整理询盘", "手工录入测试报价", "老板报价审批", "记录客户反馈"].map((x, i) => <li key={x}>
-<b>{i + 1}</b>
-<span>{x}</span>
-</li>)}</ol>
-<div className="tc-note">未经老板审批不会发送价格；生产放行不在当前系统范围内。</div>
-</Panel>
-<div className="tc-two">
-<Panel title="待处理事项" detail={`${open.length} 项真实状态机待办`}>{!open.length ? <Empty title="当前没有老板待办" detail="Agent 转人工、报价待审或生产二审会出现在这里。" /> : <div className="tc-tasks">{open.map((t) => <article key={t.id}>
-<Badge tone={t.kind}>{t.manualWorkType}</Badge>
-<time>{t.createdAt}</time>
-<h3>{t.title}</h3>
-<p>{t.reason}</p>
-<small>证据：{t.evidenceSummary}</small>{t.kind === "quote_review" && <button disabled={busy} onClick={() => command("review", { taskId: t.id, note })}>{t.title}</button>}{t.kind === "customer_acceptance" && <button disabled={busy} onClick={() => command("accept", { taskId: t.id })}>确认客户接受</button>}</article>)}</div>}</Panel>
-<div className="tc-stack">
-<Panel title="手工录入测试报价" detail="首版不让模型编造价格">
-<form className="tc-form" onSubmit={(e) => { e.preventDefault(); command("quote", { amount, validDays: 7, note }); }}>
-<label>含税总价（CNY）<input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
-</label>
-<label>说明<textarea rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
-</label>
-<button disabled={!inquiry || !amount || busy}>保存测试报价草案</button>
-</form>
-</Panel>
-</div>
-</div>
-</div>;
-}
-
 function RunsView({ runs, metrics, comparison, busy, evaluate, replay }: { runs: AgentRun[]; metrics: EvaluationMetrics; comparison: ReplayComparison | null; busy: boolean; evaluate: (runId: string, data: RunEvaluationInput) => void; replay: (runId: string) => void }) {
   const [selected, setSelected] = useState<string | null>(null); const run = runs.find((x) => x.id === selected) ?? runs[0] ?? null;
   const [verdict, setVerdict] = useState<EvaluationVerdict>("correct"); const [expected, setExpected] = useState(""); const [note, setNote] = useState(""); const [tags, setTags] = useState<string[]>([]);
@@ -1053,9 +1022,51 @@ function RunsView({ runs, metrics, comparison, busy, evaluate, replay }: { runs:
 }
 
 
+type FlowStepState = "done" | "current" | "blocked" | "todo";
+
+type FlowStep = { key: string; label: string; state: FlowStepState; count: number; view: TrialView };
+
+function inquiryFlowSteps(inquiry: TrialInquiry | null, ownerTasks: OwnerTask[]): FlowStep[] {
+  const unconfirmed = (inquiry?.candidates ?? []).filter((candidate) => candidate.status !== "confirmed" && Boolean(candidate.value)).length;
+  const openReviewItems = (inquiry?.drawingAnalyses ?? []).flatMap((analysis) => analysis.reviewItems)
+    .filter((item) => item.state === "open" && item.affectsQuote).length;
+  const reviewCount = unconfirmed + openReviewItems;
+  const intakeDone = Boolean(inquiry) && (inquiry?.missingFields.length ?? 1) === 0;
+  const reviewDone = intakeDone && reviewCount === 0;
+  const quoteReviewOpen = ownerTasks.some((task) => task.kind === "quote_review" && task.state === "open");
+  const quoteSubmitted = inquiry?.ownerQuoteWorkspace?.quoteStatus === "formal_ready" || quoteReviewOpen;
+  const quoteDone = reviewDone && quoteSubmitted;
+  const sent = ownerTasks.some((task) => task.kind === "customer_acceptance" && task.state === "open");
+  const approvalDone = quoteDone && sent;
+  const doneFlags = [Boolean(inquiry) && intakeDone, reviewDone, quoteDone, approvalDone, approvalDone];
+  const specs: Array<{ key: string; label: string; count: number; view: TrialView }> = [
+    { key: "intake", label: "询盘理解", count: 0, view: "inquiry" },
+    { key: "review", label: "集中复核", count: reviewCount, view: "owner" },
+    { key: "quote", label: "手工报价", count: 0, view: "quote" },
+    { key: "approval", label: "报价审批", count: 0, view: "quote" },
+    { key: "done", label: "完成", count: 0, view: "quote" },
+  ];
+  const currentIndex = doneFlags.findIndex((done) => !done);
+  return specs.map((spec, index) => ({
+    ...spec,
+    state: doneFlags[index]
+      ? "done"
+      : index === currentIndex
+        ? spec.count > 0 ? "blocked" : "current"
+        : "todo",
+  }));
+}
+
+function InquiryFlowBar({ inquiry, ownerTasks, view, onNavigate }: { inquiry: TrialInquiry | null; ownerTasks: OwnerTask[]; view: TrialView; onNavigate: (view: TrialView) => void }) {
+  const steps = inquiryFlowSteps(inquiry, ownerTasks);
+  return <nav className="tc-flowbar" aria-label="询单流程进度">{steps.map((step, index) => <button key={step.key} type="button" className={`tc-flowstep tc-flow-${step.state}${step.view === view ? " here" : ""}`} onClick={() => onNavigate(step.view)}>
+    <i>{step.state === "done" ? "✓" : index + 1}</i>
+    <span>{step.label}{step.count > 0 ? <b>{step.count} 项</b> : null}</span>
+  </button>)}</nav>;
+}
+
 export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", initialSession, initialSnapshot }: { gateway: TrialConsoleGateway; usageGateway: UsageGateway; initialView?: TrialView; initialSession?: OwnerSession; initialSnapshot?: TrialSnapshot }) {
   const [view, setView] = useState(initialView); const [session, setSession] = useState<OwnerSession | null>(initialSession ?? null); const [data, setData] = useState(initialSnapshot ?? EMPTY);
-  const [manualQuoteOpen, setManualQuoteOpen] = useState(false);
   const [busy, setBusy] = useState(false); const [error, setError] = useState(""); const [notice, setNotice] = useState(""); const [comparison, setComparison] = useState<ReplayComparison | null>(null);
   const [pinnedId, setPinnedId] = useState<string | null>(null); const pinnedRef = useRef<string | null>(null); const workspaceWritesRef = useRef(createWorkspaceWriteCoordinator()); const drawingDecisionSubmissionsRef = useRef(createDrawingReviewSubmissionCoordinator());
   useEffect(() => {
@@ -1151,12 +1162,30 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       expectedVersion: inquiry.version,
     }), "候选要求已确认");
   };
+  const confirmCandidates = (candidates: CandidateRequirement[]) => {
+    if (candidates.length === 0) return;
+    const inquiry = requireInquiry();
+    void exec(async () => {
+      let snapshot: TrialSnapshot | null = null;
+      let expectedVersion = inquiry.version;
+      for (const candidate of candidates) {
+        snapshot = await gateway.confirmCandidate(session.accessToken, {
+          commandId: id(),
+          inquiryId: inquiry.id,
+          candidateId: candidate.id,
+          expectedVersion,
+        });
+        expectedVersion = snapshot.inquiry?.version ?? expectedVersion + 1;
+      }
+      if (!snapshot) throw new Error("批量确认未返回结果");
+      return snapshot;
+    }, `已批量采纳 ${candidates.length} 项候选要求`);
+  };
   const logout = () => {
     setSession(null);
     setData(EMPTY);
     setPinnedId(null);
     pinnedRef.current = null;
-    setManualQuoteOpen(false);
   };
   const sendRecommendedReply = (workspace: OwnerQuoteWorkspace, body: string) => {
     const inquiry = requireInquiry();
@@ -1197,9 +1226,10 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
           inquiries={data.inquiries}
           selectedConversationId={pinnedId ?? data.selectedConversationId ?? current.conversationId}
           selectInquiry={selectInquiry}
-          openReview={() => { setManualQuoteOpen(false); setView("owner"); }}
-          openQuote={() => { setManualQuoteOpen(true); setView("owner"); }}
+          openReview={() => { setView("owner"); }}
+          openQuote={() => { setView("quote"); }}
           logout={logout}
+          flowBar={<InquiryFlowBar inquiry={current} ownerTasks={data.ownerTasks} view={view} onNavigate={setView} />}
           sendReply={(body) => sendRecommendedReply(workspace, body)}
           resolveInternalWork={(workItemKeys, note) => (
             resolveManufacturingWork(workspace, workItemKeys, note)
@@ -1207,7 +1237,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
         />
       : <QuoteAssistantEmpty inquiry={current} inquiries={data.inquiries} selectedConversationId={pinnedId ?? data.selectedConversationId ?? current?.conversationId ?? null} busy={busy} ownerName={session.ownerName} selectInquiry={selectInquiry} logout={logout} />;
   }
-  if (view === "owner" && !manualQuoteOpen) {
+  if (view === "owner") {
     return <QuoteReviewWorkbench
       inquiry={current}
       workspace={current?.ownerQuoteWorkspace ?? null}
@@ -1216,11 +1246,29 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       notice={notice}
       ownerName={session.ownerName}
       back={() => setView("inquiry")}
+      completeReview={() => setView("quote")}
       logout={logout}
       confirmCandidate={confirmCandidate}
+      confirmCandidates={confirmCandidates}
       decideDrawingReview={decideDrawingReview}
       decideDrawingReviews={decideDrawingReviews}
       loadDrawingEvidence={loadDrawingEvidence}
+      flowBar={<InquiryFlowBar inquiry={current} ownerTasks={data.ownerTasks} view={view} onNavigate={setView} />}
+    />;
+  }
+  if (view === "quote") {
+    return <QuoteTasksPage
+      inquiry={current}
+      tasks={data.ownerTasks}
+      busy={busy}
+      error={error}
+      notice={notice}
+      ownerName={session.ownerName}
+      back={() => setView("inquiry")}
+      openRuns={() => setView("runs")}
+      logout={logout}
+      command={ownerCommand}
+      flowBar={<InquiryFlowBar inquiry={current} ownerTasks={data.ownerTasks} view={view} onNavigate={setView} />}
     />;
   }
   let content;
@@ -1233,8 +1281,6 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       send={(body, attachmentIds, commandId) => exec(() => gateway.sendCustomerMessage(session.accessToken, { commandId, conversationId: current?.conversationId ?? null, body, attachmentIds }), "客户消息和图纸已进入处理链路")}
       evaluate={(runId, verdict) => evalRun(runId, { verdict, expectedAction: null, expectedFields: [], expectedCandidates: [], issueTags: [], note: "" })}
     />;
-  } else if (view === "owner") {
-    content = <div className="tc-stack"><OwnerView inquiry={current} tasks={data.ownerTasks} busy={busy} command={ownerCommand} /></div>;
   } else if (view === "runs") {
     content = <RunsView
       runs={data.runs}
@@ -1258,7 +1304,10 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
   } else {
     content = <OwnerUsagePanel gateway={usageGateway} token={session.accessToken} />;
   }
-  const title = NAV.find((item) => item.key === view)?.label ?? "询单确认";
+  const title = NAV.find((item) => item.key === view)?.label ?? "报价工作台";
+  const reviewBadgeCount = inquiryFlowSteps(current, data.ownerTasks)[1].count;
+  const quoteBadgeCount = data.ownerTasks.filter((task) => task.state === "open" && (task.kind === "manual_quote" || task.kind === "quote_review")).length;
+  const navBadges: Partial<Record<TrialView, number>> = { owner: reviewBadgeCount, quote: quoteBadgeCount };
   return <div className="trial-console tc-shell">
 <style>{CSS}</style>
 <aside className="tc-side">
@@ -1270,7 +1319,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
 </div>
 </div>
 <nav>{NAV.map((n) => <button className={view === n.key ? "active" : ""} key={n.key} onClick={() => setView(n.key)}>
-<strong>{n.label}</strong>
+<strong>{n.label}</strong>{navBadges[n.key] ? <em className="tc-nav-badge">{navBadges[n.key]}</em> : null}
 </button>)}<a className="tc-side-link" href="/knowledge"><strong>RAG 知识资料</strong><small>上传、审核与发布</small></a><a className="tc-side-link" href="/demo"><strong>客户询单入口</strong><small>独立测试渠道</small></a></nav>
 <div className="tc-worker">
 <b className={`tc-dot tc-${data.workerState}`} />Worker {data.workerState}<small>实时消息优先于重放</small>
@@ -1284,7 +1333,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
 </div>
 <button onClick={logout}>{session.ownerName} · 退出</button>
 </header>
-<nav className="tc-mobile">{NAV.map((n) => <button className={view === n.key ? "active" : ""} key={n.key} onClick={() => setView(n.key)}>{n.label}</button>)}</nav>
+<nav className="tc-mobile">{NAV.map((n) => <button className={view === n.key ? "active" : ""} key={n.key} onClick={() => setView(n.key)}>{n.label}{navBadges[n.key] ? <em className="tc-nav-badge">{navBadges[n.key]}</em> : null}</button>)}</nav>
 <div className="tc-content"><InquiryList inquiries={data.inquiries} selectedId={pinnedId ?? data.selectedConversationId} busy={busy} onSelect={selectInquiry} />{isCustomerDemo && <section className="tc-channel-warning" role="status"><strong>测试渠道询单</strong><span>仅用于验证正式处理链路，禁止真实外发和生产放行。</span></section>}{error && <div className="tc-alert error" role="alert">{error}<button onClick={() => setError("")}>×</button>
 </div>}{notice && <div className="tc-alert" role="status">✓ {notice}<button onClick={() => setNotice("")}>×</button>
 </div>}{busy && <div className="tc-busy">正在等待服务端处理，不在浏览器伪造结果…</div>}{content}</div>
@@ -1755,4 +1804,19 @@ a.tc-action-cell:hover{border-color:var(--g-line);box-shadow:0 0 0 1px var(--g-l
   .tc-candidate-row>span{margin-left:0}
   .tc-replay{align-items:flex-start;flex-direction:column;gap:10px}
 }
+.tc-nav-badge{margin-left:8px;padding:2px 7px;border-radius:999px;background:#c0392b;color:#fff;font-size:10px;font-style:normal;font-weight:800;line-height:1.4}
+.tc-flowbar{display:flex;gap:4px;align-items:stretch;margin:0 0 14px;padding:8px;border:1px solid var(--line,#dfe7e2);border-radius:12px;background:#fff;overflow-x:auto}
+.tc-flowstep{flex:1;min-width:118px;display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid transparent;border-radius:9px;background:transparent;text-align:left;cursor:pointer}
+.tc-flowstep i{width:22px;height:22px;flex:0 0 auto;display:grid;place-items:center;border-radius:50%;background:#e3eae6;color:#5c6c65;font-size:11px;font-style:normal;font-weight:800}
+.tc-flowstep span{display:flex;flex-direction:column;font-size:12px;font-weight:700;color:#5c6c65;line-height:1.3}
+.tc-flowstep span b{color:#c0392b;font-size:11px}
+.tc-flowstep.tc-flow-done i{background:#dff0e7;color:#1d6b4f}
+.tc-flowstep.tc-flow-done span{color:#1d6b4f}
+.tc-flowstep.tc-flow-current{border-color:#1d6b4f;background:#e9f4ef}
+.tc-flowstep.tc-flow-current i{background:#1d6b4f;color:#fff}
+.tc-flowstep.tc-flow-current span{color:#155a41}
+.tc-flowstep.tc-flow-blocked{border-color:#c0392b;background:#fdf0ee}
+.tc-flowstep.tc-flow-blocked i{background:#c0392b;color:#fff}
+.tc-flowstep.tc-flow-blocked span{color:#96352b}
+.tc-flowstep.here{box-shadow:inset 0 0 0 2px rgba(29,107,79,.35)}
 `;

@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>报价助手 · 老板工作台（演示原型）</title>
+<style>
+  :root{
+    --bg:#f5f6f8; --card:#ffffff; --line:#e6e8ec; --line-soft:#eef0f3;
+    --ink:#1f2329; --ink-2:#646a73; --ink-3:#9aa0a8;
+    --amber:#b45309; --amber-bg:#fdf6ec; --amber-line:#f0dfC2;
+    --green:#16803c; --green-bg:#f0f9f2;
+    --red:#c03434; --red-bg:#fdf1f1;
+    --blue:#1d5fd1; --blue-bg:#f0f5fe;
+    --radius:12px;
+    --shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.06);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",sans-serif;
+    font-size:14px;line-height:1.6;padding:24px 16px 64px;}
+  .wrap{max-width:1040px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);box-shadow:var(--shadow)}
+
+  /* 顶部品牌 */
+  .brand{display:flex;align-items:center;justify-content:space-between;padding:0 4px}
+  .brand .name{font-weight:700;font-size:15px}
+  .badge-demo{font-size:12px;color:var(--amber);background:var(--amber-bg);
+    border:1px solid var(--amber-line);border-radius:999px;padding:2px 10px}
+
+  /* ① 询单头 */
+  .rfq-head{padding:16px 20px}
+  .rfq-title{font-size:17px;font-weight:700;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .rfq-title .pn{color:var(--ink-2);font-weight:600}
+  .rfq-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+  .chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);
+    border-radius:999px;padding:3px 12px;font-size:13px;color:var(--ink-2);background:#fafbfc}
+  .chip b{color:var(--ink);font-weight:600}
+  .chip.need{border-color:var(--amber-line);background:var(--amber-bg);color:var(--amber)}
+  .chip input{width:72px;border:1px solid var(--amber-line);border-radius:6px;padding:1px 6px;
+    font-size:13px;background:#fff;color:var(--ink)}
+  .chip input::placeholder{color:var(--ink-3)}
+
+  /* ② 报价结论条 */
+  .quote-bar{padding:16px 20px}
+  .quote-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+  .qcell{border:1px solid var(--line-soft);border-radius:10px;padding:10px 14px;background:#fcfcfd}
+  .qcell .lab{font-size:12px;color:var(--ink-3);margin-bottom:2px}
+  .qcell .val{font-size:18px;font-weight:700}
+  .qcell .sub{font-size:12px;color:var(--ink-3)}
+  .qcell.pending .val{color:var(--amber);font-size:15px}
+  .qcell.state-ok{border-color:#cbe7d3;background:var(--green-bg)}
+  .qcell.state-ok .val{color:var(--green);font-size:15px}
+  .qcell.state-no{border-color:#f0d5d5;background:var(--red-bg)}
+  .qcell.state-no .val{color:var(--red);font-size:15px}
+  .quote-actions{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}
+  .btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;
+    padding:7px 16px;font-size:13.5px;cursor:pointer;transition:.15s;font-family:inherit}
+  .btn:hover{border-color:#c9cdd4;background:#fafbfc}
+  .btn.primary{background:var(--ink);color:#fff;border-color:var(--ink)}
+  .btn.primary:hover{background:#333a45}
+  .btn.primary:disabled{background:#d3d6db;border-color:#d3d6db;color:#8a8f98;cursor:not-allowed}
+  .btn.small{padding:4px 12px;font-size:12.5px;border-radius:7px}
+  .btn.warn{border-color:var(--amber-line);color:var(--amber);background:var(--amber-bg)}
+  .btn.warn:hover{background:#faeeda}
+  .hint{font-size:12.5px;color:var(--ink-3)}
+
+  /* ③ 待办清单 */
+  .todo{padding:6px 20px 14px}
+  .sec-title{font-size:14px;font-weight:700;padding:12px 0 4px;display:flex;align-items:baseline;gap:8px}
+  .sec-title .count{font-size:12px;color:#fff;background:var(--red);border-radius:999px;padding:1px 9px;font-weight:600}
+  .sec-title .count.done{background:var(--green)}
+  .sec-title .note{font-size:12px;color:var(--ink-3);font-weight:400}
+  .todo-item{display:flex;align-items:flex-start;gap:12px;padding:12px 4px;border-bottom:1px dashed var(--line-soft)}
+  .todo-item:last-of-type{border-bottom:none}
+  .todo-item .idx{flex:none;width:22px;height:22px;border-radius:50%;background:var(--ink);
+    color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:2px}
+  .todo-item.done .idx{background:var(--green)}
+  .todo-item .body{flex:1;min-width:0}
+  .todo-item .txt{font-size:13.5px}
+  .todo-item .txt .tag-price{display:inline-block;font-size:11px;color:var(--amber);
+    background:var(--amber-bg);border:1px solid var(--amber-line);border-radius:5px;padding:0 6px;margin-left:6px;vertical-align:1px}
+  .todo-item .impact{font-size:12px;color:var(--ink-3);margin-top:2px}
+  .todo-item .ops{flex:none;display:flex;gap:8px;align-items:center}
+  .todo-item.done .txt{color:var(--ink-3);text-decoration:line-through}
+  .todo-item.done .impact,.todo-item.done .ops{display:none}
+  .done-mark{font-size:12.5px;color:var(--green);font-weight:600;display:none}
+  .todo-item.done .done-mark{display:block;text-decoration:none}
+  .batch{margin-top:8px;border:1px solid var(--line-soft);border-radius:10px;background:#fcfcfd}
+  .batch>summary{cursor:pointer;padding:10px 14px;font-size:13px;color:var(--ink-2);list-style:none;user-select:none}
+  .batch>summary::before{content:"▸";margin-right:8px;color:var(--ink-3);display:inline-block;transition:.15s}
+  .batch[open]>summary::before{transform:rotate(90deg)}
+  .batch .inner{padding:0 14px 12px;display:flex;flex-direction:column;gap:8px}
+  .batch .b-item{font-size:13px;color:var(--ink-2);display:flex;justify-content:space-between;gap:10px;align-items:center}
+  .batch .b-item.done{color:var(--ink-3);text-decoration:line-through}
+
+  /* ④ 事实卡 */
+  .facts{padding:6px 20px 16px}
+  .fact-group{padding:10px 0 2px}
+  .fact-group .g-name{font-size:12px;color:var(--ink-3);margin-bottom:6px;letter-spacing:.5px}
+  .fact-rows{display:flex;flex-wrap:wrap;gap:8px}
+  .fact{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line-soft);
+    border-radius:8px;padding:5px 11px;font-size:13px;background:#fcfcfd;color:var(--ink-2)}
+  .fact .ok{color:var(--green);font-size:12px}
+  .fact.pending{border-color:var(--amber-line);background:var(--amber-bg);color:var(--ink)}
+  .fact.pending.clickable{cursor:pointer}
+  .fact.pending.clickable:hover{box-shadow:0 0 0 2px #f3e3c4}
+  .fact.pending .warn{color:var(--amber);font-size:12px}
+  .fact.locked{border-style:dashed;color:var(--ink-3)}
+  .fact.locked .warn{color:var(--ink-3)}
+  .fact .mini{font-size:11px;color:var(--ink-3)}
+
+  /* ⑤ 客户回复 */
+  .reply{padding:6px 20px 16px}
+  .reply textarea{width:100%;min-height:110px;border:1px solid var(--line);border-radius:10px;
+    padding:12px 14px;font-size:13.5px;line-height:1.7;font-family:inherit;color:var(--ink);
+    resize:vertical;background:#fcfcfd;margin-top:6px}
+  .reply textarea:focus{outline:2px solid #d8dee9}
+  .reply .ops{display:flex;gap:10px;margin-top:10px;justify-content:flex-end}
+  .flash{animation:flash 1.2s ease}
+  @keyframes flash{0%{box-shadow:0 0 0 3px #f0d9a8}100%{box-shadow:none}}
+
+  /* 技术追溯 */
+  .trace{border:1px solid var(--line);border-radius:var(--radius);background:#fafbfc}
+  .trace>summary{cursor:pointer;padding:14px 20px;font-size:13.5px;color:var(--ink-2);list-style:none;user-select:none}
+  .trace>summary::before{content:"▸";margin-right:8px;color:var(--ink-3);display:inline-block;transition:.15s}
+  .trace[open]>summary::before{transform:rotate(90deg)}
+  .trace .inner{padding:0 20px 18px;font-size:12.5px;color:var(--ink-2)}
+  .trace pre{background:#fff;border:1px solid var(--line-soft);border-radius:8px;
+    padding:12px 14px;overflow:auto;font-size:12px;line-height:1.7;color:var(--ink-2)}
+  .conf{display:flex;align-items:center;gap:10px;margin:6px 0}
+  .conf .bar{flex:1;height:5px;background:var(--line-soft);border-radius:3px;overflow:hidden}
+  .conf .bar i{display:block;height:100%;background:var(--green);border-radius:3px}
+
+  /* 重算遮罩 */
+  .veil{position:relative}
+  .veil.recomputing .quote-grid,.veil.recomputing .quote-actions{opacity:.35;pointer-events:none;filter:grayscale(.4)}
+  .veil .veil-msg{display:none;position:absolute;inset:0;align-items:center;justify-content:center;
+    font-size:13.5px;color:var(--ink-2);background:rgba(255,255,255,.55);border-radius:var(--radius);z-index:2}
+  .veil.recomputing .veil-msg{display:flex}
+
+  /* toast */
+  #toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%) translateY(20px);
+    background:var(--ink);color:#fff;font-size:13.5px;padding:10px 18px;border-radius:10px;
+    opacity:0;transition:.25s;pointer-events:none;z-index:99;max-width:80vw}
+  #toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+  @media (max-width:760px){
+    .quote-grid{grid-template-columns:repeat(2,1fr)}
+    .todo-item{flex-direction:column}
+    .todo-item .ops{align-self:flex-start}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="brand">
+    <div class="name">报价助手 · 老板工作台</div>
+    <div class="badge-demo">演示原型 · 金额为示例数据</div>
+  </div>
+
+  <!-- ① 询单头 -->
+  <section class="card rfq-head">
+    <div class="rfq-title">
+      <span class="pn">PTV.073.320.501</span>
+      <span>目镜外壳 · Ocular Lens Casing</span>
+    </div>
+    <div class="rfq-meta">
+      <span class="chip">材料 <b>6061 铝合金</b></span>
+      <span class="chip">数量 <input id="qty" type="number" min="1" value="100"></span>
+      <span class="chip">交期 <input id="lead" type="text" value="15 天"></span>
+      <span class="chip">客户要求 <b>材料与表面处理按图</b></span>
+      <span class="chip">来源 <b>客户聊天 · 图纸1.pdf</b></span>
+    </div>
+  </section>
+
+  <!-- ② 报价结论条 -->
+  <section class="card quote-bar veil" id="quoteBar">
+    <div class="veil-msg">输入已变化，重新核算中…</div>
+    <div class="quote-grid">
+      <div class="qcell pending" id="cellPrice">
+        <div class="lab">建议单价</div>
+        <div class="val" id="vPrice">待核价</div>
+        <div class="sub" id="sPrice">真实费率尚未齐全</div>
+      </div>
+      <div class="qcell" id="cellOrder">
+        <div class="lab">数量 / 交期</div>
+        <div class="val" id="vOrder">100 件 · 15 天</div>
+        <div class="sub" id="sOrder">来自客户聊天</div>
+      </div>
+      <div class="qcell" id="cellMargin">
+        <div class="lab">预计毛利</div>
+        <div class="val" id="vMargin">—</div>
+        <div class="sub" id="sMargin">有可靠成本后计算</div>
+      </div>
+      <div class="qcell state-no" id="cellState">
+        <div class="lab">报价状态</div>
+        <div class="val" id="vState">尚不可正式报价</div>
+        <div class="sub" id="sState">还差 <b id="todoLeft">3</b> 个动作</div>
+      </div>
+    </div>
+    <div class="quote-actions">
+      <button class="btn primary" id="btnQuote" disabled>生成报价草案</button>
+      <button class="btn" id="btnGotoTodo">先处理待办 ↓</button>
+      <span class="hint" id="quoteHint">完成全部待办后可生成草案</span>
+    </div>
+  </section>
+
+  <!-- ③ 待办清单 -->
+  <section class="card todo" id="todoSec">
+    <div class="sec-title">待办清单 <span class="count" id="todoCount">3</span>
+      <span class="note">按对报价的影响排序，处理完一条少一条</span></div>
+
+    <div class="todo-item done" data-todo="qty">
+      <div class="idx">1</div>
+      <div class="body">
+        <div class="txt">确认数量与目标交期<span class="tag-price">报价乘数</span></div>
+        <div class="impact">数量决定工艺路线与单价区间，100 件与 10,000 件方案完全不同</div>
+        <span class="done-mark">✓ 已从客户聊天提取：100 件 / 15 天</span>
+      </div>
+      <div class="ops"><button class="btn small" onclick="fillQtyDemo()">填入示例 500 件 / 15 天</button></div>
+    </div>
+
+    <div class="todo-item" data-todo="model3d">
+      <div class="idx">2</div>
+      <div class="body">
+        <div class="txt">缺 3D 模型：2×M2.5-6H、M43×0.5-6H 螺纹尺寸无法核算<span class="tag-price">阻塞核价</span></div>
+        <div class="impact">图纸注明"未标注尺寸按 3D 模型制作"，无 STEP 则螺纹深度与牙底无法确定</div>
+        <span class="done-mark">✓ 已向客户索取</span>
+      </div>
+      <div class="ops"><button class="btn small warn" onclick="gotoReply()">问客户 · 已备好话术</button></div>
+    </div>
+
+    <div class="todo-item" data-todo="grind">
+      <div class="idx">3</div>
+      <div class="body">
+        <div class="txt">Ø44 h9（−0.062）超出车削常规精度，需追加磨削工序<span class="tag-price">影响价格 · 约 +¥3–5/件</span></div>
+        <div class="impact">若图纸笔误按车削件报价将亏损；确认无误则工艺路线加"精磨"</div>
+        <span class="done-mark">✓ 已处理</span>
+      </div>
+      <div class="ops">
+        <button class="btn small" onclick="doneTodo('grind','已确认 Ø44 h9 按图纸执行，工艺路线追加磨削')">确认图纸无误</button>
+        <button class="btn small" onclick="doneTodo('grind','已转工艺复核 Ø44 h9')">转工艺复核</button>
+      </div>
+    </div>
+
+    <div class="todo-item" data-todo="mask">
+      <div class="idx">4</div>
+      <div class="body">
+        <div class="txt">M2.5 螺纹阳极氧化前需遮蔽，增加外协前处理<span class="tag-price">影响价格 · 约 +¥1–2/件</span></div>
+        <div class="impact">遮蔽影响氧化报价与交期，需向外协厂确认可遮最小螺纹规格</div>
+        <span class="done-mark">✓ 已确认</span>
+      </div>
+      <div class="ops"><button class="btn small" onclick="doneTodo('mask','已确认遮蔽要求，计入外协前处理')">确认计入报价</button></div>
+    </div>
+
+    <details class="batch" id="batchBox">
+      <summary>还有 <b id="batchLeft">2</b> 项常规确认（不影响价格，可批量处理）</summary>
+      <div class="inner">
+        <div class="b-item" data-batch="dim"><span>外轮廓 46.8 × 46.5 mm —— 采用图纸候选值</span></div>
+        <div class="b-item" data-batch="weight"><span>重量 36.429 —— 单位按克（g）采用</span></div>
+        <div style="text-align:right"><button class="btn small" onclick="doneBatch()">一键按图纸默认值处理</button></div>
+      </div>
+    </details>
+  </section>
+
+  <!-- ④ 零件事实卡 -->
+  <section class="card facts">
+    <div class="sec-title">询盘关键数据
+      <span class="note">客户聊天与图纸识别已合流 · ✓ 已确认 · ⚠ 待确认（点击即可处理）</span></div>
+
+    <div class="fact-group">
+      <div class="g-name">基础</div>
+      <div class="fact-rows">
+        <span class="fact"><i class="ok">✓</i>材料 6061 铝合金 <span class="mini">图纸 · 客户按图</span></span>
+        <span class="fact"><i class="ok">✓</i>外轮廓 46.8 × 46.5 mm <span class="mini">图纸</span></span>
+        <span class="fact"><i class="ok">✓</i>重量 约 36 g <span class="mini">图纸候选</span></span>
+        <span class="fact pending"><i class="warn">⚠</i>预计毛坯 6061 铝棒 / 锻件 <span class="mini">AI 建议 · 待工艺评估</span></span>
+      </div>
+    </div>
+
+    <div class="fact-group">
+      <div class="g-name">工艺分析</div>
+      <div class="fact-rows">
+        <span class="fact pending"><i class="warn">⚠</i>车削 → 四轴铣削 → 去毛刺 → 喷砂 → 硬质阳极 → 检验 <span class="mini">AI 建议 · 待确认</span></span>
+        <span class="fact pending"><i class="warn">⚠</i>周向重复结构与多个螺纹特征 <span class="mini">复杂度待工艺评估</span></span>
+      </div>
+    </div>
+
+    <div class="fact-group">
+      <div class="g-name">螺纹</div>
+      <div class="fact-rows">
+        <span class="fact"><i class="ok">✓</i>M42×4(P1)-6g</span>
+        <span class="fact locked" id="fM25"><i class="warn">⛓</i>2×M2.5-6H <span class="mini">待 3D 模型</span></span>
+        <span class="fact locked" id="fM43"><i class="warn">⛓</i>M43×0.5-6H <span class="mini">待 3D 模型</span></span>
+      </div>
+    </div>
+
+    <div class="fact-group">
+      <div class="g-name">精度</div>
+      <div class="fact-rows">
+        <span class="fact"><i class="ok">✓</i>一般公差 H12 / h12 / IT12/2</span>
+        <span class="fact"><i class="ok">✓</i>R1.2（±0.1）</span>
+        <span class="fact pending clickable" id="fH9" onclick="clickFact('grind','fH9')"><i class="warn">⚠</i>Ø44 h9（−0.062）<span class="mini">需磨削 · 点击确认</span></span>
+        <span class="fact"><i class="ok">✓</i>形位公差 0.05 / 0.1，基准 C</span>
+      </div>
+    </div>
+
+    <div class="fact-group">
+      <div class="g-name">表面与外观</div>
+      <div class="fact-rows">
+        <span class="fact"><i class="ok">✓</i>#120 喷砂 <span class="mini">图纸 · 客户按图</span></span>
+        <span class="fact"><i class="ok">✓</i>黑色硬质阳极氧化 <span class="mini">图纸 · 客户按图 · 外协</span></span>
+        <span class="fact"><i class="ok">✓</i>A 面不允许夹具接触痕</span>
+        <span class="fact"><i class="ok">✓</i>Ra 2.5</span>
+      </div>
+    </div>
+
+    <div class="fact-group">
+      <div class="g-name">特殊要求</div>
+      <div class="fact-rows">
+        <span class="fact"><i class="ok">✓</i>锐边倒钝</span>
+        <span class="fact pending clickable" id="fMask" onclick="clickFact('mask','fMask')"><i class="warn">⚠</i>M2.5 螺纹氧化前遮蔽 <span class="mini">点击确认</span></span>
+        <span class="fact locked"><i class="warn">⛓</i>未标注尺寸按 3D 模型 <span class="mini">随 STEP 补齐自动确认</span></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- ⑤ 推荐客户回复 -->
+  <section class="card reply" id="replySec">
+    <div class="sec-title">推荐客户回复 <span class="note">可编辑 · 发送需二次确认并记录日志</span></div>
+    <textarea id="replyText">您好，
+
+贵司询件 PTV.073.320.501（目镜外壳）我们已完成初步核价，并已按 100 件、15 天交付以及材料和表面处理按图执行进行整理。图纸注明"未标注尺寸按 3D 模型制作"，但目前未随附 STEP 文件，其中 2×M2.5-6H 与 M43×0.5-6H 螺纹的深度及牙底尺寸无法从图纸唯一确定，影响报价准确性。
+
+烦请补充该件 3D 模型（STEP 格式），收到后我们将在 1 个工作日内继续完成正式核价。
+
+谢谢！</textarea>
+    <div class="ops">
+      <button class="btn" onclick="copyReply()">复制</button>
+      <button class="btn primary" onclick="sendReply()">发送</button>
+    </div>
+  </section>
+
+  <!-- 技术追溯 -->
+  <details class="trace" id="traceBox">
+    <summary>技术追溯（默认不加载 · OCR 原文 / 置信度 / 证据定位 / 模型日志）</summary>
+    <div class="inner" id="traceInner"></div>
+  </details>
+
+</div>
+
+<div id="toast"></div>
+
+<script>
+const todoIds = ['qty','model3d','grind','mask'];
+const state = { qty:100, lead:'15 天', todos:{qty:true,model3d:false,grind:false,mask:false} };
+const DEMO = { priceLow:18.5, priceHigh:21.0, margin:0.31 };
+
+function toast(msg){
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._timer); t._timer = setTimeout(()=>t.classList.remove('show'), 2200);
+}
+
+function doneTodo(id, msg){
+  if(state.todos[id]) return;
+  state.todos[id] = true;
+  const el = document.querySelector(`.todo-item[data-todo="${id}"]`);
+  if(el) el.classList.add('done');
+  if(id==='grind') markFactOk('fH9');
+  if(id==='mask') markFactOk('fMask');
+  if(msg) toast(msg);
+  refresh();
+}
+
+function clickFact(todoId, factId){
+  const f = document.getElementById(factId);
+  if(!f || !f.classList.contains('pending')) return;
+  const labels = {grind:'Ø44 h9 已确认，工艺路线追加磨削', mask:'遮蔽要求已确认，计入外协前处理'};
+  doneTodo(todoId, labels[todoId] || '已确认');
+}
+
+function markFactOk(factId){
+  const f = document.getElementById(factId);
+  if(!f) return;
+  const label = f.textContent.replace(/^⚠/,'').trim();
+  f.className = 'fact';
+  f.removeAttribute('onclick');
+  f.innerHTML = '<i class="ok">✓</i>' + label.split('点击')[0].trim();
+}
+
+function fillQtyDemo(){
+  document.getElementById('qty').value = 500;
+  document.getElementById('lead').value = '15 天';
+  onQtyLeadChange(true);
+  toast('已填入示例数量与交期');
+}
+
+function onQtyLeadChange(fromDemo){
+  const q = parseInt(document.getElementById('qty').value,10);
+  const l = document.getElementById('lead').value.trim();
+  const wasDone = state.todos.qty;
+  state.qty = (q>0)? q : null;
+  state.lead = l || null;
+  const nowDone = !!(state.qty && state.lead);
+  if(nowDone && !wasDone){
+    state.todos.qty = true;
+    document.querySelector('.todo-item[data-todo="qty"]').classList.add('done');
+    refresh();
+  } else if(!nowDone && wasDone){
+    state.todos.qty = false;
+    document.querySelector('.todo-item[data-todo="qty"]').classList.remove('done');
+    refresh();
+  } else if(nowDone && wasDone && allDone()){
+    recompute();
+  }
+}
+
+function doneBatch(){
+  document.querySelectorAll('.b-item').forEach(b=>b.classList.add('done'));
+  document.getElementById('batchLeft').textContent = '0';
+  toast('常规项已按图纸默认值处理，记录在案');
+}
+
+function left(){ return todoIds.filter(id=>!state.todos[id]).length; }
+function allDone(){ return left()===0; }
+
+function refresh(){
+  const n = left();
+  document.getElementById('todoLeft').textContent = n;
+  const cnt = document.getElementById('todoCount');
+  cnt.textContent = n;
+  cnt.classList.toggle('done', n===0);
+
+  const cell = document.getElementById('cellState');
+  const vState = document.getElementById('vState');
+  const sState = document.getElementById('sState');
+  const btn = document.getElementById('btnQuote');
+  const hint = document.getElementById('quoteHint');
+
+  if(allDone()){
+    cell.className = 'qcell state-ok';
+    vState.textContent = '可初步核价';
+    sState.textContent = '阻塞已清，价格为演示数据';
+    btn.disabled = false;
+    hint.textContent = '草案将基于演示费率生成，正式报价需接入成本底座';
+    document.getElementById('vPrice').textContent = `¥${DEMO.priceLow.toFixed(1)} – ${DEMO.priceHigh.toFixed(1)}`;
+    document.getElementById('sPrice').textContent = '示例费率 · 含磨削与遮蔽';
+    document.getElementById('cellPrice').classList.remove('pending');
+    updTotals();
+  } else {
+    cell.className = 'qcell state-no';
+    vState.textContent = '尚不可正式报价';
+    sState.innerHTML = `还差 <b id="todoLeft">${n}</b> 个动作`;
+    btn.disabled = true;
+    hint.textContent = '完成全部待办后可生成草案';
+    document.getElementById('vPrice').textContent = '待核价';
+    document.getElementById('sPrice').textContent = '真实费率尚未齐全';
+    document.getElementById('cellPrice').classList.add('pending');
+    document.getElementById('vMargin').textContent = '—';
+    document.getElementById('sMargin').textContent = '有可靠成本后计算';
+  }
+}
+
+function updTotals(){
+  if(!allDone()) return;
+  if(state.qty){
+    const mid = (DEMO.priceLow + DEMO.priceHigh)/2;
+    const m = Math.round(state.qty*mid*DEMO.margin).toLocaleString();
+    document.getElementById('vMargin').textContent = `约 ¥${m}`;
+    document.getElementById('sMargin').textContent = `毛利率约 ${(DEMO.margin*100).toFixed(0)}%（演示）`;
+  }
+}
+
+function recompute(){
+  const bar = document.getElementById('quoteBar');
+  bar.classList.add('recomputing');
+  document.getElementById('btnQuote').disabled = true;
+  setTimeout(()=>{
+    bar.classList.remove('recomputing');
+    if(allDone()){ document.getElementById('btnQuote').disabled = false; updTotals(); }
+    toast('已按新输入重新核算（演示）');
+  }, 1100);
+}
+
+document.getElementById('qty').addEventListener('input', ()=>onQtyLeadChange());
+document.getElementById('lead').addEventListener('input', ()=>onQtyLeadChange());
+
+document.getElementById('btnGotoTodo').onclick = ()=>{
+  document.getElementById('todoSec').scrollIntoView({behavior:'smooth',block:'start'});
+};
+document.getElementById('btnQuote').onclick = ()=>{
+  toast('报价草案已生成（演示）：含价格区间、工艺路线与风险提示');
+};
+
+function gotoReply(){
+  const r = document.getElementById('replySec');
+  r.scrollIntoView({behavior:'smooth',block:'center'});
+  r.classList.remove('flash'); void r.offsetWidth; r.classList.add('flash');
+}
+function copyReply(){
+  navigator.clipboard.writeText(document.getElementById('replyText').value)
+    .then(()=>toast('回复内容已复制'))
+    .catch(()=>toast('复制失败，请手动选择复制'));
+}
+function sendReply(){
+  if(confirm('确认发送给客户？发送后将记录操作人与时间。')){
+    doneTodo('model3d','已发送客户回复并记录日志（演示）');
+  }
+}
+
+/* 技术追溯：点击时才“加载” */
+document.getElementById('traceBox').addEventListener('toggle', function(){
+  if(!this.open) return;
+  const box = document.getElementById('traceInner');
+  if(box.dataset.loaded) return;
+  box.dataset.loaded = '1';
+  box.innerHTML = `
+    <p style="margin:4px 0 8px">以下为审核用追溯数据，不参与老板报价视图（演示内容）：</p>
+    <div class="conf"><span style="width:120px">材料 6061 铝合金</span><div class="bar"><i style="width:98%"></i></div><span>98% · 第1页</span></div>
+    <div class="conf"><span style="width:120px">零件名 目镜外壳</span><div class="bar"><i style="width:98%"></i></div><span>98% · 第1页</span></div>
+    <div class="conf"><span style="width:120px">Ra 2.5</span><div class="bar"><i style="width:97%"></i></div><span>97% · 第1页</span></div>
+    <div class="conf"><span style="width:120px">Ø44 h9</span><div class="bar"><i style="width:91%"></i></div><span>91% · 第1页</span></div>
+    <pre>OCR 摘录（英文原文，共 38 处证据，此处仅示例）：
+"OCULAR LENS CASING / MATERIAL: ALUMINIUM 6061 / FINISH: HARD ANODIZE BLACK,
+ GRIT BLAST #120 PRIOR TO ANODIZE / BREAK ALL SHARP EDGES /
+ M2.5 THREADS TO BE MASKED BEFORE ANODIZING / UNSPECIFIED DIMS PER 3D MODEL"
+
+节点日志：
+[00:00:03] ingest      · drawing v2 入库，hash 9f3c…e1
+[00:00:11] ocr         · 41 个文本块，3 个 control-frame 候选
+[00:00:19] vision      · 螺纹×4、喷砂、阳极氧化、遮蔽要求
+[00:00:27] quote_classify · 报价影响分类：2 项影响价格 / 1 项阻塞 / 36 项常规
+[00:00:31] workspace   · 询单级摘要已持久化（模型版本 quote-v0.9.3）</pre>`;
+});
+
+refresh();
+</script>
+</body>
+</html>

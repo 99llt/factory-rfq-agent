@@ -1,6 +1,6 @@
 /** UI-independent contract between the trial console and its backend adapter. */
 
-export type TrialView = "conversation" | "inquiry" | "owner" | "runs" | "usage";
+export type TrialView = "conversation" | "inquiry" | "owner" | "quote" | "runs" | "usage";
 export type EvaluationVerdict = "correct" | "partial" | "incorrect";
 export type InquirySourceChannel = "internal_trial" | "customer_demo";
 export type RequirementField =
@@ -147,6 +147,7 @@ export interface OwnerQuoteIssue {
   detail: string;
   priority: number;
   evidenceRefs: string[];
+  status: "pending_send" | "waiting_customer" | null;
 }
 
 export interface OwnerQuoteCostDriver {

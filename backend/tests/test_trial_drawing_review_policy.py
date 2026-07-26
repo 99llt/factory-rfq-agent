@@ -12,6 +12,7 @@ from factory_rfq.trial.contracts import (
     ConversationStatus,
     ConversationView,
     DrawingAnalysisSnapshot,
+    DrawingCustomerConfirmation,
     DrawingFactSnapshot,
     DrawingQuoteSnapshot,
     DrawingReviewCandidateSnapshot,
@@ -59,11 +60,56 @@ class _RecordingOwnerOperations:
 
 
 class TrialDrawingReviewPolicyTests(unittest.TestCase):
+    def test_customer_confirmation_closes_only_customer_answerable_review(self) -> None:
+        unit_review = DrawingReviewItemSnapshot(
+            id="review-customer-unit",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_unit_not_declared",
+            severity="high",
+            affected_field="declared_unit",
+        )
+        snapshot = DrawingQuoteSnapshot(
+            conversation_id="conversation-customer-unit",
+            workspace_revision=4,
+            active_message_id="message-customer-unit",
+            active_analysis_revision_id="revision-customer-unit",
+            attachment_sha256s=(SHA,),
+            analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-customer-unit",
+                    attachment_sha256=SHA,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=("drawing_unit_not_declared",),
+                    parser_version="fixture-v3",
+                    review_items=(unit_review,),
+                ),
+            ),
+            decisions=(),
+            customer_confirmations=(
+                DrawingCustomerConfirmation(
+                    field="drawing_unit",
+                    value="mm",
+                    source_message_id="message-customer-answer",
+                    response_id="response-customer-answer",
+                ),
+            ),
+        )
+
+        gate = evaluate_drawing_quote_snapshot(snapshot)
+
+        self.assertEqual(gate.strict_blocker_ids, ())
+        self.assertEqual(gate.manual_blocker_ids, ())
+        self.assertEqual(
+            gate.effective_reviews[0].customer_confirmation,
+            snapshot.customer_confirmations[0],
+        )
+
     def test_unclassified_warning_stays_in_trace_instead_of_blocking_quote(self) -> None:
         self.assertFalse(
             drawing_field_affects_quote("unresolved_annotation", severity="warning")
         )
-        self.assertTrue(
+        self.assertFalse(
             drawing_field_affects_quote("unresolved_annotation", severity="blocker")
         )
 
@@ -513,6 +559,54 @@ class TrialDrawingReviewPolicyTests(unittest.TestCase):
             (decision,),
         )
         self.assertFalse(resolved[0].blocks_quote)
+
+    def test_no_facts_blocker_is_suppressed_when_review_candidates_exist(self) -> None:
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-001",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(
+                DrawingFactSnapshot(
+                    kind="thread",
+                    value="M5×0.8-6H",
+                    confidence=0.61,
+                    evidence_ref=f"drawing:{SHA}:page:1:line:10",
+                    requires_owner_confirmation=True,
+                    subject_ref="part:plate",
+                    subject_label="安装板",
+                ),
+            ),
+            blocker_codes=("no_machining_facts_detected",),
+            parser_version="vision-v4",
+            review_items=(),
+            schema_version=2,
+        )
+
+        reviews = drawing_review_items(analysis)
+
+        self.assertFalse(
+            any(item.code == "no_machining_facts_detected" for item in reviews)
+        )
+        self.assertTrue(any(item.candidates for item in reviews))
+
+    def test_no_facts_blocker_stays_when_nothing_was_detected(self) -> None:
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-001",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("no_machining_facts_detected",),
+            parser_version="vision-v4",
+            review_items=(),
+            schema_version=2,
+        )
+
+        reviews = drawing_review_items(analysis)
+
+        blocker = next(
+            item for item in reviews if item.code == "no_machining_facts_detected"
+        )
+        self.assertEqual(blocker.severity, "blocker")
 
     def test_uncertain_facts_merge_into_one_part_review_item(self) -> None:
         analysis = DrawingAnalysisSnapshot(

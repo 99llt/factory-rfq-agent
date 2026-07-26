@@ -21,6 +21,7 @@ from factory_rfq.agent.contracts import (
     ConversationApplication,
     ConversationOutcome,
     ManufacturingAnalysisContext,
+    ManufacturingCustomerQuestion,
 )
 from factory_rfq.manufacturing import ManufacturingAnalysisSnapshot
 from factory_rfq.trial.inquiry_case import InquiryCaseSnapshot
@@ -747,4 +748,14 @@ def _manufacturing_context(
         customer_questions=snapshot.customer_questions,
         internal_reviews=snapshot.internal_reviews,
         recommended_reply=snapshot.recommended_reply,
+        customer_question_contexts=tuple(
+            ManufacturingCustomerQuestion(
+                key=item.key,
+                text=item.detail,
+                affected_field=item.affected_field,
+                source_review_ids=item.source_review_ids,
+            )
+            for item in snapshot.manual_work_items
+            if item.work_type.value == "customer_question"
+        ),
     )

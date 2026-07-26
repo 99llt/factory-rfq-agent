@@ -157,7 +157,10 @@ def _request_payload(
         "candidate_requirements 必须是数组，每项只能包含 field 和 value，"
         "禁止把多个字段展开在同一个对象里；"
         "field 只能是 part_name_or_use、material、quantity、process、tolerance、"
-        "surface_treatment、requested_delivery_date；value 必须是字符串，数字也必须转成字符串。"
+        "surface_treatment、requested_delivery_date、drawing_unit、weight_unit、thread_spec；"
+        "drawing_unit、weight_unit 和 thread_spec 仅在服务端制造分析已提出对应问题，"
+        "且客户明确回答时使用；"
+        "value 必须是字符串，数字也必须转成字符串。"
         '正确示例："candidate_requirements":[{"field":"process","value":"CNC 铣削"}]。'
         "next_skills 必须是非空字符串数组，只能从 process_assessment、quality_assessment、"
         "delivery_assessment、quote_readiness、response_composition 中选择，不得重复；"
@@ -457,6 +460,10 @@ _LOCAL_QUESTIONS = {
     RequirementField.TOLERANCE: "请说明关键尺寸或公差。",
     RequirementField.SURFACE_TREATMENT: "请说明是否需要表面处理。",
     RequirementField.REQUESTED_DELIVERY_DATE: "请说明期望交期。",
+    RequirementField.DRAWING_UNIT: "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。",
+    RequirementField.WEIGHT_UNIT: (
+        "图纸重量单位按零件尺寸判断应为 g（克），请确认；若为 kg 请指正。"
+    ),
 }
 
 

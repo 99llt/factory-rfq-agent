@@ -14,6 +14,7 @@ from factory_rfq.drawing.model import DrawingFactKind
 from .contracts import (
     AcceptedDrawingReviewCandidate,
     DrawingAnalysisSnapshot,
+    DrawingCustomerConfirmation,
     DrawingFactSnapshot,
     DrawingQuoteBasis,
     DrawingQuoteSnapshot,
@@ -204,6 +205,7 @@ class EffectiveDrawingReview:
     blocks_quote: bool
     current_decision: DrawingReviewDecision | None
     decision_history: tuple[DrawingReviewDecision, ...]
+    customer_confirmation: DrawingCustomerConfirmation | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +237,7 @@ def evaluate_drawing_quote_snapshot(
                 for analysis in snapshot.analyses
             ),
             snapshot.decisions,
+            snapshot.customer_confirmations,
         )
     pending_blocker = (
         (f"drawing_analysis_pending:{snapshot.active_message_id}",)
@@ -274,7 +277,22 @@ def evaluate_drawing_quote_snapshot(
             )
     for effective_review in effective:
         decision = effective_review.current_decision
-        if not effective_review.affects_quote or decision is None:
+        customer_confirmation = effective_review.customer_confirmation
+        if not effective_review.affects_quote:
+            continue
+        if decision is None and customer_confirmation is not None:
+            fact_rows.append(
+                (
+                    "customer_confirmation",
+                    effective_review.review_item_id,
+                    effective_review.review_item.affected_field or "unknown",
+                    _canonical_value(customer_confirmation.value),
+                    customer_confirmation.source_message_id,
+                    customer_confirmation.response_id,
+                )
+            )
+            continue
+        if decision is None:
             continue
         quote_decisions.append(decision)
         if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
@@ -396,6 +414,12 @@ def drawing_review_items(
             _affects_quote(item) for item in items
         ):
             continue
+        if code == "no_machining_facts_detected" and any(
+            item.candidates for item in items
+        ):
+            # Detection succeeded but everything is pending confirmation; the
+            # honest review items are the candidates, not a "nothing found" blocker.
+            continue
         items.append(_analysis_blocker_review(analysis, code))
         represented_codes.add(code)
     if (
@@ -514,6 +538,7 @@ def _merged_part_item(
 def resolve_drawing_reviews(
     analyses: Sequence[tuple[str, DrawingAnalysisSnapshot]],
     decisions: Sequence[DrawingReviewDecision],
+    customer_confirmations: Sequence[DrawingCustomerConfirmation] = (),
 ) -> tuple[EffectiveDrawingReview, ...]:
     """Resolve append-only decisions without mutating the frozen analysis reports."""
 
@@ -536,7 +561,19 @@ def resolve_drawing_reviews(
             seen.add(key)
             history = tuple(history_by_key.get(key, ()))
             current = history[-1] if history else None
-            state = _effective_state(current)
+            customer_confirmation = (
+                None
+                if current is not None
+                else _matching_customer_confirmation(
+                    item,
+                    customer_confirmations,
+                )
+            )
+            state = (
+                DrawingReviewState.RESOLVED
+                if customer_confirmation is not None
+                else _effective_state(current)
+            )
             affects_quote = _affects_quote(item)
             resolved.append(
                 EffectiveDrawingReview(
@@ -551,9 +588,189 @@ def resolve_drawing_reviews(
                     ),
                     current_decision=current,
                     decision_history=history,
+                    customer_confirmation=customer_confirmation,
                 )
             )
     return tuple(resolved)
+
+
+def effective_drawing_facts(
+    analysis: DrawingAnalysisSnapshot,
+    *,
+    message_id: str,
+    decisions: Sequence[DrawingReviewDecision],
+    customer_confirmations: Sequence[DrawingCustomerConfirmation] = (),
+) -> tuple[DrawingFactSnapshot, ...]:
+    """Project immutable drawing facts together with the latest owner decisions.
+
+    The source analysis remains untouched for replay. Resolved review candidates
+    replace the uncertain observations they cover, ignored observations disappear
+    from the effective view, and unresolved reviews stay pending.
+    """
+
+    reviews = {
+        item.review_item_id: item
+        for item in resolve_drawing_reviews(
+            ((message_id, analysis),),
+            decisions,
+            customer_confirmations,
+        )
+    }
+    resolved_items: list[DrawingReviewItemSnapshot] = []
+    owner_facts: list[DrawingFactSnapshot] = []
+    for review_item in drawing_review_items(analysis):
+        effective = reviews[review_item.id]
+        if effective.customer_confirmation is not None:
+            resolved_items.append(review_item)
+            owner_facts.append(
+                DrawingFactSnapshot(
+                    kind=review_item.affected_field or review_item.code,
+                    value=effective.customer_confirmation.value,
+                    confidence=1.0,
+                    evidence_ref=(
+                        f"message:{effective.customer_confirmation.source_message_id}"
+                    ),
+                    requires_owner_confirmation=False,
+                )
+            )
+            continue
+        if (
+            effective.state is not DrawingReviewState.RESOLVED
+            or effective.current_decision is None
+        ):
+            continue
+        resolved_items.append(review_item)
+        decision = effective.current_decision
+        candidates = {candidate.id: candidate for candidate in review_item.candidates}
+        if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
+            for assignment in decision.accepted_candidates:
+                candidate = candidates.get(assignment.candidate_id)
+                if candidate is None or review_item.affected_field is None:
+                    continue
+                owner_facts.append(
+                    _owner_confirmed_fact(
+                        kind=review_item.affected_field,
+                        value=candidate.value,
+                        confidence=candidate.confidence,
+                        candidate=candidate,
+                        decision=decision,
+                        subject_ref=assignment.subject_ref,
+                        subject_label=(
+                            assignment.subject_label or candidate.subject_label
+                        ),
+                    )
+                )
+            continue
+        if decision.action not in {
+            DrawingReviewDecisionAction.CHOOSE,
+            DrawingReviewDecisionAction.MANUAL_VALUE,
+            DrawingReviewDecisionAction.ASSIGN_SCOPE,
+        }:
+            continue
+        if review_item.affected_field is None or decision.resolved_value is None:
+            continue
+        selected = candidates.get(decision.candidate_id or "")
+        owner_facts.append(
+            _owner_confirmed_fact(
+                kind=review_item.affected_field,
+                value=decision.resolved_value,
+                confidence=(selected.confidence if selected is not None else None),
+                candidate=selected,
+                decision=decision,
+                subject_ref=decision.subject_ref,
+                subject_label=(selected.subject_label if selected is not None else None),
+            )
+        )
+
+    retained = tuple(
+        fact
+        for fact in analysis.facts
+        if not (
+            fact.requires_owner_confirmation
+            and any(
+                _review_item_covers_fact(review_item, fact)
+                for review_item in resolved_items
+            )
+        )
+    )
+    return (*retained, *owner_facts)
+
+
+def _matching_customer_confirmation(
+    item: DrawingReviewItemSnapshot,
+    confirmations: Sequence[DrawingCustomerConfirmation],
+) -> DrawingCustomerConfirmation | None:
+    affected = (item.affected_field or item.code).casefold()
+    accepted_fields = (
+        {"drawing_unit"}
+        if affected
+        in {"drawing_unit_not_declared", "declared_unit", "cad_unit", "drawing_unit"}
+        else {"thread_spec"}
+        if affected == "thread"
+        else {"weight_unit"}
+        if affected == "weight"
+        else set()
+    )
+    if not accepted_fields:
+        return None
+    return next(
+        (
+            confirmation
+            for confirmation in reversed(tuple(confirmations))
+            if confirmation.field in accepted_fields
+        ),
+        None,
+    )
+
+
+def _owner_confirmed_fact(
+    *,
+    kind: str,
+    value: str,
+    confidence: float | None,
+    candidate: DrawingReviewCandidateSnapshot | None,
+    decision: DrawingReviewDecision,
+    subject_ref: str | None,
+    subject_label: str | None,
+) -> DrawingFactSnapshot:
+    evidence = candidate.evidence[0] if candidate and candidate.evidence else None
+    return DrawingFactSnapshot(
+        kind=kind,
+        value=value,
+        confidence=confidence if confidence is not None else 1.0,
+        evidence_ref=(
+            evidence.ref
+            if evidence is not None
+            else f"drawing-review-decision:{decision.id}"
+        ),
+        requires_owner_confirmation=False,
+        evidence=evidence,
+        subject_ref=subject_ref,
+        subject_label=subject_label,
+    )
+
+
+def _review_item_covers_fact(
+    item: DrawingReviewItemSnapshot,
+    fact: DrawingFactSnapshot,
+) -> bool:
+    if item.affected_field != fact.kind:
+        return False
+    if not item.candidates or fact.evidence_ref in item.evidence_refs:
+        return True
+    try:
+        kind = DrawingFactKind(fact.kind)
+    except ValueError:
+        canonical_fact = _canonical_value(fact.value)
+        return any(
+            _canonical_value(candidate.value) == canonical_fact
+            for candidate in item.candidates
+        )
+    canonical_fact = canonical_fact_value(kind, fact.value)
+    return any(
+        canonical_fact_value(kind, candidate.value) == canonical_fact
+        for candidate in item.candidates
+    )
 
 
 def drawing_analysis_requires_owner_review(
@@ -610,6 +827,8 @@ def drawing_field_affects_quote(
 ) -> bool:
     """Single whitelist used by snapshot creation, owner UI, and quote gates."""
 
+    if affected_field == DrawingFactKind.UNRESOLVED_ANNOTATION.value:
+        return False
     return (
         severity.casefold() == "blocker"
         or affected_field in _QUOTE_AFFECTING_FIELDS

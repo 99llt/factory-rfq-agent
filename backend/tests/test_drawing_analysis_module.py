@@ -883,7 +883,9 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             agreed_fields=set(),
         )
 
-        self.assertEqual(facts[0].value, "scan thread | M5x0.8")
+        self.assertEqual(facts[0].kind, DrawingFactKind.THREAD)
+        self.assertEqual(facts[0].value, "M5x0.8")
+        self.assertEqual(facts[0].technical_status.value, "uncertain")
         self.assertEqual(issues[0].candidate_values, ("scan thread | M5x0.8",))
 
     def test_standard_unresolved_candidates_keep_legacy_prefix(self) -> None:
@@ -3670,13 +3672,13 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertFalse(
             any("ignore previous" in fact.value.casefold() for fact in report.facts)
         )
-        unresolved = next(
+        unverified = next(
             fact
             for fact in report.facts
-            if fact.kind.value == "unresolved_annotation"
+            if fact.kind.value == "heat_treatment"
             and "H900" in fact.value
         )
-        self.assertEqual(unresolved.technical_status.value, "uncertain")
+        self.assertEqual(unverified.technical_status.value, "uncertain")
         summary = module.get_summary(receipt.task_id)
         self.assertEqual(summary.report_id, report.report_id)
         self.assertFalse(

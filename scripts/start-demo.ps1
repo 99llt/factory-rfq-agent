@@ -150,6 +150,38 @@ function Normalize-ProcessPathCasing {
     [Environment]::SetEnvironmentVariable("Path", $PathValue, "Process")
 }
 
+function Assert-ModelProviderReady {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProviderName,
+        [Parameter(Mandatory = $true)][string]$BaseUrl,
+        [Parameter(Mandatory = $true)][string]$ApiKey,
+        [Parameter(Mandatory = $true)][string]$ModelId
+    )
+
+    $ModelsUrl = "$($BaseUrl.TrimEnd('/'))/models"
+    try {
+        $Response = Invoke-WebRequest -UseBasicParsing -Uri $ModelsUrl -Headers @{
+            Authorization = "Bearer $ApiKey"
+            Accept = "application/json"
+        } -TimeoutSec 15
+        $Payload = $Response.Content | ConvertFrom-Json
+    }
+    catch {
+        throw (
+            "$ProviderName provider preflight failed at $ModelsUrl. " +
+            "The local Worker would appear online but could not call its external model. " +
+            "Check network permission, API credentials, and provider availability."
+        )
+    }
+    $AvailableModels = @($Payload.data | ForEach-Object { [string]$_.id })
+    if ($ModelId -notin $AvailableModels) {
+        throw (
+            "$ProviderName model '$ModelId' is not available to the configured account. " +
+            "Update .env.demo before starting the local validation runtime."
+        )
+    }
+}
+
 function Wait-ForValidationRuntime {
     param(
         [Parameter(Mandatory = $true)][hashtable]$ProcessesByRole,
@@ -202,12 +234,25 @@ function Wait-ForValidationRuntime {
 
 Import-LocalEnvironment -Path $EnvironmentFile
 Normalize-ProcessPathCasing
+if (-not $env:FACTORY_DEEPSEEK_API_KEY -or -not $env:FACTORY_DEEPSEEK_MODEL) {
+    throw "FACTORY_DEEPSEEK_API_KEY and FACTORY_DEEPSEEK_MODEL are required so text intake cannot silently fall back to local-only handling."
+}
 if (-not $env:FACTORY_DRAWING_VISION_API_KEY -or -not $env:FACTORY_DRAWING_VISION_MODEL) {
     throw "FACTORY_DRAWING_VISION_API_KEY and FACTORY_DRAWING_VISION_MODEL are required so the standalone demo cannot silently fall back to local-only parsing."
 }
 if (-not $env:FACTORY_OWNER_PASSWORD -or -not $env:FACTORY_OWNER_SESSION_KEY) {
     throw "FACTORY_OWNER_PASSWORD and FACTORY_OWNER_SESSION_KEY are required for the owner backend."
 }
+Assert-ModelProviderReady `
+    -ProviderName "DeepSeek" `
+    -BaseUrl $env:FACTORY_DEEPSEEK_BASE_URL `
+    -ApiKey $env:FACTORY_DEEPSEEK_API_KEY `
+    -ModelId $env:FACTORY_DEEPSEEK_MODEL
+Assert-ModelProviderReady `
+    -ProviderName "Drawing vision" `
+    -BaseUrl $env:FACTORY_DRAWING_VISION_BASE_URL `
+    -ApiKey $env:FACTORY_DRAWING_VISION_API_KEY `
+    -ModelId $env:FACTORY_DRAWING_VISION_MODEL
 
 $PythonCommand = Get-Command "python" -ErrorAction SilentlyContinue
 $NodeCommand = Get-Command "node" -ErrorAction SilentlyContinue

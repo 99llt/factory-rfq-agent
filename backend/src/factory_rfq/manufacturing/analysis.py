@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 
@@ -32,8 +33,20 @@ from .contracts import (
 )
 
 
+@dataclass(frozen=True, slots=True)
+class _CustomerClarification:
+    key: str
+    missing_input: str
+    question: str
+    affected_field: str
+    candidate_values: tuple[str, ...] = ()
+    evidence_refs: tuple[str, ...] = ()
+    subject_ref: str | None = None
+    source_review_ids: tuple[str, ...] = ()
+
+
 class ManufacturingAnalysisModule:
-    module_version = "manufacturing-analysis-rules-v1"
+    module_version = "manufacturing-analysis-rules-v3"
 
     def __init__(self, *, clock: Callable[[], datetime]) -> None:
         self._clock = clock
@@ -170,6 +183,20 @@ class ManufacturingAnalysisModule:
             re.IGNORECASE,
         ):
             missing_inputs.append("硬质阳极膜厚")
+        drawing_clarifications = _drawing_customer_clarifications(case)
+        customer_review_ids = frozenset(
+            review_id
+            for clarification in drawing_clarifications
+            for review_id in clarification.source_review_ids
+        )
+        owner_review_ids = tuple(
+            review_id
+            for review_id in case.open_quote_review_ids
+            if review_id not in customer_review_ids
+        )
+        missing_inputs.extend(
+            item.missing_input for item in drawing_clarifications
+        )
         missing_inputs = list(dict.fromkeys(missing_inputs))
 
         internal_reviews: list[str] = []
@@ -186,11 +213,17 @@ class ManufacturingAnalysisModule:
             internal_reviews.append("确认外观面的阳极挂点和运输保护方案")
         internal_reviews = list(dict.fromkeys(internal_reviews))
 
-        questions: list[str] = []
+        # Concrete questions derived from drawing evidence outrank generic intake
+        # prompts, so the bounded immediate reply asks what the drawing actually
+        # needs instead of hiding it behind broad form-style questions.
+        questions: list[str] = [
+            item.question for item in drawing_clarifications
+        ]
         for item in missing_inputs:
             question = _question_for(item)
             if question is not None:
                 questions.append(question)
+        questions = list(dict.fromkeys(questions))
         customer_questions = tuple(questions)
         has_material = bool(material)
         has_quantity = any(
@@ -199,7 +232,7 @@ class ManufacturingAnalysisModule:
         # Review blockers are effective/versioned in the case snapshot. Raw
         # report blocker codes remain immutable after an owner resolves them,
         # so consulting them here would keep a completed review blocked forever.
-        has_hard_blocker = bool(case.open_quote_review_ids) or any(
+        has_hard_blocker = bool(owner_review_ids) or any(
             analysis.disposition in {"failed", "unsupported"}
             for analysis in case.drawing_analyses
         )
@@ -248,6 +281,8 @@ class ManufacturingAnalysisModule:
             internal_reviews=tuple(internal_reviews),
             auto_handled=auto_handled,
             evidence_refs=evidence,
+            drawing_clarifications=drawing_clarifications,
+            owner_review_ids=owner_review_ids,
         )
         analysis_identity = f"{case.input_fingerprint}:{self.module_version}"
         if case.analysis_context_fingerprint is not None:
@@ -295,6 +330,8 @@ def _manual_work_items(
     internal_reviews: tuple[str, ...],
     auto_handled: tuple[str, ...],
     evidence_refs: tuple[str, ...],
+    drawing_clarifications: tuple[_CustomerClarification, ...] = (),
+    owner_review_ids: tuple[str, ...] | None = None,
 ) -> tuple[ManualWorkItem, ...]:
     items: list[ManualWorkItem] = []
 
@@ -311,6 +348,7 @@ def _manual_work_items(
         affected_field: str | None = None,
         candidate_values: tuple[str, ...] = (),
         subject_ref: str | None = None,
+        source_review_ids: tuple[str, ...] = (),
     ) -> None:
         items.append(
             ManualWorkItem(
@@ -325,17 +363,42 @@ def _manual_work_items(
                 affected_field=affected_field,
                 candidate_values=candidate_values,
                 subject_ref=subject_ref,
+                source_review_ids=source_review_ids,
             )
         )
 
+    drawing_clarification_by_question = {
+        item.question: item for item in drawing_clarifications
+    }
     for index, question in enumerate(customer_questions):
+        clarification = drawing_clarification_by_question.get(question)
         add(
             ManualWorkType.CUSTOMER_QUESTION,
-            f"customer-question:{index}",
+            (
+                f"customer-question:{clarification.key}"
+                if clarification is not None
+                else (
+                    "customer-question:generic:"
+                    + sha256(question.strip().encode("utf-8")).hexdigest()[:16]
+                )
+            ),
             "向客户补充确认",
             question,
             priority=70 - index,
             owner_action_required=False,
+            refs=clarification.evidence_refs if clarification is not None else (),
+            affected_field=(
+                clarification.affected_field if clarification is not None else None
+            ),
+            candidate_values=(
+                clarification.candidate_values if clarification is not None else ()
+            ),
+            subject_ref=(
+                clarification.subject_ref if clarification is not None else None
+            ),
+            source_review_ids=(
+                clarification.source_review_ids if clarification is not None else ()
+            ),
         )
     for index, review in enumerate(internal_reviews):
         add(
@@ -364,7 +427,11 @@ def _manual_work_items(
         for analysis in case.drawing_analyses
         if analysis.disposition in {"failed", "unsupported"}
     )
-    for analysis in failed_analyses:
+    retry_allowed = (
+        case.drawing_analysis_version is None
+        or case.drawing_analysis_version < 3
+    )
+    for analysis in failed_analyses if retry_allowed else ():
         add(
             ManualWorkType.SYSTEM_RETRY,
             f"system-retry:{analysis.attachment_id}",
@@ -401,13 +468,18 @@ def _manual_work_items(
             refs=tuple(f"drawing-review:{item_id}" for item_id in hidden_review_ids),
         )
 
-    if case.open_quote_review_ids:
+    effective_owner_review_ids = (
+        case.open_quote_review_ids
+        if owner_review_ids is None
+        else owner_review_ids
+    )
+    if effective_owner_review_ids:
         review_items_by_id = {
             review_item.id: review_item
             for analysis in case.drawing_analyses
             for review_item in analysis.review_items
         }
-        for review_id in case.open_quote_review_ids:
+        for review_id in effective_owner_review_ids:
             review_item = review_items_by_id.get(review_id)
             if review_item is None:
                 add(
@@ -461,7 +533,10 @@ def _manual_work_items(
                 candidate_values=candidate_values,
                 subject_ref=subject_refs[0] if len(subject_refs) == 1 else None,
             )
-    elif quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED:
+    elif (
+        quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED
+        and not (failed_analyses and retry_allowed)
+    ):
         add(
             ManualWorkType.QUOTE_BLOCKER,
             "quote-blocker:drawing-analysis",
@@ -481,6 +556,394 @@ def _manual_work_items(
         )
 
     return tuple(sorted(items, key=lambda item: (-item.priority, item.key)))
+
+
+_WEIGHT_UNIT = re.compile(r"(?<![a-z])(?:kg|g)(?![a-z])|千克|公斤|克", re.IGNORECASE)
+_DRAWING_UNIT = re.compile(
+    r"(?<![a-z])(?:mm|millimet(?:er|re)s?|in(?:ch(?:es)?)?)(?![a-z])|毫米|英寸",
+    re.IGNORECASE,
+)
+_DRAWING_UNIT_REVIEW_CODES = frozenset(
+    {
+        "drawing_unit_not_declared",
+        "declared_unit",
+        "cad_unit",
+    }
+)
+_VOLUMETRIC_MODEL_NOTE = re.compile(
+    r"未注.{0,6}(?:尺寸|公差).{0,12}(?:3d|模型)|"
+    r"not indicated sizes.{0,40}(?:volumetric|3d).{0,12}model",
+    re.IGNORECASE,
+)
+_COMPANION_MODEL_FILENAME = re.compile(r"\.(?:step|stp)$", re.IGNORECASE)
+_MODEL_OVERALL_SIZE = re.compile(
+    r"^overall size\s*\|\s*"
+    r"(?P<first>\d+(?:[.,]\d+)?)\s*[x×X*]\s*"
+    r"(?P<second>\d+(?:[.,]\d+)?)"
+    r"(?:\s*[x×X*]\s*(?P<third>\d+(?:[.,]\d+)?))?"
+    r"\s*(?P<unit>mm|inch|in)$",
+    re.IGNORECASE,
+)
+
+
+def _drawing_customer_clarifications(
+    case: InquiryCaseSnapshot,
+) -> tuple[_CustomerClarification, ...]:
+    """Route only customer-answerable drawing uncertainty into the conversation.
+
+    Engineering interpretation stays in ``internal_reviews`` and parser failures
+    stay in ``system_retry``. This bounded registry prevents every low-confidence
+    OCR observation from becoming a customer question.
+    """
+
+    clarifications: list[_CustomerClarification] = []
+    known_weight_unit = any(
+        field.value is not None
+        and field.field == "weight_unit"
+        and field.status
+        in {InquiryFieldStatus.OBSERVED, InquiryFieldStatus.CONFIRMED}
+        and _WEIGHT_UNIT.search(field.value)
+        for field in case.fields
+    )
+    uncertain_weights = tuple(
+        field
+        for field in case.fields
+        if field.value is not None
+        and field.source is InquiryFieldSource.DRAWING
+        and (
+            field.field == "weight"
+            or field.observation_kind == "weight"
+        )
+        and field.status
+        in {InquiryFieldStatus.UNCERTAIN, InquiryFieldStatus.CONFLICT}
+        and _WEIGHT_UNIT.search(field.value) is None
+        and re.search(r"\d", field.value)
+    )
+    if uncertain_weights and not known_weight_unit:
+        values = tuple(
+            dict.fromkeys((field.value or "").strip() for field in uncertain_weights)
+        )
+        refs = _refs(uncertain_weights)
+        value_text = " / ".join(values[:3])
+        size_hypothesis = _model_size_hypothesis(case)
+        guess = _weight_unit_guess(
+            values=values,
+            material_values=_values(case.fields, field="material"),
+            size_hypothesis=size_hypothesis,
+        )
+        if guess == "g":
+            question = (
+                f"图纸上重量为 {value_text}。模型结合已识别外形尺寸 "
+                f"{size_hypothesis.label} 推测单位为 g（克），请确认；若为 kg 请指正。"
+            )
+        elif guess == "kg":
+            question = (
+                f"图纸上重量为 {value_text}。模型结合已识别外形尺寸 "
+                f"{size_hypothesis.label} 推测单位为 kg（千克），请确认；若为 g 请指正。"
+            )
+        else:
+            numeric = [
+                float(match.group().replace(",", "."))
+                for value in values
+                if (match := re.search(r"\d+(?:[.,]\d+)?", value)) is not None
+            ]
+            fallback_guess, fallback_label, fallback_other = (
+                ("g", "克", "kg")
+                if not numeric or max(numeric) < 1000
+                else ("kg", "千克", "g")
+            )
+            question = (
+                f"图纸上重量为 {value_text}，现有尺寸信息不足以精确推测，"
+                f"按常规机加工零件判断单位应为 {fallback_guess}（{fallback_label}），"
+                f"请确认；若为 {fallback_other} 请指正。"
+            )
+        guess_refs = size_hypothesis.evidence_refs if guess is not None else ()
+        identity = sha256(
+            "\x1f".join((*values, *refs)).encode("utf-8")
+        ).hexdigest()[:16]
+        clarifications.append(
+            _CustomerClarification(
+                key=f"drawing-weight-unit:{identity}",
+                missing_input="重量单位",
+                question=question,
+                affected_field="weight_unit",
+                candidate_values=("g", "kg"),
+                evidence_refs=tuple(dict.fromkeys((*refs, *guess_refs))),
+                subject_ref=_single_subject_ref(uncertain_weights),
+            )
+        )
+
+    known_drawing_unit = any(
+        field.value is not None
+        and field.field in {"drawing_unit", "declared_unit", "cad_unit"}
+        and field.status
+        in {InquiryFieldStatus.OBSERVED, InquiryFieldStatus.CONFIRMED}
+        and _DRAWING_UNIT.search(field.value)
+        for field in case.fields
+    )
+    open_review_ids = set(case.open_quote_review_ids)
+    unit_reviews = tuple(
+        review
+        for analysis in case.drawing_analyses
+        for review in analysis.review_items
+        if review.id in open_review_ids
+        and (
+            review.code in _DRAWING_UNIT_REVIEW_CODES
+            or review.affected_field in _DRAWING_UNIT_REVIEW_CODES
+        )
+    )
+    if unit_reviews and not known_drawing_unit:
+        refs = tuple(
+            dict.fromkeys(
+                ref
+                for review in unit_reviews
+                for ref in (
+                    *review.evidence_refs,
+                    *(
+                        evidence.ref
+                        for candidate in review.candidates
+                        for evidence in candidate.evidence
+                    ),
+                )
+            )
+        )
+        identity = sha256(
+            "\x1f".join((*sorted(review.id for review in unit_reviews), *refs)).encode(
+                "utf-8"
+            )
+        ).hexdigest()[:16]
+        size_hypothesis = _model_size_hypothesis(case)
+        inferred_unit = (
+            size_hypothesis.unit
+            if size_hypothesis.unit in {"mm", "inch"}
+            else None
+        )
+        if inferred_unit == "mm":
+            question = (
+                f"模型结合已识别外形尺寸 {size_hypothesis.label} 推测图纸单位为 "
+                "mm，请确认；若为 inch 请指正。"
+            )
+        elif inferred_unit == "inch":
+            question = (
+                f"模型结合已识别外形尺寸 {size_hypothesis.label} 推测图纸单位为 "
+                "inch，请确认；若为 mm 请指正。"
+            )
+        else:
+            question = (
+                "图纸未明确标注尺寸单位，现有尺寸信息不足以精确推测，"
+                "按国内机加工惯例单位应为 mm，请确认；若为 inch 请指正。"
+            )
+        clarifications.append(
+            _CustomerClarification(
+                key=f"drawing-dimension-unit:{identity}",
+                missing_input="图纸尺寸单位",
+                question=question,
+                affected_field="drawing_unit",
+                candidate_values=("mm", "inch"),
+                evidence_refs=tuple(
+                    dict.fromkeys((*refs, *size_hypothesis.evidence_refs))
+                ),
+                source_review_ids=tuple(
+                    sorted(review.id for review in unit_reviews)
+                ),
+            )
+        )
+
+    thread_reviews = tuple(
+        review
+        for analysis in case.drawing_analyses
+        for review in analysis.review_items
+        if review.id in open_review_ids
+        and review.affected_field == "thread"
+        and review.review_type.value == "uncertain"
+    )
+    if thread_reviews:
+        values = tuple(
+            dict.fromkeys(
+                candidate.value.strip()
+                for review in thread_reviews
+                for candidate in review.candidates
+                if candidate.value.strip()
+            )
+        )
+        refs = tuple(
+            dict.fromkeys(
+                ref
+                for review in thread_reviews
+                for ref in (
+                    *review.evidence_refs,
+                    *(
+                        evidence.ref
+                        for candidate in review.candidates
+                        for evidence in candidate.evidence
+                    ),
+                )
+            )
+        )
+        identity = sha256(
+            "\x1f".join((*sorted(review.id for review in thread_reviews), *refs)).encode(
+                "utf-8"
+            )
+        ).hexdigest()[:16]
+        label = " / ".join(values[:3]) or "规格"
+        clarifications.append(
+            _CustomerClarification(
+                key=f"drawing-thread-spec:{identity}",
+                missing_input="螺纹深度或牙底尺寸",
+                question=(
+                    f"图纸上螺纹（{label}）的深度或牙底尺寸无法唯一确定，"
+                    "请确认数值或提供 STEP 模型。"
+                ),
+                affected_field="thread",
+                candidate_values=values,
+                evidence_refs=refs,
+                source_review_ids=tuple(
+                    sorted(review.id for review in thread_reviews)
+                ),
+            )
+        )
+
+    needs_3d_model = any(
+        code == "drawing_requires_3d_model"
+        for analysis in case.drawing_analyses
+        for code in analysis.blocker_codes
+    ) or any(
+        _VOLUMETRIC_MODEL_NOTE.search(fact.value) is not None
+        for analysis in case.drawing_analyses
+        for fact in analysis.facts
+        if fact.kind == "technical_note"
+    )
+    has_companion_model = any(
+        _COMPANION_MODEL_FILENAME.search(attachment.filename) is not None
+        for attachment in case.attachments
+    )
+    if needs_3d_model and not has_companion_model:
+        model_refs = tuple(
+            dict.fromkeys(
+                fact.evidence_ref
+                for analysis in case.drawing_analyses
+                for fact in analysis.facts
+                if fact.kind == "technical_note"
+                and _VOLUMETRIC_MODEL_NOTE.search(fact.value) is not None
+            )
+        )
+        clarifications.append(
+            _CustomerClarification(
+                key="drawing-needs-3d-model",
+                missing_input="3D模型",
+                question="请上传 STEP 格式 3D 模型，未注尺寸将按模型制作。",
+                affected_field="drawing_3d_model",
+                evidence_refs=model_refs,
+            )
+        )
+
+    return tuple(clarifications)
+
+
+@dataclass(frozen=True, slots=True)
+class _ModelSizeHypothesis:
+    label: str | None = None
+    dimensions_mm: tuple[float, ...] = ()
+    unit: str | None = None
+    evidence_refs: tuple[str, ...] = ()
+
+
+def _model_size_hypothesis(case: InquiryCaseSnapshot) -> _ModelSizeHypothesis:
+    """Read only the bounded envelope-size fact produced by the vision model."""
+
+    for field in case.fields:
+        if (
+            field.value is None
+            or field.source is not InquiryFieldSource.DRAWING
+            or field.observation_kind != "unresolved_annotation"
+        ):
+            continue
+        match = _MODEL_OVERALL_SIZE.fullmatch(field.value.strip())
+        if match is None:
+            continue
+        unit = match.group("unit").casefold()
+        values = tuple(
+            float(value.replace(",", "."))
+            for value in (
+                match.group("first"),
+                match.group("second"),
+                match.group("third"),
+            )
+            if value is not None
+        )
+        millimetres = (
+            tuple(value * 25.4 for value in values)
+            if unit in {"inch", "in"}
+            else values
+        )
+        display_unit = "inch" if unit in {"inch", "in"} else "mm"
+        label = f"{' × '.join(f'{value:g}' for value in values)} {display_unit}"
+        return _ModelSizeHypothesis(
+            label=label,
+            dimensions_mm=millimetres,
+            unit=display_unit,
+            evidence_refs=field.evidence_refs,
+        )
+    return _ModelSizeHypothesis()
+
+
+def _weight_unit_guess(
+    *,
+    values: tuple[str, ...],
+    material_values: tuple[str, ...],
+    size_hypothesis: _ModelSizeHypothesis,
+) -> str | None:
+    """Return a bounded hypothesis only when model-derived size makes one unit implausible."""
+
+    if len(size_hypothesis.dimensions_mm) != 3:
+        return None
+    numeric = tuple(
+        float(match.group().replace(",", "."))
+        for value in values
+        if (match := re.search(r"\d+(?:[.,]\d+)?", value)) is not None
+    )
+    if not numeric:
+        return None
+    material_text = " ".join(material_values).casefold()
+    density_g_per_cm3 = (
+        2.8
+        if re.search(r"al|铝|6061|7075|5052", material_text)
+        else 4.6
+        if re.search(r"ti|钛", material_text)
+        else 8.9
+        if re.search(r"cu|铜|黄铜|紫铜", material_text)
+        else 7.9
+    )
+    envelope_kg = (
+        density_g_per_cm3
+        * size_hypothesis.dimensions_mm[0]
+        * size_hypothesis.dimensions_mm[1]
+        * size_hypothesis.dimensions_mm[2]
+        / 1_000_000
+    )
+    raw = max(numeric)
+    grams_candidate_kg = raw / 1_000
+    kilograms_candidate_kg = raw
+    upper_bound = envelope_kg * 1.25
+    if grams_candidate_kg <= upper_bound < kilograms_candidate_kg:
+        return "g"
+    if (
+        kilograms_candidate_kg <= upper_bound
+        and grams_candidate_kg < envelope_kg * 0.0001
+    ):
+        return "kg"
+    return None
+
+
+def _single_subject_ref(
+    fields: Iterable[InquiryFieldSnapshot],
+) -> str | None:
+    refs = tuple(
+        dict.fromkeys(
+            field.subject_ref for field in fields if field.subject_ref is not None
+        )
+    )
+    return refs[0] if len(refs) == 1 else None
 
 
 def _values(
@@ -766,10 +1229,13 @@ def _recommended_reply(
     questions: tuple[str, ...],
     has_internal_reviews: bool,
 ) -> str:
+    if questions:
+        reply = "图纸分析已完成。为了继续核价，" + "".join(questions)
+        if quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED or has_internal_reviews:
+            reply += "其余关键加工要求我们会在内部复核。"
+        return reply
     if quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED:
         return "图纸分析已完成，但有关键内容需要工程人员复核，我们确认后尽快回复您。"
-    if questions:
-        return "图纸分析已完成。为了继续核价，" + "".join(questions)
     if has_internal_reviews:
         return "图纸分析已完成，我们正在复核关键加工和检测要求，完成后尽快回复您。"
     return "资料已基本齐全，我们正在进行核价，完成后尽快回复您。"

@@ -27,6 +27,8 @@ REQUIREMENT_FIELD_LABELS: dict[RequirementField, str] = {
     RequirementField.TOLERANCE: "关键尺寸或公差",
     RequirementField.SURFACE_TREATMENT: "表面处理",
     RequirementField.REQUESTED_DELIVERY_DATE: "期望交期",
+    RequirementField.DRAWING_UNIT: "图纸尺寸单位",
+    RequirementField.WEIGHT_UNIT: "重量单位",
 }
 
 

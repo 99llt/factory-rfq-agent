@@ -15,6 +15,7 @@ from factory_rfq.manufacturing.contracts import (
 )
 from factory_rfq.trial.contracts import (
     DrawingAnalysisSnapshot,
+    DrawingFactSnapshot,
     DrawingReviewCandidateSnapshot,
     DrawingReviewItemSnapshot,
     DrawingReviewType,
@@ -435,6 +436,443 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertNotIn("材料要求", result.missing_inputs)
         self.assertFalse(any("材料" in item for item in result.customer_questions))
 
+    def test_uncertain_drawing_weight_without_unit_becomes_customer_question(
+        self,
+    ) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-weight-unit",
+            inquiry_id="inquiry-weight-unit",
+            latest_message_id="message-weight-unit",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:weight-unit",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "weight",
+                    "36.429",
+                    kind="weight",
+                    evidence="drawing:weight:1",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.95,
+                ),
+                InquiryFieldSnapshot(
+                    field="tolerance",
+                    value=None,
+                    source=InquiryFieldSource.SYSTEM,
+                    status=InquiryFieldStatus.MISSING,
+                    evidence_refs=(),
+                    updated_at=NOW,
+                ),
+            ),
+            drawing_message_id="message-weight-unit",
+            analysis_revision_id="revision-weight-unit",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="4" * 64,
+            captured_at=NOW,
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertIn("重量单位", result.missing_inputs)
+        self.assertIn(
+            "图纸上重量为 36.429，现有尺寸信息不足以精确推测，"
+            "按常规机加工零件判断单位应为 g（克），请确认；若为 kg 请指正。",
+            result.customer_questions,
+        )
+        customer_work = tuple(
+            item
+            for item in result.manual_work_items
+            if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+            and item.affected_field == "weight_unit"
+        )
+        self.assertEqual(len(customer_work), 1)
+        self.assertFalse(customer_work[0].owner_action_required)
+        self.assertEqual(customer_work[0].affected_field, "weight_unit")
+        self.assertEqual(customer_work[0].candidate_values, ("g", "kg"))
+        self.assertEqual(customer_work[0].evidence_refs, ("drawing:weight:1",))
+        self.assertNotIn("按零件尺寸判断", result.recommended_reply)
+
+    def test_model_extracted_size_allows_a_conditional_weight_unit_guess(self) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-weight-size",
+            inquiry_id="inquiry-weight-size",
+            latest_message_id="message-weight-size",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:weight-size",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "weight",
+                    "36.429",
+                    kind="weight",
+                    evidence="drawing:weight:size",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.95,
+                ),
+                _field(
+                    "unresolved_annotation",
+                    "overall size | 70 x 100 x 30 mm",
+                    kind="unresolved_annotation",
+                    evidence="drawing:model-size:1",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.82,
+                ),
+            ),
+            drawing_message_id="message-weight-size",
+            analysis_revision_id="revision-weight-size",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="5" * 64,
+            captured_at=NOW,
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertIn(
+            "图纸上重量为 36.429。模型结合已识别外形尺寸 70 × 100 × 30 mm "
+            "推测单位为 g（克），请确认；若为 kg 请指正。",
+            result.customer_questions,
+        )
+        weight_work = next(
+            item
+            for item in result.manual_work_items
+            if item.affected_field == "weight_unit"
+        )
+        self.assertEqual(weight_work.candidate_values, ("g", "kg"))
+        self.assertEqual(
+            weight_work.evidence_refs,
+            ("drawing:weight:size", "drawing:model-size:1"),
+        )
+
+    def test_customer_confirmed_weight_unit_closes_drawing_question(self) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-weight-unit-resolved",
+            inquiry_id="inquiry-weight-unit-resolved",
+            latest_message_id="message-weight-unit-resolved",
+            latest_message_text="重量单位是 g。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:weight-unit",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "weight",
+                    "36.429",
+                    kind="weight",
+                    evidence="drawing:weight:1",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.95,
+                ),
+                _field(
+                    "weight_unit",
+                    "g",
+                    evidence="message:weight-unit-resolved",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-weight-unit",
+            analysis_revision_id="revision-weight-unit",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="deepseek-v4-pro",
+            input_fingerprint="5" * 64,
+            captured_at=NOW,
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertNotIn("重量单位", result.missing_inputs)
+        self.assertFalse(any("应为 g（克）" in item for item in result.customer_questions))
+
+    def test_open_drawing_dimension_unit_review_becomes_customer_question(self) -> None:
+        unit_review = DrawingReviewItemSnapshot(
+            id="review-drawing-unit",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_unit_not_declared",
+            severity="high",
+            affected_field="declared_unit",
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-drawing-unit",
+            inquiry_id="inquiry-drawing-unit",
+            latest_message_id="message-drawing-unit",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:drawing-unit",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-drawing-unit",
+            analysis_revision_id="revision-drawing-unit",
+            drawing_analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-drawing-unit",
+                    attachment_sha256="6" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=("drawing_unit_not_declared",),
+                    parser_version="fixture-v3",
+                    review_items=(unit_review,),
+                ),
+            ),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="6" * 64,
+            captured_at=NOW,
+            open_quote_review_ids=("review-drawing-unit",),
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertIn("图纸尺寸单位", result.missing_inputs)
+        self.assertIn(
+            "图纸未明确标注尺寸单位，现有尺寸信息不足以精确推测，"
+            "按国内机加工惯例单位应为 mm，请确认；若为 inch 请指正。",
+            result.customer_questions,
+        )
+        blockers = tuple(
+            item
+            for item in result.manual_work_items
+            if item.work_type is ManualWorkType.QUOTE_BLOCKER
+        )
+        self.assertEqual(blockers, ())
+        question = next(
+            item
+            for item in result.manual_work_items
+            if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        )
+        self.assertEqual(question.source_review_ids, ("review-drawing-unit",))
+
+    def test_model_extracted_size_allows_conditional_drawing_unit_guess(self) -> None:
+        unit_review = DrawingReviewItemSnapshot(
+            id="review-drawing-unit-with-size",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_unit_not_declared",
+            severity="high",
+            affected_field="declared_unit",
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-drawing-unit-with-size",
+            inquiry_id="inquiry-drawing-unit-with-size",
+            latest_message_id="message-drawing-unit-with-size",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:drawing-unit-with-size",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "unresolved_annotation",
+                    "overall size | 70 x 100 x 30 mm",
+                    kind="unresolved_annotation",
+                    evidence="drawing:model-size:unit",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.82,
+                ),
+            ),
+            drawing_message_id="message-drawing-unit-with-size",
+            analysis_revision_id="revision-drawing-unit-with-size",
+            drawing_analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-drawing-unit-with-size",
+                    attachment_sha256="6" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=("drawing_unit_not_declared",),
+                    parser_version="fixture-v3",
+                    review_items=(unit_review,),
+                ),
+            ),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="6" * 64,
+            captured_at=NOW,
+            open_quote_review_ids=("review-drawing-unit-with-size",),
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertIn(
+            "模型结合已识别外形尺寸 70 × 100 × 30 mm 推测图纸单位为 mm，请确认；若为 inch 请指正。",
+            result.customer_questions,
+        )
+
+    def test_open_thread_review_becomes_customer_question(self) -> None:
+        thread_review = DrawingReviewItemSnapshot(
+            id="review-thread-spec",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-m25",
+                    value="2×M2.5-6H",
+                    confidence=0.62,
+                ),
+            ),
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-thread-spec",
+            inquiry_id="inquiry-thread-spec",
+            latest_message_id="message-thread-spec",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:thread-spec",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-thread-spec",
+            analysis_revision_id="revision-thread-spec",
+            drawing_analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-thread-spec",
+                    attachment_sha256="7" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=(),
+                    parser_version="fixture-v3",
+                    review_items=(thread_review,),
+                ),
+            ),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="7" * 64,
+            captured_at=NOW,
+            open_quote_review_ids=("review-thread-spec",),
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertIn("螺纹深度或牙底尺寸", result.missing_inputs)
+        question = next(
+            item for item in result.customer_questions if "螺纹" in item
+        )
+        self.assertIn("2×M2.5-6H", question)
+        self.assertIn("STEP", question)
+        blockers = tuple(
+            item
+            for item in result.manual_work_items
+            if item.work_type is ManualWorkType.QUOTE_BLOCKER
+        )
+        self.assertEqual(blockers, ())
+
+        resolved_case = replace(case, open_quote_review_ids=())
+        resolved = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(resolved_case)
+        self.assertFalse(any("螺纹" in item for item in resolved.customer_questions))
+
+    def test_missing_3d_model_becomes_customer_question_until_step_uploaded(self) -> None:
+        note_fact = DrawingFactSnapshot(
+            kind="technical_note",
+            value="3.未注尺寸按3D模型制作。",
+            confidence=0.9,
+            evidence_ref=f"drawing:{'8' * 64}:page:1:line:30",
+            requires_owner_confirmation=False,
+        )
+        analyses = (
+            DrawingAnalysisSnapshot(
+                attachment_id="attachment-3d",
+                attachment_sha256="8" * 64,
+                disposition="analyzed",
+                facts=(note_fact,),
+                blocker_codes=(),
+                parser_version="fixture-v3",
+            ),
+        )
+        base_kwargs = {
+            "conversation_id": "conversation-3d",
+            "inquiry_id": "inquiry-3d",
+            "latest_message_id": "message-3d",
+            "latest_message_text": "100件，按图报价。",
+            "fields": (
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:3d",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            "drawing_message_id": "message-3d",
+            "analysis_revision_id": "revision-3d",
+            "drawing_analyses": analyses,
+            "decision_ids": (),
+            "knowledge_version": "knowledge-v1",
+            "rule_version": "rules-v1",
+            "model_version": "kimi-k2.6",
+            "input_fingerprint": "8" * 64,
+            "captured_at": NOW,
+        }
+        module = ManufacturingAnalysisModule(clock=lambda: NOW)
+
+        without_step = module.analyze(InquiryCaseSnapshot(**base_kwargs))
+        self.assertIn("3D模型", without_step.missing_inputs)
+        self.assertIn(
+            "请上传 STEP 格式 3D 模型，未注尺寸将按模型制作。",
+            without_step.customer_questions,
+        )
+
+        with_step = module.analyze(
+            InquiryCaseSnapshot(
+                **base_kwargs,
+                attachments=(
+                    InquiryAttachmentSnapshot(
+                        filename="part.step",
+                        media_type="application/step",
+                        sha256="9" * 64,
+                    ),
+                ),
+            )
+        )
+        self.assertFalse(any("STEP" in item for item in with_step.customer_questions))
+
     def test_complete_ordinary_inquiry_requires_no_owner_operations(self) -> None:
         case = InquiryCaseSnapshot(
             conversation_id="conversation-complete",
@@ -517,6 +955,71 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(replayed.source_decision_ids, ())
         self.assertIsNone(replayed.source_inquiry_version)
         self.assertIsNone(replayed.source_inquiry_input_fingerprint)
+
+    def test_drawing_failure_retries_before_owner_escalation_and_stops_at_v3(
+        self,
+    ) -> None:
+        failed = DrawingAnalysisSnapshot(
+            attachment_id="attachment-retry-policy",
+            attachment_sha256="a" * 64,
+            disposition="failed",
+            facts=(),
+            blocker_codes=("drawing_analysis_failed",),
+            parser_version="none",
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-retry-policy",
+            inquiry_id="inquiry-retry-policy",
+            latest_message_id="message-retry-policy",
+            latest_message_text="请按图报价。",
+            fields=(),
+            drawing_message_id="message-retry-policy",
+            analysis_revision_id="revision-retry-policy",
+            drawing_analyses=(failed,),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="a" * 64,
+            captured_at=NOW,
+            drawing_analysis_version=1,
+        )
+        module = ManufacturingAnalysisModule(clock=lambda: NOW)
+
+        retrying = module.analyze(case)
+        exhausted = module.analyze(
+            replace(
+                case,
+                input_fingerprint="b" * 64,
+                drawing_analysis_version=3,
+            )
+        )
+
+        self.assertTrue(
+            any(
+                item.work_type is ManualWorkType.SYSTEM_RETRY
+                for item in retrying.manual_work_items
+            )
+        )
+        self.assertFalse(
+            any(
+                item.work_type is ManualWorkType.QUOTE_BLOCKER
+                for item in retrying.manual_work_items
+            )
+        )
+        self.assertFalse(
+            any(
+                item.work_type is ManualWorkType.SYSTEM_RETRY
+                for item in exhausted.manual_work_items
+            )
+        )
+        self.assertTrue(
+            any(
+                item.work_type is ManualWorkType.QUOTE_BLOCKER
+                and item.owner_action_required
+                for item in exhausted.manual_work_items
+            )
+        )
 
     def test_each_open_drawing_blocker_keeps_field_candidates_and_subject(self) -> None:
         reviews = (

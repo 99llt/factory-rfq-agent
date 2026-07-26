@@ -427,6 +427,11 @@ class TrialCommandService:
                 expected_analysis_revision_id=expected_analysis_revision_id,
             )
         )
+        self._workspace.queue_manufacturing_analysis_refresh(
+            conversation_id=conversation.id,
+            command_id=f"{command_id}:manufacturing-refresh",
+            requested_at=self._clock(),
+        )
         return conversation.id
 
     def request_drawing_reanalysis(

@@ -18,6 +18,7 @@ from factory_rfq.orchestration.context_management import (
     ContextAssembler,
     ContextPolicy,
     ContextSourceKind,
+    ContextSourceRecord,
     ContextVersionSet,
 )
 from factory_rfq.trial.contracts import DrawingAnalysisSnapshot, DrawingFactSnapshot
@@ -120,6 +121,48 @@ class ContextManagementTests(unittest.TestCase):
         self.assertIn("message:message-current", assembled.manifest.source_refs)
         self.assertEqual(len(assembled.manifest.manifest_id), 64)
         self.assertEqual(len(assembled.manifest.input_fingerprint), 64)
+
+    def test_trace_summary_stays_compact_with_many_long_source_refs(self) -> None:
+        policy = ContextPolicy(
+            target=AgentContextTarget.CONVERSATION,
+            policy_version="conversation-context-v1",
+            allowed_sources=frozenset({ContextSourceKind.LATEST_MESSAGE}),
+            max_recent_messages=0,
+            max_drawing_facts=0,
+            max_knowledge_chunks=0,
+            max_input_tokens=4_000,
+        )
+        assembler = ContextAssembler(
+            policies={AgentContextTarget.CONVERSATION: policy},
+            clock=lambda: NOW,
+        )
+        assembled = assembler.assemble_conversation(
+            graph_run_id="langgraph:run-1",
+            case_snapshot=_case(),
+            turn=_turn(),
+        )
+        long_refs = tuple(
+            f"drawing:{'a' * 64}:page:{page}:region:0.1000,0.2000,0.3000,0.4000"
+            for page in range(1, 80)
+        )
+        manifest = replace(
+            assembled.manifest,
+            sources=tuple(
+                ContextSourceRecord(
+                    kind=ContextSourceKind.DRAWING_FACTS,
+                    source_ref=ref,
+                    fingerprint=sha256(ref.encode()).hexdigest(),
+                    selected_items=1,
+                )
+                for ref in long_refs
+            ),
+        )
+
+        summary = dict(manifest.trace_summary())
+
+        for key, value in summary.items():
+            self.assertLessEqual(len(value), 4_000, key)
+        self.assertIn("more", summary["context_source_refs"])
 
     def test_manifest_staleness_is_driven_by_business_versions_not_page_reads(
         self,

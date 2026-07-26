@@ -1393,6 +1393,25 @@ class DrawingAnalysisRevision:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingCustomerConfirmation:
+    """Customer-originated fact that can close one customer-answerable review."""
+
+    field: str
+    value: str
+    source_message_id: str
+    response_id: str
+
+    def __post_init__(self) -> None:
+        for label, value in (
+            ("field", self.field),
+            ("value", self.value),
+            ("source message id", self.source_message_id),
+            ("response id", self.response_id),
+        ):
+            _required(f"drawing customer confirmation {label}", value)
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingPackageSnapshot:
     """One state-revision-consistent drawing package for Agent and owner reads."""
 
@@ -1404,6 +1423,7 @@ class DrawingPackageSnapshot:
     revision_history: tuple[DrawingAnalysisRevision, ...] = ()
     carry_forwards: tuple[DrawingReviewCarryForwardEvaluation, ...] = ()
     pending_reanalysis: DrawingReanalysisRequest | None = None
+    customer_confirmations: tuple[DrawingCustomerConfirmation, ...] = ()
 
     def __post_init__(self) -> None:
         _required("drawing package message id", self.message_id)
@@ -1450,6 +1470,7 @@ class DrawingQuoteSnapshot:
     analyses: tuple[DrawingAnalysisSnapshot, ...]
     decisions: tuple[DrawingReviewDecision, ...]
     pending: bool = False
+    customer_confirmations: tuple[DrawingCustomerConfirmation, ...] = ()
 
     def __post_init__(self) -> None:
         _required("drawing quote snapshot conversation id", self.conversation_id)

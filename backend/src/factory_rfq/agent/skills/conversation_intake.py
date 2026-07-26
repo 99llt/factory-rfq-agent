@@ -532,6 +532,16 @@ _SOURCE_SURFACE = re.compile(
     r"(?P<value>喷砂\s*(?:\+|并|后)?\s*阳极氧化|硬质阳极氧化|"
     r"彩色阳极氧化|阳极氧化|喷砂|电镀|镀镍|镀锌|发黑|喷粉|钝化|抛光)"
 )
+_SOURCE_DRAWING_UNIT = re.compile(
+    r"(?:图纸|尺寸|长度)(?:的)?单位\s*[:：为是]?\s*"
+    r"(?P<value>mm|毫米|inch|inches|英寸)",
+    re.IGNORECASE,
+)
+_SOURCE_WEIGHT_UNIT = re.compile(
+    r"(?:重量|净重)(?:的)?单位\s*[:：为是]?\s*"
+    r"(?P<value>kg|g|千克|公斤|克)",
+    re.IGNORECASE,
+)
 _SOURCE_DELIVERY = re.compile(
     r"(?<![\d.])(?P<count>\d{1,3})\s*(?P<unit>天|日|周|星期|个月)\s*"
     r"(?P<within>内|以内)?\s*(?:交付|交货|完成|到货)"
@@ -540,6 +550,17 @@ _SOURCE_LABELED_DELIVERY = re.compile(
     r"(?:交期|交货期|工期)\s*[:：为是]?\s*"
     r"(?P<count>\d{1,3})\s*(?P<unit>天|日|周|星期|个月)\s*"
     r"(?P<within>内|以内)?"
+)
+_SOURCE_CONTEXTUAL_DELIVERY = re.compile(
+    r"(?:^|[，,；;、])\s*"
+    r"(?P<count>\d{1,3})\s*(?P<unit>天|日|周|星期|个月)\s*"
+    r"(?P<within>内|以内|左右)?"
+    r"(?=\s*(?:[，,；;、。]|$))"
+)
+_SOURCE_DELIVERY_PATTERNS = (
+    _SOURCE_DELIVERY,
+    _SOURCE_LABELED_DELIVERY,
+    _SOURCE_CONTEXTUAL_DELIVERY,
 )
 _SOURCE_VALUE_PATTERNS: tuple[
     tuple[RequirementField, tuple[re.Pattern[str], ...]],
@@ -557,6 +578,8 @@ _SOURCE_VALUE_PATTERNS: tuple[
     (RequirementField.PROCESS, (_SOURCE_PROCESS,)),
     (RequirementField.TOLERANCE, (_SOURCE_TOLERANCE,)),
     (RequirementField.SURFACE_TREATMENT, (_SOURCE_SURFACE,)),
+    (RequirementField.DRAWING_UNIT, (_SOURCE_DRAWING_UNIT,)),
+    (RequirementField.WEIGHT_UNIT, (_SOURCE_WEIGHT_UNIT,)),
 )
 
 
@@ -585,7 +608,7 @@ def _explicit_source_fact_candidates(
             facts.append((field, value))
     delivery = _unique_delivery_value(
         message,
-        (_SOURCE_DELIVERY, _SOURCE_LABELED_DELIVERY),
+        _SOURCE_DELIVERY_PATTERNS,
     )
     if delivery is not None:
         facts.append((RequirementField.REQUESTED_DELIVERY_DATE, delivery))
@@ -648,6 +671,8 @@ _SINGLE_VALUE_SOURCE_FIELDS = frozenset(
         RequirementField.MATERIAL,
         RequirementField.QUANTITY,
         RequirementField.REQUESTED_DELIVERY_DATE,
+        RequirementField.DRAWING_UNIT,
+        RequirementField.WEIGHT_UNIT,
     }
 )
 
@@ -751,7 +776,7 @@ def _non_asserted_source_fields(message: str) -> frozenset[RequirementField]:
             fields.add(field)
     delivery_matches = tuple(
         match
-        for pattern in (_SOURCE_DELIVERY, _SOURCE_LABELED_DELIVERY)
+        for pattern in _SOURCE_DELIVERY_PATTERNS
         for match in pattern.finditer(message)
     )
     delivery_has_non_asserted_match = any(
@@ -886,6 +911,8 @@ _QUESTION_FIELD_ALIASES: dict[RequirementField, tuple[str, ...]] = {
     RequirementField.TOLERANCE: ("公差", "精度", "关键尺寸"),
     RequirementField.SURFACE_TREATMENT: ("表面处理", "表处"),
     RequirementField.REQUESTED_DELIVERY_DATE: ("交期", "交货时间", "多久交付"),
+    RequirementField.DRAWING_UNIT: ("图纸单位", "尺寸单位", "长度单位"),
+    RequirementField.WEIGHT_UNIT: ("重量单位", "净重单位"),
 }
 _REASON_FIELD_TOKENS: dict[RequirementField, tuple[str, ...]] = {
     RequirementField.PART_NAME_OR_USE: ("PART_NAME", "PART_USE"),
@@ -895,6 +922,8 @@ _REASON_FIELD_TOKENS: dict[RequirementField, tuple[str, ...]] = {
     RequirementField.TOLERANCE: ("TOLERANCE", "PRECISION"),
     RequirementField.SURFACE_TREATMENT: ("SURFACE",),
     RequirementField.REQUESTED_DELIVERY_DATE: ("DELIVERY", "LEAD_TIME"),
+    RequirementField.DRAWING_UNIT: ("DRAWING_UNIT", "DIMENSION_UNIT"),
+    RequirementField.WEIGHT_UNIT: ("WEIGHT_UNIT",),
 }
 _STALE_FIELD_QUESTION_BOILERPLATE = re.compile(
     r"(?:请问|烦请|麻烦|请|您|补充|提供|告知|确认|说明|明确|填写|给出|"
@@ -956,6 +985,8 @@ _UNKNOWN_FIELD_ALIASES: dict[RequirementField, tuple[str, ...]] = {
     RequirementField.TOLERANCE: ("公差", "精度", "关键尺寸"),
     RequirementField.SURFACE_TREATMENT: ("表面处理", "表处"),
     RequirementField.REQUESTED_DELIVERY_DATE: ("交期", "交货时间", "什么时候要"),
+    RequirementField.DRAWING_UNIT: ("图纸单位", "尺寸单位", "长度单位"),
+    RequirementField.WEIGHT_UNIT: ("重量单位", "净重单位"),
 }
 
 
@@ -1155,6 +1186,8 @@ _FIELD_LABELS = {
     RequirementField.TOLERANCE: "关键尺寸或公差",
     RequirementField.SURFACE_TREATMENT: "表面处理",
     RequirementField.REQUESTED_DELIVERY_DATE: "期望交期",
+    RequirementField.DRAWING_UNIT: "图纸尺寸单位",
+    RequirementField.WEIGHT_UNIT: "重量单位",
 }
 
 _CLARIFICATION_QUESTIONS = {
@@ -1165,6 +1198,10 @@ _CLARIFICATION_QUESTIONS = {
     RequirementField.TOLERANCE: "可以说明关键尺寸的配合对象以及固定或运动用途吗？",
     RequirementField.SURFACE_TREATMENT: "更关注外观、耐磨、防腐还是导电要求？",
     RequirementField.REQUESTED_DELIVERY_DATE: "期望日期和最迟可接受日期分别是什么？",
+    RequirementField.DRAWING_UNIT: "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。",
+    RequirementField.WEIGHT_UNIT: (
+        "图纸重量单位按零件尺寸判断应为 g（克），请确认；若为 kg 请指正。"
+    ),
 }
 
 

@@ -108,6 +108,9 @@ class RequirementField(StrEnum):
     TOLERANCE = "tolerance"
     SURFACE_TREATMENT = "surface_treatment"
     REQUESTED_DELIVERY_DATE = "requested_delivery_date"
+    DRAWING_UNIT = "drawing_unit"
+    WEIGHT_UNIT = "weight_unit"
+    THREAD_SPEC = "thread_spec"
 
 
 REQUIRED_INTAKE_FIELDS: tuple[RequirementField, ...] = (
@@ -547,6 +550,22 @@ class DrawingCustomerResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class ManufacturingCustomerQuestion:
+    key: str
+    text: str
+    affected_field: str | None = None
+    source_review_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.key.strip() or not self.text.strip():
+            raise ValueError("Manufacturing customer question identity must not be empty.")
+        if self.affected_field is not None and not self.affected_field.strip():
+            raise ValueError("Manufacturing customer question field must not be empty.")
+        if any(not value.strip() for value in self.source_review_ids):
+            raise ValueError("Manufacturing source review ids must not be empty.")
+
+
+@dataclass(frozen=True, slots=True)
 class ManufacturingAnalysisContext:
     """Bounded business conclusions; full drawing facts stay outside chat context."""
 
@@ -560,6 +579,7 @@ class ManufacturingAnalysisContext:
     customer_questions: tuple[str, ...]
     internal_reviews: tuple[str, ...]
     recommended_reply: str
+    customer_question_contexts: tuple[ManufacturingCustomerQuestion, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -580,6 +600,7 @@ class ConversationTurn:
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = ()
     drawing_processing: bool = False
     manufacturing_analysis: ManufacturingAnalysisContext | None = None
+    sent_manufacturing_question_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -594,6 +615,8 @@ class ConversationTurn:
             raise ValueError("Conversation inquiry version must be positive.")
         if self.price_negotiation_attempts < 0:
             raise ValueError("Price-negotiation attempts must not be negative.")
+        if any(not value.strip() for value in self.sent_manufacturing_question_keys):
+            raise ValueError("Sent manufacturing question keys must not be empty.")
         attachment_ids = tuple(item.attachment_id for item in self.drawing_analyses)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise ValueError("Conversation drawing analyses must be unique per attachment.")

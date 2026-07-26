@@ -180,6 +180,50 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
             ["risk-2", "risk-4", "risk-3", "risk-1", "risk-5"],
         )
 
+    def test_customer_question_status_comes_from_persisted_sent_keys(self) -> None:
+        questions = (
+            ManualWorkItem(
+                key="customer-question:drawing-weight-unit:abc",
+                work_type=ManualWorkType.CUSTOMER_QUESTION,
+                title="向客户补充确认",
+                detail="请确认重量单位。",
+                priority=70,
+                owner_action_required=False,
+                state=ManualWorkState.OPEN,
+                affected_field="weight_unit",
+            ),
+            ManualWorkItem(
+                key="customer-question:drawing-thread-spec:def",
+                work_type=ManualWorkType.CUSTOMER_QUESTION,
+                title="向客户补充确认",
+                detail="请确认螺纹深度。",
+                priority=69,
+                owner_action_required=False,
+                state=ManualWorkState.OPEN,
+                affected_field="thread",
+            ),
+        )
+        analysis = replace(
+            _analysis(),
+            customer_questions=tuple(item.detail for item in questions),
+            manual_work_items=questions,
+            recommended_reply="请确认重量单位。请确认螺纹深度。",
+        )
+
+        pending = project_owner_quote_workspace(analysis)
+        waiting = project_owner_quote_workspace(
+            analysis,
+            state=WorkspaceProjectionState(
+                current_case_fingerprint=analysis.case_fingerprint,
+                sent_customer_question_keys=tuple(item.key for item in questions),
+            ),
+        )
+
+        self.assertEqual(pending.customer_questions[0].status.value, "pending_send")
+        self.assertEqual(waiting.customer_questions[0].status.value, "waiting_customer")
+        self.assertTrue(pending.can_send_recommended_reply)
+        self.assertFalse(waiting.can_send_recommended_reply)
+
     def test_resolved_internal_work_is_removed_and_readiness_is_recomputed(self) -> None:
         internal_work = ManualWorkItem(
             key="internal-engineering:thread-gauge",

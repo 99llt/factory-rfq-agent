@@ -1733,16 +1733,30 @@ def _merge_completion(
                 )
             )
             continue
-        facts.append(
-            PackageDrawingFact(
-                kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
-                value=_unresolved_visual_candidate_value(candidate, page),
-                confidence=candidate.confidence,
-                technical_status=DrawingTechnicalStatus.UNCERTAIN,
-                evidence=evidence_items,
-                subject_hint=candidate.subject_hint,
+        if candidate.kind is DrawingFactKind.UNRESOLVED_ANNOTATION:
+            facts.append(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                    value=_unresolved_visual_candidate_value(candidate, page),
+                    confidence=candidate.confidence,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=evidence_items,
+                    subject_hint=candidate.subject_hint,
+                )
             )
-        )
+        else:
+            # Uncorroborated visual candidates keep their real field so the
+            # review flow can confirm them into verified facts per field.
+            facts.append(
+                PackageDrawingFact(
+                    kind=candidate.kind,
+                    value=candidate.value,
+                    confidence=candidate.confidence,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=evidence_items,
+                    subject_hint=candidate.subject_hint,
+                )
+            )
         issues.append(
             DrawingAnalysisIssue(
                 code="unverified_visual_candidate",

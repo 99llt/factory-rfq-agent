@@ -48,6 +48,7 @@ from factory_rfq.drawing.analysis_module import (
     DrawingAttachmentAnalysis,
     DrawingAttachmentRole,
     DrawingIssueSeverity,
+    DrawingPackage,
     DrawingTaskStatus,
     DrawingTechnicalStatus,
     PackageDrawingFact,
@@ -2929,6 +2930,21 @@ class StaticDrawingAnalysisModule:
         return self.report
 
 
+class RetrySubmissionDrawingAnalysisModule(StaticDrawingAnalysisModule):
+    def __init__(self) -> None:
+        super().__init__(_drawing_receipt(DrawingTaskStatus.FAILED))
+        self.submitted: list[DrawingPackage] = []
+
+    def submit(self, package: DrawingPackage) -> DrawingAnalysisReceipt:
+        self.submitted.append(package)
+        return DrawingAnalysisReceipt(
+            task_id=f"drawing-task-auto-retry-v{package.package_version}",
+            package_id=package.package_id,
+            package_version=package.package_version,
+            status=DrawingTaskStatus.QUEUED,
+        )
+
+
 class TrialWorkerPendingDrawingTests(unittest.TestCase):
     def setUp(self) -> None:
         self.clock = MutableClock()
@@ -3520,6 +3536,25 @@ class TrialWorkerPendingDrawingTests(unittest.TestCase):
         self.assertEqual(
             conversation.responses[-1].redacted_text,
             "图纸分析未能完成，请重新上传图纸或稍后再试。",
+        )
+
+    def test_failed_analysis_submits_a_bounded_system_retry_task(self) -> None:
+        analysis = RetrySubmissionDrawingAnalysisModule()
+        agent = ScriptedConversationAgent(
+            [{"draft": "图纸识别正在自动重试，请稍候。"}]
+        )
+        worker = self.make_worker(analysis, agent)
+
+        processed = worker.run_once()
+
+        self.assertIsNotNone(processed)
+        self.assertEqual(len(analysis.submitted), 1)
+        self.assertEqual(analysis.submitted[0].package_version, 2)
+        pending = self.workspace.pending_drawing_reanalyses()
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(
+            pending[0][1].source_task_id,
+            "drawing-task-auto-retry-v2",
         )
 
     def test_repeated_settle_failures_release_the_gate_with_failed_snapshots(self) -> None:

@@ -837,6 +837,24 @@ class TrialWorkspaceTests(unittest.TestCase):
                     self.assertEqual(validations, ["checked"])
                     self.assertEqual(store.read_all(), ())
 
+    def test_customer_message_work_preempts_queued_manufacturing_refresh(self) -> None:
+        workspace = self.make_workspace()
+        receipt = self.receive(workspace, source_message_id="source-priority", text="做一个支架")
+        first = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+        self.assertIsNotNone(first)
+        self.assertEqual(first.trigger, WorkTrigger.CUSTOMER_MESSAGE)
+        workspace.queue_manufacturing_analysis_refresh(
+            conversation_id=receipt.conversation_id,
+            command_id="refresh-priority",
+            requested_at=NOW,
+        )
+        self.receive(workspace, source_message_id="source-priority-2", text="数量 100 件")
+
+        claimed = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
+
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed.trigger, WorkTrigger.CUSTOMER_MESSAGE)
+
     def test_two_jsonl_store_instances_cannot_claim_the_same_work_twice(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "trial-events.jsonl"

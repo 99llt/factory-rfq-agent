@@ -72,6 +72,11 @@ class WorkspaceFreshness(StrEnum):
     STALE = "stale"
 
 
+class CustomerQuestionStatus(StrEnum):
+    PENDING_SEND = "pending_send"
+    WAITING_CUSTOMER = "waiting_customer"
+
+
 @dataclass(frozen=True, slots=True)
 class WorkspaceProjectionState:
     """Current input identity supplied by the caller without performing I/O."""
@@ -79,6 +84,7 @@ class WorkspaceProjectionState:
     current_case_fingerprint: str | None = None
     recomputing: bool = False
     reason: str | None = None
+    sent_customer_question_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +140,7 @@ class OwnerQuoteIssue:
     priority: int
     evidence_refs: tuple[str, ...]
     source_keys: tuple[str, ...] = ()
+    status: CustomerQuestionStatus | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +208,9 @@ def project_owner_quote_workspace(
             item
             for item in analysis.manual_work_items
             if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        ),
+        sent_customer_question_keys=(
+            state.sent_customer_question_keys if state is not None else ()
         ),
     )
     projected_internal_reviews = _text_issues(
@@ -282,7 +292,16 @@ def project_owner_quote_workspace(
         next_actions=_merge_issues((*customer_questions, *internal_reviews)),
         recommended_reply=analysis.recommended_reply,
         technical_trace=_technical_trace(analysis),
-        can_send_recommended_reply=freshness is WorkspaceFreshness.FRESH,
+        can_send_recommended_reply=(
+            freshness is WorkspaceFreshness.FRESH
+            and (
+                not customer_questions
+                or any(
+                    item.status is CustomerQuestionStatus.PENDING_SEND
+                    for item in customer_questions
+                )
+            )
+        ),
         can_generate_quote=quote_actions_allowed,
         can_approve_quote=quote_actions_allowed,
     )
@@ -313,6 +332,7 @@ def _text_issues(
     starting_priority: int,
     work_items: tuple[ManualWorkItem, ...] = (),
     suppress_fallback: bool = False,
+    sent_customer_question_keys: tuple[str, ...] = (),
 ) -> tuple[OwnerQuoteIssue, ...]:
     active_items = tuple(
         item
@@ -337,6 +357,14 @@ def _text_issues(
     if not unique_values:
         return ()
     source_keys = tuple(dict.fromkeys(item.key for item in active_items))
+    sent_keys = frozenset(sent_customer_question_keys)
+    customer_status = (
+        CustomerQuestionStatus.WAITING_CUSTOMER
+        if source_keys and all(key in sent_keys for key in source_keys)
+        else CustomerQuestionStatus.PENDING_SEND
+        if impact_code == ManualWorkType.CUSTOMER_QUESTION.value
+        else None
+    )
     subject_scope = "|".join(
         sorted(
             {
@@ -373,6 +401,7 @@ def _text_issues(
                 )
             ),
             source_keys=source_keys,
+            status=customer_status,
         ),
     )
 
@@ -469,6 +498,7 @@ def _customer_question_blocker(
             )
         ),
         source_keys=question.source_keys,
+        status=question.status,
     )
 
 
@@ -792,5 +822,6 @@ def _merge_issues(items: tuple[OwnerQuoteIssue, ...]) -> tuple[OwnerQuoteIssue, 
             source_keys=tuple(
                 dict.fromkeys((*existing.source_keys, *item.source_keys))
             ),
+            status=item.status or existing.status,
         )
     return tuple(sorted(merged.values(), key=lambda item: (-item.priority, item.source_key)))

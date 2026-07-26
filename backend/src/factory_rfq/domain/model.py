@@ -87,6 +87,9 @@ class RequirementSet:
     requested_delivery_date: str | None = None
     part_name_or_use: str | None = None
     surface_treatment: str | None = None
+    drawing_unit: str | None = None
+    weight_unit: str | None = None
+    thread_spec: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

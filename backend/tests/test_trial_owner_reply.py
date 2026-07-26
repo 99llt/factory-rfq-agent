@@ -135,6 +135,28 @@ class TrialOwnerReplyTests(unittest.TestCase):
         conversation = self.workspace.view_conversation(self.conversation_id)
         self.assertEqual(conversation.responses[-1], first)
 
+    def test_owner_recommended_reply_persists_the_exact_customer_question_keys(
+        self,
+    ) -> None:
+        response = self.workspace.send_owner_reply(
+            self.command(body=self.analysis.recommended_reply)
+        )
+        customer_question_keys = tuple(
+            item.key
+            for item in self.analysis.manual_work_items
+            if item.work_type.value == "customer_question"
+            and item.detail in self.analysis.recommended_reply
+        )
+
+        self.assertTrue(customer_question_keys)
+        self.assertEqual(
+            response.guided_fields,
+            tuple(
+                f"manufacturing-question:{key}"
+                for key in customer_question_keys
+            ),
+        )
+
     def test_owner_reply_rejects_command_reuse_with_different_text(self) -> None:
         self.workspace.send_owner_reply(self.command())
 

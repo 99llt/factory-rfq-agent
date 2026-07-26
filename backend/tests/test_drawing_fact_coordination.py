@@ -323,6 +323,31 @@ class DrawingFactCoordinationTests(unittest.TestCase):
             FactRelation.SCOPE_UNCERTAIN,
         )
 
+    def test_equal_general_tolerance_observations_merge_as_supporting_evidence(
+        self,
+    ) -> None:
+        result = coordinate_facts(
+            (
+                _observation(
+                    "tol-ocr",
+                    DrawingFactKind.GENERAL_TOLERANCE,
+                    "H12; h12; IT12/2",
+                ),
+                _observation(
+                    "tol-vision",
+                    DrawingFactKind.GENERAL_TOLERANCE,
+                    "H12；h12；IT12/2",
+                ),
+            )
+        )
+
+        self.assertEqual(result.relationships[0].relation, FactRelation.SAME)
+        self.assertEqual(result.issues, ())
+        self.assertEqual(
+            result.outcome_for("tol-ocr").same_observation_ids,
+            ("tol-vision",),
+        )
+
     def test_input_order_does_not_change_replayable_output(self) -> None:
         observations = (
             _observation("z", DrawingFactKind.MATERIAL, "7075-T6"),

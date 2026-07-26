@@ -854,6 +854,10 @@ _MULTI_VALUE_KINDS = frozenset(
 )
 _UNSCOPED_EQUAL_VALUE_MERGE_KINDS = frozenset(
     {
+        # General tolerances are document-level rules. Repeated OCR/vision
+        # readings of the same normalized rule add evidence, while different
+        # rules remain scope-uncertain for conservative review.
+        DrawingFactKind.GENERAL_TOLERANCE,
         # Repeated identical roughness marks add evidence but do not create a
         # business choice. Different roughness values remain scope-uncertain.
         DrawingFactKind.SURFACE_ROUGHNESS,

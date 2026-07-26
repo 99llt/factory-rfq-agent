@@ -832,6 +832,16 @@ class TrialPresenterDrawingReviewTests(unittest.TestCase):
         self.assertFalse(
             decided_inquiry["drawing_analyses"][0]["requires_owner_review"]
         )
+        decided_summary = decided_inquiry["drawing_analyses"][0]["part_summary"]
+        decided_threads = next(
+            section
+            for section in decided_summary["sections"]
+            if section["key"] == "threads"
+        )
+        self.assertEqual(
+            decided_threads["lines"],
+            ["M42×4-6g", "M6x1-6H"],
+        )
         self.assertFalse(decided_payload["inquiries"][0]["has_drawing_review"])
 
 

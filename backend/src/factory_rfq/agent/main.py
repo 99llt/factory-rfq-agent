@@ -50,6 +50,7 @@ from factory_rfq.agent.contracts import (
     FactoryInquiryTool,
     FactoryRoutingRequest,
     InquiryContextReader,
+    ManufacturingAnalysisContext,
     ModelFormatError,
     ModelMode,
     ModelOutputTruncatedError,
@@ -581,6 +582,7 @@ class ConversationAgent:
             )
 
         action, disposition, draft_response, reason_codes = _apply_send_policy(decision)
+        outcome_questions = decision.questions
         if turn.drawing_processing:
             drawing_response = self._drawing_handoff_response(request, decision, ())
             processing_fields = drawing_response.clarification_fields
@@ -605,21 +607,33 @@ class ConversationAgent:
             )
         if drawing_review_required:
             manufacturing = turn.manufacturing_analysis
+            manufacturing_reply = (
+                _manufacturing_reply_for(
+                    manufacturing,
+                    decision,
+                    sent_question_keys=turn.sent_manufacturing_question_keys,
+                )
+                if manufacturing is not None
+                else None
+            )
             action = (
                 ConversationAction.ASK_INFORMATION
-                if manufacturing is not None and manufacturing.customer_questions
+                if manufacturing_reply is not None
+                and manufacturing_reply[1]
                 else ConversationAction.HANDOFF
             )
             disposition = SendPolicyDisposition.AUTO_SEND
             draft_response = (
-                manufacturing.recommended_reply
-                if manufacturing is not None
+                manufacturing_reply[0]
+                if manufacturing_reply is not None
                 else self._drawing_handoff_response(
                     request,
                     decision,
                     turn.drawing_analyses,
                 ).text
             )
+            if manufacturing_reply is not None:
+                outcome_questions = manufacturing_reply[1]
             reason_codes = (
                 *reason_codes,
                 "drawing_requires_owner_review",
@@ -628,11 +642,51 @@ class ConversationAgent:
                     if manufacturing is not None
                     else ()
                 ),
+                *(
+                    f"manufacturing_clarification:{key}"
+                    for key in (
+                        manufacturing_reply[2]
+                        if manufacturing_reply is not None
+                        else ()
+                    )
+                ),
                 *tuple(
                     f"drawing:{code}"
                     for analysis in turn.drawing_analyses
                     for code in analysis.blocker_codes
                 ),
+            )
+        elif (
+            not turn.drawing_processing
+            and turn.manufacturing_analysis is not None
+            and turn.manufacturing_analysis.customer_questions
+        ):
+            manufacturing_reply = _manufacturing_reply_for(
+                turn.manufacturing_analysis,
+                decision,
+                sent_question_keys=turn.sent_manufacturing_question_keys,
+            )
+            if manufacturing_reply[1]:
+                action = ConversationAction.ASK_INFORMATION
+                disposition = SendPolicyDisposition.AUTO_SEND
+                draft_response = manufacturing_reply[0]
+                outcome_questions = manufacturing_reply[1]
+            reason_codes = tuple(
+                dict.fromkeys(
+                    (
+                        *reason_codes,
+                        *(
+                            ("manufacturing_customer_question",)
+                            if manufacturing_reply[1]
+                            else ()
+                        ),
+                        "manufacturing_analysis_applied",
+                        *(
+                            f"manufacturing_clarification:{key}"
+                            for key in manufacturing_reply[2]
+                        ),
+                    )
+                )
             )
         high_requirement_signals = tuple(
             signal
@@ -644,9 +698,13 @@ class ConversationAgent:
             }
         )
         if high_requirement_signals and not turn.drawing_processing:
-            action = ConversationAction.HANDOFF
-            disposition = SendPolicyDisposition.AUTO_SEND
-            draft_response = "该询盘要求较高，已转交负责人评估，请稍候。"
+            if not (
+                turn.manufacturing_analysis is not None
+                and turn.manufacturing_analysis.customer_questions
+            ):
+                action = ConversationAction.HANDOFF
+                disposition = SendPolicyDisposition.AUTO_SEND
+                draft_response = "该询盘要求较高，已转交负责人评估，请稍候。"
             reason_codes = (
                 *reason_codes,
                 "high_requirement_requires_owner",
@@ -673,7 +731,7 @@ class ConversationAgent:
             candidate_requirements=decision.candidate_requirements,
             conflicts=decision.conflicts,
             negotiation_details=decision.negotiation_details,
-            questions=decision.questions,
+            questions=outcome_questions,
             draft_response=draft_response,
             reason_codes=reason_codes,
             send_policy=disposition,
@@ -825,6 +883,11 @@ class ConversationAgent:
                 reason_code=budget_reason,
             )
             return _safe_evaluation(
+                decision=_safe_source_decision(
+                    self._skill,
+                    request,
+                    reason_code=budget_reason,
+                ),
                 model_id=self._model.model_id,
                 reason_code=budget_reason,
                 token_usage=ModelTokenUsage(),
@@ -842,6 +905,11 @@ class ConversationAgent:
         if first_completion is None:
             assert first_call.reason_code is not None
             return _safe_evaluation(
+                decision=_safe_source_decision(
+                    self._skill,
+                    request,
+                    reason_code=first_call.reason_code,
+                ),
                 model_id=self._model.model_id,
                 reason_code=first_call.reason_code,
                 token_usage=first_call.token_usage,
@@ -1143,6 +1211,7 @@ class ConversationAgent:
 
 def _safe_evaluation(
     *,
+    decision: ConversationSkillDecision | None = None,
     model_id: str,
     reason_code: str,
     token_usage: ModelTokenUsage,
@@ -1155,7 +1224,8 @@ def _safe_evaluation(
     thinking_review_used: bool = False,
 ) -> _ConversationEvaluation:
     return _ConversationEvaluation(
-        decision=ConversationSkillDecision(
+        decision=decision
+        or ConversationSkillDecision(
             action=ConversationAction.HANDOFF,
             customer_intent=CustomerIntent.INQUIRY_INFORMATION,
             candidate_requirements=(),
@@ -1175,6 +1245,49 @@ def _safe_evaluation(
         degraded_mode=degraded_mode,
         thinking_review_used=thinking_review_used,
     )
+
+
+def _safe_source_decision(
+    skill: ConversationSkill,
+    request: ConversationModelRequest,
+    *,
+    reason_code: str,
+) -> ConversationSkillDecision:
+    """Preserve deterministic source facts when the external model is unavailable."""
+
+    completion = ConversationModelCompletion(
+        model_id="deterministic-source-fallback",
+        content=(
+            "{"
+            '"action":"handoff",'
+            '"customer_intent":"inquiry_information",'
+            '"candidate_requirements":[],'
+            '"questions":[],'
+            '"draft_response":"已转人工处理，请稍候。",'
+            f'"reason_codes":["{reason_code}","deterministic_source_fallback"]'
+            "}"
+        ),
+        token_usage=ModelTokenUsage(),
+        degraded_mode=True,
+    )
+    try:
+        return skill.evaluate(
+            ConversationSkillAttempt(
+                request=request,
+                completion=completion,
+            )
+        )
+    except ModelFormatError:
+        return ConversationSkillDecision(
+            action=ConversationAction.HANDOFF,
+            customer_intent=CustomerIntent.INQUIRY_INFORMATION,
+            candidate_requirements=(),
+            conflicts=(),
+            negotiation_details=NegotiationDetails(),
+            questions=(),
+            draft_response="已转人工处理，请稍候。",
+            reason_codes=(reason_code,),
+        )
 
 
 def _review_failure_evaluation(
@@ -1534,6 +1647,73 @@ def _plain_drawing_handoff_response(
     return DrawingCustomerResponse(
         text="图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
     )
+
+
+_CLARIFICATION_FIELD_MARKERS: tuple[tuple[RequirementField, tuple[str, ...]], ...] = (
+    (RequirementField.WEIGHT_UNIT, ("重量", "克", "kg")),
+    (RequirementField.DRAWING_UNIT, ("尺寸单位", "inch")),
+    (RequirementField.THREAD_SPEC, ("螺纹", "牙底", "深度")),
+)
+
+
+def _clarification_question_answered(
+    question: str,
+    answered_fields: frozenset[RequirementField],
+) -> bool:
+    return any(
+        field in answered_fields and any(marker in question for marker in markers)
+        for field, markers in _CLARIFICATION_FIELD_MARKERS
+    )
+
+
+def _manufacturing_reply_for(
+    manufacturing: ManufacturingAnalysisContext,
+    decision: ConversationSkillDecision,
+    *,
+    sent_question_keys: tuple[str, ...] = (),
+) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+    """Drop manufacturing questions that the current message just answered.
+
+    The analysis is computed from the case frozen before intake runs, so a
+    confirmation message ("对，是克") would otherwise be answered by re-asking
+    the same question. Fresh candidates from the decision close those first.
+    """
+
+    answered_fields = frozenset(
+        candidate.field
+        for candidate in decision.candidate_requirements
+        if candidate.value.strip()
+    )
+    sent = frozenset(sent_question_keys)
+    contexts = tuple(
+        context
+        for context in manufacturing.customer_question_contexts
+        if context.key not in sent
+        and not _clarification_question_answered(context.text, answered_fields)
+    )
+    if contexts:
+        selected = contexts[:2]
+        questions = tuple(context.text for context in selected)
+        keys = tuple(context.key for context in selected)
+    else:
+        questions = tuple(
+            question
+            for question in manufacturing.customer_questions
+            if not _clarification_question_answered(question, answered_fields)
+        )
+        keys = ()
+        if manufacturing.customer_question_contexts:
+            questions = ()
+    if not questions:
+        return (
+            "资料已基本齐全，我们正在进行核价，完成后尽快回复您。",
+            (),
+            (),
+        )
+    reply = "图纸分析已完成。为了继续核价，" + "".join(questions[:2])
+    if manufacturing.quote_status == "manual_required" or manufacturing.internal_reviews:
+        reply += "其余关键加工要求我们会在内部复核。"
+    return reply, questions[:2], keys
 
 
 def _apply_send_policy(

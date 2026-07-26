@@ -183,7 +183,7 @@ class ContextManifest:
             ("context_policy_version", self.policy_version),
             ("context_input_fingerprint", self.input_fingerprint),
             ("context_case_fingerprint", self.versions.case_fingerprint),
-            ("context_source_refs", ",".join(self.source_refs) or "none"),
+            ("context_source_refs", _bounded_refs_summary(self.source_refs)),
             (
                 "context_source_kinds",
                 ",".join(sorted(kind.value for kind in self.source_kinds)) or "none",
@@ -208,6 +208,25 @@ class ContextManifest:
                 str(self.omitted_knowledge_chunks),
             ),
         )
+
+
+_TRACE_REFS_LIMIT = 3_500
+
+
+def _bounded_refs_summary(refs: tuple[str, ...], *, limit: int = _TRACE_REFS_LIMIT) -> str:
+    """Join evidence refs within the NodeObservation compact-value budget."""
+
+    if not refs:
+        return "none"
+    parts: list[str] = []
+    total = 0
+    for ref in refs:
+        if total + len(ref) + 1 > limit:
+            parts.append(f"+{len(refs) - len(parts)} more")
+            break
+        parts.append(ref)
+        total += len(ref) + 1
+    return ",".join(parts)
 
 
 @dataclass(frozen=True, slots=True)

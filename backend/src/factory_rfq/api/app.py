@@ -179,6 +179,9 @@ class RequirementSetPayload(BaseModel):
     tolerance: str | None = None
     surface_treatment: str | None = None
     requested_delivery_date: str | None = None
+    drawing_unit: str | None = None
+    weight_unit: str | None = None
+    thread_spec: str | None = None
 
 
 class ConfirmRequirementsPayload(BaseModel):
@@ -683,7 +686,7 @@ def create_app(
         except ArchiveSizeLimitExceeded as error:
             raise HTTPException(status_code=413, detail=str(error)) from error
         except InvalidArchiveRequest as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         except ScannerUnavailable as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         registry.register(result, uploaded_by=actor, customer_ref=customer_ref)
@@ -793,7 +796,7 @@ def create_app(
                 ),
             )
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(package_analyzer.submit(package))
 
     @api.get("/api/v1/drawing-analysis-tasks/{task_id}", tags=["drawings"])
@@ -909,7 +912,7 @@ def create_app(
         except AttachmentRegistrationConflict as error:
             raise _attachment_error(error, status.HTTP_422_UNPROCESSABLE_CONTENT) from error
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1076,7 +1079,7 @@ def create_app(
                 detail="图纸分析结果已更新，请刷新页面后重新确认。",
             ) from error
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         resume_shadow_review(
             conversation_id=conversation_id,
             decision_reference=f"drawing-review-command:{context.command_id}",
@@ -1161,7 +1164,7 @@ def create_app(
         except DrawingEvidenceImageIntegrityError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except DrawingEvidenceImageError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return Response(
             content=rendered,
             media_type="image/png",
@@ -1208,7 +1211,7 @@ def create_app(
         except (TrialConversationConflict, TrialFlowError) as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1239,7 +1242,7 @@ def create_app(
         except TrialIdempotencyConflict as error:
             raise _trial_idempotency_conflict() from error
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1267,7 +1270,7 @@ def create_app(
         except TrialFeatureUnavailable as error:
             raise _trial_feature_error(error) from error
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             {
                 "snapshot": trial_presenter.snapshot(
@@ -1304,7 +1307,7 @@ def create_app(
         except TrialCommandRejected as error:
             raise _trial_command_error(error) from error
         except ValueError as error:
-            raise HTTPException(status_code=422, detail=str(error)) from error
+            raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         except TrialFlowError as error:
             raise HTTPException(status_code=409, detail=str(error)) from error
         resume_shadow_review(
@@ -1814,6 +1817,32 @@ def _http_error(result: Rejected) -> HTTPException:
     )
 
 
+_TRIAL_VALUE_ERROR_DETAILS = {
+    "manufacturing analysis is stale; refresh before quoting": (
+        "报价信息已过期，系统正在重新核算，请稍后刷新重试。"
+    ),
+    "manufacturing analysis inquiry inputs are stale; refresh before quoting": (
+        "询单信息已更新，系统正在重新核算，请稍后刷新重试。"
+    ),
+    "manufacturing analysis inquiry version is stale; refresh before quoting": (
+        "询单信息已更新，系统正在重新核算，请稍后刷新重试。"
+    ),
+    "manufacturing analysis is recomputing; wait before quoting": (
+        "报价信息正在重新核算，请稍候片刻再试。"
+    ),
+    "drawing analysis is pending; wait before quoting": (
+        "图纸解析尚未完成，请等待解析结束后再报价。"
+    ),
+    "manufacturing refresh requires a customer message": (
+        "还没有可核算的客户询盘，请先发送询盘。"
+    ),
+}
+
+
+def _trial_value_error_detail(error: Exception) -> str:
+    return _TRIAL_VALUE_ERROR_DETAILS.get(str(error), str(error))
+
+
 def _trial_command_error(error: TrialCommandRejected) -> HTTPException:
     status_by_code = {
         "inquiry_not_found": status.HTTP_404_NOT_FOUND,
@@ -1865,7 +1894,7 @@ def _archive_knowledge_upload(archive: FileArchive, file: UploadFile) -> Archive
     except ArchiveSizeLimitExceeded as error:
         raise HTTPException(status_code=413, detail=str(error)) from error
     except InvalidArchiveRequest as error:
-        raise HTTPException(status_code=422, detail=str(error)) from error
+        raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
     except ScannerUnavailable as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     if result.status is ArchiveStatus.REJECTED:

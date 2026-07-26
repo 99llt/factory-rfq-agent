@@ -53,6 +53,7 @@ from factory_rfq.trial.drawing_review_policy import (
     DrawingReviewState,
     drawing_analysis_requires_owner_review,
     drawing_review_items,
+    effective_drawing_facts,
     resolve_drawing_reviews,
 )
 from factory_rfq.trial.flow import active_drawing_package, authoritative_owner_task_id
@@ -488,13 +489,22 @@ class TrialPresenter:
                 ),
                 recomputing=recomputing,
                 reason=(
-                    "客户补充或图纸版本正在重新分析。"
+                    (
+                        "图纸识别失败，系统正在自动重试。"
+                        if active_package.reanalysis_pending
+                        else "客户补充或图纸版本正在重新分析。"
+                    )
                     if recomputing
                     else (
                         "客户、图纸或老板裁决已经变化，当前摘要已失效。"
                         if not input_identity_matches
                         else None
                     )
+                ),
+                sent_customer_question_keys=tuple(
+                    field.removeprefix("manufacturing-question:")
+                    for field in conversation.guided_fields
+                    if field.startswith("manufacturing-question:")
                 ),
             )
             requirements = inquiry.requirements if inquiry is not None else None
@@ -521,7 +531,11 @@ class TrialPresenter:
                         cost_data_completeness=CostDataCompleteness.NONE,
                     ),
                     part_summary=(
-                        self._quote_part_summary(active_package.analyses[0])
+                        self._quote_part_summary(
+                            active_package.analyses[0],
+                            message_id=active_package.message_id,
+                            decisions=active_package.decisions,
+                        )
                         if len(active_package.analyses) == 1
                         else None
                     ),
@@ -560,16 +574,43 @@ class TrialPresenter:
     def _present_part_summary(
         self,
         analysis: DrawingAnalysisSnapshot,
+        *,
+        message_id: str,
+        decisions: tuple[DrawingReviewDecision, ...],
     ) -> dict[str, object]:
-        card = self._quote_part_summary(analysis)
+        card = self._quote_part_summary(
+            analysis,
+            message_id=message_id,
+            decisions=decisions,
+        )
         return _present_part_summary_card(card, {})
 
     def _quote_part_summary(
         self,
         analysis: DrawingAnalysisSnapshot,
+        *,
+        message_id: str | None,
+        decisions: tuple[DrawingReviewDecision, ...],
     ) -> PartSummaryCard:
+        effective_reviews = (
+            {
+                review.review_item_id: review
+                for review in resolve_drawing_reviews(
+                    ((message_id, analysis),),
+                    decisions,
+                )
+            }
+            if message_id is not None
+            else {}
+        )
         candidates: list[PartSummaryCandidate] = []
-        for item in analysis.review_items:
+        for item in drawing_review_items(analysis):
+            effective = effective_reviews.get(item.id)
+            if (
+                effective is not None
+                and effective.state is DrawingReviewState.RESOLVED
+            ):
+                continue
             for candidate in item.candidates:
                 evidence_ref = next(
                     (evidence.ref for evidence in candidate.evidence),
@@ -585,7 +626,16 @@ class TrialPresenter:
                         evidence_ref=evidence_ref,
                     )
                 )
-        return build_quote_part_summary(analysis.facts, candidates)
+        facts = (
+            effective_drawing_facts(
+                analysis,
+                message_id=message_id,
+                decisions=decisions,
+            )
+            if message_id is not None
+            else analysis.facts
+        )
+        return build_quote_part_summary(facts, candidates)
 
     def _present_drawing_analyses(
         self,
@@ -680,7 +730,11 @@ class TrialPresenter:
                     "attachment_id": analysis.attachment_id,
                     "attachment_sha256": analysis.attachment_sha256,
                     "disposition": analysis.disposition,
-                    "part_summary": self._present_part_summary(analysis),
+                    "part_summary": self._present_part_summary(
+                        analysis,
+                        message_id=message_id,
+                        decisions=decisions,
+                    ),
                     "facts": [
                         {
                             "kind": fact.kind,
@@ -1182,6 +1236,7 @@ def _present_owner_quote_workspace(
             "priority": item.priority,
             "evidence_refs": list(item.evidence_refs),
             "source_keys": list(item.source_keys),
+            "status": item.status.value if item.status is not None else None,
         }
 
     return {

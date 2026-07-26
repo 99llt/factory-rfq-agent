@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import PurePath
 from typing import Protocol
 
 from factory_rfq.agent.contracts import (
@@ -32,6 +33,7 @@ from factory_rfq.agent.contracts import (
     DrawingAnalysisContext,
     DrawingFactCandidate,
     ManufacturingAnalysisContext,
+    ManufacturingCustomerQuestion,
     RequirementField,
     SendPolicyDisposition,
 )
@@ -72,9 +74,13 @@ from factory_rfq.drawing.analysis_module import (
     DrawingAnalysisModule,
     DrawingAnalysisReport,
     DrawingAnalysisTaskNotFound,
+    DrawingAttachmentRole,
+    DrawingPackage,
+    DrawingPackageAttachment,
     DrawingTaskStatus,
 )
 from factory_rfq.manufacturing import (
+    ManualWorkType,
     ManufacturingAnalysisModule,
     ManufacturingAnalysisSnapshot,
 )
@@ -101,6 +107,7 @@ from factory_rfq.trial.contracts import (
     DrawingAnalysisRevisionDraft,
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
+    DrawingCustomerConfirmation,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
     DrawingReviewCarryForwardEvaluation,
@@ -114,6 +121,7 @@ from factory_rfq.trial.contracts import (
     ProcessedTrialWork,
     ReplayInput,
     ReplayOutput,
+    RequestDrawingReanalysis,
     SettleDrawingReanalysis,
     SettleInitialDrawingAnalysis,
     TrialAgentAction,
@@ -199,6 +207,7 @@ class ActiveDrawingPackage:
     revision_history: tuple[DrawingAnalysisRevision, ...] = ()
     carry_forwards: tuple[DrawingReviewCarryForwardEvaluation, ...] = ()
     reanalysis_pending: bool = False
+    customer_confirmations: tuple[DrawingCustomerConfirmation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -651,6 +660,19 @@ class TrialWorker:
                     ),
                 )
                 primary_result = self._primary_execution.run(primary_request)
+                primary_analysis = self._workspace.latest_manufacturing_analysis(
+                    work.conversation_id
+                )
+                if (
+                    primary_analysis is not None
+                    and primary_analysis.id
+                    == primary_result.manufacturing_analysis_id
+                ):
+                    self._schedule_system_retry(
+                        case=case_snapshot,
+                        analysis=primary_analysis,
+                        run_id=run.id,
+                    )
                 preparation = self._workspace.prepared_agent_completion_for_run(
                     run.id
                 )
@@ -682,6 +704,11 @@ class TrialWorker:
             if self._manufacturing_analysis is not None:
                 manufacturing_snapshot = self._manufacturing_analysis.analyze(
                     case_snapshot
+                )
+                self._schedule_system_retry(
+                    case=case_snapshot,
+                    analysis=manufacturing_snapshot,
+                    run_id=run.id,
                 )
                 manufacturing_context = _manufacturing_context(manufacturing_snapshot)
                 self._record_worker_node(
@@ -874,6 +901,12 @@ class TrialWorker:
                     error_code=error_code,
                 )
             )
+            if error_code == "unexpected_agent_error":
+                LOGGER.exception(
+                    "Trial work %s (run %s) failed with an unexpected error.",
+                    work.id,
+                    run.id,
+                )
             self._workspace.fail_agent_run(run.id, error_code=error_code, failed_at=self._clock())
             return ProcessedTrialWork(
                 work_item_id=work.id,
@@ -881,6 +914,112 @@ class TrialWorker:
                 status="failed",
                 response_id=None,
             )
+
+    def _schedule_system_retry(
+        self,
+        *,
+        case: InquiryCaseSnapshot,
+        analysis: ManufacturingAnalysisSnapshot,
+        run_id: str,
+    ) -> None:
+        """Turn the retry route into one real vision task, capped at V3."""
+
+        if self._drawing_analysis is None or not any(
+            item.work_type is ManualWorkType.SYSTEM_RETRY
+            for item in analysis.manual_work_items
+        ):
+            return
+        package = self._workspace.active_drawing_package_snapshot(
+            case.conversation_id,
+            include_history=True,
+        )
+        if (
+            package is None
+            or package.pending
+            or package.analysis_revision_id is None
+        ):
+            return
+        revision = next(
+            (
+                item
+                for item in package.revision_history
+                if item.id == package.analysis_revision_id
+            ),
+            None,
+        )
+        if revision is None or revision.version >= 3:
+            return
+        conversation = self._workspace.view_conversation(case.conversation_id)
+        message = next(
+            item for item in conversation.messages if item.id == package.message_id
+        )
+        primary_id = next(
+            (
+                attachment.id
+                for attachment in message.attachments
+                if PurePath(attachment.filename).suffix.casefold()
+                not in {".step", ".stp"}
+            ),
+            None,
+        )
+        if primary_id is None:
+            return
+        submit = getattr(self._drawing_analysis, "submit", None)
+        if not callable(submit):
+            return
+        command_id = (
+            f"auto-drawing-retry:{message.id}:{package.analysis_revision_id}"
+        )
+        if self._workspace.drawing_reanalysis_request_for_command(command_id) is not None:
+            return
+        task = submit(
+            DrawingPackage(
+                package_id=f"trial-drawing:{message.id}",
+                package_version=revision.version + 1,
+                customer_ref=conversation.customer_ref,
+                inquiry_id=conversation.inquiry_id or f"trial:{conversation.id}",
+                inquiry_version=1,
+                attachments=tuple(
+                    DrawingPackageAttachment(
+                        attachment_id=attachment.id,
+                        role=(
+                            DrawingAttachmentRole.COMPANION_MODEL
+                            if PurePath(attachment.filename).suffix.casefold()
+                            in {".step", ".stp"}
+                            else DrawingAttachmentRole.PRIMARY_DRAWING
+                            if attachment.id == primary_id
+                            else DrawingAttachmentRole.SUPPLEMENTARY_DRAWING
+                        ),
+                        filename=attachment.filename,
+                        media_type=attachment.media_type,
+                        size_bytes=attachment.size_bytes,
+                        sha256=attachment.sha256,
+                        storage_key=attachment.storage_key,
+                    )
+                    for attachment in message.attachments
+                ),
+                cloud_processing_allowed=True,
+            )
+        )
+        self._workspace.request_drawing_reanalysis(
+            RequestDrawingReanalysis(
+                command_id=command_id,
+                message_id=message.id,
+                expected_active_revision_id=revision.id,
+                source_task_id=task.task_id,
+                requested_at=self._clock(),
+            )
+        )
+        self._record_worker_node(
+            run_id,
+            "drawing_analysis_retry_submitted",
+            output_summary=(
+                ("message_id", message.id),
+                ("retry_version", str(revision.version + 1)),
+                ("task_id", task.task_id),
+            ),
+            evidence_refs=(f"message:{message.id}",),
+        )
 
     def _settle_pending_primary_graph_recoveries(self) -> None:
         if self._primary_execution is None:
@@ -1568,6 +1707,7 @@ class TrialWorker:
                     snapshot,
                     message_id=message_id,
                     decisions=review_decisions,
+                    customer_confirmations=package.customer_confirmations,
                 )
             elif self._drawing_understanding is None:
                 context = DrawingAnalysisContext(
@@ -1632,6 +1772,7 @@ class TrialWorker:
                     snapshots[attachment.id],
                     message_id=message_id,
                     decisions=completed_package.decisions,
+                    customer_confirmations=completed_package.customer_confirmations,
                 )
                 for attachment in message.attachments
             ]
@@ -1744,6 +1885,7 @@ class TrialWorker:
                 snapshot,
                 message_id=package.message_id,
                 decisions=package.decisions,
+                customer_confirmations=package.customer_confirmations,
             )
             for snapshot in package.analyses
         )
@@ -2499,6 +2641,11 @@ def _assemble_conversation_turn(
         drawing_analyses=drawing_analyses,
         drawing_processing=drawing_processing,
         manufacturing_analysis=manufacturing_analysis,
+        sent_manufacturing_question_keys=tuple(
+            field.removeprefix("manufacturing-question:")
+            for field in guided_fields
+            if field.startswith("manufacturing-question:")
+        ),
     )
 
 
@@ -2520,6 +2667,16 @@ def _manufacturing_context(
         customer_questions=snapshot.customer_questions,
         internal_reviews=snapshot.internal_reviews,
         recommended_reply=snapshot.recommended_reply,
+        customer_question_contexts=tuple(
+            ManufacturingCustomerQuestion(
+                key=item.key,
+                text=item.detail,
+                affected_field=item.affected_field,
+                source_review_ids=item.source_review_ids,
+            )
+            for item in snapshot.manual_work_items
+            if item.work_type.value == "customer_question"
+        ),
     )
 
 
@@ -2638,6 +2795,7 @@ def _drawing_context_from_snapshot(
     *,
     message_id: str | None = None,
     decisions: tuple[DrawingReviewDecision, ...] = (),
+    customer_confirmations: tuple[DrawingCustomerConfirmation, ...] = (),
 ) -> DrawingAnalysisContext:
     effective_by_id = (
         {
@@ -2645,6 +2803,7 @@ def _drawing_context_from_snapshot(
             for item in resolve_drawing_reviews(
                 ((message_id, snapshot),),
                 decisions,
+                customer_confirmations,
             )
         }
         if message_id is not None
@@ -2656,6 +2815,7 @@ def _drawing_context_from_snapshot(
             snapshot,
             message_id=message_id,
             decisions=decisions,
+            customer_confirmations=customer_confirmations,
         )
         if message_id is not None
         else snapshot.facts
@@ -2779,12 +2939,22 @@ def _completion_from_outcome(
     conflict_fields = {conflict.field.value for conflict in outcome.conflicts}
     known = (existing_known | new_known) - conflict_fields
     missing = [field.value for field in _REQUIRED_FIELDS if field.value not in known]
-    guided = [
+    standard_guided = [
         reason.split(":", 1)[1]
         for reason in outcome.reason_codes
         if reason.startswith("guided_clarification:")
     ]
-    priority = list(dict.fromkeys((*conflict_fields, *guided, *missing)))
+    manufacturing_guided = [
+        "manufacturing-question:" + reason.split(":", 1)[1]
+        for reason in outcome.reason_codes
+        if reason.startswith("manufacturing_clarification:")
+    ]
+    guided = [*manufacturing_guided, *standard_guided]
+    priority = list(
+        dict.fromkeys(
+            (*manufacturing_guided, *conflict_fields, *standard_guided, *missing)
+        )
+    )
     drawing_processing = "drawing_analysis_in_progress" in outcome.reason_codes
     requested = (
         tuple(guided[:2])
@@ -2873,6 +3043,9 @@ def _confirmed_requirement_set(
             requested_delivery_date=values.get(
                 RequirementField.REQUESTED_DELIVERY_DATE.value
             ),
+            drawing_unit=values.get(RequirementField.DRAWING_UNIT.value),
+            weight_unit=values.get(RequirementField.WEIGHT_UNIT.value),
+            thread_spec=values.get(RequirementField.THREAD_SPEC.value),
         ),
         missing,
     )
@@ -2898,6 +3071,7 @@ def active_drawing_package(
             revision_history=snapshot.revision_history,
             carry_forwards=snapshot.carry_forwards,
             reanalysis_pending=snapshot.pending_reanalysis is not None,
+            customer_confirmations=snapshot.customer_confirmations,
         )
     return ActiveDrawingPackage(
         message_id=None,
@@ -2917,6 +3091,7 @@ def effective_drawing_reviews_for_conversation(
     return resolve_drawing_reviews(
         tuple((package.message_id, analysis) for analysis in package.analyses),
         package.decisions,
+        package.customer_confirmations,
     )
 
 

@@ -31,6 +31,8 @@ class JsonlTrialEventStore:
         self._lock = RLock()
         self._read_marker: tuple[int, int] | None = None
         self._read_cache: tuple[StoredTrialEvent, ...] = ()
+        self._parsed_events: tuple[StoredTrialEvent, ...] = ()
+        self._parsed_line_count = 0
 
     @property
     def path(self) -> Path:
@@ -130,6 +132,9 @@ class JsonlTrialEventStore:
 
     def _read_unlocked(self) -> tuple[StoredTrialEvent, ...]:
         if not self._path.exists():
+            if self._parsed_line_count:
+                self._parsed_events = ()
+                self._parsed_line_count = 0
             return ()
         try:
             content = self._path.read_text(encoding="utf-8")
@@ -138,34 +143,46 @@ class JsonlTrialEventStore:
         if content and not content.endswith("\n"):
             raise TrialEventLogCorrupted("Trial event log ends with a partial record.")
         lines = content.splitlines()
-        events: list[StoredTrialEvent] = []
-        for line_number, line in enumerate(lines, start=1):
+        if len(lines) < self._parsed_line_count:
+            # The log is append-only through this adapter; a shorter file means
+            # an external rewrite, so the cached prefix can no longer be trusted.
+            self._parsed_events = ()
+            self._parsed_line_count = 0
+        events = list(self._parsed_events)
+        for line_number, line in enumerate(
+            lines[self._parsed_line_count :],
+            start=self._parsed_line_count + 1,
+        ):
             if not line.strip():
                 continue
-            try:
-                decoded = cast(dict[str, object], json.loads(line))
-                kind = decoded["kind"]
-                occurred_at = decoded["occurred_at"]
-                payload = decoded["payload"]
-                if not isinstance(kind, str) or not isinstance(occurred_at, str):
-                    raise TypeError("event kind and timestamp must be strings")
-                events.append(
-                    StoredTrialEvent(
-                        kind=kind,
-                        occurred_at=_parse_datetime(occurred_at),
-                        payload_json=json.dumps(
-                            payload,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                            sort_keys=True,
-                        ),
-                    )
-                )
-            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-                raise TrialEventLogCorrupted(
-                    f"Invalid trial event at JSONL line {line_number}."
-                ) from error
-        return tuple(events)
+            events.append(self._decode_event(line, line_number))
+        self._parsed_events = tuple(events)
+        self._parsed_line_count = len(lines)
+        return self._parsed_events
+
+    @staticmethod
+    def _decode_event(line: str, line_number: int) -> StoredTrialEvent:
+        try:
+            decoded = cast(dict[str, object], json.loads(line))
+            kind = decoded["kind"]
+            occurred_at = decoded["occurred_at"]
+            payload = decoded["payload"]
+            if not isinstance(kind, str) or not isinstance(occurred_at, str):
+                raise TypeError("event kind and timestamp must be strings")
+            return StoredTrialEvent(
+                kind=kind,
+                occurred_at=_parse_datetime(occurred_at),
+                payload_json=json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ),
+            )
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            raise TrialEventLogCorrupted(
+                f"Invalid trial event at JSONL line {line_number}."
+            ) from error
 
     @staticmethod
     def _encode(event: StoredTrialEvent) -> bytes:

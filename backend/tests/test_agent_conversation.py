@@ -20,6 +20,7 @@ from factory_rfq.agent.contracts import (
     DrawingAnalysisContext,
     DrawingFactCandidate,
     ManufacturingAnalysisContext,
+    ManufacturingCustomerQuestion,
     ModelMode,
     ModelOutputTruncatedError,
     ModelTokenUsage,
@@ -1907,6 +1908,231 @@ class ConversationAgentTests(unittest.TestCase):
                 self.assertIn(expected_reason, outcome.reason_codes)
                 self.assertEqual(outcome.model_call_count, call_count)
                 self.assertNotIn("secret upstream detail", repr(observer.events))
+
+    def test_model_timeout_preserves_explicit_quantity_and_delivery_facts(self) -> None:
+        class UnavailableModel:
+            model_id = "deepseek-v4-pro"
+
+            def complete(self, request: ConversationModelRequest) -> ConversationModelCompletion:
+                raise ModelUnavailableError("secret upstream detail")
+
+        outcome = conversation_agent(UnavailableModel()).handle(
+            ConversationTurn(
+                run_id="run-model-unavailable-with-facts",
+                inquiry_id="inquiry-001",
+                message_id="message-model-unavailable-with-facts",
+                message_text="100个、15天左右",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(
+            {(item.field, item.value) for item in outcome.candidate_requirements},
+            {
+                (RequirementField.QUANTITY, "100"),
+                (RequirementField.REQUESTED_DELIVERY_DATE, "15 天左右"),
+            },
+        )
+        self.assertIn("model_unavailable", outcome.reason_codes)
+
+    def test_customer_weight_unit_answer_is_retained_for_drawing_clarification(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "weight_unit", "value": "g"}
+                    ],
+                    "questions": [],
+                    "draft_response": "已收到，我们继续核价。",
+                    "reason_codes": ["weight_unit_confirmed"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-weight-unit",
+                inquiry_id="inquiry-weight-unit",
+                message_id="message-weight-unit",
+                message_text="重量单位是 g。",
+            )
+        )
+
+        self.assertIn(
+            CandidateRequirement(
+                field=RequirementField.WEIGHT_UNIT,
+                value="g",
+                source_message_id="message-weight-unit",
+            ),
+            outcome.candidate_requirements,
+        )
+
+    def test_manufacturing_questions_already_answered_by_current_message_are_dropped(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [
+                        {"field": "weight_unit", "value": "g"},
+                        {"field": "drawing_unit", "value": "mm"}
+                    ],
+                    "questions": [],
+                    "draft_response": "已收到。",
+                    "reason_codes": ["units_confirmed"]
+                }"""
+            )
+        )
+        thread_question = (
+            "图纸上螺纹（2×M2.5-6H）的深度或牙底尺寸无法唯一确定，"
+            "请确认数值或提供 STEP 模型。"
+        )
+        recommended_reply = (
+            "图纸分析已完成。为了继续核价，"
+            "图纸上重量为 36.429，按零件尺寸判断单位应为 g（克），请确认；若为 kg 请指正。"
+            "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。"
+            + thread_question
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-units-confirmed",
+                inquiry_id="inquiry-units-confirmed",
+                message_id="message-units-confirmed",
+                message_text="对，是克，单位也是毫米。",
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-units-confirmed",
+                    quote_status="manual_required",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位", "图纸尺寸单位", "螺纹深度或牙底尺寸"),
+                    customer_questions=(
+                        "图纸上重量为 36.429，按零件尺寸判断单位应为 "
+                        "g（克），请确认；若为 kg 请指正。",
+                        "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。",
+                        thread_question,
+                    ),
+                    internal_reviews=(),
+                    recommended_reply=recommended_reply,
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertNotIn("单位应为 g（克）", outcome.draft_response)
+        self.assertNotIn("尺寸单位按图面数值判断", outcome.draft_response)
+        self.assertIn("螺纹", outcome.draft_response)
+
+    def test_manufacturing_customer_question_is_applied_even_without_owner_review(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "资料已收到。",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        recommended_reply = (
+            "图纸分析已完成。为了继续核价，"
+            "请确认图纸中重量 36.429 的单位是 g 还是 kg。"
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-manufacturing-customer-question",
+                inquiry_id="inquiry-weight-unit",
+                message_id="message-manufacturing-customer-question",
+                message_text="请按图报价。",
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-weight-unit",
+                    quote_status="preliminary_ready",
+                    core_conclusions=("6061铝合金机加工件",),
+                    process_route=("CNC车削",),
+                    cost_drivers=("材料", "机时", "表面处理"),
+                    risks=(),
+                    missing_inputs=("重量单位",),
+                    customer_questions=(
+                        "请确认图纸中重量 36.429 的单位是 g 还是 kg。",
+                    ),
+                    internal_reviews=(),
+                    recommended_reply=recommended_reply,
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(outcome.draft_response, recommended_reply)
+        self.assertIn("manufacturing_customer_question", outcome.reason_codes)
+
+    def test_manufacturing_questions_are_sent_once_by_stable_server_key(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "资料已收到。",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        first = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:abc",
+            text="请确认重量单位。",
+            affected_field="weight_unit",
+        )
+        second = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-thread-spec:def",
+            text="请确认螺纹深度。",
+            affected_field="thread",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-next-manufacturing-question",
+                inquiry_id="inquiry-next-manufacturing-question",
+                message_id="message-next-manufacturing-question",
+                message_text="还有什么需要补充？",
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-next-question",
+                    quote_status="formal_blocked",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位", "螺纹深度"),
+                    customer_questions=(first.text, second.text),
+                    internal_reviews=(),
+                    recommended_reply=first.text + second.text,
+                    customer_question_contexts=(first, second),
+                ),
+                sent_manufacturing_question_keys=(first.key,),
+            )
+        )
+
+        self.assertEqual(outcome.questions, (second.text,))
+        self.assertNotIn(first.text, outcome.draft_response)
+        self.assertIn(second.text, outcome.draft_response)
+        self.assertIn(
+            f"manufacturing_clarification:{second.key}",
+            outcome.reason_codes,
+        )
 
     def test_truncated_format_repair_is_reported_without_exposing_reasoning(self) -> None:
         class TruncatedRepairModel:

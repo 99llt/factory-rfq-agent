@@ -45,6 +45,7 @@ from factory_rfq.trial.contracts import (
     DrawingAnalysisRevisionDraft,
     DrawingAnalysisRevisionVersions,
     DrawingAnalysisSnapshot,
+    DrawingCustomerConfirmation,
     DrawingEvidenceSnapshot,
     DrawingFactSnapshot,
     DrawingPackageSnapshot,
@@ -404,6 +405,23 @@ class _State:
                 self.owner_reply_response_id_by_command
             ),
         )
+
+
+_WORK_CLAIM_PRIORITY = {
+    WorkTrigger.CUSTOMER_MESSAGE: 0,
+    WorkTrigger.DRAWING_ANALYSIS_COMPLETED: 1,
+    WorkTrigger.MANUFACTURING_INPUT_CHANGED: 2,
+}
+
+
+def _work_claim_order(item: WorkItem) -> tuple[int, datetime, str]:
+    # Customer turns always preempt maintenance work; reanalysis and refreshes
+    # drain whenever no customer is waiting.
+    return (
+        _WORK_CLAIM_PRIORITY.get(item.trigger, len(_WORK_CLAIM_PRIORITY)),
+        item.created_at,
+        item.id,
+    )
 
 
 class TrialWorkspace:
@@ -1711,7 +1729,7 @@ class TrialWorkspace:
             state = self._load()
             pending = sorted(
                 (work for work in state.work_items.values() if work.status is WorkStatus.PENDING),
-                key=lambda item: (item.created_at, item.id),
+                key=_work_claim_order,
             )
             if not pending:
                 return None
@@ -3035,6 +3053,10 @@ class TrialWorkspace:
                 )
             if not conversation.message_ids:
                 raise ValueError("owner reply requires a customer message")
+            guided_fields = _owner_reply_guided_fields(
+                latest,
+                command.redacted_text,
+            )
             response_id = self._new_id()
             event = _event(
                 "owner_reply_sent",
@@ -3048,6 +3070,7 @@ class TrialWorkspace:
                     "manufacturing_analysis_id": command.manufacturing_analysis_id,
                     "sent_by": command.sent_by,
                     "owner_confirmed": True,
+                    "guided_fields": list(guided_fields),
                 },
             )
             def validate_authoritative_inquiry(
@@ -3087,7 +3110,7 @@ class TrialWorkspace:
                     action=TrialAgentAction.REPLY,
                     redacted_text=command.redacted_text,
                     requested_fields=(),
-                    guided_fields=(),
+                    guided_fields=guided_fields,
                     created_at=command.sent_at,
                     customer_intent=None,
                     origin=ResponseOrigin.OWNER,
@@ -3937,7 +3960,11 @@ class TrialWorkspace:
                 action=TrialAgentAction.REPLY,
                 redacted_text=_text(payload, "redacted_text"),
                 requested_fields=(),
-                guided_fields=(),
+                guided_fields=(
+                    _strings(payload, "guided_fields")
+                    if "guided_fields" in payload
+                    else ()
+                ),
                 created_at=event.occurred_at,
                 customer_intent=None,
                 origin=ResponseOrigin.OWNER,
@@ -3950,6 +3977,9 @@ class TrialWorkspace:
             state.response_ordinal_by_id[response.id] = ordinal
             state.response_ids_by_message.setdefault(message_id, []).append(response.id)
             state.conversations[conversation_id].response_ids.append(response.id)
+            state.conversations[conversation_id].guided_fields.update(
+                response.guided_fields
+            )
             state.owner_reply_response_id_by_command[
                 owner_reply_command_id
             ] = response.id
@@ -4722,6 +4752,19 @@ def _same_owner_reply(existing: AgentResponse, command: SendOwnerReply) -> bool:
     )
 
 
+def _owner_reply_guided_fields(
+    analysis: ManufacturingAnalysisSnapshot,
+    reply_text: str,
+) -> tuple[str, ...]:
+    normalized_reply = unicodedata.normalize("NFKC", reply_text).casefold()
+    return tuple(
+        f"manufacturing-question:{item.key}"
+        for item in analysis.manual_work_items
+        if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        and unicodedata.normalize("NFKC", item.detail).casefold() in normalized_reply
+    )
+
+
 def _active_drawing_message_id(
     state: _State,
     conversation: _Conversation,
@@ -4913,6 +4956,10 @@ def _drawing_quote_snapshot(
                 or message_id
                 in state.pending_drawing_reanalysis_request_id_by_message
             ),
+            customer_confirmations=_drawing_customer_confirmations(
+                state,
+                conversation_id,
+            ),
         )
     return DrawingQuoteSnapshot(
         conversation_id=conversation_id,
@@ -4922,6 +4969,7 @@ def _drawing_quote_snapshot(
         attachment_sha256s=(),
         analyses=(),
         decisions=(),
+        customer_confirmations=(),
     )
 
 
@@ -5274,7 +5322,57 @@ def _drawing_package_snapshot_from_state(
         revision_history=history,
         carry_forwards=carry_forwards,
         pending_reanalysis=pending_reanalysis,
+        customer_confirmations=_drawing_customer_confirmations(
+            state,
+            message.conversation_id,
+        ),
     )
+
+
+_CUSTOMER_DRAWING_CONFIRMATION_FIELDS = frozenset(
+    {"drawing_unit", "weight_unit", "thread_spec"}
+)
+
+
+def _drawing_customer_confirmations(
+    state: _State,
+    conversation_id: str,
+) -> tuple[DrawingCustomerConfirmation, ...]:
+    confirmations: list[DrawingCustomerConfirmation] = []
+    by_field = state.candidate_records.get(conversation_id, {})
+    for field_name, records in sorted(by_field.items()):
+        requirement = TrialWorkspace._resolve_requirement(
+            field_name,
+            tuple(records),
+            state.confirmed_candidate_by_field.get(
+                (conversation_id, field_name)
+            ),
+        )
+        if (
+            field_name not in _CUSTOMER_DRAWING_CONFIRMATION_FIELDS
+            or requirement.current_value is None
+            or requirement.has_conflict
+        ):
+            continue
+        source = next(
+            (
+                item
+                for item in reversed(requirement.history)
+                if item.value == requirement.current_value
+            ),
+            None,
+        )
+        if source is None:
+            continue
+        confirmations.append(
+            DrawingCustomerConfirmation(
+                field=field_name,
+                value=source.value,
+                source_message_id=source.source_message_id,
+                response_id=source.response_id,
+            )
+        )
+    return tuple(confirmations)
 
 
 def _drawing_analysis_revision_by_id(

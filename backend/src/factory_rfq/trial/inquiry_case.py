@@ -76,6 +76,7 @@ class InquiryCaseSnapshot:
     inquiry_version: int | None = None
     inquiry_input_fingerprint: str | None = None
     analysis_context_fingerprint: str | None = None
+    drawing_analysis_version: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.input_fingerprint) != 64 or any(
@@ -100,6 +101,8 @@ class InquiryCaseSnapshot:
             )
         ):
             raise ValueError("analysis context fingerprint must be lowercase sha256")
+        if self.drawing_analysis_version is not None and self.drawing_analysis_version < 1:
+            raise ValueError("drawing analysis version must be positive")
 
 
 def is_authoritative_inquiry_requirement(field: InquiryFieldSnapshot) -> bool:
@@ -297,6 +300,9 @@ def build_inquiry_case_snapshot(
             "requested_delivery_date": (
                 authoritative_inquiry.requirements.requested_delivery_date
             ),
+            "drawing_unit": authoritative_inquiry.requirements.drawing_unit,
+            "weight_unit": authoritative_inquiry.requirements.weight_unit,
+            "thread_spec": authoritative_inquiry.requirements.thread_spec,
         }
         for field_name, raw_value in authoritative_values.items():
             if raw_value is None:
@@ -379,6 +385,18 @@ def build_inquiry_case_snapshot(
     analysis_revision_id = (
         drawing_package.analysis_revision_id if drawing_package is not None else None
     )
+    drawing_analysis_version = (
+        next(
+            (
+                revision.version
+                for revision in drawing_package.revision_history
+                if revision.id == analysis_revision_id
+            ),
+            None,
+        )
+        if drawing_package is not None and analysis_revision_id is not None
+        else None
+    )
     decision_ids = (
         tuple(decision.id for decision in drawing_package.decisions)
         if drawing_package is not None
@@ -391,6 +409,7 @@ def build_inquiry_case_snapshot(
                 for analysis in drawing_package.analyses
             ),
             drawing_package.decisions,
+            drawing_package.customer_confirmations,
         )
         if drawing_package is not None
         else ()
@@ -403,6 +422,7 @@ def build_inquiry_case_snapshot(
         "latest_message_text": latest.redacted_text,
         "drawing_message_id": drawing_message_id,
         "analysis_revision_id": analysis_revision_id,
+        "drawing_analysis_version": drawing_analysis_version,
         "decision_ids": decision_ids,
         "open_quote_review_ids": open_quote_review_ids,
         "knowledge_version": knowledge_version,
@@ -461,6 +481,7 @@ def build_inquiry_case_snapshot(
         open_quote_review_ids=open_quote_review_ids,
         inquiry_version=inquiry_version,
         inquiry_input_fingerprint=inquiry_input_fingerprint,
+        drawing_analysis_version=drawing_analysis_version,
     )
 
 
@@ -499,6 +520,9 @@ def authoritative_inquiry_input_fingerprint(inquiry: InquiryView) -> str:
                 "tolerance": requirements.tolerance,
                 "surface_treatment": requirements.surface_treatment,
                 "requested_delivery_date": requirements.requested_delivery_date,
+                "drawing_unit": requirements.drawing_unit,
+                "weight_unit": requirements.weight_unit,
+                "thread_spec": requirements.thread_spec,
             }
         ),
         "missing_fields": sorted(inquiry.missing_fields),

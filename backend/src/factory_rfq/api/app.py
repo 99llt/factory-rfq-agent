@@ -836,7 +836,7 @@ def create_app(
         try:
             return jsonable_encoder(package_analyzer.get_summary(task_id))
         except DrawingAnalysisNotReady as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         except DrawingAnalysisTaskNotFound as error:
             raise HTTPException(status_code=404, detail=str(error)) from error
 
@@ -950,7 +950,7 @@ def create_app(
         except TrialIdempotencyConflict as error:
             raise _trial_idempotency_conflict() from error
         except ValueError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=selected_conversation_id)
         )
@@ -989,7 +989,7 @@ def create_app(
         except TrialIdempotencyConflict as error:
             raise _trial_idempotency_conflict() from error
         except ValueError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1034,7 +1034,7 @@ def create_app(
         except TrialCommandRejected as error:
             raise _trial_command_error(error) from error
         except (TrialFlowError, ValueError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1169,7 +1169,7 @@ def create_app(
         except DrawingEvidenceImageUnavailable as error:
             raise HTTPException(status_code=415, detail=str(error)) from error
         except DrawingEvidenceImageIntegrityError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         except DrawingEvidenceImageError as error:
             raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return Response(
@@ -1216,7 +1216,7 @@ def create_app(
                 detail="图纸分析版本已更新，请刷新后重试。",
             ) from error
         except (TrialConversationConflict, TrialFlowError) as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         except ValueError as error:
             raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
@@ -1273,7 +1273,7 @@ def create_app(
                 detail="Completed Agent response not found.",
             ) from error
         except TrialReplayRequiresEvaluation as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         except TrialFeatureUnavailable as error:
             raise _trial_feature_error(error) from error
         except ValueError as error:
@@ -1316,7 +1316,7 @@ def create_app(
         except ValueError as error:
             raise HTTPException(status_code=422, detail=_trial_value_error_detail(error)) from error
         except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         resume_shadow_review(
             conversation_id=conversation_id,
             decision_reference=f"manual-quote-command:{context.command_id}",
@@ -1355,7 +1355,7 @@ def create_app(
         except TrialCommandRejected as error:
             raise _trial_command_error(error) from error
         except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         resume_shadow_review(
             conversation_id=conversation_id,
             decision_reference=f"quote-review-command:{context.command_id}",
@@ -1396,7 +1396,7 @@ def create_app(
         except TrialCommandRejected as error:
             raise _trial_command_error(error) from error
         except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )
@@ -1433,7 +1433,7 @@ def create_app(
         except TrialCommandRejected as error:
             raise _trial_command_error(error) from error
         except TrialFlowError as error:
-            raise HTTPException(status_code=409, detail=str(error)) from error
+            raise HTTPException(status_code=409, detail=_trial_value_error_detail(error)) from error
         return jsonable_encoder(
             trial_presenter.snapshot(conversation_id=conversation_id)
         )

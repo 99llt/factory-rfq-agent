@@ -648,20 +648,18 @@ def _drawing_customer_clarifications(
         )
         if guess == "g":
             question = (
-                f"图纸上重量为 {value_text}。模型结合已识别尺寸"
-                f"（{size_hypothesis.label}）判断单位更可能是 g（克）。"
-                "请选择：A. 确认按 g；B. 改为 kg。"
+                f"图纸上的重量写的是 {value_text}。结合零件尺寸看，"
+                "我理解单位是克，请问对吗？如果是公斤，也请告诉我。"
             )
         elif guess == "kg":
             question = (
-                f"图纸上重量为 {value_text}。模型结合已识别尺寸"
-                f"（{size_hypothesis.label}）判断单位更可能是 kg（千克）。"
-                "请选择：A. 确认按 kg；B. 改为 g。"
+                f"图纸上的重量写的是 {value_text}。结合零件尺寸看，"
+                "我理解单位是公斤，请问对吗？如果是克，也请告诉我。"
             )
         else:
             question = (
-                f"图纸上重量为 {value_text}，现有尺寸信息不足以可靠排除单位。"
-                "请选择：A. g（克）；B. kg（千克）。"
+                f"图纸上的重量写的是 {value_text}，但没有注明单位。"
+                "请问是克还是公斤？"
             )
         guess_refs = size_hypothesis.evidence_refs if guess is not None else ()
         identity = sha256(
@@ -728,20 +726,17 @@ def _drawing_customer_clarifications(
         )
         if inferred_unit == "mm":
             question = (
-                f"模型结合已识别尺寸（{size_hypothesis.label}）"
-                "判断图纸单位更可能是 mm。"
-                "请选择：A. 确认按 mm；B. 改为 inch。"
+                "图纸没有注明尺寸单位。结合图上的尺寸看，"
+                "我理解应该按毫米计算，请问对吗？如果是英寸，也请告诉我。"
             )
         elif inferred_unit == "inch":
             question = (
-                f"模型结合已识别尺寸（{size_hypothesis.label}）"
-                "判断图纸单位更可能是 inch。"
-                "请选择：A. 确认按 inch；B. 改为 mm。"
+                "图纸没有注明尺寸单位。结合图上的尺寸看，"
+                "我理解应该按英寸计算，请问对吗？如果是毫米，也请告诉我。"
             )
         else:
             question = (
-                "图纸未明确标注尺寸单位，现有尺寸信息不足以可靠排除单位。"
-                "请选择：A. mm；B. inch。"
+                "图纸没有注明尺寸单位，请问图上的尺寸是毫米还是英寸？"
             )
         clarifications.append(
             _CustomerClarification(
@@ -802,8 +797,8 @@ def _drawing_customer_clarifications(
                 key=f"drawing-thread-spec:{identity}",
                 missing_input="螺纹深度或牙底尺寸",
                 question=(
-                    f"图纸上螺纹（{label}）的深度或牙底尺寸无法唯一确定，"
-                    "请确认数值或提供 STEP 模型。"
+                    f"图纸上的螺纹（{label}）没有标清深度或牙底尺寸。"
+                    "麻烦确认一下具体数值，也可以直接发 STEP 模型。"
                 ),
                 affected_field="thread",
                 candidate_values=values,
@@ -842,7 +837,10 @@ def _drawing_customer_clarifications(
             _CustomerClarification(
                 key="drawing-needs-3d-model",
                 missing_input="3D模型",
-                question="请上传 STEP 格式 3D 模型，未注尺寸将按模型制作。",
+                question=(
+                    "另外，图纸注明未标尺寸要按 3D 模型制作，"
+                    "麻烦提供一下对应的 STEP 文件。"
+                ),
                 affected_field="drawing_3d_model",
                 evidence_refs=model_refs,
             )
@@ -853,7 +851,6 @@ def _drawing_customer_clarifications(
 
 @dataclass(frozen=True, slots=True)
 class _ModelSizeHypothesis:
-    label: str | None = None
     dimensions_mm: tuple[float, ...] = ()
     unit: str | None = None
     evidence_refs: tuple[str, ...] = ()
@@ -898,9 +895,7 @@ def _model_size_hypothesis(case: InquiryCaseSnapshot) -> _ModelSizeHypothesis:
             else values
         )
         display_unit = "inch" if unit in {"inch", "in"} else "mm"
-        label = f"{' × '.join(f'{value:g}' for value in values)} {display_unit}"
         return _ModelSizeHypothesis(
-            label=label,
             dimensions_mm=millimetres,
             unit=display_unit,
             evidence_refs=field.evidence_refs,
@@ -915,7 +910,6 @@ def _model_size_hypothesis(case: InquiryCaseSnapshot) -> _ModelSizeHypothesis:
             )
         )
         return _ModelSizeHypothesis(
-            label=f"最大标注约 {maximum:g}，按 mm 理解",
             dimensions_mm=(maximum, maximum, maximum),
             unit="mm",
             evidence_refs=evidence_refs,
@@ -1248,14 +1242,14 @@ def _tightest_tolerance(fields: Iterable[InquiryFieldSnapshot]) -> float | None:
 
 def _question_for(item: str) -> str | None:
     return {
-        "STEP模型": "请提供与当前图纸版本一致的 STEP 模型。",
-        "硬质阳极膜厚": "请确认硬质阳极的膜厚要求。",
-        "数量": "请告知本次询价数量。",
-        "期望交期": "请告知期望交期。",
-        "材料要求": "请确认材料牌号和状态。",
-        "表面处理": "请确认表面处理要求。",
-        "关键公差": "请确认关键尺寸和公差要求。",
-        "零件名称或用途": "请补充零件名称或用途。",
+        "STEP模型": "麻烦提供一下与当前图纸版本一致的 STEP 文件。",
+        "硬质阳极膜厚": "硬质阳极的膜厚需要按多少做？",
+        "数量": "这次大概需要多少件？",
+        "期望交期": "您希望什么时候交货？",
+        "材料要求": "材料牌号和状态麻烦再确认一下。",
+        "表面处理": "表面处理准备按什么要求做？",
+        "关键公差": "哪些尺寸和公差是您最关注、必须保证的？",
+        "零件名称或用途": "方便说一下零件名称或用途吗？",
     }.get(item)
 
 
@@ -1266,15 +1260,24 @@ def recommended_reply_for_customer_questions(
     has_internal_reviews: bool,
 ) -> str:
     if questions:
-        reply = "图纸分析已完成。为了继续核价，" + "".join(questions)
+        reply = (
+            "图纸我已经看过了。为了继续核价，还想跟您确认一下："
+            + " ".join(questions)
+        )
         if quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED or has_internal_reviews:
-            reply += "其余关键加工要求我们会在内部复核。"
+            reply += " 其他加工要求我们会在内部确认。"
         return reply
     if quote_status is QuoteAnalysisStatus.MANUAL_REQUIRED:
-        return "图纸分析已完成，但有关键内容需要工程人员复核，我们确认后尽快回复您。"
+        return (
+            "图纸我已经看过了，其中有几处需要工程人员再确认一下。"
+            "确认好后，我们会尽快回复您。"
+        )
     if has_internal_reviews:
-        return "图纸分析已完成，我们正在复核关键加工和检测要求，完成后尽快回复您。"
-    return "资料已基本齐全，我们正在进行核价，完成后尽快回复您。"
+        return (
+            "图纸我已经看过了，我们正在确认关键加工和检测要求，"
+            "确认好后会尽快回复您。"
+        )
+    return "资料基本齐了，我们正在核价，完成后尽快回复您。"
 
 
 def next_customer_question_reply(

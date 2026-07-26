@@ -2069,13 +2069,19 @@ class ConversationAgentTests(unittest.TestCase):
         )
         weight_question = ManufacturingCustomerQuestion(
             key="customer-question:drawing-weight-unit:affirmed",
-            text="请确认图纸重量单位按当前尺寸判断是 g；若为 kg 请指正。",
+            text=(
+                "图纸上的重量写的是 36.429。结合零件尺寸看，"
+                "我理解单位是克，请问对吗？如果是公斤，也请告诉我。"
+            ),
             affected_field="weight_unit",
             suggested_value="g",
         )
         drawing_question = ManufacturingCustomerQuestion(
             key="customer-question:drawing-unit:affirmed",
-            text="请确认图纸尺寸单位按当前尺寸判断是 mm；若为 inch 请指正。",
+            text=(
+                "图纸没有注明尺寸单位。结合图上的尺寸看，"
+                "我理解应该按毫米计算，请问对吗？如果是英寸，也请告诉我。"
+            ),
             affected_field="drawing_unit",
             suggested_value="mm",
         )
@@ -2200,6 +2206,142 @@ class ConversationAgentTests(unittest.TestCase):
                 field=RequirementField.WEIGHT_UNIT,
                 value="g",
                 source_message_id="message-manufacturing-choice-a",
+            ),
+            outcome.candidate_requirements,
+        )
+        self.assertEqual(
+            outcome.customer_confirmed_fields,
+            (RequirementField.WEIGHT_UNIT,),
+        )
+
+    def test_natural_weight_unit_confirmation_updates_the_previous_suggestion(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "好的，已经记下了。",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:natural-confirmation",
+            text=(
+                "图纸上的重量写的是 36.429。结合零件尺寸看，"
+                "我理解单位是克，请问对吗？如果是公斤，也请告诉我。"
+            ),
+            affected_field="weight_unit",
+            suggested_value="g",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-natural-weight-confirmation",
+                inquiry_id="inquiry-natural-weight-confirmation",
+                message_id="message-natural-weight-confirmation",
+                message_text="对的，按克就行",
+                history=(
+                    ConversationMessage(
+                        message_id="message-previous-natural-question",
+                        role=ConversationRole.ASSISTANT,
+                        text=question.text,
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-natural-confirmation",
+                    quote_status="preliminary_ready",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位",),
+                    customer_questions=(question.text,),
+                    internal_reviews=(),
+                    recommended_reply=question.text,
+                    customer_question_contexts=(question,),
+                ),
+                sent_manufacturing_question_keys=(question.key,),
+            )
+        )
+
+        self.assertIn(
+            CandidateRequirement(
+                field=RequirementField.WEIGHT_UNIT,
+                value="g",
+                source_message_id="message-natural-weight-confirmation",
+            ),
+            outcome.candidate_requirements,
+        )
+        self.assertEqual(
+            outcome.customer_confirmed_fields,
+            (RequirementField.WEIGHT_UNIT,),
+        )
+
+    def test_natural_weight_unit_correction_uses_the_customer_value(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "好的，已经记下了。",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:natural-correction",
+            text=(
+                "图纸上的重量写的是 36.429。结合零件尺寸看，"
+                "我理解单位是克，请问对吗？如果是公斤，也请告诉我。"
+            ),
+            affected_field="weight_unit",
+            suggested_value="g",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-natural-weight-correction",
+                inquiry_id="inquiry-natural-weight-correction",
+                message_id="message-natural-weight-correction",
+                message_text="不是克，是公斤",
+                history=(
+                    ConversationMessage(
+                        message_id="message-previous-natural-correction",
+                        role=ConversationRole.ASSISTANT,
+                        text=question.text,
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-natural-correction",
+                    quote_status="preliminary_ready",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位",),
+                    customer_questions=(question.text,),
+                    internal_reviews=(),
+                    recommended_reply=question.text,
+                    customer_question_contexts=(question,),
+                ),
+                sent_manufacturing_question_keys=(question.key,),
+            )
+        )
+
+        self.assertIn(
+            CandidateRequirement(
+                field=RequirementField.WEIGHT_UNIT,
+                value="kg",
+                source_message_id="message-natural-weight-correction",
             ),
             outcome.candidate_requirements,
         )
@@ -2344,9 +2486,13 @@ class ConversationAgentTests(unittest.TestCase):
                 }"""
             )
         )
+        question = (
+            "图纸上的重量写的是 36.429。结合零件尺寸看，"
+            "我理解单位是克，请问对吗？如果是公斤，也请告诉我。"
+        )
         recommended_reply = (
-            "图纸分析已完成。为了继续核价，"
-            "请确认图纸中重量 36.429 的单位是 g 还是 kg。"
+            "图纸我已经看过了。为了继续核价，还想跟您确认一下："
+            + question
         )
 
         outcome = conversation_agent(model).handle(
@@ -2363,9 +2509,7 @@ class ConversationAgentTests(unittest.TestCase):
                     cost_drivers=("材料", "机时", "表面处理"),
                     risks=(),
                     missing_inputs=("重量单位",),
-                    customer_questions=(
-                        "请确认图纸中重量 36.429 的单位是 g 还是 kg。",
-                    ),
+                    customer_questions=(question,),
                     internal_reviews=(),
                     recommended_reply=recommended_reply,
                 ),
@@ -2375,6 +2519,9 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertEqual(outcome.draft_response, recommended_reply)
+        self.assertNotIn("请选择", outcome.draft_response)
+        self.assertNotIn("A.", outcome.draft_response)
+        self.assertNotIn("B.", outcome.draft_response)
         self.assertIn("manufacturing_customer_question", outcome.reason_codes)
 
     def test_manufacturing_questions_are_sent_once_by_stable_server_key(self) -> None:

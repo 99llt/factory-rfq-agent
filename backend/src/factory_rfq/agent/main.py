@@ -1704,6 +1704,17 @@ _CHOICE_B = re.compile(
     r"\s*[。.!！]?\s*$",
     re.IGNORECASE,
 )
+_EXPLICIT_WEIGHT_UNIT = re.compile(
+    r"(?<![A-Za-z])kg(?![A-Za-z])|公斤|千克|"
+    r"(?<![A-Za-z])g(?![A-Za-z])|克",
+    re.IGNORECASE,
+)
+_EXPLICIT_DRAWING_UNIT = re.compile(
+    r"(?<![A-Za-z])(?:inches|inch|in)(?![A-Za-z])|英寸|"
+    r"(?<![A-Za-z])mm(?![A-Za-z])|毫米",
+    re.IGNORECASE,
+)
+_NEGATED_UNIT_PREFIX = re.compile(r"(?:不是|并非|不按)\s*$")
 _MANUFACTURING_AFFECTED_FIELD_MAP = {
     "drawing_unit": RequirementField.DRAWING_UNIT,
     "weight_unit": RequirementField.WEIGHT_UNIT,
@@ -1724,7 +1735,7 @@ def _affirmed_manufacturing_candidates(
         if _CHOICE_B.fullmatch(turn.message_text) is not None
         else None
     )
-    if analysis is None or selection is None:
+    if analysis is None:
         return ()
     latest_assistant = next(
         (
@@ -1748,7 +1759,6 @@ def _affirmed_manufacturing_candidates(
         if (
             question.key not in sent_keys
             or question.affected_field is None
-            or question.suggested_value is None
             or re.sub(r"\s+", "", question.text).casefold()
             not in normalized_previous_reply
         ):
@@ -1758,13 +1768,22 @@ def _affirmed_manufacturing_candidates(
         )
         if field is None:
             continue
+        explicit_value = _explicit_manufacturing_value(
+            field,
+            turn.message_text,
+        )
         selected_value = (
-            question.suggested_value
+            explicit_value
+            if explicit_value is not None
+            else question.suggested_value
             if selection == "suggested"
             else _alternative_manufacturing_value(
                 field,
                 question.suggested_value,
             )
+            if selection == "alternative"
+            and question.suggested_value is not None
+            else None
         )
         if selected_value is None:
             continue
@@ -1782,6 +1801,38 @@ def _affirmed_manufacturing_candidates(
         for field in field_order
         if len(values_by_field[field]) == 1
     )
+
+
+def _explicit_manufacturing_value(
+    field: RequirementField,
+    message_text: str,
+) -> str | None:
+    pattern = (
+        _EXPLICIT_WEIGHT_UNIT
+        if field is RequirementField.WEIGHT_UNIT
+        else _EXPLICIT_DRAWING_UNIT
+        if field is RequirementField.DRAWING_UNIT
+        else None
+    )
+    if pattern is None:
+        return None
+    match = next(
+        (
+            item
+            for item in reversed(tuple(pattern.finditer(message_text)))
+            if _NEGATED_UNIT_PREFIX.search(
+                message_text[max(0, item.start() - 4) : item.start()]
+            )
+            is None
+        ),
+        None,
+    )
+    if match is None:
+        return None
+    value = match.group(0).casefold()
+    if field is RequirementField.WEIGHT_UNIT:
+        return "kg" if value in {"kg", "公斤", "千克"} else "g"
+    return "inch" if value in {"in", "inch", "inches", "英寸"} else "mm"
 
 
 def _alternative_manufacturing_value(
@@ -1869,9 +1920,12 @@ def _manufacturing_reply_for(
             (),
             (),
         )
-    reply = "图纸分析已完成。为了继续核价，" + "".join(questions[:2])
+    reply = (
+        "图纸我已经看过了。为了继续核价，还想跟您确认一下："
+        + " ".join(questions[:2])
+    )
     if manufacturing.quote_status == "manual_required" or manufacturing.internal_reviews:
-        reply += "其余关键加工要求我们会在内部复核。"
+        reply += " 其他加工要求我们会在内部确认。"
     return reply, questions[:2], keys
 
 

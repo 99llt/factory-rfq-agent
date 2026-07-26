@@ -148,7 +148,7 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertIn("硬质阳极膜厚", result.missing_inputs)
         self.assertLessEqual(len(result.customer_questions), 2)
         self.assertFalse(any("M42" in item for item in result.internal_reviews))
-        self.assertIn("图纸分析已完成", result.recommended_reply)
+        self.assertIn("图纸我已经看过了", result.recommended_reply)
         self.assertEqual(result.case_fingerprint, case.input_fingerprint)
         self.assertEqual(result.source_message_id, "message-002")
         self.assertEqual(result.source_analysis_revision_id, "drawing-revision-001")
@@ -216,8 +216,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
 
         self.assertEqual(len(result.customer_questions), 6)
-        self.assertIn("请补充零件名称或用途。", result.customer_questions)
-        self.assertIn("请告知期望交期。", result.customer_questions)
+        self.assertIn("方便说一下零件名称或用途吗？", result.customer_questions)
+        self.assertIn("您希望什么时候交货？", result.customer_questions)
 
     def test_uncertain_drawing_facts_do_not_change_the_quote_brief(self) -> None:
         case = InquiryCaseSnapshot(
@@ -486,8 +486,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
 
         self.assertIn("重量单位", result.missing_inputs)
         self.assertIn(
-            "图纸上重量为 36.429，现有尺寸信息不足以可靠排除单位。"
-            "请选择：A. g（克）；B. kg（千克）。",
+            "图纸上的重量写的是 36.429，但没有注明单位。"
+            "请问是克还是公斤？",
             result.customer_questions,
         )
         self.assertFalse(
@@ -553,8 +553,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
 
         self.assertIn(
-            "图纸上重量为 36.429。模型结合已识别尺寸（70 × 100 × 30 mm）"
-            "判断单位更可能是 g（克）。请选择：A. 确认按 g；B. 改为 kg。",
+            "图纸上的重量写的是 36.429。结合零件尺寸看，"
+            "我理解单位是克，请问对吗？如果是公斤，也请告诉我。",
             result.customer_questions,
         )
         weight_work = next(
@@ -569,7 +569,7 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
             ("drawing:weight:size", "drawing:model-size:1"),
         )
 
-    def test_dimension_clusters_allow_a_g_guess_with_explicit_customer_choices(
+    def test_dimension_clusters_allow_a_natural_conditional_g_question(
         self,
     ) -> None:
         case = InquiryCaseSnapshot(
@@ -621,10 +621,15 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
 
         self.assertIn(
-            "图纸上重量为 36.429。模型结合已识别尺寸（最大标注约 46.8，"
-            "按 mm 理解）判断单位更可能是 g（克）。"
-            "请选择：A. 确认按 g；B. 改为 kg。",
+            "图纸上的重量写的是 36.429。结合零件尺寸看，"
+            "我理解单位是克，请问对吗？如果是公斤，也请告诉我。",
             result.customer_questions,
+        )
+        self.assertFalse(
+            any(
+                "请选择" in question or "A." in question or "B." in question
+                for question in result.customer_questions
+            )
         )
         weight_work = next(
             item
@@ -818,8 +823,7 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
 
         self.assertIn("图纸尺寸单位", result.missing_inputs)
         self.assertIn(
-            "图纸未明确标注尺寸单位，现有尺寸信息不足以可靠排除单位。"
-            "请选择：A. mm；B. inch。",
+            "图纸没有注明尺寸单位，请问图上的尺寸是毫米还是英寸？",
             result.customer_questions,
         )
         self.assertFalse(
@@ -895,8 +899,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
 
         self.assertIn(
-            "模型结合已识别尺寸（70 × 100 × 30 mm）判断图纸单位更可能是 mm。"
-            "请选择：A. 确认按 mm；B. 改为 inch。",
+            "图纸没有注明尺寸单位。结合图上的尺寸看，"
+            "我理解应该按毫米计算，请问对吗？如果是英寸，也请告诉我。",
             result.customer_questions,
         )
         question = next(
@@ -1183,7 +1187,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         without_step = module.analyze(InquiryCaseSnapshot(**base_kwargs))
         self.assertIn("3D模型", without_step.missing_inputs)
         self.assertIn(
-            "请上传 STEP 格式 3D 模型，未注尺寸将按模型制作。",
+            "另外，图纸注明未标尺寸要按 3D 模型制作，"
+            "麻烦提供一下对应的 STEP 文件。",
             without_step.customer_questions,
         )
 

@@ -365,6 +365,50 @@ function candidateDisplay(candidate: StoredDrawingReviewCandidate, field: string
   return field ? readableDrawingValue(field, candidate.value) : candidate.value;
 }
 
+export function compactDrawingReviewCandidates(
+  candidates: StoredDrawingReviewCandidate[],
+  field: string | null,
+) {
+  const compacted = new Map<string, StoredDrawingReviewCandidate>();
+  for (const candidate of candidates) {
+    const display = candidateDisplay(candidate, field);
+    const key = display
+      .normalize("NFKC")
+      .toLocaleLowerCase("zh-CN")
+      .replace(/[\s，,；;。.、/()（）]+/gu, "");
+    const existing = compacted.get(key);
+    if (!existing) {
+      compacted.set(key, candidate);
+      continue;
+    }
+    const evidence = [...new Map(
+      [...existing.evidence, ...candidate.evidence]
+        .map((item) => [item.reference, item]),
+    ).values()];
+    const confidenceValues = [existing.confidence, candidate.confidence]
+      .filter((value): value is number => value !== null);
+    compacted.set(key, {
+      ...existing,
+      confidence: confidenceValues.length > 0 ? Math.max(...confidenceValues) : null,
+      evidence,
+    });
+  }
+  return [...compacted.values()];
+}
+
+export function drawingReviewEvidenceText(
+  candidates: StoredDrawingReviewCandidate[],
+  field: string | null,
+) {
+  return compactDrawingReviewCandidates(candidates, field).map((candidate) => {
+    const pages = [...new Set(candidate.evidence.map((item) => item.page))];
+    const source = pages.length > 0
+      ? `（图纸第 ${pages.join("、")} 页）`
+      : "";
+    return `${candidateDisplay(candidate, field)}${source}`;
+  }).join("\n");
+}
+
 function acceptsAll(item: StoredDrawingReviewItem) {
   return item.candidates.length > 1 && item.resolutionMode === "accept_candidates";
 }
@@ -457,7 +501,10 @@ function ReviewEvidenceModal({ entry, close, loadEvidence }: { entry: ReviewEntr
   }
   const candidatesWithEvidence = entry.item.candidates.filter((candidate) => candidate.evidence.length > 0);
   const evidence = candidatesWithEvidence[0]?.evidence[0] ?? null;
-  const evidenceText = candidatesWithEvidence.map((candidate) => `${candidateDisplay(candidate, entry.item.affectedField)}\n${candidate.evidence.map((item) => `第 ${item.page} 页：${item.excerpt}`).join("\n")}`).join("\n\n");
+  const evidenceText = drawingReviewEvidenceText(
+    candidatesWithEvidence,
+    entry.item.affectedField,
+  );
   return <div className="qa-modal-mask qa-show" onClick={(event) => { if (event.target === event.currentTarget) close(); }}><div className="qa-modal"><h3>{text.title}</h3><div className="qa-m-sub">{evidence ? `第 ${evidence.page} 页 · ${text.basis}` : text.basis}</div><pre>{evidenceText || "没有可显示的原图文字。"}</pre><EvidencePreview analysis={entry.analysis} evidence={evidence} loadEvidence={loadEvidence} /><div className="qa-m-ops"><button className="qa-btn" type="button" onClick={close}>关闭</button></div></div></div>;
 }
 
@@ -650,7 +697,10 @@ export function QuoteReviewWorkbench({
     }
     const drawing: ReviewEntry[] = [...drawingGroups.entries()].map(([key, members]) => {
       const first = members[0];
-      const candidates = [...new Map(members.flatMap((member) => member.item.candidates).map((candidate) => [candidate.id, candidate])).values()];
+      const candidates = compactDrawingReviewCandidates(
+        members.flatMap((member) => member.item.candidates),
+        first.item.affectedField,
+      );
       const item = {
         ...first.item,
         candidates,

@@ -1050,8 +1050,20 @@ def _canonical_value(kind: DrawingFactKind, value: str) -> str:
     if kind is DrawingFactKind.SURFACE_TREATMENT:
         normalized = _canonical_surface_treatment(normalized)
     elif kind is DrawingFactKind.THREAD:
-        normalized = re.sub(r"(?<=[0-9m])\s*[x×*]\s*(?=[0-9m])", "×", normalized)
-        normalized = re.sub(r"\s+", "", normalized)
+        callout = normalize_thread_callout(value)
+        normalized = (
+            callout.casefold()
+            if callout is not None
+            else re.sub(
+                r"\s+",
+                "",
+                re.sub(
+                    r"(?<=[0-9m])\s*[x×*]\s*(?=[0-9m])",
+                    "×",
+                    normalized,
+                ),
+            )
+        )
     elif kind is DrawingFactKind.MATERIAL:
         normalized = re.sub(r"[\W_]+", "", normalized)
     elif kind in {DrawingFactKind.DECLARED_UNIT, DrawingFactKind.CAD_UNIT}:
@@ -1071,6 +1083,104 @@ def _canonical_value(kind: DrawingFactKind, value: str) -> str:
     elif kind is DrawingFactKind.SURFACE_ROUGHNESS:
         normalized = re.sub(r"\s+", "", normalized)
     return normalized
+
+
+_METRIC_THREAD_CALLOUT_PATTERN = re.compile(
+    r"^(?P<count>\d+×)?"
+    r"(?P<diameter>M\d+(?:\.\d+)?)"
+    r"(?:×(?P<lead>\d+(?:\.\d+)?))?"
+    r"(?:\(P(?P<pitch>\d+(?:\.\d+)?)\))?"
+    r"-(?P<tolerance>\d+[HhGg])"
+    r"(?:/(?P<chamfer>\d+(?:\.\d+)?)×45(?:°|DEG)?)?$",
+    re.IGNORECASE,
+)
+_METRIC_THREAD_STEM_PATTERN = re.compile(
+    r"^(?P<count>\d+×)?"
+    r"(?P<diameter>M\d+(?:\.\d+)?)"
+    r"(?:×(?P<lead>\d+(?:\.\d+)?))?",
+    re.IGNORECASE,
+)
+
+
+def _compact_thread_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", value).strip()
+    normalized = normalized.translate(str.maketrans("–—−", "---"))
+    normalized = re.sub(r"(?<=\d),(?=\d)", ".", normalized)
+    normalized = re.sub(
+        r"(?<=[0-9M])\s*[xX×*]\s*(?=[0-9M])",
+        "×",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    normalized = re.sub(r"\s+", "", normalized)
+    return normalized.removesuffix("*")
+
+
+def normalize_thread_callout(value: str) -> str | None:
+    """Return one strict, owner-facing metric-thread callout.
+
+    Malformed OCR such as ``M42x4P11-6g`` intentionally stays unparsed; callers
+    may retain it as raw evidence while preferring a valid callout for the same
+    thread stem.
+    """
+
+    match = _METRIC_THREAD_CALLOUT_PATTERN.fullmatch(_compact_thread_text(value))
+    if match is None:
+        return None
+    count = match.group("count") or ""
+    diameter = match.group("diameter").upper()
+    lead = f"×{match.group('lead')}" if match.group("lead") else ""
+    pitch = f"(P{match.group('pitch')})" if match.group("pitch") else ""
+    tolerance = match.group("tolerance")
+    chamfer = (
+        f"/{match.group('chamfer')}×45°"
+        if match.group("chamfer")
+        else ""
+    )
+    return f"{count}{diameter}{lead}{pitch}-{tolerance}{chamfer}"
+
+
+def thread_callout_stem(value: str) -> str | None:
+    """Return the count/diameter/lead identity used to spot OCR lookalikes."""
+
+    match = _METRIC_THREAD_STEM_PATTERN.match(_compact_thread_text(value))
+    if match is None:
+        return None
+    lead = f"×{match.group('lead')}" if match.group("lead") else ""
+    return (
+        f"{match.group('count') or ''}{match.group('diameter')}{lead}"
+    ).casefold()
+
+
+def normalized_thread_candidate_values(
+    values: Sequence[str],
+) -> tuple[str, ...]:
+    """Collapse equivalent OCR spellings without promoting malformed lookalikes."""
+
+    prepared = tuple(
+        (
+            value.strip(),
+            normalize_thread_callout(value),
+            thread_callout_stem(value),
+        )
+        for value in values
+        if value.strip()
+    )
+    valid_stems = {
+        stem
+        for _, normalized, stem in prepared
+        if normalized is not None and stem is not None
+    }
+    unique: dict[str, str] = {}
+    for raw, normalized, stem in prepared:
+        if normalized is None and stem is not None and stem in valid_stems:
+            continue
+        display = normalized or raw
+        unique.setdefault(
+            canonical_fact_value(DrawingFactKind.THREAD, display),
+            display,
+        )
+    return tuple(unique.values())
 
 
 _THREAD_DESIGNATION_PATTERN = re.compile(

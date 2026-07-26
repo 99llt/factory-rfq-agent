@@ -258,7 +258,11 @@ class DrawingPartSummaryTests(unittest.TestCase):
         self.assertEqual(weight.lines, ("36.429（单位待确认）",))
         self.assertEqual(
             threads.lines,
-            ("2×M2.5-6H（待确认）", "M42×4(P1)-6g（待确认）", "M43×0.5-6H（待确认）"),
+            (
+                "2×M2.5-6H/0.25×45°（待确认）",
+                "M42×4(P1)-6g（待确认）",
+                "M43×0.5-6H/0.4×45°（待确认）",
+            ),
         )
         self.assertTrue(any("44 h9" in line for line in tolerances.lines))
         self.assertTrue(any("0.05 mm 级" in line for line in tolerances.lines))

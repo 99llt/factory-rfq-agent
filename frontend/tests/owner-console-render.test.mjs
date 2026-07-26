@@ -368,6 +368,39 @@ test("scope uncertain 多候选按非互斥事实展示并提供一次性全部�
   assert.doesNotMatch(source, /submit\("manual_value"[\s\S]{0,240}candidates\.map[\s\S]{0,160}\.join\(/);
 });
 
+test("螺纹证据页只显示三个归一化规格且不重复原始 OCR", async () => {
+  const { compactDrawingReviewCandidates, drawingReviewEvidenceText } = await loadQuoteModule();
+  const candidate = (id, value, excerpt) => ({
+    id,
+    value,
+    confidence: 0.8,
+    subjectRef: null,
+    subjectLabel: null,
+    subjectStatus: "unknown",
+    evidence: [{
+      reference: `drawing:${id}`,
+      page: 1,
+      line: 1,
+      kind: "text",
+      excerpt,
+      normalizedBoundingBox: null,
+    }],
+  });
+  const compacted = compactDrawingReviewCandidates([
+    candidate("m43-a", "M43×0.5-6H/0.4×45°", "M43×0.5-6H/0.4×45°"),
+    candidate("m43-b", "M43×0.5-6H/0.4×45°", "M43x0.5-6H/0.4x45°"),
+    candidate("m42", "M42×4(P1)-6g", "M42×4(P1)-6g"),
+    candidate("m25", "2×M2.5-6H/0.25×45°", "2xM2.5-6H/0.25x45°"),
+  ], "thread");
+
+  assert.equal(compacted.length, 3);
+  const text = drawingReviewEvidenceText(compacted, "thread");
+  assert.equal((text.match(/M43/g) ?? []).length, 1);
+  assert.equal((text.match(/M42/g) ?? []).length, 1);
+  assert.equal((text.match(/M2\.5/g) ?? []).length, 1);
+  assert.doesNotMatch(text, /P11|第 1 页：|M43x|2xM2\.5/);
+});
+
 test("没有报价工作区时默认页不回退展示制造分析噪声", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);
@@ -582,7 +615,7 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
   assert.match(html, /报价阻塞 1/);
   assert.match(html, /零件事实卡/);
   assert.match(html, /约 46.8 × 46.5 mm/);
-  assert.match(html, /M42，螺距 4（P1）；公差 6g/);
+  assert.match(html, /M42，导程 4；螺距 1；公差 6g/);
   assert.match(html, /黑色硬质阳极氧化/);
   assert.match(html, /预计毛坯/);
   assert.match(html, /工艺路线/);
@@ -597,7 +630,7 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
   assert.match(html, />发送</);
   assert.match(html, /技术追溯/);
   assert.doesNotMatch(html, /询单老板后台|老板待办|运行记录 \/ 评价重放|Token 用量/);
-  assert.equal((html.match(/M42，螺距 4（P1）；公差 6g/g) ?? []).length, 1);
+  assert.equal((html.match(/M42，导程 4；螺距 1；公差 6g/g) ?? []).length, 1);
   assert.doesNotMatch(html, /核心结论|主要成本驱动|主要制造风险|Agent 节点日志/);
 });
 

@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from hashlib import sha256
 
-from factory_rfq.drawing.fact_coordination import canonical_fact_value
+from factory_rfq.drawing.fact_coordination import (
+    canonical_fact_value,
+    normalize_thread_callout,
+    thread_callout_stem,
+)
 from factory_rfq.drawing.model import DrawingFactKind
 
 from .contracts import (
@@ -134,7 +138,12 @@ def plan_drawing_review_carry_forward(
                             candidate_id=candidate_id,
                             subject_ref=accepted_by_id[candidate_id].subject_ref,
                             subject_label=accepted_by_id[candidate_id].subject_label,
-                            candidate_value=target_candidates[candidate_id].value,
+                            candidate_value=(
+                                accepted_by_id[candidate_id].candidate_value
+                                if target.affected_field
+                                == DrawingFactKind.THREAD.value
+                                else target_candidates[candidate_id].value
+                            ),
                         )
                         for candidate_id in sorted(target_candidates)
                     ),
@@ -171,7 +180,11 @@ def plan_drawing_review_carry_forward(
                 reason_code="exact_review_item_candidate_and_value",
                 target_review_item=target,
                 candidate_id=candidate.id,
-                resolved_value=candidate.value,
+                resolved_value=(
+                    decision.resolved_value
+                    if target.affected_field == DrawingFactKind.THREAD.value
+                    else candidate.value
+                ),
             )
         )
     return tuple(plans)
@@ -360,7 +373,7 @@ def drawing_review_items(
 ) -> tuple[DrawingReviewItemSnapshot, ...]:
     """Expose current review items and safely adapt legacy confirmation facts."""
 
-    items = list(analysis.review_items)
+    items = [_normalize_thread_review_item(item) for item in analysis.review_items]
     for fact in analysis.facts:
         if not fact.requires_owner_confirmation or _legacy_fact_is_covered(fact, items):
             continue
@@ -434,6 +447,81 @@ def drawing_review_items(
             )
         )
     return tuple(_merge_part_scoped_items(analysis, items))
+
+
+def _normalize_thread_review_item(
+    item: DrawingReviewItemSnapshot,
+) -> DrawingReviewItemSnapshot:
+    if item.affected_field != DrawingFactKind.THREAD.value or not item.candidates:
+        return item
+    normalized_by_id = {
+        candidate.id: normalize_thread_callout(candidate.value)
+        for candidate in item.candidates
+    }
+    valid_stems = {
+        stem
+        for candidate in item.candidates
+        if normalized_by_id[candidate.id] is not None
+        if (stem := thread_callout_stem(candidate.value)) is not None
+    }
+    candidates_by_value: dict[str, DrawingReviewCandidateSnapshot] = {}
+    for candidate in item.candidates:
+        normalized = normalized_by_id[candidate.id]
+        stem = thread_callout_stem(candidate.value)
+        if normalized is None and stem is not None and stem in valid_stems:
+            continue
+        display_value = normalized or candidate.value.strip()
+        canonical = canonical_fact_value(DrawingFactKind.THREAD, display_value)
+        prepared = replace(candidate, value=display_value)
+        existing = candidates_by_value.get(canonical)
+        candidates_by_value[canonical] = (
+            prepared
+            if existing is None
+            else _merge_review_candidates(existing, prepared)
+        )
+    candidates = tuple(candidates_by_value.values())
+    resolution_mode = item.resolution_mode
+    if len(candidates) == 1 and resolution_mode in {
+        "accept_candidates",
+        "choose_one",
+    }:
+        resolution_mode = "confirm_candidate"
+    return replace(
+        item,
+        candidates=candidates,
+        resolution_mode=resolution_mode,
+    )
+
+
+def _merge_review_candidates(
+    first: DrawingReviewCandidateSnapshot,
+    second: DrawingReviewCandidateSnapshot,
+) -> DrawingReviewCandidateSnapshot:
+    evidence = tuple(
+        {
+            item.ref: item
+            for item in (*first.evidence, *second.evidence)
+        }.values()
+    )
+    confidence_values = tuple(
+        value
+        for value in (first.confidence, second.confidence)
+        if value is not None
+    )
+    subject_rank = {"unknown": 0, "hint": 1, "confirmed": 2}
+    subject_source = (
+        second
+        if subject_rank[second.subject_status] > subject_rank[first.subject_status]
+        else first
+    )
+    return replace(
+        first,
+        confidence=max(confidence_values) if confidence_values else None,
+        evidence=evidence,
+        subject_ref=subject_source.subject_ref,
+        subject_label=subject_source.subject_label,
+        subject_status=subject_source.subject_status,
+    )
 
 
 def _merge_part_scoped_items(

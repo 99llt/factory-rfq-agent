@@ -13,6 +13,8 @@ from typing import cast
 from uuid import uuid4
 
 from factory_rfq.domain.model import ArchivedAttachmentRef, InquiryView
+from factory_rfq.drawing.fact_coordination import canonical_fact_value
+from factory_rfq.drawing.model import DrawingFactKind
 from factory_rfq.manufacturing.contracts import (
     ManualWorkItem,
     ManualWorkState,
@@ -1501,6 +1503,7 @@ class TrialWorkspace:
                     message_id=command.message_id,
                     review_item_id=command.review_item_id,
                     revision_id=existing_revision_id,
+                    candidate_ids=_drawing_review_command_candidate_ids(command),
                 )
                 if _same_drawing_review_decision(existing, command, review_item):
                     return existing
@@ -1526,6 +1529,7 @@ class TrialWorkspace:
                 message_id=command.message_id,
                 review_item_id=command.review_item_id,
                 revision_id=active_revision.id,
+                candidate_ids=_drawing_review_command_candidate_ids(command),
             )
 
             candidates = {item.id: item for item in review_item.candidates}
@@ -3712,26 +3716,18 @@ class TrialWorkspace:
                 message_id=decision.message_id,
                 review_item_id=decision.review_item_id,
                 revision_id=analysis_revision_id,
+                candidate_ids=_drawing_review_decision_candidate_ids(decision),
             )
             if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
                 normalized_assignments = _normalize_accepted_drawing_review_candidates(
                     review_item,
                     decision.accepted_candidates,
                 )
-                replay_assignments = tuple(
-                    replace(
-                        assignment,
-                        candidate_value=normalized.candidate_value,
-                    )
-                    if assignment.candidate_value is None
-                    else assignment
-                    for assignment, normalized in zip(
-                        decision.accepted_candidates,
-                        normalized_assignments,
-                        strict=True,
-                    )
-                )
-                if replay_assignments != normalized_assignments:
+                if not _drawing_review_assignments_match(
+                    review_item,
+                    decision.accepted_candidates,
+                    normalized_assignments,
+                ):
                     raise ValueError(
                         "drawing review accepted candidates are not normalized"
                     )
@@ -3748,7 +3744,11 @@ class TrialWorkspace:
                     raise ValueError(
                         "drawing review candidate does not belong to the item"
                     )
-                if decision.resolved_value != candidate.value:
+                if not _drawing_review_candidate_values_match(
+                    review_item.affected_field,
+                    decision.resolved_value,
+                    candidate.value,
+                ):
                     raise ValueError(
                         "drawing review resolved value does not match its candidate"
                     )
@@ -5362,6 +5362,7 @@ def _find_drawing_review_item(
     message_id: str,
     review_item_id: str,
     revision_id: str,
+    candidate_ids: frozenset[str] = frozenset(),
 ) -> DrawingReviewItemSnapshot:
     revision = _drawing_analysis_revision_by_id(state, message_id, revision_id)
     matches = tuple(
@@ -5374,7 +5375,19 @@ def _find_drawing_review_item(
         raise KeyError(review_item_id)
     if len(matches) > 1:
         raise ValueError("drawing review item identity is not unique on the message")
-    return matches[0]
+    selected = matches[0]
+    if not candidate_ids:
+        return selected
+    raw_matches = tuple(
+        item
+        for analysis in revision.analyses
+        for item in analysis.review_items
+        if item.id == review_item_id
+        and candidate_ids <= {candidate.id for candidate in item.candidates}
+    )
+    if len(raw_matches) == 1:
+        return raw_matches[0]
+    return selected
 
 
 def _drawing_analysis_revisions(
@@ -5735,6 +5748,32 @@ def _same_drawing_review_decision(
     )
 
 
+def _drawing_review_command_candidate_ids(
+    command: DrawingReviewDecisionInput,
+) -> frozenset[str]:
+    return frozenset(
+        candidate_id
+        for candidate_id in (
+            command.candidate_id,
+            *(item.candidate_id for item in command.accepted_candidates),
+        )
+        if candidate_id is not None
+    )
+
+
+def _drawing_review_decision_candidate_ids(
+    decision: DrawingReviewDecision,
+) -> frozenset[str]:
+    return frozenset(
+        candidate_id
+        for candidate_id in (
+            decision.candidate_id,
+            *(item.candidate_id for item in decision.accepted_candidates),
+        )
+        if candidate_id is not None
+    )
+
+
 def _normalize_accepted_drawing_review_candidates(
     review_item: DrawingReviewItemSnapshot,
     assignments: tuple[AcceptedDrawingReviewCandidate, ...],
@@ -5772,6 +5811,53 @@ def _normalize_accepted_drawing_review_candidates(
     if len(set(subject_refs)) != len(subject_refs):
         raise ValueError("accepted candidates must identify different subjects")
     return tuple(normalized)
+
+
+def _drawing_review_assignments_match(
+    review_item: DrawingReviewItemSnapshot,
+    persisted: tuple[AcceptedDrawingReviewCandidate, ...],
+    normalized: tuple[AcceptedDrawingReviewCandidate, ...],
+) -> bool:
+    if len(persisted) != len(normalized):
+        return False
+    for actual, expected in zip(persisted, normalized, strict=True):
+        if (
+            actual.candidate_id != expected.candidate_id
+            or actual.subject_ref != expected.subject_ref
+            or actual.subject_label != expected.subject_label
+        ):
+            return False
+        if actual.candidate_value is not None and not (
+            _drawing_review_candidate_values_match(
+                review_item.affected_field,
+                actual.candidate_value,
+                expected.candidate_value,
+            )
+        ):
+            return False
+    return True
+
+
+def _drawing_review_candidate_values_match(
+    affected_field: str | None,
+    left: str | None,
+    right: str | None,
+) -> bool:
+    if left == right:
+        return True
+    if (
+        left is None
+        or right is None
+        or affected_field != DrawingFactKind.THREAD.value
+    ):
+        return False
+    return canonical_fact_value(
+        DrawingFactKind.THREAD,
+        left,
+    ) == canonical_fact_value(
+        DrawingFactKind.THREAD,
+        right,
+    )
 
 
 def _stable_drawing_review_subject_ref(

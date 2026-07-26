@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 
-from .fact_coordination import canonical_fact_value
+from .fact_coordination import canonical_fact_value, normalize_thread_callout
 from .model import DrawingFactKind
 
 _KEY_TOLERANCE_LIMIT_MM = 0.1
@@ -367,6 +367,9 @@ def _control_frame_candidate(
 
 
 def _quote_thread_value(value: str) -> str:
+    normalized = normalize_thread_callout(value)
+    if normalized is not None:
+        return normalized
     match = _THREAD_VALUE.search(value)
     if match is None:
         return ""
@@ -374,6 +377,9 @@ def _quote_thread_value(value: str) -> str:
 
 
 def _normalize_thread_value(value: str) -> str:
+    strict = normalize_thread_callout(value)
+    if strict is not None:
+        return strict
     normalized = " ".join(value.split()).replace(",", ".")
     normalized = re.sub(r"(?<=\d)\s*[xX*]\s*(?=M|\d)", "×", normalized)
     normalized = re.sub(r"\s*-\s*", "-", normalized)

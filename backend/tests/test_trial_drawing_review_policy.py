@@ -664,6 +664,84 @@ class TrialDrawingReviewPolicyTests(unittest.TestCase):
         effective = resolve_drawing_reviews((("message-001", analysis),), ())
         self.assertTrue(all(item.blocks_quote for item in effective))
 
+    def test_thread_reviews_collapse_ocr_spellings_and_reject_a_malformed_duplicate(
+        self,
+    ) -> None:
+        def candidate(identifier: str, value: str) -> DrawingReviewCandidateSnapshot:
+            return DrawingReviewCandidateSnapshot(
+                id=identifier,
+                value=value,
+                confidence=0.8,
+            )
+
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-thread-spellings",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=(),
+            parser_version="fixture-v3",
+            review_items=(
+                DrawingReviewItemSnapshot(
+                    id="review-thread-m43",
+                    review_type=DrawingReviewType.UNCERTAIN,
+                    code="drawing_fact_scope_uncertain",
+                    severity="warning",
+                    affected_field="thread",
+                    candidates=(
+                        candidate("candidate-m43-text", "M43×0.5-6H/0.4×45°"),
+                        candidate("candidate-m43-vision", "M43x0.5-6H/0.4x45°"),
+                    ),
+                    relation="scope_uncertain",
+                    resolution_mode="accept_candidates",
+                ),
+                DrawingReviewItemSnapshot(
+                    id="review-thread-all",
+                    review_type=DrawingReviewType.UNCERTAIN,
+                    code="drawing_fact_scope_uncertain",
+                    severity="warning",
+                    affected_field="thread",
+                    candidates=(
+                        candidate("candidate-m25-text", "2×M2,5-6H/0,25×45°*"),
+                        candidate("candidate-m42-bad-ocr", "M42x4P11-6g"),
+                        candidate("candidate-m43-text-again", "M43×0.5-6H/0.4×45°"),
+                        candidate("candidate-m42-valid", "M42×4(P1)-6g"),
+                        candidate("candidate-m25-vision", "2xM2.5-6H/0.25x45°"),
+                        candidate("candidate-m43-vision-again", "M43x0.5-6H/0.4x45°"),
+                    ),
+                    relation="scope_uncertain",
+                    resolution_mode="accept_candidates",
+                ),
+            ),
+        )
+
+        reviews = tuple(
+            item
+            for item in drawing_review_items(analysis)
+            if item.affected_field == "thread"
+        )
+
+        self.assertEqual(
+            tuple(candidate.value for candidate in reviews[0].candidates),
+            ("M43×0.5-6H/0.4×45°",),
+        )
+        self.assertEqual(
+            {candidate.value for candidate in reviews[1].candidates},
+            {
+                "M42×4(P1)-6g",
+                "M43×0.5-6H/0.4×45°",
+                "2×M2.5-6H/0.25×45°",
+            },
+        )
+        self.assertNotIn(
+            "M42x4P11-6g",
+            {
+                candidate.value
+                for review in reviews
+                for candidate in review.candidates
+            },
+        )
+
     def test_facts_from_different_parts_keep_separate_review_items(self) -> None:
         analysis = DrawingAnalysisSnapshot(
             attachment_id="attachment-001",

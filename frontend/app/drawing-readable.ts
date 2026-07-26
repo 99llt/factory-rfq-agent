@@ -85,9 +85,12 @@ function summarizeThread(value: string): string {
   return parts.map((part) => {
     const match = part.match(/^((?:\d+×)?M\d+(?:\.\d+)?)(?:×([\d.]+))?(?:\((P[\d.]+)\))?-(6[HhGg])(?:\/([\d.]+×45°))?$/u);
     if (!match) return part;
-    const [, thread, pitch, lead, tolerance, chamfer] = match;
+    const [, thread, pitchOrLead, parenthesizedPitch, tolerance, chamfer] = match;
+    const threadSize = parenthesizedPitch && pitchOrLead
+      ? `${thread}，导程 ${pitchOrLead}；螺距 ${parenthesizedPitch.slice(1)}`
+      : `${thread}${pitchOrLead ? `，螺距 ${pitchOrLead}` : ""}`;
     return [
-      `${thread}${pitch ? `，螺距 ${pitch}` : ""}${lead ? `（${lead}）` : ""}`,
+      threadSize,
       `公差 ${tolerance}`,
       chamfer ? `倒角 ${chamfer}` : "",
     ].filter(Boolean).join("；");

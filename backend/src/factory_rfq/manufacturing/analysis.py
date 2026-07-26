@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
 
+from factory_rfq.drawing.fact_coordination import (
+    normalized_thread_candidate_values,
+)
 from factory_rfq.trial.inquiry_case import (
     InquiryCaseSnapshot,
     InquiryFieldSnapshot,
@@ -498,8 +501,14 @@ def _manual_work_items(
                     refs=(f"drawing-review:{review_id}",),
                 )
                 continue
-            candidate_values = tuple(
+            affected_field = review_item.affected_field or review_item.code
+            raw_candidate_values = tuple(
                 dict.fromkeys(candidate.value for candidate in review_item.candidates)
+            )
+            candidate_values = (
+                normalized_thread_candidate_values(raw_candidate_values)
+                if affected_field == "thread"
+                else raw_candidate_values
             )
             subject_refs = tuple(
                 dict.fromkeys(
@@ -508,7 +517,6 @@ def _manual_work_items(
                     if candidate.subject_ref is not None
                 )
             )
-            affected_field = review_item.affected_field or review_item.code
             detail = (
                 f"{affected_field}：{' / '.join(candidate_values)}"
                 if candidate_values
@@ -755,8 +763,8 @@ def _drawing_customer_clarifications(
         and review.review_type.value == "uncertain"
     )
     if thread_reviews:
-        values = tuple(
-            dict.fromkeys(
+        values = normalized_thread_candidate_values(
+            tuple(
                 candidate.value.strip()
                 for review in thread_reviews
                 for candidate in review.candidates

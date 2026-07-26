@@ -974,6 +974,93 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         resolved = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(resolved_case)
         self.assertFalse(any("螺纹" in item for item in resolved.customer_questions))
 
+    def test_thread_question_uses_three_normalized_callouts_from_duplicate_ocr(
+        self,
+    ) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-thread-duplicate-ocr",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="thread",
+            candidates=tuple(
+                DrawingReviewCandidateSnapshot(
+                    id=f"candidate-thread-{index}",
+                    value=value,
+                    confidence=0.8,
+                )
+                for index, value in enumerate(
+                    (
+                        "M43×0.5-6H/0.4×45°",
+                        "M43x0.5-6H/0.4x45°",
+                        "2×M2,5-6H/0,25×45°*",
+                        "M42x4P11-6g",
+                        "M42×4(P1)-6g",
+                        "2xM2.5-6H/0.25x45°",
+                    ),
+                    start=1,
+                )
+            ),
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-thread-duplicate-ocr",
+            inquiry_id="inquiry-thread-duplicate-ocr",
+            latest_message_id="message-thread-duplicate-ocr",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:thread-duplicate-ocr",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-thread-duplicate-ocr",
+            analysis_revision_id="revision-thread-duplicate-ocr",
+            drawing_analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-thread-duplicate-ocr",
+                    attachment_sha256="8" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=(),
+                    parser_version="fixture-v3",
+                    review_items=(review,),
+                ),
+            ),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="8" * 64,
+            captured_at=NOW,
+            open_quote_review_ids=(review.id,),
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        question = next(item for item in result.customer_questions if "螺纹" in item)
+        self.assertEqual(question.count("M43"), 1)
+        self.assertEqual(question.count("M42"), 1)
+        self.assertEqual(question.count("M2.5"), 1)
+        self.assertNotIn("P11", question)
+        work_item = next(
+            item
+            for item in result.manual_work_items
+            if item.affected_field == "thread"
+            and item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        )
+        self.assertEqual(
+            set(work_item.candidate_values),
+            {
+                "M42×4(P1)-6g",
+                "M43×0.5-6H/0.4×45°",
+                "2×M2.5-6H/0.25×45°",
+            },
+        )
+
     def test_missing_3d_model_becomes_customer_question_until_step_uploaded(self) -> None:
         note_fact = DrawingFactSnapshot(
             kind="technical_note",

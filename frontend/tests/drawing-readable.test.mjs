@@ -52,7 +52,7 @@ test("尺寸簇和螺纹 OCR 原文被整理成可读标注", async () => {
   );
 
   assert.equal(dimensions, "尺寸标注：39（-0.1）、27（+0.1）");
-  assert.match(threads, /M42，螺距 4（P1）；公差 6g/);
+  assert.match(threads, /M42，导程 4；螺距 1；公差 6g/);
   assert.match(threads, /2×M2.5；公差 6H；倒角 0.25×45°/);
   assert.match(threads, /M43，螺距 0.5；公差 6H；倒角 0.4×45°/);
 });

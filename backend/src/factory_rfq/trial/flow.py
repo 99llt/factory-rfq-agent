@@ -1122,11 +1122,6 @@ class TrialWorker:
     ) -> None:
         if (
             self._routine_auto_confirmer is None
-            or response.action
-            not in {
-                TrialAgentAction.READY_FOR_MANUAL_QUOTE,
-                TrialAgentAction.HANDOFF_TO_OWNER,
-            }
         ):
             return
         try:
@@ -2011,8 +2006,9 @@ class TrialOwnerOperations:
     ) -> int:
         """Confirm every conflict-free current candidate without owner clicks.
 
-        Used for routine inquiries whose intake is complete and unambiguous;
-        conflicts and unknown values still require explicit owner confirmation.
+        Runs after each handled customer turn so already-known fields reach the
+        authoritative inquiry even while another clarification is still open.
+        Conflicts and unknown values still require explicit confirmation.
         """
         conversation = self._workspace.view_conversation(conversation_id)
         confirmed = 0
@@ -2020,6 +2016,12 @@ class TrialOwnerOperations:
             if requirement.current_value is None or requirement.current_value_confirmed:
                 continue
             if requirement.has_conflict:
+                continue
+            if requirement.current_value.strip().casefold() in {
+                "unknown",
+                "不知道",
+                "不清楚",
+            }:
                 continue
             inquiry = self._linked_inquiry(conversation_id)
             self.confirm_candidate(

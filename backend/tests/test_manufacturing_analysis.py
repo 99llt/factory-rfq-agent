@@ -486,8 +486,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
 
         self.assertIn("重量单位", result.missing_inputs)
         self.assertIn(
-            "图纸上重量为 36.429，但现有尺寸信息不足以安全推测单位，"
-            "请确认是 g（克）还是 kg（千克）。",
+            "图纸上重量为 36.429，现有尺寸信息不足以可靠排除单位。"
+            "请选择：A. g（克）；B. kg（千克）。",
             result.customer_questions,
         )
         self.assertFalse(
@@ -553,8 +553,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
 
         self.assertIn(
-            "图纸上重量为 36.429。模型结合已识别外形尺寸 70 × 100 × 30 mm "
-            "推测单位为 g（克），请确认；若为 kg 请指正。",
+            "图纸上重量为 36.429。模型结合已识别尺寸（70 × 100 × 30 mm）"
+            "判断单位更可能是 g（克）。请选择：A. 确认按 g；B. 改为 kg。",
             result.customer_questions,
         )
         weight_work = next(
@@ -567,6 +567,78 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(
             weight_work.evidence_refs,
             ("drawing:weight:size", "drawing:model-size:1"),
+        )
+
+    def test_dimension_clusters_allow_a_g_guess_with_explicit_customer_choices(
+        self,
+    ) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-weight-dimension-clusters",
+            inquiry_id="inquiry-weight-dimension-clusters",
+            latest_message_id="message-weight-dimension-clusters",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061 Alloy", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:weight-dimension-clusters",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "weight",
+                    "36.429",
+                    kind="weight",
+                    evidence="drawing:weight:dimension-clusters",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.95,
+                ),
+                _field(
+                    "unresolved_annotation",
+                    (
+                        "dimension text cluster | nominal 21.7 | sign + | deviation 0.1 / "
+                        "dimension text cluster | nominal 44 h9 | sign - | deviation 0.062 / "
+                        "dimension text cluster | nominal 46.8 | sign - | deviation 0.1"
+                    ),
+                    kind="unresolved_annotation",
+                    evidence="drawing:dimension-clusters:1",
+                    status=InquiryFieldStatus.UNCERTAIN,
+                    confidence=0.82,
+                ),
+            ),
+            drawing_message_id="message-weight-dimension-clusters",
+            analysis_revision_id="revision-weight-dimension-clusters",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="6" * 64,
+            captured_at=NOW,
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertIn(
+            "图纸上重量为 36.429。模型结合已识别尺寸（最大标注约 46.8，"
+            "按 mm 理解）判断单位更可能是 g（克）。"
+            "请选择：A. 确认按 g；B. 改为 kg。",
+            result.customer_questions,
+        )
+        weight_work = next(
+            item
+            for item in result.manual_work_items
+            if item.affected_field == "weight_unit"
+        )
+        self.assertEqual(weight_work.candidate_values, ("g", "kg"))
+        self.assertEqual(weight_work.suggested_value, "g")
+        self.assertEqual(
+            weight_work.evidence_refs,
+            (
+                "drawing:weight:dimension-clusters",
+                "drawing:dimension-clusters:1",
+            ),
         )
 
     def test_conflicting_drawing_weight_stays_in_owner_review(self) -> None:
@@ -746,8 +818,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
 
         self.assertIn("图纸尺寸单位", result.missing_inputs)
         self.assertIn(
-            "图纸未明确标注尺寸单位，且现有尺寸信息不足以安全推测，"
-            "请确认是 mm 还是 inch。",
+            "图纸未明确标注尺寸单位，现有尺寸信息不足以可靠排除单位。"
+            "请选择：A. mm；B. inch。",
             result.customer_questions,
         )
         self.assertFalse(
@@ -823,7 +895,8 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
 
         self.assertIn(
-            "模型结合已识别外形尺寸 70 × 100 × 30 mm 推测图纸单位为 mm，请确认；若为 inch 请指正。",
+            "模型结合已识别尺寸（70 × 100 × 30 mm）判断图纸单位更可能是 mm。"
+            "请选择：A. 确认按 mm；B. 改为 inch。",
             result.customer_questions,
         )
         question = next(

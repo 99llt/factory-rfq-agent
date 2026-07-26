@@ -1694,6 +1694,16 @@ _STRONG_AFFIRMATION = re.compile(
     r"\s*[。.!！]?\s*$",
     re.IGNORECASE,
 )
+_CHOICE_A = re.compile(
+    r"^\s*(?:A|选\s*A|A\s*选项|1|选\s*1|第一个|都选\s*A)"
+    r"\s*[。.!！]?\s*$",
+    re.IGNORECASE,
+)
+_CHOICE_B = re.compile(
+    r"^\s*(?:B|选\s*B|B\s*选项|2|选\s*2|第二个|都选\s*B)"
+    r"\s*[。.!！]?\s*$",
+    re.IGNORECASE,
+)
 _MANUFACTURING_AFFECTED_FIELD_MAP = {
     "drawing_unit": RequirementField.DRAWING_UNIT,
     "weight_unit": RequirementField.WEIGHT_UNIT,
@@ -1706,10 +1716,15 @@ def _affirmed_manufacturing_candidates(
     turn: ConversationTurn,
 ) -> tuple[CandidateRequirement, ...]:
     analysis = turn.manufacturing_analysis
-    if (
-        analysis is None
-        or _STRONG_AFFIRMATION.fullmatch(turn.message_text) is None
-    ):
+    selection = (
+        "suggested"
+        if _STRONG_AFFIRMATION.fullmatch(turn.message_text) is not None
+        or _CHOICE_A.fullmatch(turn.message_text) is not None
+        else "alternative"
+        if _CHOICE_B.fullmatch(turn.message_text) is not None
+        else None
+    )
+    if analysis is None or selection is None:
         return ()
     latest_assistant = next(
         (
@@ -1743,11 +1758,21 @@ def _affirmed_manufacturing_candidates(
         )
         if field is None:
             continue
+        selected_value = (
+            question.suggested_value
+            if selection == "suggested"
+            else _alternative_manufacturing_value(
+                field,
+                question.suggested_value,
+            )
+        )
+        if selected_value is None:
+            continue
         if field not in values_by_field:
             values_by_field[field] = []
             field_order.append(field)
-        if question.suggested_value not in values_by_field[field]:
-            values_by_field[field].append(question.suggested_value)
+        if selected_value not in values_by_field[field]:
+            values_by_field[field].append(selected_value)
     return tuple(
         CandidateRequirement(
             field=field,
@@ -1757,6 +1782,18 @@ def _affirmed_manufacturing_candidates(
         for field in field_order
         if len(values_by_field[field]) == 1
     )
+
+
+def _alternative_manufacturing_value(
+    field: RequirementField,
+    suggested_value: str,
+) -> str | None:
+    normalized = suggested_value.strip().casefold()
+    alternatives = {
+        RequirementField.WEIGHT_UNIT: {"g": "kg", "kg": "g"},
+        RequirementField.DRAWING_UNIT: {"mm": "inch", "inch": "mm"},
+    }
+    return alternatives.get(field, {}).get(normalized)
 
 
 def _customer_confirmed_fields(

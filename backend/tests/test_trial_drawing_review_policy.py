@@ -35,6 +35,7 @@ from factory_rfq.trial.drawing_review_policy import (
     drawing_review_accepts_candidates,
     drawing_review_items,
     drawing_review_resolution_mode,
+    effective_drawing_facts,
     evaluate_drawing_quote_snapshot,
     plan_drawing_review_carry_forward,
     resolve_drawing_reviews,
@@ -159,6 +160,138 @@ class TrialDrawingReviewPolicyTests(unittest.TestCase):
         )
         self.assertFalse(
             drawing_field_affects_quote("unresolved_annotation", severity="blocker")
+        )
+
+    def test_customer_and_system_resolvable_drawing_codes_do_not_become_owner_clicks(
+        self,
+    ) -> None:
+        codes = (
+            "drawing_annotation_requires_visual_review",
+            "drawing_instruction_text_detected",
+            "drawing_requires_3d_model",
+            "drawing_unit_not_declared",
+            "possible_geometric_tolerance_graphics_require_visual_review",
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-routed-reviews",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=codes,
+            parser_version="fixture-v3",
+            review_items=tuple(
+                DrawingReviewItemSnapshot(
+                    id=f"review-routed-{index}",
+                    review_type=DrawingReviewType.UNSUPPORTED,
+                    code=code,
+                    severity="blocker",
+                    affected_field=None,
+                )
+                for index, code in enumerate(codes)
+            ),
+        )
+
+        reviews = resolve_drawing_reviews((("message-routed", analysis),), ())
+
+        self.assertTrue(all(not review.affects_quote for review in reviews))
+        self.assertTrue(all(not review.blocks_quote for review in reviews))
+
+    def test_high_confidence_nonconflicting_thread_candidates_auto_resolve(
+        self,
+    ) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-thread-auto",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="thread",
+            candidates=(
+                DrawingReviewCandidateSnapshot("candidate-m25", "2×M2.5-6H", 0.98),
+                DrawingReviewCandidateSnapshot("candidate-m42", "M42×4(P1)-6g", 0.98),
+                DrawingReviewCandidateSnapshot("candidate-m43", "M43×0.5-6H", 0.98),
+            ),
+            relation="scope_uncertain",
+            resolution_mode="accept_candidates",
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-thread-auto",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_scope_uncertain:thread",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+
+        effective = resolve_drawing_reviews((("message-thread-auto", analysis),), ())
+        facts = effective_drawing_facts(
+            analysis,
+            message_id="message-thread-auto",
+            decisions=(),
+        )
+
+        self.assertEqual(effective[0].state, DrawingReviewState.RESOLVED)
+        self.assertFalse(effective[0].blocks_quote)
+        self.assertEqual(
+            {fact.value for fact in facts if fact.kind == "thread"},
+            {"2×M2.5-6H", "M42×4(P1)-6g", "M43×0.5-6H"},
+        )
+        self.assertTrue(all(not fact.requires_owner_confirmation for fact in facts))
+
+    def test_invalid_projection_label_is_removed_from_general_tolerance_candidates(
+        self,
+    ) -> None:
+        review = DrawingReviewItemSnapshot(
+            id="review-general-tolerance-auto",
+            review_type=DrawingReviewType.UNCERTAIN,
+            code="drawing_fact_scope_uncertain",
+            severity="warning",
+            affected_field="general_tolerance",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    "candidate-general-tolerance",
+                    "H12; h12; IT12/2",
+                    0.98,
+                ),
+                DrawingReviewCandidateSnapshot(
+                    "candidate-projection-label",
+                    "First angle projection",
+                    0.98,
+                ),
+            ),
+            relation="scope_uncertain",
+            resolution_mode="choose_one",
+        )
+        analysis = DrawingAnalysisSnapshot(
+            attachment_id="attachment-general-tolerance-auto",
+            attachment_sha256=SHA,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_scope_uncertain:general_tolerance",),
+            parser_version="fixture-v3",
+            review_items=(review,),
+        )
+
+        normalized = drawing_review_items(analysis)
+        effective = resolve_drawing_reviews(
+            (("message-general-tolerance-auto", analysis),),
+            (),
+        )
+        facts = effective_drawing_facts(
+            analysis,
+            message_id="message-general-tolerance-auto",
+            decisions=(),
+        )
+
+        self.assertEqual(
+            [candidate.value for candidate in normalized[0].candidates],
+            ["H12; h12; IT12/2"],
+        )
+        self.assertEqual(effective[0].state, DrawingReviewState.RESOLVED)
+        self.assertFalse(effective[0].blocks_quote)
+        self.assertEqual(
+            [fact.value for fact in facts if fact.kind == "general_tolerance"],
+            ["H12; h12; IT12/2"],
         )
 
     def test_bulk_accept_uses_an_explicit_multi_instance_field_allowlist(self) -> None:

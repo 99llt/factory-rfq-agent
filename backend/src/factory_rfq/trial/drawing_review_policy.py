@@ -224,6 +224,30 @@ _QUOTE_AFFECTING_FIELDS = frozenset(
         "inspection_requirement",
     }
 )
+_CUSTOMER_OR_SYSTEM_REVIEW_CODES = frozenset(
+    {
+        "drawing_annotation_requires_visual_review",
+        "drawing_instruction_text_detected",
+        "drawing_requires_3d_model",
+        "drawing_unit_not_declared",
+        "possible_geometric_tolerance_graphics_require_visual_review",
+    }
+)
+_AUTO_RESOLVE_CANDIDATE_FIELDS = frozenset(
+    {
+        "thread",
+        "dimensional_tolerance",
+        "geometric_tolerance",
+        "surface_treatment",
+    }
+)
+_AUTO_RESOLVE_MIN_CONFIDENCE = 0.95
+_SUPPORTED_GENERAL_TOLERANCE = re.compile(
+    r"(?:\bISO\s*2768\b|"
+    r"\bH\d+\s*;\s*h\d+\s*;\s*IT\d+(?:\s*/\s*\d+)?\b|"
+    r"(?:±|\+/-)\s*\d)",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -324,6 +348,24 @@ def evaluate_drawing_quote_snapshot(
                 )
             )
             continue
+        if (
+            decision is None
+            and customer_confirmation is None
+            and _automatically_resolves_candidates(
+                effective_review.review_item
+            )
+        ):
+            fact_rows.extend(
+                (
+                    "automatic_candidate",
+                    effective_review.review_item_id,
+                    effective_review.review_item.affected_field or "unknown",
+                    _canonical_value(candidate.value),
+                    candidate.id,
+                )
+                for candidate in effective_review.review_item.candidates
+            )
+            continue
         if decision is None:
             continue
         quote_decisions.append(decision)
@@ -392,7 +434,12 @@ def drawing_review_items(
 ) -> tuple[DrawingReviewItemSnapshot, ...]:
     """Expose current review items and safely adapt legacy confirmation facts."""
 
-    items = [_normalize_thread_review_item(item) for item in analysis.review_items]
+    items = [
+        _normalize_general_tolerance_review_item(
+            _normalize_thread_review_item(item)
+        )
+        for item in analysis.review_items
+    ]
     for fact in analysis.facts:
         if not fact.requires_owner_confirmation or _legacy_fact_is_covered(fact, items):
             continue
@@ -510,6 +557,21 @@ def _normalize_thread_review_item(
         candidates=candidates,
         resolution_mode=resolution_mode,
     )
+
+
+def _normalize_general_tolerance_review_item(
+    item: DrawingReviewItemSnapshot,
+) -> DrawingReviewItemSnapshot:
+    """Remove title-block labels that older analyzers misclassified as tolerances."""
+
+    if item.affected_field != DrawingFactKind.GENERAL_TOLERANCE.value:
+        return item
+    candidates = tuple(
+        candidate
+        for candidate in item.candidates
+        if _SUPPORTED_GENERAL_TOLERANCE.search(candidate.value) is not None
+    )
+    return replace(item, candidates=candidates)
 
 
 def _merge_review_candidates(
@@ -676,9 +738,14 @@ def resolve_drawing_reviews(
                     customer_confirmations,
                 )
             )
+            automatically_resolved = (
+                current is None
+                and customer_confirmation is None
+                and _automatically_resolves_candidates(item)
+            )
             state = (
                 DrawingReviewState.RESOLVED
-                if customer_confirmation is not None
+                if customer_confirmation is not None or automatically_resolved
                 else _effective_state(current)
             )
             affects_quote = _affects_quote(item)
@@ -742,6 +809,38 @@ def effective_drawing_facts(
             )
             continue
         if (
+            effective.state is DrawingReviewState.RESOLVED
+            and effective.current_decision is None
+            and _automatically_resolves_candidates(review_item)
+        ):
+            resolved_items.append(review_item)
+            for candidate in review_item.candidates:
+                evidence = candidate.evidence[0] if candidate.evidence else None
+                owner_facts.append(
+                    DrawingFactSnapshot(
+                        kind=review_item.affected_field or review_item.code,
+                        value=candidate.value,
+                        confidence=(
+                            candidate.confidence
+                            if candidate.confidence is not None
+                            else 1.0
+                        ),
+                        evidence_ref=(
+                            evidence.ref
+                            if evidence is not None
+                            else next(
+                                iter(review_item.evidence_refs),
+                                f"drawing-review:{review_item.id}",
+                            )
+                        ),
+                        requires_owner_confirmation=False,
+                        evidence=evidence,
+                        subject_ref=candidate.subject_ref,
+                        subject_label=candidate.subject_label,
+                    )
+                )
+            continue
+        if (
             effective.state is not DrawingReviewState.RESOLVED
             or effective.current_decision is None
         ):
@@ -751,19 +850,20 @@ def effective_drawing_facts(
         candidates = {candidate.id: candidate for candidate in review_item.candidates}
         if decision.action is DrawingReviewDecisionAction.ACCEPT_CANDIDATES:
             for assignment in decision.accepted_candidates:
-                candidate = candidates.get(assignment.candidate_id)
-                if candidate is None or review_item.affected_field is None:
+                selected_candidate = candidates.get(assignment.candidate_id)
+                if selected_candidate is None or review_item.affected_field is None:
                     continue
                 owner_facts.append(
                     _owner_confirmed_fact(
                         kind=review_item.affected_field,
-                        value=candidate.value,
-                        confidence=candidate.confidence,
-                        candidate=candidate,
+                        value=selected_candidate.value,
+                        confidence=selected_candidate.confidence,
+                        candidate=selected_candidate,
                         decision=decision,
                         subject_ref=assignment.subject_ref,
                         subject_label=(
-                            assignment.subject_label or candidate.subject_label
+                            assignment.subject_label
+                            or selected_candidate.subject_label
                         ),
                     )
                 )
@@ -800,7 +900,21 @@ def effective_drawing_facts(
             )
         )
     )
-    return (*retained, *owner_facts)
+    effective_facts: list[DrawingFactSnapshot] = []
+    seen_facts: set[tuple[str, str, str]] = set()
+    known_kinds = {kind.value for kind in DrawingFactKind}
+    for fact in (*retained, *owner_facts):
+        canonical = (
+            canonical_fact_value(DrawingFactKind(fact.kind), fact.value)
+            if fact.kind in known_kinds
+            else _canonical_value(fact.value)
+        )
+        identity = (fact.kind, canonical, fact.subject_ref or "")
+        if identity in seen_facts:
+            continue
+        seen_facts.add(identity)
+        effective_facts.append(fact)
+    return tuple(effective_facts)
 
 
 def _matching_customer_confirmation(
@@ -990,9 +1104,33 @@ def _effective_state(
 
 
 def _affects_quote(item: DrawingReviewItemSnapshot) -> bool:
+    if item.code in _CUSTOMER_OR_SYSTEM_REVIEW_CODES:
+        return False
     return drawing_field_affects_quote(
         item.affected_field,
         severity=item.severity,
+    )
+
+
+def _automatically_resolves_candidates(
+    item: DrawingReviewItemSnapshot,
+) -> bool:
+    if (
+        item.code != "drawing_fact_scope_uncertain"
+        or item.relation != "scope_uncertain"
+        or not item.candidates
+        or any(
+            candidate.confidence is None
+            or candidate.confidence < _AUTO_RESOLVE_MIN_CONFIDENCE
+            for candidate in item.candidates
+        )
+    ):
+        return False
+    if item.affected_field == "general_tolerance":
+        return len(item.candidates) == 1
+    return (
+        item.affected_field in _AUTO_RESOLVE_CANDIDATE_FIELDS
+        and drawing_review_resolution_mode(item) == "accept_candidates"
     )
 
 

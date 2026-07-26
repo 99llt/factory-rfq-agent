@@ -429,6 +429,12 @@ export function drawingReviewDecision(item: StoredDrawingReviewItem): DrawingRev
   return { action: "choose", candidateId: best.id, note: "集中复核：采纳识别结果" };
 }
 
+export function drawingReviewDisplayCount(
+  item: Pick<StoredDrawingReviewItem, "candidates" | "occurrenceCount">,
+) {
+  return item.candidates.length;
+}
+
 function reviewEntryText(entry: ReviewEntry) {
   if (entry.kind === "candidate") {
     const candidate = entry.candidate;
@@ -456,7 +462,7 @@ function reviewEntryText(entry: ReviewEntry) {
     ? values[0]
     : values.length === 0
       ? (REVIEW_CODE_LABELS[item.code] ?? "图纸要求")
-      : `${item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求"} · ${Math.max(values.length, item.occurrenceCount ?? 1)} 项`;
+      : `${item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求"} · ${drawingReviewDisplayCount(item)} 项`;
   const reasons = item.reasonCodes.map((reason) => REVIEW_REASON_LABELS[reason] ?? reason);
   const best = item.candidates.reduce<StoredDrawingReviewCandidate | null>((current, candidate) => !current || (candidate.confidence ?? 0) > (current.confidence ?? 0) ? candidate : current, null);
   const suggestion = acceptsAll(item)
@@ -689,7 +695,14 @@ export function QuoteReviewWorkbench({
       for (const item of analysis.reviewItems.filter((candidate) => (
         candidate.state === "open"
         && candidate.affectedField !== "unresolved_annotation"
-        && (candidate.candidates.length > 0 || candidate.affectsQuote || candidate.blocksQuote)
+        && (
+          candidate.affectsQuote
+          || candidate.blocksQuote
+          || (
+            candidate.candidates.length > 0
+            && candidate.affectedField !== "technical_note"
+          )
+        )
       ))) {
         const key = [analysis.analysisRevisionId ?? "legacy", item.affectsQuote || item.blocksQuote ? "hot" : "calm", item.affectedField ?? "drawing", item.code, item.relation ?? "", item.resolutionMode ?? ""].join(":");
         drawingGroups.set(key, [...(drawingGroups.get(key) ?? []), { analysis, item }]);

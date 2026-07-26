@@ -595,6 +595,11 @@ _MODEL_OVERALL_SIZE = re.compile(
     r"\s*(?P<unit>mm|inch|in)$",
     re.IGNORECASE,
 )
+_MODEL_DIMENSION_CLUSTER_NOMINAL = re.compile(
+    r"dimension\s+text\s+cluster\s*\|\s*nominal\s+"
+    r"(?:[Ø⌀R]\s*)?(?P<value>\d+(?:[.,]\d+)?)",
+    re.IGNORECASE,
+)
 
 
 def _drawing_customer_clarifications(
@@ -643,18 +648,20 @@ def _drawing_customer_clarifications(
         )
         if guess == "g":
             question = (
-                f"图纸上重量为 {value_text}。模型结合已识别外形尺寸 "
-                f"{size_hypothesis.label} 推测单位为 g（克），请确认；若为 kg 请指正。"
+                f"图纸上重量为 {value_text}。模型结合已识别尺寸"
+                f"（{size_hypothesis.label}）判断单位更可能是 g（克）。"
+                "请选择：A. 确认按 g；B. 改为 kg。"
             )
         elif guess == "kg":
             question = (
-                f"图纸上重量为 {value_text}。模型结合已识别外形尺寸 "
-                f"{size_hypothesis.label} 推测单位为 kg（千克），请确认；若为 g 请指正。"
+                f"图纸上重量为 {value_text}。模型结合已识别尺寸"
+                f"（{size_hypothesis.label}）判断单位更可能是 kg（千克）。"
+                "请选择：A. 确认按 kg；B. 改为 g。"
             )
         else:
             question = (
-                f"图纸上重量为 {value_text}，但现有尺寸信息不足以安全推测单位，"
-                "请确认是 g（克）还是 kg（千克）。"
+                f"图纸上重量为 {value_text}，现有尺寸信息不足以可靠排除单位。"
+                "请选择：A. g（克）；B. kg（千克）。"
             )
         guess_refs = size_hypothesis.evidence_refs if guess is not None else ()
         identity = sha256(
@@ -721,18 +728,20 @@ def _drawing_customer_clarifications(
         )
         if inferred_unit == "mm":
             question = (
-                f"模型结合已识别外形尺寸 {size_hypothesis.label} 推测图纸单位为 "
-                "mm，请确认；若为 inch 请指正。"
+                f"模型结合已识别尺寸（{size_hypothesis.label}）"
+                "判断图纸单位更可能是 mm。"
+                "请选择：A. 确认按 mm；B. 改为 inch。"
             )
         elif inferred_unit == "inch":
             question = (
-                f"模型结合已识别外形尺寸 {size_hypothesis.label} 推测图纸单位为 "
-                "inch，请确认；若为 mm 请指正。"
+                f"模型结合已识别尺寸（{size_hypothesis.label}）"
+                "判断图纸单位更可能是 inch。"
+                "请选择：A. 确认按 inch；B. 改为 mm。"
             )
         else:
             question = (
-                "图纸未明确标注尺寸单位，且现有尺寸信息不足以安全推测，"
-                "请确认是 mm 还是 inch。"
+                "图纸未明确标注尺寸单位，现有尺寸信息不足以可靠排除单位。"
+                "请选择：A. mm；B. inch。"
             )
         clarifications.append(
             _CustomerClarification(
@@ -851,8 +860,9 @@ class _ModelSizeHypothesis:
 
 
 def _model_size_hypothesis(case: InquiryCaseSnapshot) -> _ModelSizeHypothesis:
-    """Read only the bounded envelope-size fact produced by the vision model."""
+    """Read a bounded size hypothesis from model-produced drawing observations."""
 
+    dimension_clusters: list[tuple[float, tuple[str, ...]]] = []
     for field in case.fields:
         if (
             field.value is None
@@ -862,6 +872,15 @@ def _model_size_hypothesis(case: InquiryCaseSnapshot) -> _ModelSizeHypothesis:
             continue
         match = _MODEL_OVERALL_SIZE.fullmatch(field.value.strip())
         if match is None:
+            dimension_clusters.extend(
+                (
+                    float(cluster.group("value").replace(",", ".")),
+                    field.evidence_refs,
+                )
+                for cluster in _MODEL_DIMENSION_CLUSTER_NOMINAL.finditer(
+                    field.value
+                )
+            )
             continue
         unit = match.group("unit").casefold()
         values = tuple(
@@ -885,6 +904,21 @@ def _model_size_hypothesis(case: InquiryCaseSnapshot) -> _ModelSizeHypothesis:
             dimensions_mm=millimetres,
             unit=display_unit,
             evidence_refs=field.evidence_refs,
+        )
+    if dimension_clusters:
+        maximum = max(value for value, _ in dimension_clusters)
+        evidence_refs = tuple(
+            dict.fromkeys(
+                ref
+                for _, refs in dimension_clusters
+                for ref in refs
+            )
+        )
+        return _ModelSizeHypothesis(
+            label=f"最大标注约 {maximum:g}，按 mm 理解",
+            dimensions_mm=(maximum, maximum, maximum),
+            unit="mm",
+            evidence_refs=evidence_refs,
         )
     return _ModelSizeHypothesis()
 

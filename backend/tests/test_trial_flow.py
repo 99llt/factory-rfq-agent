@@ -1128,7 +1128,7 @@ class TrialFlowTests(unittest.TestCase):
         inquiry = self.inquiries.get(conversation.inquiry_id)
         self.assertEqual(inquiry.status, InquiryStatus.READY_FOR_ASSESSMENT)
 
-    def test_handoff_run_auto_confirms_conflict_free_customer_and_drawing_values(
+    def test_information_request_auto_confirms_other_conflict_free_values(
         self,
     ) -> None:
         first = self.receive("source-handoff-auto-confirm", "100个，15天左右交付")
@@ -1152,10 +1152,10 @@ class TrialFlowTests(unittest.TestCase):
             agent=ScriptedConversationAgent(
                 [
                     {
-                        "action": ConversationAction.HANDOFF,
+                        "action": ConversationAction.ASK_INFORMATION,
                         "candidates": fields,
-                        "questions": (),
-                        "draft": "资料已齐全，转核价。",
+                        "questions": ("请补充 STEP 模型。",),
+                        "draft": "现有资料已记录，请补充 STEP 模型。",
                         "send_policy": SendPolicyDisposition.AUTO_SEND,
                     }
                 ]
@@ -1171,7 +1171,7 @@ class TrialFlowTests(unittest.TestCase):
         conversation = self.workspace.view_conversation(first.conversation_id)
         self.assertEqual(
             conversation.responses[-1].action,
-            TrialAgentAction.HANDOFF_TO_OWNER,
+            TrialAgentAction.REQUEST_INFORMATION,
         )
         self.assertTrue(
             all(

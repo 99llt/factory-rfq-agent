@@ -2139,6 +2139,75 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertNotIn("重量单位", outcome.draft_response)
         self.assertNotIn("尺寸单位", outcome.draft_response)
 
+    def test_choice_a_confirms_the_previous_manufacturing_suggestion(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "已收到。",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:choice-a",
+            text=(
+                "图纸上重量为 36.429。模型结合已识别尺寸"
+                "（最大标注约 46.8，按 mm 理解）判断单位更可能是 g（克）。"
+                "请选择：A. 确认按 g；B. 改为 kg。"
+            ),
+            affected_field="weight_unit",
+            suggested_value="g",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-manufacturing-choice-a",
+                inquiry_id="inquiry-manufacturing-choice-a",
+                message_id="message-manufacturing-choice-a",
+                message_text="A",
+                history=(
+                    ConversationMessage(
+                        message_id="message-previous-choice",
+                        role=ConversationRole.ASSISTANT,
+                        text=question.text,
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-choice-a",
+                    quote_status="preliminary_ready",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位",),
+                    customer_questions=(question.text,),
+                    internal_reviews=(),
+                    recommended_reply=question.text,
+                    customer_question_contexts=(question,),
+                ),
+                sent_manufacturing_question_keys=(question.key,),
+            )
+        )
+
+        self.assertIn(
+            CandidateRequirement(
+                field=RequirementField.WEIGHT_UNIT,
+                value="g",
+                source_message_id="message-manufacturing-choice-a",
+            ),
+            outcome.candidate_requirements,
+        )
+        self.assertEqual(
+            outcome.customer_confirmed_fields,
+            (RequirementField.WEIGHT_UNIT,),
+        )
+
     def test_bare_affirmation_does_not_auto_confirm_a_conflicting_model_value(
         self,
     ) -> None:

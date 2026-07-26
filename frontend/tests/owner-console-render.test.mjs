@@ -369,7 +369,11 @@ test("scope uncertain 多候选按非互斥事实展示并提供一次性全部�
 });
 
 test("螺纹证据页只显示三个归一化规格且不重复原始 OCR", async () => {
-  const { compactDrawingReviewCandidates, drawingReviewEvidenceText } = await loadQuoteModule();
+  const {
+    compactDrawingReviewCandidates,
+    drawingReviewDisplayCount,
+    drawingReviewEvidenceText,
+  } = await loadQuoteModule();
   const candidate = (id, value, excerpt) => ({
     id,
     value,
@@ -394,11 +398,52 @@ test("螺纹证据页只显示三个归一化规格且不重复原始 OCR", asyn
   ], "thread");
 
   assert.equal(compacted.length, 3);
+  assert.equal(
+    drawingReviewDisplayCount({ candidates: compacted, occurrenceCount: 10 }),
+    3,
+  );
   const text = drawingReviewEvidenceText(compacted, "thread");
   assert.equal((text.match(/M43/g) ?? []).length, 1);
   assert.equal((text.match(/M42/g) ?? []).length, 1);
   assert.equal((text.match(/M2\.5/g) ?? []).length, 1);
   assert.doesNotMatch(text, /P11|第 1 页：|M43x|2xM2\.5/);
+});
+
+test("不影响报价的图纸技术备注保留追踪但不要求老板点击", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-traced-technical-note",
+    reviewType: "uncertain",
+    code: "drawing_fact_requires_review",
+    severity: "warning",
+    affectedField: "technical_note",
+    candidates: [{
+      id: "candidate-traced-technical-note",
+      value: "Cover all M2,5 threads before coating.",
+      confidence: 0.98,
+      evidence: [],
+    }],
+    evidenceRefs: [],
+    page: 1,
+    occurrenceCount: 1,
+    reasonCodes: [],
+    state: "open",
+    affectsQuote: false,
+    blocksQuote: false,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.doesNotMatch(html, /Cover all M2,5 threads before coating/);
+  assert.match(html, /常规工艺项 <b>0<\/b> 项/);
 });
 
 test("没有报价工作区时默认页不回退展示制造分析噪声", async () => {

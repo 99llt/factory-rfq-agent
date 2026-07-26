@@ -1,4 +1,8 @@
-from .analysis import ManufacturingAnalysisModule
+from .analysis import (
+    ManufacturingAnalysisModule,
+    next_customer_question_reply,
+    recommended_reply_for_customer_questions,
+)
 from .contracts import (
     ManualWorkItem,
     ManualWorkState,
@@ -12,6 +16,8 @@ from .contracts import (
 
 __all__ = [
     "ManufacturingAnalysisModule",
+    "next_customer_question_reply",
+    "recommended_reply_for_customer_questions",
     "ManualWorkItem",
     "ManualWorkState",
     "ManualWorkType",

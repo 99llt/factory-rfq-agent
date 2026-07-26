@@ -268,7 +268,7 @@ class ManufacturingAnalysisModule:
             )
             if item is not None
         )
-        recommended_reply = _recommended_reply(
+        recommended_reply = recommended_reply_for_customer_questions(
             quote_status=quote_status,
             questions=customer_questions[:2],
             has_internal_reviews=bool(internal_reviews),
@@ -614,8 +614,7 @@ def _drawing_customer_clarifications(
             field.field == "weight"
             or field.observation_kind == "weight"
         )
-        and field.status
-        in {InquiryFieldStatus.UNCERTAIN, InquiryFieldStatus.CONFLICT}
+        and field.status is InquiryFieldStatus.UNCERTAIN
         and _WEIGHT_UNIT.search(field.value) is None
         and re.search(r"\d", field.value)
     )
@@ -642,20 +641,9 @@ def _drawing_customer_clarifications(
                 f"{size_hypothesis.label} 推测单位为 kg（千克），请确认；若为 g 请指正。"
             )
         else:
-            numeric = [
-                float(match.group().replace(",", "."))
-                for value in values
-                if (match := re.search(r"\d+(?:[.,]\d+)?", value)) is not None
-            ]
-            fallback_guess, fallback_label, fallback_other = (
-                ("g", "克", "kg")
-                if not numeric or max(numeric) < 1000
-                else ("kg", "千克", "g")
-            )
             question = (
-                f"图纸上重量为 {value_text}，现有尺寸信息不足以精确推测，"
-                f"按常规机加工零件判断单位应为 {fallback_guess}（{fallback_label}），"
-                f"请确认；若为 {fallback_other} 请指正。"
+                f"图纸上重量为 {value_text}，但现有尺寸信息不足以安全推测单位，"
+                "请确认是 g（克）还是 kg（千克）。"
             )
         guess_refs = size_hypothesis.evidence_refs if guess is not None else ()
         identity = sha256(
@@ -691,6 +679,7 @@ def _drawing_customer_clarifications(
             review.code in _DRAWING_UNIT_REVIEW_CODES
             or review.affected_field in _DRAWING_UNIT_REVIEW_CODES
         )
+        and review.review_type.value == "uncertain"
     )
     if unit_reviews and not known_drawing_unit:
         refs = tuple(
@@ -730,8 +719,8 @@ def _drawing_customer_clarifications(
             )
         else:
             question = (
-                "图纸未明确标注尺寸单位，现有尺寸信息不足以精确推测，"
-                "按国内机加工惯例单位应为 mm，请确认；若为 inch 请指正。"
+                "图纸未明确标注尺寸单位，且现有尺寸信息不足以安全推测，"
+                "请确认是 mm 还是 inch。"
             )
         clarifications.append(
             _CustomerClarification(
@@ -1223,7 +1212,7 @@ def _question_for(item: str) -> str | None:
     }.get(item)
 
 
-def _recommended_reply(
+def recommended_reply_for_customer_questions(
     *,
     quote_status: QuoteAnalysisStatus,
     questions: tuple[str, ...],
@@ -1239,3 +1228,34 @@ def _recommended_reply(
     if has_internal_reviews:
         return "图纸分析已完成，我们正在复核关键加工和检测要求，完成后尽快回复您。"
     return "资料已基本齐全，我们正在进行核价，完成后尽快回复您。"
+
+
+def next_customer_question_reply(
+    *,
+    work_items: tuple[ManualWorkItem, ...],
+    sent_question_keys: frozenset[str],
+    quote_status: QuoteAnalysisStatus,
+    has_internal_reviews: bool,
+    batch_size: int = 2,
+) -> tuple[str | None, tuple[str, ...]]:
+    """Select and compose the next bounded batch of unsent customer questions."""
+
+    if batch_size < 1:
+        raise ValueError("customer question batch size must be positive")
+    selected = tuple(
+        item
+        for item in work_items
+        if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        and item.state is ManualWorkState.OPEN
+        and item.key not in sent_question_keys
+    )[:batch_size]
+    if not selected:
+        return None, ()
+    return (
+        recommended_reply_for_customer_questions(
+            quote_status=quote_status,
+            questions=tuple(item.detail for item in selected),
+            has_internal_reviews=has_internal_reviews,
+        ),
+        tuple(item.key for item in selected),
+    )

@@ -502,9 +502,7 @@ class TrialPresenter:
                     )
                 ),
                 sent_customer_question_keys=tuple(
-                    field.removeprefix("manufacturing-question:")
-                    for field in conversation.guided_fields
-                    if field.startswith("manufacturing-question:")
+                    conversation.sent_manufacturing_question_keys
                 ),
             )
             requirements = inquiry.requirements if inquiry is not None else None
@@ -1293,6 +1291,9 @@ def _present_owner_quote_workspace(
         "internal_reviews": [issue(item) for item in workspace.internal_reviews],
         "next_actions": [issue(item) for item in workspace.next_actions],
         "recommended_reply": workspace.recommended_reply,
+        "recommended_reply_question_keys": list(
+            workspace.recommended_reply_question_keys
+        ),
         "technical_trace": {
             "available": workspace.technical_trace.available,
             "counts": {

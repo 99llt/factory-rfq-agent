@@ -1196,6 +1196,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       expectedCaseFingerprint: workspace.caseFingerprint,
       body,
       ownerConfirmed: true,
+      manufacturingQuestionKeys: workspace.recommendedReplyQuestionKeys,
     }), "推荐回复已发送给客户");
   };
   const resolveManufacturingWork = (

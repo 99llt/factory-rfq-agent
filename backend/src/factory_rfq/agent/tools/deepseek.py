@@ -460,9 +460,9 @@ _LOCAL_QUESTIONS = {
     RequirementField.TOLERANCE: "请说明关键尺寸或公差。",
     RequirementField.SURFACE_TREATMENT: "请说明是否需要表面处理。",
     RequirementField.REQUESTED_DELIVERY_DATE: "请说明期望交期。",
-    RequirementField.DRAWING_UNIT: "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。",
+    RequirementField.DRAWING_UNIT: "请确认图纸尺寸单位是 mm 还是 inch。",
     RequirementField.WEIGHT_UNIT: (
-        "图纸重量单位按零件尺寸判断应为 g（克），请确认；若为 kg 请指正。"
+        "请确认图纸重量单位是 g（克）还是 kg（千克）。"
     ),
 }
 

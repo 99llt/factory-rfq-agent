@@ -92,6 +92,8 @@ from factory_rfq.trial.contracts import (
     WorkItem,
     WorkStatus,
     WorkTrigger,
+    manufacturing_question_key_from_request_field,
+    validate_sent_manufacturing_question_keys,
 )
 from factory_rfq.trial.drawing_review_policy import (
     DrawingQuoteGate,
@@ -140,8 +142,6 @@ class TrialWorkSuperseded(RuntimeError):
 _DRAWING_REVIEW_MANUAL_QUOTE_REASON = (
     "drawing_review_unable_requires_manual_quote"
 )
-
-
 @dataclass(frozen=True, slots=True)
 class DrawingEvidenceSource:
     """One immutable revision-owned evidence item and its archived source file."""
@@ -165,6 +165,7 @@ class _Conversation:
     message_ids: list[str] = field(default_factory=list)
     response_ids: list[str] = field(default_factory=list)
     guided_fields: set[str] = field(default_factory=set)
+    sent_manufacturing_question_keys: set[str] = field(default_factory=set)
     owner_task_ids: list[str] = field(default_factory=list)
 
 
@@ -294,6 +295,9 @@ class _State:
                     message_ids=list(value.message_ids),
                     response_ids=list(value.response_ids),
                     guided_fields=set(value.guided_fields),
+                    sent_manufacturing_question_keys=set(
+                        value.sent_manufacturing_question_keys
+                    ),
                     owner_task_ids=list(value.owner_task_ids),
                 )
                 for key, value in self.conversations.items()
@@ -2329,6 +2333,15 @@ class TrialWorkspace:
             repeated = sorted(set(command.guided_fields) & conversation.guided_fields)
             if repeated:
                 raise ValueError(f"fields have already been guided once: {', '.join(repeated)}")
+            repeated_questions = sorted(
+                set(command.sent_manufacturing_question_keys)
+                & conversation.sent_manufacturing_question_keys
+            )
+            if repeated_questions:
+                raise ValueError(
+                    "manufacturing questions have already been sent: "
+                    + ", ".join(repeated_questions)
+                )
             for candidate in command.candidates:
                 message = state.messages.get(candidate.source_message_id)
                 if message is None or message.conversation_id != conversation.id:
@@ -2384,6 +2397,9 @@ class TrialWorkspace:
                         "redacted_text": command.redacted_response_text,
                         "requested_fields": list(command.requested_fields),
                         "guided_fields": list(command.guided_fields),
+                        "sent_manufacturing_question_keys": list(
+                            command.sent_manufacturing_question_keys
+                        ),
                         "customer_intent": (
                             command.customer_intent.value if command.customer_intent else None
                         ),
@@ -2465,6 +2481,9 @@ class TrialWorkspace:
                     guided_fields=command.guided_fields,
                     created_at=command.completed_at,
                     customer_intent=command.customer_intent,
+                    sent_manufacturing_question_keys=(
+                        command.sent_manufacturing_question_keys
+                    ),
                 )
         raise TrialConcurrencyError("Could not complete the Agent run after 20 retries.")
 
@@ -2680,6 +2699,9 @@ class TrialWorkspace:
             recent_turns=turns[-4:],
             requirements=self._requirements(state, conversation.id),
             guided_fields=tuple(sorted(conversation.guided_fields)),
+            sent_manufacturing_question_keys=tuple(
+                sorted(conversation.sent_manufacturing_question_keys)
+            ),
         )
 
     def queue_manufacturing_analysis_refresh(
@@ -3053,10 +3075,63 @@ class TrialWorkspace:
                 )
             if not conversation.message_ids:
                 raise ValueError("owner reply requires a customer message")
-            guided_fields = _owner_reply_guided_fields(
-                latest,
-                command.redacted_text,
+            available_question_keys = {
+                item.key
+                for item in latest.manual_work_items
+                if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+            }
+            unknown_question_keys = sorted(
+                set(command.manufacturing_question_keys)
+                - available_question_keys
             )
+            if unknown_question_keys:
+                raise ValueError(
+                    "unknown manufacturing question keys: "
+                    + ", ".join(unknown_question_keys)
+                )
+            normalized_reply = unicodedata.normalize(
+                "NFKC", command.redacted_text
+            ).casefold()
+            question_by_key = {
+                item.key: item
+                for item in latest.manual_work_items
+                if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+            }
+            omitted_question_keys = tuple(
+                key
+                for key in command.manufacturing_question_keys
+                if unicodedata.normalize(
+                    "NFKC", question_by_key[key].detail
+                ).casefold()
+                not in normalized_reply
+            )
+            if omitted_question_keys:
+                raise ValueError(
+                    "selected manufacturing question is missing from owner reply: "
+                    + ", ".join(omitted_question_keys)
+                )
+            if (
+                not command.manufacturing_question_keys
+                and _manufacturing_question_keys_mentioned_in_owner_reply(
+                    latest,
+                    command.redacted_text,
+                )
+            ):
+                raise ValueError(
+                    "owner reply must include manufacturing question keys"
+                )
+            sent_manufacturing_question_keys = (
+                command.manufacturing_question_keys
+            )
+            repeated_questions = sorted(
+                set(sent_manufacturing_question_keys)
+                & conversation.sent_manufacturing_question_keys
+            )
+            if repeated_questions:
+                raise ValueError(
+                    "manufacturing questions have already been sent: "
+                    + ", ".join(repeated_questions)
+                )
             response_id = self._new_id()
             event = _event(
                 "owner_reply_sent",
@@ -3070,7 +3145,9 @@ class TrialWorkspace:
                     "manufacturing_analysis_id": command.manufacturing_analysis_id,
                     "sent_by": command.sent_by,
                     "owner_confirmed": True,
-                    "guided_fields": list(guided_fields),
+                    "sent_manufacturing_question_keys": list(
+                        sent_manufacturing_question_keys
+                    ),
                 },
             )
             def validate_authoritative_inquiry(
@@ -3110,9 +3187,12 @@ class TrialWorkspace:
                     action=TrialAgentAction.REPLY,
                     redacted_text=command.redacted_text,
                     requested_fields=(),
-                    guided_fields=guided_fields,
+                    guided_fields=(),
                     created_at=command.sent_at,
                     customer_intent=None,
+                    sent_manufacturing_question_keys=(
+                        sent_manufacturing_question_keys
+                    ),
                     origin=ResponseOrigin.OWNER,
                     manufacturing_analysis_id=command.manufacturing_analysis_id,
                     sent_by=command.sent_by,
@@ -3226,6 +3306,17 @@ class TrialWorkspace:
                             field
                             for response_id in preceding_response_ids
                             for field in state.responses[response_id].guided_fields
+                        }
+                    )
+                ),
+                sent_manufacturing_question_keys=tuple(
+                    sorted(
+                        {
+                            key
+                            for response_id in preceding_response_ids
+                            for key in state.responses[
+                                response_id
+                            ].sent_manufacturing_question_keys
                         }
                     )
                 ),
@@ -3952,6 +4043,22 @@ class TrialWorkspace:
             owner_reply_command_id = _text(payload, "command_id")
             if owner_reply_command_id in state.owner_reply_response_id_by_command:
                 raise ValueError("duplicate owner reply command id")
+            guided_fields, sent_manufacturing_question_keys = (
+                _guided_and_manufacturing_question_keys(payload)
+            )
+            available_question_keys = {
+                item.key
+                for item in manufacturing_analysis_ref.manual_work_items
+                if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+            }
+            unknown_question_keys = sorted(
+                set(sent_manufacturing_question_keys)
+                - available_question_keys
+            )
+            if unknown_question_keys:
+                raise ValueError(
+                    "owner reply references unknown manufacturing question keys"
+                )
             response = AgentResponse(
                 id=_text(payload, "id"),
                 run_id=f"owner-reply:{_text(payload, 'id')}",
@@ -3960,13 +4067,12 @@ class TrialWorkspace:
                 action=TrialAgentAction.REPLY,
                 redacted_text=_text(payload, "redacted_text"),
                 requested_fields=(),
-                guided_fields=(
-                    _strings(payload, "guided_fields")
-                    if "guided_fields" in payload
-                    else ()
-                ),
+                guided_fields=guided_fields,
                 created_at=event.occurred_at,
                 customer_intent=None,
+                sent_manufacturing_question_keys=(
+                    sent_manufacturing_question_keys
+                ),
                 origin=ResponseOrigin.OWNER,
                 manufacturing_analysis_id=analysis_id,
                 sent_by=_text(payload, "sent_by"),
@@ -3979,6 +4085,11 @@ class TrialWorkspace:
             state.conversations[conversation_id].response_ids.append(response.id)
             state.conversations[conversation_id].guided_fields.update(
                 response.guided_fields
+            )
+            state.conversations[
+                conversation_id
+            ].sent_manufacturing_question_keys.update(
+                response.sent_manufacturing_question_keys
             )
             state.owner_reply_response_id_by_command[
                 owner_reply_command_id
@@ -4157,6 +4268,14 @@ class TrialWorkspace:
                 status=AgentRunStatus.COMPLETED,
                 completed_at=event.occurred_at,
             )
+            guided_fields, sent_manufacturing_question_keys = (
+                _guided_and_manufacturing_question_keys(payload)
+            )
+            requested_fields = _strings(payload, "requested_fields")
+            validate_sent_manufacturing_question_keys(
+                requested_fields=requested_fields,
+                question_keys=sent_manufacturing_question_keys,
+            )
             response = AgentResponse(
                 id=_text(payload, "response_id"),
                 run_id=run_id,
@@ -4164,10 +4283,13 @@ class TrialWorkspace:
                 conversation_id=run.conversation_id,
                 action=TrialAgentAction(_text(payload, "action")),
                 redacted_text=_text(payload, "redacted_text"),
-                requested_fields=_strings(payload, "requested_fields"),
-                guided_fields=_strings(payload, "guided_fields"),
+                requested_fields=requested_fields,
+                guided_fields=guided_fields,
                 created_at=event.occurred_at,
                 customer_intent=_optional_enum(payload, "customer_intent", CustomerIntent),
+                sent_manufacturing_question_keys=(
+                    sent_manufacturing_question_keys
+                ),
             )
             state.responses[response.id] = response
             state.response_ordinal_by_id[response.id] = ordinal
@@ -4177,6 +4299,9 @@ class TrialWorkspace:
             conversation = state.conversations[response.conversation_id]
             conversation.response_ids.append(response.id)
             conversation.guided_fields.update(response.guided_fields)
+            conversation.sent_manufacturing_question_keys.update(
+                response.sent_manufacturing_question_keys
+            )
             for item in _object_list(payload, "candidates"):
                 entry = CandidateHistoryEntry(
                     id=_text(item, "id"),
@@ -4378,6 +4503,9 @@ class TrialWorkspace:
             evaluations=evaluations,
             guided_fields=tuple(sorted(conversation.guided_fields)),
             owner_tasks=tuple(state.owner_tasks[item] for item in conversation.owner_task_ids),
+            sent_manufacturing_question_keys=tuple(
+                sorted(conversation.sent_manufacturing_question_keys)
+            ),
             channel=conversation.channel,
         )
 
@@ -4749,16 +4877,21 @@ def _same_owner_reply(existing: AgentResponse, command: SendOwnerReply) -> bool:
         and existing.manufacturing_analysis_id == command.manufacturing_analysis_id
         and existing.redacted_text == command.redacted_text
         and existing.sent_by == command.sent_by
+        and (
+            not command.manufacturing_question_keys
+            or existing.sent_manufacturing_question_keys
+            == command.manufacturing_question_keys
+        )
     )
 
 
-def _owner_reply_guided_fields(
+def _manufacturing_question_keys_mentioned_in_owner_reply(
     analysis: ManufacturingAnalysisSnapshot,
     reply_text: str,
 ) -> tuple[str, ...]:
     normalized_reply = unicodedata.normalize("NFKC", reply_text).casefold()
     return tuple(
-        f"manufacturing-question:{item.key}"
+        item.key
         for item in analysis.manual_work_items
         if item.work_type is ManualWorkType.CUSTOMER_QUESTION
         and unicodedata.normalize("NFKC", item.detail).casefold() in normalized_reply
@@ -5119,6 +5252,9 @@ def _prepared_agent_completion_payload(
         ],
         "requested_fields": list(command.requested_fields),
         "guided_fields": list(command.guided_fields),
+        "sent_manufacturing_question_keys": list(
+            command.sent_manufacturing_question_keys
+        ),
         "customer_intent": (
             command.customer_intent.value
             if command.customer_intent is not None
@@ -5140,6 +5276,9 @@ def _prepared_agent_completion_from_payload(
     *,
     prepared_at: datetime,
 ) -> PreparedAgentCompletion:
+    guided_fields, sent_manufacturing_question_keys = (
+        _guided_and_manufacturing_question_keys(payload)
+    )
     command = CompleteAgentRun(
         run_id=_text(payload, "run_id"),
         action=TrialAgentAction(_text(payload, "action")),
@@ -5155,8 +5294,9 @@ def _prepared_agent_completion_from_payload(
             for candidate in _object_list(payload, "candidates")
         ),
         requested_fields=_strings(payload, "requested_fields"),
-        guided_fields=_strings(payload, "guided_fields"),
+        guided_fields=guided_fields,
         completed_at=prepared_at,
+        sent_manufacturing_question_keys=sent_manufacturing_question_keys,
         customer_intent=_optional_enum(
             payload,
             "customer_intent",
@@ -6160,6 +6300,37 @@ def _strings(payload: dict[str, object], key: str) -> tuple[str, ...]:
     if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
         raise ValueError(f"trial event field {key} must be a string list")
     return tuple(cast(list[str], value))
+
+
+def _guided_and_manufacturing_question_keys(
+    payload: dict[str, object],
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Read the new split ledger while migrating legacy guided-field entries."""
+
+    raw_guided = (
+        _strings(payload, "guided_fields")
+        if "guided_fields" in payload
+        else ()
+    )
+    explicit_question_keys = (
+        _strings(payload, "sent_manufacturing_question_keys")
+        if "sent_manufacturing_question_keys" in payload
+        else ()
+    )
+    guided_fields: list[str] = []
+    legacy_question_keys: list[str] = []
+    for requested_field in raw_guided:
+        question_key = manufacturing_question_key_from_request_field(
+            requested_field
+        )
+        if question_key is None:
+            guided_fields.append(requested_field)
+        else:
+            legacy_question_keys.append(question_key)
+    return (
+        tuple(guided_fields),
+        (*explicit_question_keys, *legacy_question_keys),
+    )
 
 
 def _summary(payload: dict[str, object], key: str) -> tuple[tuple[str, str], ...]:

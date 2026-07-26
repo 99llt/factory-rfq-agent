@@ -210,6 +210,7 @@ class TrialCommandService:
         expected_case_fingerprint: str,
         body: str,
         owner_confirmed: bool,
+        manufacturing_question_keys: tuple[str, ...] = (),
     ) -> str:
         prepared = self._inbound_policy.prepare(body)
         analysis = self._workspace.latest_manufacturing_analysis(conversation_id)
@@ -237,6 +238,7 @@ class TrialCommandService:
                     current_inquiry_input_fingerprint
                 ),
                 owner_confirmed=owner_confirmed,
+                manufacturing_question_keys=manufacturing_question_keys,
             ),
             authoritative_inquiry_reader=(
                 self._inquiries.get if self._inquiries is not None else None

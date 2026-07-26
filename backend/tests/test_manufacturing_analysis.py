@@ -485,9 +485,12 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
 
         self.assertIn("重量单位", result.missing_inputs)
         self.assertIn(
-            "图纸上重量为 36.429，现有尺寸信息不足以精确推测，"
-            "按常规机加工零件判断单位应为 g（克），请确认；若为 kg 请指正。",
+            "图纸上重量为 36.429，但现有尺寸信息不足以安全推测单位，"
+            "请确认是 g（克）还是 kg（千克）。",
             result.customer_questions,
+        )
+        self.assertFalse(
+            any("推测单位为" in item or "单位应为" in item for item in result.customer_questions)
         )
         customer_work = tuple(
             item
@@ -561,6 +564,87 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(
             weight_work.evidence_refs,
             ("drawing:weight:size", "drawing:model-size:1"),
+        )
+
+    def test_conflicting_drawing_weight_stays_in_owner_review(self) -> None:
+        weight_conflict = DrawingReviewItemSnapshot(
+            id="review-drawing-weight-conflict",
+            review_type=DrawingReviewType.CONFLICT,
+            code="drawing_fact_conflict:weight",
+            severity="blocker",
+            affected_field="weight",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-weight-a",
+                    value="36.429",
+                    confidence=0.92,
+                ),
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-weight-b",
+                    value="0.036429",
+                    confidence=0.88,
+                ),
+            ),
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-weight-conflict",
+            inquiry_id="inquiry-weight-conflict",
+            latest_message_id="message-weight-conflict",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:weight-conflict",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "weight",
+                    "36.429 / 0.036429",
+                    kind="weight",
+                    evidence="drawing:weight:conflict",
+                    status=InquiryFieldStatus.CONFLICT,
+                    confidence=0.72,
+                ),
+            ),
+            drawing_message_id="message-weight-conflict",
+            analysis_revision_id="revision-weight-conflict",
+            drawing_analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-weight-conflict",
+                    attachment_sha256="a" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=("drawing_fact_conflict:weight",),
+                    parser_version="fixture-v3",
+                    review_items=(weight_conflict,),
+                ),
+            ),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="a" * 64,
+            captured_at=NOW,
+            open_quote_review_ids=(weight_conflict.id,),
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertFalse(
+            any("重量" in item for item in result.customer_questions)
+        )
+        blocker = next(
+            item
+            for item in result.manual_work_items
+            if item.work_type is ManualWorkType.QUOTE_BLOCKER
+        )
+        self.assertTrue(blocker.owner_action_required)
+        self.assertEqual(
+            blocker.candidate_values,
+            ("36.429", "0.036429"),
         )
 
     def test_customer_confirmed_weight_unit_closes_drawing_question(self) -> None:
@@ -659,9 +743,12 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
 
         self.assertIn("图纸尺寸单位", result.missing_inputs)
         self.assertIn(
-            "图纸未明确标注尺寸单位，现有尺寸信息不足以精确推测，"
-            "按国内机加工惯例单位应为 mm，请确认；若为 inch 请指正。",
+            "图纸未明确标注尺寸单位，且现有尺寸信息不足以安全推测，"
+            "请确认是 mm 还是 inch。",
             result.customer_questions,
+        )
+        self.assertFalse(
+            any("推测图纸单位" in item or "单位应为" in item for item in result.customer_questions)
         )
         blockers = tuple(
             item
@@ -735,6 +822,77 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
             "模型结合已识别外形尺寸 70 × 100 × 30 mm 推测图纸单位为 mm，请确认；若为 inch 请指正。",
             result.customer_questions,
         )
+
+    def test_conflicting_drawing_units_stay_in_owner_review(self) -> None:
+        unit_conflict = DrawingReviewItemSnapshot(
+            id="review-drawing-unit-conflict",
+            review_type=DrawingReviewType.CONFLICT,
+            code="drawing_fact_conflict:declared_unit",
+            severity="blocker",
+            affected_field="declared_unit",
+            candidates=(
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-unit-mm",
+                    value="mm",
+                    confidence=0.92,
+                ),
+                DrawingReviewCandidateSnapshot(
+                    id="candidate-unit-inch",
+                    value="inch",
+                    confidence=0.88,
+                ),
+            ),
+        )
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-drawing-unit-conflict",
+            inquiry_id="inquiry-drawing-unit-conflict",
+            latest_message_id="message-drawing-unit-conflict",
+            latest_message_text="100件，按图报价。",
+            fields=(
+                _field("material", "6061-T6", kind="material", evidence="drawing:material"),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:drawing-unit-conflict",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-drawing-unit-conflict",
+            analysis_revision_id="revision-drawing-unit-conflict",
+            drawing_analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-drawing-unit-conflict",
+                    attachment_sha256="b" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=("drawing_fact_conflict:declared_unit",),
+                    parser_version="fixture-v3",
+                    review_items=(unit_conflict,),
+                ),
+            ),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="b" * 64,
+            captured_at=NOW,
+            open_quote_review_ids=(unit_conflict.id,),
+        )
+
+        result = ManufacturingAnalysisModule(clock=lambda: NOW).analyze(case)
+
+        self.assertFalse(
+            any("尺寸单位" in item for item in result.customer_questions)
+        )
+        blocker = next(
+            item
+            for item in result.manual_work_items
+            if item.work_type is ManualWorkType.QUOTE_BLOCKER
+        )
+        self.assertTrue(blocker.owner_action_required)
+        self.assertEqual(blocker.source_review_ids, ())
+        self.assertEqual(blocker.candidate_values, ("mm", "inch"))
 
     def test_open_thread_review_becomes_customer_question(self) -> None:
         thread_review = DrawingReviewItemSnapshot(

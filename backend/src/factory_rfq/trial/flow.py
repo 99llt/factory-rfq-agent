@@ -126,6 +126,7 @@ from factory_rfq.trial.contracts import (
     SettleInitialDrawingAnalysis,
     TrialAgentAction,
     WorkTrigger,
+    manufacturing_question_request_field,
 )
 from factory_rfq.trial.contracts import (
     CandidateRequirement as TrialCandidateRequirement,
@@ -1667,6 +1668,9 @@ class TrialWorker:
             turns=context.recent_turns,
             requirements=context.requirements,
             guided_fields=context.guided_fields,
+            sent_manufacturing_question_keys=(
+                context.sent_manufacturing_question_keys
+            ),
             price_negotiation_attempts=negotiation_attempts,
             inbound_policy=self._inbound_policy,
             drawing_analyses=drawing_analyses,
@@ -2517,6 +2521,9 @@ class ConversationReplayRunner:
             turns=replay_input.turns[-4:],
             requirements=replay_input.requirements,
             guided_fields=replay_input.guided_fields,
+            sent_manufacturing_question_keys=(
+                replay_input.sent_manufacturing_question_keys
+            ),
             price_negotiation_attempts=replay_input.price_negotiation_attempts,
             inbound_policy=self._inbound_policy,
             drawing_analyses=tuple(
@@ -2560,6 +2567,7 @@ def _assemble_conversation_turn(
     turns: tuple[TrialConversationTurn, ...],
     requirements: tuple[TrialCandidateRequirement, ...],
     guided_fields: tuple[str, ...],
+    sent_manufacturing_question_keys: tuple[str, ...],
     price_negotiation_attempts: int,
     inbound_policy: InboundMessagePolicy,
     drawing_analyses: tuple[DrawingAnalysisContext, ...] = (),
@@ -2641,11 +2649,7 @@ def _assemble_conversation_turn(
         drawing_analyses=drawing_analyses,
         drawing_processing=drawing_processing,
         manufacturing_analysis=manufacturing_analysis,
-        sent_manufacturing_question_keys=tuple(
-            field.removeprefix("manufacturing-question:")
-            for field in guided_fields
-            if field.startswith("manufacturing-question:")
-        ),
+        sent_manufacturing_question_keys=sent_manufacturing_question_keys,
     )
 
 
@@ -2944,12 +2948,16 @@ def _completion_from_outcome(
         for reason in outcome.reason_codes
         if reason.startswith("guided_clarification:")
     ]
-    manufacturing_guided = [
-        "manufacturing-question:" + reason.split(":", 1)[1]
+    manufacturing_question_keys = [
+        reason.split(":", 1)[1]
         for reason in outcome.reason_codes
         if reason.startswith("manufacturing_clarification:")
     ]
-    guided = [*manufacturing_guided, *standard_guided]
+    manufacturing_guided = [
+        manufacturing_question_request_field(key)
+        for key in manufacturing_question_keys
+    ]
+    guided = standard_guided
     priority = list(
         dict.fromkeys(
             (*manufacturing_guided, *conflict_fields, *standard_guided, *missing)
@@ -3001,6 +3009,11 @@ def _completion_from_outcome(
         requested_fields=requested,
         guided_fields=guided_fields,
         completed_at=completed_at,
+        sent_manufacturing_question_keys=tuple(
+            key
+            for key in manufacturing_question_keys
+            if manufacturing_question_request_field(key) in requested
+        ),
         customer_intent=TrialCustomerIntent(outcome.customer_intent.value),
     )
 

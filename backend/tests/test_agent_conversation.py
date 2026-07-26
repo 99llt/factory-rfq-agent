@@ -1995,8 +1995,8 @@ class ConversationAgentTests(unittest.TestCase):
         )
         recommended_reply = (
             "图纸分析已完成。为了继续核价，"
-            "图纸上重量为 36.429，按零件尺寸判断单位应为 g（克），请确认；若为 kg 请指正。"
-            "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。"
+            "请确认图纸中重量 36.429 的单位是 g（克）还是 kg（千克）。"
+            "请确认图纸尺寸单位是 mm 还是 inch。"
             + thread_question
         )
 
@@ -2015,9 +2015,8 @@ class ConversationAgentTests(unittest.TestCase):
                     risks=(),
                     missing_inputs=("重量单位", "图纸尺寸单位", "螺纹深度或牙底尺寸"),
                     customer_questions=(
-                        "图纸上重量为 36.429，按零件尺寸判断单位应为 "
-                        "g（克），请确认；若为 kg 请指正。",
-                        "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。",
+                        "请确认图纸中重量 36.429 的单位是 g（克）还是 kg（千克）。",
+                        "请确认图纸尺寸单位是 mm 还是 inch。",
                         thread_question,
                     ),
                     internal_reviews=(),
@@ -2027,8 +2026,8 @@ class ConversationAgentTests(unittest.TestCase):
         )
 
         self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
-        self.assertNotIn("单位应为 g（克）", outcome.draft_response)
-        self.assertNotIn("尺寸单位按图面数值判断", outcome.draft_response)
+        self.assertNotIn("重量 36.429", outcome.draft_response)
+        self.assertNotIn("尺寸单位是 mm", outcome.draft_response)
         self.assertIn("螺纹", outcome.draft_response)
 
     def test_manufacturing_customer_question_is_applied_even_without_owner_review(
@@ -2133,6 +2132,71 @@ class ConversationAgentTests(unittest.TestCase):
             f"manufacturing_clarification:{second.key}",
             outcome.reason_codes,
         )
+
+    def test_manufacturing_reply_keeps_sent_key_and_current_answer_filters(
+        self,
+    ) -> None:
+        result_json = """{
+            "action": "no_reply",
+            "customer_intent": "inquiry_information",
+            "candidate_requirements": [
+                {"field": "drawing_unit", "value": "mm"}
+            ],
+            "questions": [],
+            "draft_response": "已收到。",
+            "reason_codes": ["drawing_unit_confirmed"]
+        }"""
+        model = StubConversationModel(
+            completion(result_json),
+            completion(result_json),
+        )
+        sent = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:sent",
+            text="请确认重量单位是 g 还是 kg。",
+            affected_field="weight_unit",
+        )
+        answered_now = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-unit:answered",
+            text="请确认图纸尺寸单位是 mm 还是 inch。",
+            affected_field="drawing_unit",
+        )
+        remaining = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-thread-spec:remaining",
+            text="请确认螺纹深度或提供 STEP 模型。",
+            affected_field="thread",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-combined-manufacturing-filter",
+                inquiry_id="inquiry-combined-manufacturing-filter",
+                message_id="message-combined-manufacturing-filter",
+                message_text="图纸单位是毫米，还有别的需要补充吗？",
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-combined-filter",
+                    quote_status="formal_blocked",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位", "图纸尺寸单位", "螺纹深度"),
+                    customer_questions=(
+                        sent.text,
+                        answered_now.text,
+                        remaining.text,
+                    ),
+                    internal_reviews=(),
+                    recommended_reply=sent.text + answered_now.text + remaining.text,
+                    customer_question_contexts=(sent, answered_now, remaining),
+                ),
+                sent_manufacturing_question_keys=(sent.key,),
+            )
+        )
+
+        self.assertEqual(outcome.questions, (remaining.text,))
+        self.assertNotIn(sent.text, outcome.draft_response)
+        self.assertNotIn(answered_now.text, outcome.draft_response)
+        self.assertIn(remaining.text, outcome.draft_response)
 
     def test_truncated_format_repair_is_reported_without_exposing_reasoning(self) -> None:
         class TruncatedRepairModel:

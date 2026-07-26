@@ -161,6 +161,7 @@ interface BackendOwnerQuoteWorkspace {
   internal_reviews: BackendOwnerQuoteIssue[];
   next_actions: BackendOwnerQuoteIssue[];
   recommended_reply: string;
+  recommended_reply_question_keys?: string[];
   technical_trace: { available: boolean; counts: Record<string, number> };
   can_send_recommended_reply: boolean;
   can_generate_quote: boolean;
@@ -844,6 +845,7 @@ function mapOwnerQuoteWorkspace(
     internalReviews: value.internal_reviews.map(issue),
     nextActions: value.next_actions.map(issue),
     recommendedReply: value.recommended_reply,
+    recommendedReplyQuestionKeys: value.recommended_reply_question_keys ?? [],
     technicalTrace: value.technical_trace,
     canSendRecommendedReply: value.can_send_recommended_reply,
     canGenerateQuote: value.can_generate_quote,
@@ -1201,6 +1203,7 @@ export function createTrialConsoleGateway(options: GatewayOptions = {}): TrialCo
           expected_case_fingerprint: input.expectedCaseFingerprint,
           body: input.body,
           owner_confirmed: input.ownerConfirmed,
+          manufacturing_question_keys: input.manufacturingQuestionKeys,
         },
       );
     },

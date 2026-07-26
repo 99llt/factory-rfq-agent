@@ -106,12 +106,14 @@ class TrialOwnerReplyTests(unittest.TestCase):
     def command(
         self,
         *,
+        command_id: str = "owner-reply-command-001",
         body: str = "已完成分析，请补充材料要求。",
+        manufacturing_question_keys: tuple[str, ...] = (),
         current_inquiry_version: int | None = None,
         current_inquiry_input_fingerprint: str | None = None,
     ) -> SendOwnerReply:
         return SendOwnerReply(
-            command_id="owner-reply-command-001",
+            command_id=command_id,
             conversation_id=self.conversation_id,
             manufacturing_analysis_id=self.analysis.id,
             expected_case_fingerprint=self.analysis.case_fingerprint,
@@ -123,6 +125,7 @@ class TrialOwnerReplyTests(unittest.TestCase):
                 current_inquiry_input_fingerprint
             ),
             owner_confirmed=True,
+            manufacturing_question_keys=manufacturing_question_keys,
         )
 
     def test_owner_reply_is_append_only_idempotent_and_visible_in_conversation(self) -> None:
@@ -138,24 +141,110 @@ class TrialOwnerReplyTests(unittest.TestCase):
     def test_owner_recommended_reply_persists_the_exact_customer_question_keys(
         self,
     ) -> None:
-        response = self.workspace.send_owner_reply(
-            self.command(body=self.analysis.recommended_reply)
-        )
         customer_question_keys = tuple(
             item.key
             for item in self.analysis.manual_work_items
             if item.work_type.value == "customer_question"
             and item.detail in self.analysis.recommended_reply
         )
+        response = self.workspace.send_owner_reply(
+            self.command(
+                body=self.analysis.recommended_reply,
+                manufacturing_question_keys=customer_question_keys,
+            )
+        )
 
         self.assertTrue(customer_question_keys)
+        self.assertEqual(response.guided_fields, ())
         self.assertEqual(
-            response.guided_fields,
-            tuple(
-                f"manufacturing-question:{key}"
-                for key in customer_question_keys
-            ),
+            response.sent_manufacturing_question_keys,
+            customer_question_keys,
         )
+
+    def test_owner_cannot_send_the_same_manufacturing_questions_twice(self) -> None:
+        question_keys = tuple(
+            item.key
+            for item in self.analysis.manual_work_items
+            if item.work_type.value == "customer_question"
+            and item.detail in self.analysis.recommended_reply
+        )
+        self.workspace.send_owner_reply(
+            self.command(
+                body=self.analysis.recommended_reply,
+                manufacturing_question_keys=question_keys,
+            )
+        )
+
+        with self.assertRaisesRegex(ValueError, "already been sent"):
+            self.workspace.send_owner_reply(
+                self.command(
+                    command_id="owner-reply-command-002",
+                    body=self.analysis.recommended_reply,
+                    manufacturing_question_keys=question_keys,
+                )
+            )
+
+    def test_owner_reply_carries_question_identity_when_wording_is_edited(
+        self,
+    ) -> None:
+        question_key = next(
+            item.key
+            for item in self.analysis.manual_work_items
+            if item.work_type.value == "customer_question"
+        )
+        question = next(
+            item.detail
+            for item in self.analysis.manual_work_items
+            if item.key == question_key
+        )
+
+        response = self.workspace.send_owner_reply(
+            self.command(
+                body=f"为了继续核价，麻烦您帮忙：{question}",
+                manufacturing_question_keys=(question_key,),
+            )
+        )
+
+        self.assertEqual(
+            response.sent_manufacturing_question_keys,
+            (question_key,),
+        )
+
+    def test_owner_reply_rejects_a_selected_question_removed_from_body(
+        self,
+    ) -> None:
+        question_key = next(
+            item.key
+            for item in self.analysis.manual_work_items
+            if item.work_type.value == "customer_question"
+        )
+
+        with self.assertRaisesRegex(ValueError, "missing from owner reply"):
+            self.workspace.send_owner_reply(
+                self.command(
+                    body="为了继续核价，麻烦您确认一下刚才提到的资料。",
+                    manufacturing_question_keys=(question_key,),
+                )
+            )
+
+    def test_owner_reply_does_not_infer_question_identity_from_text(self) -> None:
+        with self.assertRaisesRegex(
+            ValueError,
+            "must include manufacturing question keys",
+        ):
+            self.workspace.send_owner_reply(
+                self.command(body=self.analysis.recommended_reply)
+            )
+
+    def test_owner_reply_rejects_an_unknown_manufacturing_question_key(
+        self,
+    ) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown manufacturing question"):
+            self.workspace.send_owner_reply(
+                self.command(
+                    manufacturing_question_keys=("customer-question:unknown",),
+                )
+            )
 
     def test_owner_reply_rejects_command_reuse_with_different_text(self) -> None:
         self.workspace.send_owner_reply(self.command())

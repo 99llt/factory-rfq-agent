@@ -270,6 +270,10 @@ class TrialOwnerReplyPayload(BaseModel):
     expected_case_fingerprint: str = Field(min_length=1, max_length=128)
     body: str = Field(min_length=1, max_length=4_000)
     owner_confirmed: Literal[True]
+    manufacturing_question_keys: list[str] = Field(
+        default_factory=list,
+        max_length=100,
+    )
 
 
 class TrialManufacturingWorkResolutionPayload(BaseModel):
@@ -937,6 +941,9 @@ def create_app(
                 expected_case_fingerprint=payload.expected_case_fingerprint,
                 body=payload.body,
                 owner_confirmed=payload.owner_confirmed,
+                manufacturing_question_keys=tuple(
+                    payload.manufacturing_question_keys
+                ),
             )
         except KeyError as error:
             raise HTTPException(status_code=404, detail="Trial conversation not found.") from error

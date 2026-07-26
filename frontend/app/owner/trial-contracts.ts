@@ -198,6 +198,7 @@ export interface OwnerQuoteWorkspace {
   internalReviews: OwnerQuoteIssue[];
   nextActions: OwnerQuoteIssue[];
   recommendedReply: string;
+  recommendedReplyQuestionKeys: string[];
   technicalTrace: {
     available: boolean;
     counts: Record<string, number>;
@@ -556,7 +557,7 @@ export interface TrialConsoleGateway {
   uploadAttachment(token: string, input: { file: File; customerRef: string }): Promise<UploadedAttachment>;
   analyzeDrawing(token: string, input: { commandId: string; attachmentId: string; customerRef: string }): Promise<DrawingAnalysis>;
   sendCustomerMessage(token: string, input: { commandId: string; conversationId: string | null; body: string; attachmentIds: string[] }): Promise<TrialSnapshot>;
-  sendOwnerReply(token: string, input: { commandId: string; conversationId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; body: string; ownerConfirmed: true }): Promise<TrialSnapshot>;
+  sendOwnerReply(token: string, input: { commandId: string; conversationId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; body: string; ownerConfirmed: true; manufacturingQuestionKeys: string[] }): Promise<TrialSnapshot>;
   resolveManufacturingWork(token: string, input: { commandId: string; manufacturingAnalysisId: string; expectedCaseFingerprint: string; workItemKeys: string[]; note: string }): Promise<TrialSnapshot>;
   decideDrawingReview(token: string, input: DrawingReviewDecisionInput): Promise<TrialSnapshot>;
   requestDrawingReanalysis(token: string, input: { commandId: string; messageId: string; expectedAnalysisRevisionId: string }): Promise<TrialSnapshot>;

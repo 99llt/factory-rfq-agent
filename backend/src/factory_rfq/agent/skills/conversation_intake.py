@@ -1198,9 +1198,9 @@ _CLARIFICATION_QUESTIONS = {
     RequirementField.TOLERANCE: "可以说明关键尺寸的配合对象以及固定或运动用途吗？",
     RequirementField.SURFACE_TREATMENT: "更关注外观、耐磨、防腐还是导电要求？",
     RequirementField.REQUESTED_DELIVERY_DATE: "期望日期和最迟可接受日期分别是什么？",
-    RequirementField.DRAWING_UNIT: "图纸尺寸单位按图面数值判断应为 mm，请确认；若为 inch 请指正。",
+    RequirementField.DRAWING_UNIT: "请确认图纸尺寸单位是 mm 还是 inch。",
     RequirementField.WEIGHT_UNIT: (
-        "图纸重量单位按零件尺寸判断应为 g（克），请确认；若为 kg 请指正。"
+        "请确认图纸重量单位是 g（克）还是 kg（千克）。"
     ),
 }
 

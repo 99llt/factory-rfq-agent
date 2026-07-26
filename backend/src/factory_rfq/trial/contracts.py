@@ -18,6 +18,53 @@ from factory_rfq.domain.model import ArchivedAttachmentRef
 
 MAX_ATTACHMENTS_PER_MESSAGE = 5
 MAX_ACCEPTED_DRAWING_REVIEW_CANDIDATES = 4_096
+MANUFACTURING_QUESTION_REQUEST_PREFIX = "manufacturing-question:"
+
+
+def manufacturing_question_request_field(question_key: str) -> str:
+    if not question_key.strip():
+        raise ValueError("manufacturing question key must not be empty")
+    return f"{MANUFACTURING_QUESTION_REQUEST_PREFIX}{question_key}"
+
+
+def manufacturing_question_key_from_request_field(field: str) -> str | None:
+    if not field.startswith(MANUFACTURING_QUESTION_REQUEST_PREFIX):
+        return None
+    question_key = field.removeprefix(MANUFACTURING_QUESTION_REQUEST_PREFIX)
+    if not question_key.strip():
+        raise ValueError("manufacturing question request field has an empty key")
+    return question_key
+
+
+def validate_sent_manufacturing_question_keys(
+    *,
+    requested_fields: tuple[str, ...],
+    question_keys: tuple[str, ...],
+) -> None:
+    _validate_manufacturing_question_keys(question_keys)
+    requested_question_keys = {
+        question_key
+        for field in requested_fields
+        if (question_key := manufacturing_question_key_from_request_field(field))
+        is not None
+    }
+    if not set(question_keys).issubset(requested_question_keys):
+        raise ValueError(
+            "sent manufacturing questions must also be present in requested_fields"
+        )
+
+
+def _validate_manufacturing_question_keys(
+    question_keys: tuple[str, ...],
+) -> None:
+    if any(not key.strip() for key in question_keys):
+        raise ValueError(
+            "sent_manufacturing_question_keys must not contain empty values"
+        )
+    if len(set(question_keys)) != len(question_keys):
+        raise ValueError(
+            "sent_manufacturing_question_keys must not contain duplicates"
+        )
 
 
 class MessageSafety(StrEnum):
@@ -524,6 +571,7 @@ class CompleteAgentRun:
     completed_at: datetime
     customer_intent: CustomerIntent | None = None
     manufacturing_refresh_command_id: str | None = None
+    sent_manufacturing_question_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _required("run_id", self.run_id)
@@ -535,6 +583,17 @@ class CompleteAgentRun:
             raise ValueError("requested_fields must not contain duplicates")
         if len(set(self.guided_fields)) != len(self.guided_fields):
             raise ValueError("guided_fields must not contain duplicates")
+        if any(
+            manufacturing_question_key_from_request_field(field) is not None
+            for field in self.guided_fields
+        ):
+            raise ValueError(
+                "manufacturing question keys must not be stored in guided_fields"
+            )
+        validate_sent_manufacturing_question_keys(
+            requested_fields=self.requested_fields,
+            question_keys=self.sent_manufacturing_question_keys,
+        )
         if self.manufacturing_refresh_command_id is not None:
             _required(
                 "manufacturing refresh command id",
@@ -606,6 +665,7 @@ class SendOwnerReply:
     current_inquiry_version: int | None = None
     current_inquiry_input_fingerprint: str | None = None
     owner_confirmed: bool = False
+    manufacturing_question_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name, value in (
@@ -630,6 +690,7 @@ class SendOwnerReply:
             )
         ):
             raise ValueError("current inquiry input fingerprint must be lowercase sha256")
+        _validate_manufacturing_question_keys(self.manufacturing_question_keys)
 
 
 @dataclass(frozen=True, slots=True)
@@ -706,6 +767,25 @@ class AgentResponse:
     origin: ResponseOrigin = ResponseOrigin.AGENT
     manufacturing_analysis_id: str | None = None
     sent_by: str | None = None
+    sent_manufacturing_question_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for field in (*self.requested_fields, *self.guided_fields):
+            _required("response field", field)
+        if len(set(self.requested_fields)) != len(self.requested_fields):
+            raise ValueError("requested_fields must not contain duplicates")
+        if len(set(self.guided_fields)) != len(self.guided_fields):
+            raise ValueError("guided_fields must not contain duplicates")
+        if any(
+            manufacturing_question_key_from_request_field(field) is not None
+            for field in self.guided_fields
+        ):
+            raise ValueError(
+                "manufacturing question keys must not be stored in guided_fields"
+            )
+        _validate_manufacturing_question_keys(
+            self.sent_manufacturing_question_keys
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,6 +897,7 @@ class AgentTrialContext:
     recent_turns: tuple[ConversationTurn, ...]
     requirements: tuple[CandidateRequirement, ...]
     guided_fields: tuple[str, ...]
+    sent_manufacturing_question_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -834,6 +915,7 @@ class ConversationView:
     guided_fields: tuple[str, ...]
     owner_tasks: tuple[OwnerTask, ...]
     channel: InboundChannel = InboundChannel.INTERNAL_TRIAL
+    sent_manufacturing_question_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1542,12 +1624,16 @@ class ReplayInput:
     price_negotiation_attempts: int = 0
     dry_run: bool = True
     drawing_message_id: str | None = None
+    sent_manufacturing_question_keys: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.price_negotiation_attempts < 0:
             raise ValueError("price_negotiation_attempts must not be negative")
         if any(not field.strip() for field in self.guided_fields):
             raise ValueError("guided_fields must not contain empty values")
+        _validate_manufacturing_question_keys(
+            self.sent_manufacturing_question_keys
+        )
         attachment_ids = tuple(item.attachment_id for item in self.drawing_analyses)
         if len(set(attachment_ids)) != len(attachment_ids):
             raise ValueError("replay drawing analyses must be unique per attachment")

@@ -16,6 +16,7 @@ from factory_rfq.manufacturing import (
     ManualWorkType,
     ManufacturingAnalysisSnapshot,
     QuoteAnalysisStatus,
+    next_customer_question_reply,
 )
 
 
@@ -178,6 +179,7 @@ class OwnerQuoteWorkspace:
     internal_reviews: tuple[OwnerQuoteIssue, ...]
     next_actions: tuple[OwnerQuoteIssue, ...]
     recommended_reply: str
+    recommended_reply_question_keys: tuple[str, ...]
     technical_trace: TechnicalTraceSummary
     can_send_recommended_reply: bool
     can_generate_quote: bool
@@ -199,16 +201,30 @@ def project_owner_quote_workspace(
         quote_estimate=quote_estimate,
         state=state,
     )
+    customer_question_items = tuple(
+        item
+        for item in analysis.manual_work_items
+        if item.work_type is ManualWorkType.CUSTOMER_QUESTION
+        and item.state is ManualWorkState.OPEN
+    )
+    sent_customer_question_keys = frozenset(
+        state.sent_customer_question_keys if state is not None else ()
+    )
+    next_reply, recommended_reply_question_keys = (
+        next_customer_question_reply(
+            work_items=customer_question_items,
+            sent_question_keys=sent_customer_question_keys,
+            quote_status=analysis.quote_status,
+            has_internal_reviews=bool(analysis.internal_reviews),
+        )
+    )
+    recommended_reply = next_reply or analysis.recommended_reply
     customer_questions = _text_issues(
         analysis.customer_questions,
         title="向客户确认",
         impact_code=ManualWorkType.CUSTOMER_QUESTION.value,
         starting_priority=70,
-        work_items=tuple(
-            item
-            for item in analysis.manual_work_items
-            if item.work_type is ManualWorkType.CUSTOMER_QUESTION
-        ),
+        work_items=customer_question_items,
         sent_customer_question_keys=(
             state.sent_customer_question_keys if state is not None else ()
         ),
@@ -290,16 +306,14 @@ def project_owner_quote_workspace(
         customer_questions=customer_questions,
         internal_reviews=internal_reviews,
         next_actions=_merge_issues((*customer_questions, *internal_reviews)),
-        recommended_reply=analysis.recommended_reply,
+        recommended_reply=recommended_reply,
+        recommended_reply_question_keys=recommended_reply_question_keys,
         technical_trace=_technical_trace(analysis),
         can_send_recommended_reply=(
             freshness is WorkspaceFreshness.FRESH
             and (
                 not customer_questions
-                or any(
-                    item.status is CustomerQuestionStatus.PENDING_SEND
-                    for item in customer_questions
-                )
+                or bool(recommended_reply_question_keys)
             )
         ),
         can_generate_quote=quote_actions_allowed,

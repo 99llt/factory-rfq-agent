@@ -221,8 +221,52 @@ class OwnerQuoteWorkspaceTests(unittest.TestCase):
 
         self.assertEqual(pending.customer_questions[0].status.value, "pending_send")
         self.assertEqual(waiting.customer_questions[0].status.value, "waiting_customer")
+        self.assertEqual(
+            pending.recommended_reply_question_keys,
+            tuple(item.key for item in questions),
+        )
+        self.assertEqual(waiting.recommended_reply_question_keys, ())
         self.assertTrue(pending.can_send_recommended_reply)
         self.assertFalse(waiting.can_send_recommended_reply)
+
+    def test_recommended_reply_advances_to_the_next_unsent_question_batch(
+        self,
+    ) -> None:
+        questions = tuple(
+            ManualWorkItem(
+                key=f"customer-question:{index}",
+                work_type=ManualWorkType.CUSTOMER_QUESTION,
+                title="向客户补充确认",
+                detail=f"请确认问题 {index}。",
+                priority=70 - index,
+                owner_action_required=False,
+                state=ManualWorkState.OPEN,
+            )
+            for index in range(1, 4)
+        )
+        analysis = replace(
+            _analysis(),
+            customer_questions=tuple(item.detail for item in questions),
+            manual_work_items=questions,
+            recommended_reply=questions[0].detail + questions[1].detail,
+        )
+
+        workspace = project_owner_quote_workspace(
+            analysis,
+            state=WorkspaceProjectionState(
+                current_case_fingerprint=analysis.case_fingerprint,
+                sent_customer_question_keys=(questions[0].key, questions[1].key),
+            ),
+        )
+
+        self.assertEqual(
+            workspace.recommended_reply_question_keys,
+            (questions[2].key,),
+        )
+        self.assertIn(questions[2].detail, workspace.recommended_reply)
+        self.assertNotIn(questions[0].detail, workspace.recommended_reply)
+        self.assertNotIn(questions[1].detail, workspace.recommended_reply)
+        self.assertTrue(workspace.can_send_recommended_reply)
 
     def test_resolved_internal_work_is_removed_and_readiness_is_recomputed(self) -> None:
         internal_work = ManualWorkItem(

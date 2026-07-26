@@ -899,6 +899,7 @@ class TrialWorkspaceTests(unittest.TestCase):
         candidates: tuple[CandidateRequirementInput, ...] = (),
         requested_fields: tuple[str, ...] = (),
         guided_fields: tuple[str, ...] = (),
+        sent_manufacturing_question_keys: tuple[str, ...] = (),
         customer_intent: CustomerIntent | None = None,
     ):
         work = workspace.claim_next(worker_id="worker-one", claimed_at=NOW)
@@ -940,9 +941,149 @@ class TrialWorkspaceTests(unittest.TestCase):
                 requested_fields=requested_fields,
                 guided_fields=guided_fields,
                 completed_at=NOW,
+                sent_manufacturing_question_keys=sent_manufacturing_question_keys,
                 customer_intent=customer_intent,
             )
         )
+
+    def test_manufacturing_question_tracking_does_not_pollute_guided_fields(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        receipt = self.receive(
+            workspace,
+            source_message_id="source-manufacturing-question",
+            text="请按图报价。",
+        )
+
+        response = self._complete_next(
+            workspace,
+            source_message_id="source-manufacturing-question",
+            requested_fields=(
+                "manufacturing-question:customer-question:drawing-weight-unit:abc",
+            ),
+            sent_manufacturing_question_keys=(
+                "customer-question:drawing-weight-unit:abc",
+            ),
+        )
+
+        self.assertEqual(response.guided_fields, ())
+        self.assertEqual(
+            response.sent_manufacturing_question_keys,
+            ("customer-question:drawing-weight-unit:abc",),
+        )
+        context = workspace.context_for_agent(receipt.conversation_id)
+        self.assertEqual(context.guided_fields, ())
+        self.assertEqual(
+            context.sent_manufacturing_question_keys,
+            ("customer-question:drawing-weight-unit:abc",),
+        )
+
+    def test_legacy_manufacturing_keys_in_guided_fields_replay_into_sent_ledger(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        receipt = self.receive(
+            workspace,
+            source_message_id="source-legacy-manufacturing-question",
+            text="请按图报价。",
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-legacy-manufacturing-question",
+            requested_fields=(
+                "manufacturing-question:customer-question:drawing-unit:legacy",
+            ),
+            sent_manufacturing_question_keys=(
+                "customer-question:drawing-unit:legacy",
+            ),
+        )
+        legacy_store = InMemoryTrialEventStore()
+        for event in store.read_all():
+            if event.kind != "run_completed":
+                legacy_store.append((event,))
+                continue
+            payload = json.loads(event.payload_json)
+            sent_keys = payload.pop("sent_manufacturing_question_keys")
+            payload["guided_fields"] = [
+                f"manufacturing-question:{key}" for key in sent_keys
+            ]
+            legacy_store.append(
+                (
+                    StoredTrialEvent(
+                        kind=event.kind,
+                        occurred_at=event.occurred_at,
+                        payload_json=json.dumps(
+                            payload,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                            sort_keys=True,
+                        ),
+                    ),
+                )
+            )
+
+        replayed = TrialWorkspace(event_store=legacy_store)
+        conversation = replayed.view_conversation(receipt.conversation_id)
+
+        self.assertEqual(conversation.guided_fields, ())
+        self.assertEqual(
+            conversation.sent_manufacturing_question_keys,
+            ("customer-question:drawing-unit:legacy",),
+        )
+
+    def test_replay_rejects_a_malformed_manufacturing_question_ledger(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        self.receive(
+            workspace,
+            source_message_id="source-malformed-manufacturing-ledger",
+            text="请按图报价。",
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-malformed-manufacturing-ledger",
+            requested_fields=("manufacturing-question:customer-question:valid",),
+            sent_manufacturing_question_keys=("customer-question:valid",),
+        )
+
+        for invalid_keys in (
+            ("",),
+            ("customer-question:valid", "customer-question:valid"),
+            ("customer-question:not-requested",),
+        ):
+            with self.subTest(invalid_keys=invalid_keys):
+                malformed_store = InMemoryTrialEventStore()
+                for event in store.read_all():
+                    if event.kind != "run_completed":
+                        malformed_store.append((event,))
+                        continue
+                    payload = json.loads(event.payload_json)
+                    payload["sent_manufacturing_question_keys"] = list(
+                        invalid_keys
+                    )
+                    malformed_store.append(
+                        (
+                            StoredTrialEvent(
+                                kind=event.kind,
+                                occurred_at=event.occurred_at,
+                                payload_json=json.dumps(
+                                    payload,
+                                    ensure_ascii=False,
+                                    separators=(",", ":"),
+                                    sort_keys=True,
+                                ),
+                            ),
+                        )
+                    )
+
+                with self.assertRaises(ValueError):
+                    TrialWorkspace(
+                        event_store=malformed_store
+                    ).list_conversations()
 
 
 class TrialWorkspacePendingDrawingTests(unittest.TestCase):

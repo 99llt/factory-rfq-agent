@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -17,6 +18,8 @@ from factory_rfq.drawing.model import DrawingFactKind
 
 from .contracts import (
     AcceptedDrawingReviewCandidate,
+    AgentResponse,
+    CustomerMessage,
     DrawingAnalysisSnapshot,
     DrawingCustomerConfirmation,
     DrawingFactSnapshot,
@@ -27,6 +30,22 @@ from .contracts import (
     DrawingReviewDecisionAction,
     DrawingReviewItemSnapshot,
     DrawingReviewType,
+)
+
+_BARE_CUSTOMER_AFFIRMATION = re.compile(
+    r"^\s*(?:是(?:的)?|对(?:的)?|没错|正确|确认)[。！!，,]?\s*$"
+)
+_WEIGHT_UNIT_PROPOSAL = re.compile(
+    r"(?:重量|质量)[^。！？]{0,160}?"
+    r"单位(?:应为|为|是)\s*(kg|g)(?=[^a-zA-Z]|$)"
+    r"[^。！？]{0,60}?请确认",
+    re.IGNORECASE,
+)
+_DRAWING_UNIT_PROPOSAL = re.compile(
+    r"图纸[^。！？]{0,200}?(?:尺寸|标注)[^。！？]{0,160}?"
+    r"单位(?:应为|为|是)\s*(mm|inch)(?=[^a-zA-Z]|$)"
+    r"[^。！？]{0,60}?请确认",
+    re.IGNORECASE,
 )
 
 
@@ -808,6 +827,75 @@ def _matching_customer_confirmation(
             if confirmation.field in accepted_fields
         ),
         None,
+    )
+
+
+def contextual_unit_confirmations(
+    *,
+    messages: Sequence[CustomerMessage],
+    responses: Sequence[AgentResponse],
+) -> tuple[DrawingCustomerConfirmation, ...]:
+    """Recover unit facts from legacy bare affirmations conservatively.
+
+    Older event streams persisted the customer's ``是的`` but did not persist the
+    proposed unit as a candidate.  Recovery is limited to an immediately preceding
+    Agent response that explicitly proposes the unit and asks for confirmation.
+    It therefore restores existing customer intent without treating a generic
+    affirmation elsewhere in the conversation as a unit answer.
+    """
+
+    accepted_messages = tuple(
+        sorted(
+            (item for item in messages if item.accepted_for_processing),
+            key=lambda item: (item.received_at, item.id),
+        )
+    )
+    agent_responses = tuple(
+        sorted(
+            responses,
+            key=lambda item: (item.created_at, item.id),
+        )
+    )
+    latest_by_field: dict[str, DrawingCustomerConfirmation] = {}
+    for answer in accepted_messages:
+        if not _BARE_CUSTOMER_AFFIRMATION.fullmatch(answer.redacted_text):
+            continue
+        prior = next(
+            (
+                response
+                for response in reversed(agent_responses)
+                if response.created_at <= answer.received_at
+            ),
+            None,
+        )
+        if prior is None:
+            continue
+        if any(
+            prior.created_at < message.received_at < answer.received_at
+            for message in accepted_messages
+            if message.id != answer.id
+        ):
+            continue
+
+        proposals = (
+            ("weight_unit", _WEIGHT_UNIT_PROPOSAL.search(prior.redacted_text)),
+            ("drawing_unit", _DRAWING_UNIT_PROPOSAL.search(prior.redacted_text)),
+        )
+        for field, match in proposals:
+            if match is None:
+                continue
+            confirmation = DrawingCustomerConfirmation(
+                field=field,
+                value=match.group(1).casefold(),
+                source_message_id=answer.id,
+                response_id=prior.id,
+            )
+            latest_by_field[field] = confirmation
+
+    return tuple(
+        latest_by_field[field]
+        for field in ("weight_unit", "drawing_unit")
+        if field in latest_by_field
     )
 
 

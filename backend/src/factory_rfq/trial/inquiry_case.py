@@ -286,6 +286,28 @@ def build_inquiry_case_snapshot(
                         updated_at=decision.decided_at,
                     )
                 )
+        messages_by_id = {
+            message.id: message
+            for message in conversation.messages
+            if message.id in allowed_message_ids
+        }
+        for confirmation in drawing_package.customer_confirmations:
+            source_message = messages_by_id.get(confirmation.source_message_id)
+            if source_message is None:
+                continue
+            fields.append(
+                InquiryFieldSnapshot(
+                    field=confirmation.field,
+                    value=confirmation.value,
+                    source=InquiryFieldSource.CUSTOMER,
+                    status=InquiryFieldStatus.CONFIRMED,
+                    evidence_refs=(
+                        f"message:{confirmation.source_message_id}",
+                        f"response:{confirmation.response_id}",
+                    ),
+                    updated_at=source_message.received_at,
+                )
+            )
 
     if authoritative_inquiry is not None and authoritative_inquiry.requirements is not None:
         authoritative_values: dict[str, object | None] = {

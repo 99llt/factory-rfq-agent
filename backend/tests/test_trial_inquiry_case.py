@@ -16,6 +16,7 @@ from factory_rfq.trial.contracts import (
     ConversationView,
     CustomerMessage,
     DrawingAnalysisSnapshot,
+    DrawingCustomerConfirmation,
     DrawingFactSnapshot,
     DrawingPackageSnapshot,
     DrawingReviewCandidateSnapshot,
@@ -398,6 +399,86 @@ class InquiryCaseSnapshotTests(unittest.TestCase):
         quantity = next(item for item in snapshot.fields if item.field == "quantity")
         self.assertEqual(quantity.value, "250")
         self.assertEqual(quantity.status, InquiryFieldStatus.CONFIRMED)
+
+    def test_customer_confirmed_drawing_units_become_confirmed_case_fields(
+        self,
+    ) -> None:
+        message = CustomerMessage(
+            id="message-unit-answer",
+            conversation_id="conversation-unit-answer",
+            source_message_id="source-unit-answer",
+            redacted_text="是的",
+            received_at=NOW,
+            accepted_for_processing=True,
+        )
+        conversation = ConversationView(
+            id="conversation-unit-answer",
+            inquiry_id="inquiry-unit-answer",
+            customer_ref="customer-unit-answer",
+            status=ConversationStatus.OPEN,
+            closure_reason=None,
+            reopened_from_conversation_id=None,
+            messages=(message,),
+            responses=(),
+            requirements=(),
+            evaluations=(),
+            guided_fields=(),
+            owner_tasks=(),
+        )
+        package = DrawingPackageSnapshot(
+            message_id="message-drawing",
+            analysis_revision_id="revision-unit-answer",
+            analyses=(
+                DrawingAnalysisSnapshot(
+                    attachment_id="attachment-unit-answer",
+                    attachment_sha256="e" * 64,
+                    disposition="review_required",
+                    facts=(),
+                    blocker_codes=("drawing_unit_not_declared",),
+                    parser_version="fixture-v1",
+                ),
+            ),
+            decisions=(),
+            pending=False,
+            customer_confirmations=(
+                DrawingCustomerConfirmation(
+                    field="weight_unit",
+                    value="g",
+                    source_message_id=message.id,
+                    response_id="response-unit-question",
+                ),
+                DrawingCustomerConfirmation(
+                    field="drawing_unit",
+                    value="mm",
+                    source_message_id=message.id,
+                    response_id="response-unit-question",
+                ),
+            ),
+        )
+
+        snapshot = build_inquiry_case_snapshot(
+            conversation=conversation,
+            drawing_package=package,
+            model_version="deepseek-v4-pro",
+            rule_version="rules-v1",
+            knowledge_version="knowledge-v1",
+            captured_at=NOW + timedelta(minutes=1),
+        )
+
+        by_field = {
+            field.field: field
+            for field in snapshot.fields
+            if field.field in {"weight_unit", "drawing_unit"}
+        }
+        self.assertEqual(by_field["weight_unit"].value, "g")
+        self.assertEqual(by_field["drawing_unit"].value, "mm")
+        self.assertTrue(
+            all(
+                field.status is InquiryFieldStatus.CONFIRMED
+                and field.source is InquiryFieldSource.CUSTOMER
+                for field in by_field.values()
+            )
+        )
 
 
 if __name__ == "__main__":

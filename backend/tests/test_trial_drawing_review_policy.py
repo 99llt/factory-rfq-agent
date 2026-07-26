@@ -8,9 +8,11 @@ from factory_rfq.domain.model import ArchivedAttachmentRef
 from factory_rfq.trial.application import TrialCommandService
 from factory_rfq.trial.contracts import (
     AcceptedDrawingReviewCandidate,
+    AgentResponse,
     CandidateRequirement,
     ConversationStatus,
     ConversationView,
+    CustomerMessage,
     DrawingAnalysisSnapshot,
     DrawingCustomerConfirmation,
     DrawingFactSnapshot,
@@ -22,11 +24,13 @@ from factory_rfq.trial.contracts import (
     DrawingReviewItemSnapshot,
     DrawingReviewType,
     ReceiveCustomerMessage,
+    TrialAgentAction,
 )
 from factory_rfq.trial.drawing_review_policy import (
     DrawingQuoteGate,
     DrawingReviewCarryForwardDisposition,
     DrawingReviewState,
+    contextual_unit_confirmations,
     drawing_field_affects_quote,
     drawing_review_accepts_candidates,
     drawing_review_items,
@@ -60,6 +64,50 @@ class _RecordingOwnerOperations:
 
 
 class TrialDrawingReviewPolicyTests(unittest.TestCase):
+    def test_legacy_bare_affirmation_recovers_both_units_from_the_previous_reply(
+        self,
+    ) -> None:
+        question = AgentResponse(
+            id="response-unit-question",
+            run_id="run-unit-question",
+            message_id="message-drawing",
+            conversation_id="conversation-customer-unit",
+            action=TrialAgentAction.REQUEST_INFORMATION,
+            redacted_text=(
+                "图纸上重量为 36.429，按常规机加工零件判断单位应为 g（克），"
+                "请确认；若为 kg 请指正。图纸未明确标注尺寸单位，"
+                "按国内机加工惯例单位应为 mm，请确认；若为 inch 请指正。"
+            ),
+            requested_fields=("weight_unit", "drawing_unit"),
+            guided_fields=(),
+            created_at=NOW,
+            customer_intent=None,
+        )
+        answer = CustomerMessage(
+            id="message-unit-answer",
+            conversation_id="conversation-customer-unit",
+            source_message_id="source-unit-answer",
+            redacted_text="是的",
+            received_at=NOW.replace(second=1),
+            accepted_for_processing=True,
+        )
+
+        confirmations = contextual_unit_confirmations(
+            messages=(answer,),
+            responses=(question,),
+        )
+
+        self.assertEqual(
+            {(item.field, item.value) for item in confirmations},
+            {("weight_unit", "g"), ("drawing_unit", "mm")},
+        )
+        self.assertTrue(
+            all(item.source_message_id == answer.id for item in confirmations)
+        )
+        self.assertTrue(
+            all(item.response_id == question.id for item in confirmations)
+        )
+
     def test_customer_confirmation_closes_only_customer_answerable_review(self) -> None:
         unit_review = DrawingReviewItemSnapshot(
             id="review-customer-unit",

@@ -101,6 +101,7 @@ from factory_rfq.trial.drawing_review_policy import (
     DrawingQuoteGate,
     DrawingReviewCarryForwardDisposition,
     DrawingReviewState,
+    contextual_unit_confirmations,
     drawing_field_affects_quote,
     drawing_quote_basis_matches,
     drawing_review_accepts_candidates,
@@ -5504,6 +5505,7 @@ def _drawing_customer_confirmations(
         if (
             field_name not in _CUSTOMER_DRAWING_CONFIRMATION_FIELDS
             or requirement.current_value is None
+            or not requirement.current_value_confirmed
             or requirement.has_conflict
         ):
             continue
@@ -5524,6 +5526,26 @@ def _drawing_customer_confirmations(
                 source_message_id=source.source_message_id,
                 response_id=source.response_id,
             )
+        )
+    durable_fields = {item.field for item in confirmations}
+    conversation = state.conversations.get(conversation_id)
+    if conversation is not None:
+        legacy_confirmations = contextual_unit_confirmations(
+            messages=tuple(
+                state.messages[message_id]
+                for message_id in conversation.message_ids
+                if message_id in state.messages
+            ),
+            responses=tuple(
+                state.responses[response_id]
+                for response_id in conversation.response_ids
+                if response_id in state.responses
+            ),
+        )
+        confirmations.extend(
+            item
+            for item in legacy_confirmations
+            if item.field not in durable_fields
         )
     return tuple(confirmations)
 

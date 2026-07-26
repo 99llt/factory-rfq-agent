@@ -1128,6 +1128,66 @@ class TrialFlowTests(unittest.TestCase):
         inquiry = self.inquiries.get(conversation.inquiry_id)
         self.assertEqual(inquiry.status, InquiryStatus.READY_FOR_ASSESSMENT)
 
+    def test_handoff_run_auto_confirms_conflict_free_customer_and_drawing_values(
+        self,
+    ) -> None:
+        first = self.receive("source-handoff-auto-confirm", "100个，15天左右交付")
+        fields = (
+            ("part_name_or_use", "Ocular Lens Casing"),
+            ("material", "6061 Alloy"),
+            ("quantity", "100"),
+            ("tolerance", "H12; h12; IT12/2"),
+            ("requested_delivery_date", "15天左右"),
+        )
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [
+                    {
+                        "action": ConversationAction.HANDOFF,
+                        "candidates": fields,
+                        "questions": (),
+                        "draft": "资料已齐全，转核价。",
+                        "send_policy": SendPolicyDisposition.AUTO_SEND,
+                    }
+                ]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-handoff-auto-confirm",
+            routine_auto_confirmer=operations.auto_confirm_ready_candidates,
+        )
+
+        worker.run_once()
+
+        conversation = self.workspace.view_conversation(first.conversation_id)
+        self.assertEqual(
+            conversation.responses[-1].action,
+            TrialAgentAction.HANDOFF_TO_OWNER,
+        )
+        self.assertTrue(
+            all(
+                requirement.current_value_confirmed
+                for requirement in conversation.requirements
+                if requirement.current_value is not None
+            )
+        )
+        self.assertTrue(
+            any(
+                work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+                and work.status is WorkStatus.PENDING
+                for work in self.workspace.work_items_for_message(first.message_id)
+            )
+        )
+
     def test_owner_confirmation_and_two_reviews_complete_without_a_real_release(self) -> None:
         first = self.receive("source-001", "资料齐全")
         fields = (

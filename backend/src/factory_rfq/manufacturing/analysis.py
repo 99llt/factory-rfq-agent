@@ -108,7 +108,6 @@ class ManufacturingAnalysisModule:
         combined_surface = "；".join(surfaces)
         combined_notes = "；".join(notes)
         combined_inspections = "；".join(inspections)
-        combined_threads = "；".join(threads)
         anodized = bool(re.search(r"anodiz|阳极|氧化", combined_surface, re.IGNORECASE))
         hard_anodized = bool(re.search(r"hard|硬质", combined_surface, re.IGNORECASE))
         evidence = tuple(
@@ -204,8 +203,6 @@ class ManufacturingAnalysisModule:
         missing_inputs = list(dict.fromkeys(missing_inputs))
 
         internal_reviews: list[str] = []
-        if re.search(r"M\s*42\s*[x×*]\s*4\s*\(\s*P\s*1", combined_threads, re.I):
-            internal_reviews.append("确认 M42×4(P1) 的螺纹定义、刀具与检测方式")
         tightest = _tightest_tolerance(tolerances)
         if tightest is not None and tightest <= 0.05:
             internal_reviews.append(

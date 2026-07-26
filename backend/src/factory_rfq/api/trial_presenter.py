@@ -39,6 +39,7 @@ from factory_rfq.trial.contracts import (
     ConversationView,
     DrawingAnalysisRevision,
     DrawingAnalysisSnapshot,
+    DrawingCustomerConfirmation,
     DrawingReviewCarryForwardEvaluation,
     DrawingReviewCarryForwardStatus,
     DrawingReviewDecision,
@@ -202,6 +203,7 @@ class TrialPresenter:
         reviews = resolve_drawing_reviews(
             tuple((message_id, analysis) for analysis in package.analyses),
             package.decisions,
+            package.customer_confirmations,
         )
         carry_forwards = tuple(
             item
@@ -227,6 +229,7 @@ class TrialPresenter:
                 analysis_revision_id=revision.id,
                 analyses=package.analyses,
                 decisions=package.decisions,
+                customer_confirmations=package.customer_confirmations,
                 requirements=None,
                 include_quote_estimate=False,
             ),
@@ -365,6 +368,7 @@ class TrialPresenter:
                     for analysis in active_package.analyses
                 ),
                 active_package.decisions,
+                active_package.customer_confirmations,
             )
             if active_package.message_id is not None and not active_package.pending
             else ()
@@ -405,6 +409,7 @@ class TrialPresenter:
                 analysis_revision_id=active_package.analysis_revision_id,
                 analyses=active_package.analyses,
                 decisions=active_package.decisions,
+                customer_confirmations=active_package.customer_confirmations,
                 requirements=(inquiry.requirements if inquiry is not None else None),
                 include_quote_estimate=True,
             )
@@ -538,6 +543,9 @@ class TrialPresenter:
                             active_package.analyses[0],
                             message_id=active_package.message_id,
                             decisions=active_package.decisions,
+                            customer_confirmations=(
+                                active_package.customer_confirmations
+                            ),
                         )
                         if len(active_package.analyses) == 1
                         else None
@@ -580,11 +588,13 @@ class TrialPresenter:
         *,
         message_id: str,
         decisions: tuple[DrawingReviewDecision, ...],
+        customer_confirmations: tuple[DrawingCustomerConfirmation, ...] = (),
     ) -> dict[str, object]:
         card = self._quote_part_summary(
             analysis,
             message_id=message_id,
             decisions=decisions,
+            customer_confirmations=customer_confirmations,
         )
         return _present_part_summary_card(card, {})
 
@@ -594,6 +604,7 @@ class TrialPresenter:
         *,
         message_id: str | None,
         decisions: tuple[DrawingReviewDecision, ...],
+        customer_confirmations: tuple[DrawingCustomerConfirmation, ...] = (),
     ) -> PartSummaryCard:
         effective_reviews = (
             {
@@ -601,6 +612,7 @@ class TrialPresenter:
                 for review in resolve_drawing_reviews(
                     ((message_id, analysis),),
                     decisions,
+                    customer_confirmations,
                 )
             }
             if message_id is not None
@@ -634,6 +646,7 @@ class TrialPresenter:
                 analysis,
                 message_id=message_id,
                 decisions=decisions,
+                customer_confirmations=customer_confirmations,
             )
             if message_id is not None
             else analysis.facts
@@ -647,6 +660,7 @@ class TrialPresenter:
         analysis_revision_id: str,
         analyses: tuple[DrawingAnalysisSnapshot, ...],
         decisions: tuple[DrawingReviewDecision, ...],
+        customer_confirmations: tuple[DrawingCustomerConfirmation, ...],
         requirements: RequirementSet | None,
         include_quote_estimate: bool,
     ) -> list[dict[str, object]]:
@@ -662,6 +676,7 @@ class TrialPresenter:
             for review in resolve_drawing_reviews(
                 tuple((message_id, analysis) for analysis in analyses),
                 decisions,
+                customer_confirmations,
             )
         }
         presented: list[dict[str, object]] = []
@@ -737,6 +752,7 @@ class TrialPresenter:
                         analysis,
                         message_id=message_id,
                         decisions=decisions,
+                        customer_confirmations=customer_confirmations,
                     ),
                     "facts": [
                         {
@@ -861,7 +877,11 @@ class TrialPresenter:
             else ()
         )
         decisions = active_package.decisions
-        effective_reviews = resolve_drawing_reviews(analyses_by_message, decisions)
+        effective_reviews = resolve_drawing_reviews(
+            analyses_by_message,
+            decisions,
+            active_package.customer_confirmations,
+        )
         return {
             "conversation_id": conversation.id,
             "inquiry_id": inquiry.id if inquiry is not None else None,

@@ -1122,7 +1122,11 @@ class TrialWorker:
     ) -> None:
         if (
             self._routine_auto_confirmer is None
-            or response.action is not TrialAgentAction.READY_FOR_MANUAL_QUOTE
+            or response.action
+            not in {
+                TrialAgentAction.READY_FOR_MANUAL_QUOTE,
+                TrialAgentAction.HANDOFF_TO_OWNER,
+            }
         ):
             return
         try:
@@ -2026,6 +2030,12 @@ class TrialOwnerOperations:
                 command_id=f"{command_id_prefix}:{requirement.field}",
             )
             confirmed += 1
+        if confirmed:
+            self._workspace.queue_manufacturing_analysis_refresh(
+                conversation_id=conversation_id,
+                command_id=f"{command_id_prefix}:manufacturing-refresh",
+                requested_at=self._clock(),
+            )
         return confirmed
 
     def submit_manual_quote(

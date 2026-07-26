@@ -751,6 +751,38 @@ test("集中复核为无冲突聊天候选提供批量采纳并显示流程条",
   assert.match(html, /手工报价/);
 });
 
+test("集中复核把带图纸来源的要求显示为图纸提取结果", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const snapshot = snapshotWithDrawingReviews([]);
+  snapshot.inquiry.candidates = [{
+    id: "candidate-drawing-material",
+    field: "material",
+    value: "6061 Alloy",
+    status: "candidate",
+    confidence: null,
+    version: 1,
+    conflictingValues: [],
+    sourceKind: "drawing",
+    evidence: [{
+      messageId: "message-with-drawing",
+      quote: "6061 Alloy",
+      receivedAt: "2026-07-26T19:11:00+08:00",
+      drawingReference: "drawing:sha:page:1:line:6",
+    }],
+  }];
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /图纸提取结果需要确认/);
+  assert.match(html, /依据：图纸证据/);
+  assert.doesNotMatch(html, /客户聊天提取结果需要确认/);
+});
+
 test("老板默认页不渲染遗留快照中的 OCR 与内部字段串", async () => {
   const TrialConsole = await loadOwnerConsole();
   const snapshot = snapshotWithDrawingReviews([]);

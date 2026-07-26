@@ -72,6 +72,7 @@ interface BackendCandidateRequirement {
   field: string;
   value: string;
   status: CandidateRequirement["status"];
+  source_kind?: CandidateRequirement["sourceKind"];
   confidence: number | null;
   version: number;
   conflicting_values: string[];
@@ -553,6 +554,9 @@ function requirementField(value: string): RequirementField {
     || value === "process"
     || value === "tolerance"
     || value === "surface_treatment"
+    || value === "drawing_unit"
+    || value === "weight_unit"
+    || value === "thread_spec"
   ) {
     return value;
   }
@@ -580,6 +584,11 @@ function mapCandidate(value: BackendCandidateRequirement): CandidateRequirement 
     field: requirementField(value.field),
     value: value.value,
     status: value.status,
+    sourceKind: value.source_kind ?? (
+      value.evidence.some((item) => item.drawing_evidence_ref)
+        ? "drawing"
+        : "customer_message"
+    ),
     confidence: value.confidence,
     version: value.version,
     conflictingValues: value.conflicting_values,

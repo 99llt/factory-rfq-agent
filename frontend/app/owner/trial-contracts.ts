@@ -10,7 +10,10 @@ export type RequirementField =
   | "process"
   | "tolerance"
   | "surface_treatment"
-  | "delivery";
+  | "delivery"
+  | "drawing_unit"
+  | "weight_unit"
+  | "thread_spec";
 
 export interface OwnerSession {
   accessToken: string;
@@ -29,6 +32,7 @@ export interface CandidateRequirement {
   field: RequirementField;
   value: string;
   status: "candidate" | "confirmed" | "unknown" | "conflict";
+  sourceKind: "customer_message" | "drawing";
   confidence: number | null;
   version: number;
   conflictingValues: string[];

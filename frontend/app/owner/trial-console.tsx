@@ -47,7 +47,7 @@ export type * from "./trial-contracts";
 
 const METRICS: EvaluationMetrics = { extractionAccuracy: null, duplicateQuestionRate: null, missedHandoffRate: null, p95LatencyMs: null, estimatedCostCny: 0 };
 const EMPTY: TrialSnapshot = { inquiry: null, inquiries: [], selectedConversationId: null, ownerTasks: [], runs: [], metrics: METRICS, workerState: "offline" };
-const FIELDS: Record<RequirementField, string> = { part_or_use: "零件名称或用途", material: "材料", quantity: "数量", process: "建议工艺", tolerance: "关键尺寸 / 公差", surface_treatment: "表面处理", delivery: "期望交期" };
+const FIELDS: Record<RequirementField, string> = { part_or_use: "零件名称或用途", material: "材料", quantity: "数量", process: "建议工艺", tolerance: "关键尺寸 / 公差", surface_treatment: "表面处理", delivery: "期望交期", drawing_unit: "图纸尺寸单位", weight_unit: "重量单位", thread_spec: "螺纹规格" };
 const NAV: { key: TrialView; label: string }[] = [
   { key: "inquiry", label: "报价工作台" },
   { key: "owner", label: "集中复核" },

@@ -614,6 +614,47 @@ class ApiTrialTests(unittest.TestCase):
         )
         self.assertEqual(len(refreshes), 1)
 
+    def test_presenter_marks_drawing_evidence_candidates_as_drawing_sourced(
+        self,
+    ) -> None:
+        conversation_id, _, _, _, _ = self._seed_candidate_conversation()
+        receipt = self.workspace.receive_customer_message(
+            ReceiveCustomerMessage(
+                source_message_id="source-drawing-candidate",
+                customer_ref="trial-customer",
+                redacted_text="请按图纸继续。",
+                received_at=NOW + timedelta(minutes=1),
+            )
+        )
+        self._complete_next_work(
+            candidates=(
+                CandidateRequirementInput(
+                    field="material",
+                    value="6061 Alloy",
+                    source_message_id=receipt.message_id,
+                    evidence_ref="drawing:sha256:page:1:line:6",
+                ),
+            ),
+        )
+
+        response = self.client.get(
+            f"/api/v1/trial/workspace?conversation_id={conversation_id}",
+            headers={"Authorization": "Bearer owner"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        candidate = next(
+            item
+            for item in response.json()["inquiry"]["candidates"]
+            if item["field"] == "material"
+        )
+        self.assertEqual(candidate["value"], "6061 Alloy")
+        self.assertEqual(candidate["source_kind"], "drawing")
+        self.assertEqual(
+            candidate["evidence"][0]["drawing_evidence_ref"],
+            "drawing:sha256:page:1:line:6",
+        )
+
     def test_application_rejects_a_candidate_outside_the_linked_conversation(self) -> None:
         _, inquiry_id, _, version, _ = self._seed_candidate_conversation()
 

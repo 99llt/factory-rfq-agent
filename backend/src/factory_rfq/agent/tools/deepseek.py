@@ -246,6 +246,15 @@ def _request_payload(
             "risks": list(analysis.risks),
             "missing_inputs": list(analysis.missing_inputs),
             "customer_questions": list(analysis.customer_questions),
+            "customer_question_contexts": [
+                {
+                    "key": item.key,
+                    "text": item.text,
+                    "affected_field": item.affected_field,
+                    "suggested_value": item.suggested_value,
+                }
+                for item in analysis.customer_question_contexts
+            ],
             "internal_reviews": list(analysis.internal_reviews),
             "recommended_reply": analysis.recommended_reply,
         }

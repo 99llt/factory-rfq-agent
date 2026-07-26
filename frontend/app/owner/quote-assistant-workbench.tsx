@@ -388,12 +388,22 @@ export function drawingReviewDecision(item: StoredDrawingReviewItem): DrawingRev
 function reviewEntryText(entry: ReviewEntry) {
   if (entry.kind === "candidate") {
     const candidate = entry.candidate;
+    const fromDrawing = candidate.sourceKind === "drawing"
+      || candidate.evidence.some((item) => item.drawingReference !== null);
     return {
       title: candidate.value,
       category: drawingFactLabel(candidate.field),
-      impact: candidate.conflictingValues.length > 0 ? `另有写法：${candidate.conflictingValues.join(" / ")}` : "客户聊天提取结果需要确认",
+      impact: candidate.conflictingValues.length > 0
+        ? `另有写法：${candidate.conflictingValues.join(" / ")}`
+        : fromDrawing
+          ? "图纸提取结果需要确认"
+          : "客户聊天提取结果需要确认",
       suggestion: `采用：${candidate.value}`,
-      basis: candidate.confidence === null ? "置信度未知" : `置信度 ${Math.round(candidate.confidence * 100)}%`,
+      basis: fromDrawing
+        ? "图纸证据"
+        : candidate.confidence === null
+          ? "置信度未知"
+          : `置信度 ${Math.round(candidate.confidence * 100)}%`,
     };
   }
   const { item } = entry;

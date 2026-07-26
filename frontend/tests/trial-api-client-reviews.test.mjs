@@ -42,6 +42,43 @@ const emptyBackendSnapshot = {
   worker_state: "online",
 };
 
+test("trial adapter accepts manufacturing clarification requirement fields", async () => {
+  const { mapTrialSnapshot } = await loadApiClient();
+  const fields = ["drawing_unit", "weight_unit", "thread_spec"];
+  const payload = {
+    ...emptyBackendSnapshot,
+    inquiry: {
+      id: "inquiry-manufacturing-fields",
+      conversation_id: "conversation-manufacturing-fields",
+      source_channel: "internal_trial",
+      customer_label: "测试客户",
+      version: 1,
+      clarification_attempts: 0,
+      missing_fields: fields,
+      messages: [],
+      candidates: fields.map((field, index) => ({
+        id: `candidate-${index}`,
+        field,
+        value: field === "drawing_unit" ? "mm" : field === "weight_unit" ? "g" : "M6",
+        status: "candidate",
+        confidence: 0.9,
+        version: 1,
+        conflicting_values: [],
+        evidence: [],
+      })),
+    },
+    selected_conversation_id: "conversation-manufacturing-fields",
+  };
+
+  const mapped = mapTrialSnapshot(payload);
+
+  assert.deepEqual(mapped.inquiry.missingFields, fields);
+  assert.deepEqual(
+    mapped.inquiry.candidates.map((candidate) => candidate.field),
+    fields,
+  );
+});
+
 test("trial adapter maps drawing review items without losing candidate evidence", async () => {
   const { mapTrialSnapshot } = await loadApiClient();
   const sha = "c".repeat(64);

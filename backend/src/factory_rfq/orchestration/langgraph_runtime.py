@@ -647,6 +647,7 @@ def _manufacturing_context(
                 key=item.key,
                 text=item.detail,
                 affected_field=item.affected_field,
+                suggested_value=item.suggested_value,
                 source_review_ids=item.source_review_ids,
             )
             for item in snapshot.manual_work_items

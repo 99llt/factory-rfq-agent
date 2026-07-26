@@ -502,6 +502,7 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
         self.assertFalse(customer_work[0].owner_action_required)
         self.assertEqual(customer_work[0].affected_field, "weight_unit")
         self.assertEqual(customer_work[0].candidate_values, ("g", "kg"))
+        self.assertIsNone(customer_work[0].suggested_value)
         self.assertEqual(customer_work[0].evidence_refs, ("drawing:weight:1",))
         self.assertNotIn("按零件尺寸判断", result.recommended_reply)
 
@@ -561,6 +562,7 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
             if item.affected_field == "weight_unit"
         )
         self.assertEqual(weight_work.candidate_values, ("g", "kg"))
+        self.assertEqual(weight_work.suggested_value, "g")
         self.assertEqual(
             weight_work.evidence_refs,
             ("drawing:weight:size", "drawing:model-size:1"),
@@ -762,6 +764,7 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
             if item.work_type is ManualWorkType.CUSTOMER_QUESTION
         )
         self.assertEqual(question.source_review_ids, ("review-drawing-unit",))
+        self.assertIsNone(question.suggested_value)
 
     def test_model_extracted_size_allows_conditional_drawing_unit_guess(self) -> None:
         unit_review = DrawingReviewItemSnapshot(
@@ -822,6 +825,12 @@ class ManufacturingAnalysisModuleTests(unittest.TestCase):
             "模型结合已识别外形尺寸 70 × 100 × 30 mm 推测图纸单位为 mm，请确认；若为 inch 请指正。",
             result.customer_questions,
         )
+        question = next(
+            item
+            for item in result.manual_work_items
+            if item.affected_field == "drawing_unit"
+        )
+        self.assertEqual(question.suggested_value, "mm")
 
     def test_conflicting_drawing_units_stay_in_owner_review(self) -> None:
         unit_conflict = DrawingReviewItemSnapshot(

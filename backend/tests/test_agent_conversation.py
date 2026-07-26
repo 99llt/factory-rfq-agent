@@ -143,6 +143,87 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertIn("guided_clarification:quantity", outcome.reason_codes)
         self.assertNotIn("drawing_requires_owner_review", outcome.reason_codes)
 
+    def test_pending_drawing_does_not_reask_quantity_stated_after_purchase_intent(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "price_negotiation",
+                    "candidate_requirements": [],
+                    "questions": ["请问本次预计需要多少件？", "请说明期望交期。"],
+                    "draft_response": "请补充数量和期望交期。",
+                    "reason_codes": [
+                        "missing_quantity",
+                        "missing_requested_delivery_date"
+                    ]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-purchase-intent-quantity",
+                inquiry_id="inquiry-purchase-intent-quantity",
+                message_id="message-purchase-intent-quantity",
+                message_text="我要买100个这种零件能便宜吗",
+                drawing_processing=True,
+            ),
+            observer=RecordingObserver(),
+        )
+
+        self.assertIn(
+            (RequirementField.QUANTITY, "100"),
+            {
+                (candidate.field, candidate.value)
+                for candidate in outcome.candidate_requirements
+            },
+        )
+        self.assertNotIn("数量", outcome.draft_response or "")
+        self.assertNotIn("多少件", outcome.draft_response or "")
+
+    def test_source_fact_guardrail_extracts_quantity_without_sentence_templates(
+        self,
+    ) -> None:
+        examples = (
+            ("我要100个", "100"),
+            ("我买了120件", "120"),
+            ("这批先做250套", "250"),
+            ("麻烦按80 pcs报价", "80"),
+        )
+        for index, (message, expected) in enumerate(examples):
+            with self.subTest(message=message):
+                model = StubConversationModel(
+                    completion(
+                        """{
+                            "action": "ask_information",
+                            "customer_intent": "inquiry_information",
+                            "candidate_requirements": [],
+                            "questions": ["请问本次预计需要多少件？"],
+                            "draft_response": "请补充数量。",
+                            "reason_codes": ["missing_quantity"]
+                        }"""
+                    )
+                )
+
+                outcome = conversation_agent(model).handle(
+                    ConversationTurn(
+                        run_id=f"run-quantity-entity-{index}",
+                        inquiry_id=f"inquiry-quantity-entity-{index}",
+                        message_id=f"message-quantity-entity-{index}",
+                        message_text=message,
+                    )
+                )
+
+                self.assertIn(
+                    (RequirementField.QUANTITY, expected),
+                    {
+                        (candidate.field, candidate.value)
+                        for candidate in outcome.candidate_requirements
+                    },
+                )
+
     def test_pending_drawing_only_reports_progress_when_quantity_and_delivery_are_known(
         self,
     ) -> None:
@@ -1969,6 +2050,155 @@ class ConversationAgentTests(unittest.TestCase):
                 source_message_id="message-weight-unit",
             ),
             outcome.candidate_requirements,
+        )
+
+    def test_bare_affirmation_confirms_the_previous_manufacturing_hypotheses(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "已收到。",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        weight_question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:affirmed",
+            text="请确认图纸重量单位按当前尺寸判断是 g；若为 kg 请指正。",
+            affected_field="weight_unit",
+            suggested_value="g",
+        )
+        drawing_question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-unit:affirmed",
+            text="请确认图纸尺寸单位按当前尺寸判断是 mm；若为 inch 请指正。",
+            affected_field="drawing_unit",
+            suggested_value="mm",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-bare-manufacturing-affirmation",
+                inquiry_id="inquiry-bare-manufacturing-affirmation",
+                message_id="message-bare-manufacturing-affirmation",
+                message_text="是的",
+                history=(
+                    ConversationMessage(
+                        message_id="message-previous-agent-question",
+                        role=ConversationRole.ASSISTANT,
+                        text=weight_question.text + drawing_question.text,
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-bare-affirmation",
+                    quote_status="preliminary_ready",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位", "图纸尺寸单位"),
+                    customer_questions=(
+                        weight_question.text,
+                        drawing_question.text,
+                    ),
+                    internal_reviews=(),
+                    recommended_reply=weight_question.text + drawing_question.text,
+                    customer_question_contexts=(
+                        weight_question,
+                        drawing_question,
+                    ),
+                ),
+                sent_manufacturing_question_keys=(
+                    weight_question.key,
+                    drawing_question.key,
+                ),
+            )
+        )
+
+        self.assertEqual(
+            {
+                (candidate.field, candidate.value)
+                for candidate in outcome.candidate_requirements
+            },
+            {
+                (RequirementField.WEIGHT_UNIT, "g"),
+                (RequirementField.DRAWING_UNIT, "mm"),
+            },
+        )
+        self.assertEqual(
+            outcome.customer_confirmed_fields,
+            (
+                RequirementField.WEIGHT_UNIT,
+                RequirementField.DRAWING_UNIT,
+            ),
+        )
+        self.assertNotIn("重量单位", outcome.draft_response)
+        self.assertNotIn("尺寸单位", outcome.draft_response)
+
+    def test_bare_affirmation_does_not_auto_confirm_a_conflicting_model_value(
+        self,
+    ) -> None:
+        model_payload = """{
+            "action": "no_reply",
+            "customer_intent": "inquiry_information",
+            "candidate_requirements": [
+                {"field": "weight_unit", "value": "kg"}
+            ],
+            "questions": [],
+            "draft_response": "已收到。",
+            "reason_codes": ["model_decision"]
+        }"""
+        model = StubConversationModel(
+            completion(model_payload),
+            completion(model_payload),
+        )
+        question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-weight-unit:conflict",
+            text="请确认图纸重量单位按当前尺寸判断是 g；若为 kg 请指正。",
+            affected_field="weight_unit",
+            suggested_value="g",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-conflicting-manufacturing-affirmation",
+                inquiry_id="inquiry-conflicting-manufacturing-affirmation",
+                message_id="message-conflicting-manufacturing-affirmation",
+                message_text="是的",
+                history=(
+                    ConversationMessage(
+                        message_id="message-previous-conflicting-question",
+                        role=ConversationRole.ASSISTANT,
+                        text=question.text,
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-conflicting-affirmation",
+                    quote_status="preliminary_ready",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("重量单位",),
+                    customer_questions=(question.text,),
+                    internal_reviews=(),
+                    recommended_reply=question.text,
+                    customer_question_contexts=(question,),
+                ),
+                sent_manufacturing_question_keys=(question.key,),
+            )
+        )
+
+        self.assertEqual(outcome.customer_confirmed_fields, ())
+        self.assertTrue(
+            any(
+                conflict.field is RequirementField.WEIGHT_UNIT
+                for conflict in outcome.conflicts
+            )
         )
 
     def test_manufacturing_questions_already_answered_by_current_message_are_dropped(

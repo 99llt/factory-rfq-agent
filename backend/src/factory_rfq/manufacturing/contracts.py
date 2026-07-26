@@ -44,6 +44,7 @@ class ManualWorkItem:
     candidate_values: tuple[str, ...] = ()
     subject_ref: str | None = None
     source_review_ids: tuple[str, ...] = ()
+    suggested_value: str | None = None
 
     def __post_init__(self) -> None:
         if not self.key.strip() or not self.title.strip() or not self.detail.strip():
@@ -62,6 +63,10 @@ class ManualWorkItem:
             raise ValueError("manual work source review ids must not be empty")
         if len(set(self.source_review_ids)) != len(self.source_review_ids):
             raise ValueError("manual work source review ids must be unique")
+        if self.suggested_value is not None and not self.suggested_value.strip():
+            raise ValueError("manual work suggested value must not be empty")
+        if self.suggested_value is not None and self.affected_field is None:
+            raise ValueError("manual work suggested value requires an affected field")
 
 
 @dataclass(frozen=True, slots=True)
@@ -215,6 +220,7 @@ def manufacturing_analysis_payload(
                 "candidate_values": list(item.candidate_values),
                 "subject_ref": item.subject_ref,
                 "source_review_ids": list(item.source_review_ids),
+                "suggested_value": item.suggested_value,
             }
             for item in snapshot.manual_work_items
         ],
@@ -356,6 +362,11 @@ def manufacturing_analysis_from_payload(
                     else None
                 ),
                 source_review_ids=row_texts(item, "source_review_ids"),
+                suggested_value=(
+                    str(item["suggested_value"])
+                    if item.get("suggested_value") is not None
+                    else None
+                ),
             )
             for item in rows("manual_work_items")
         ),

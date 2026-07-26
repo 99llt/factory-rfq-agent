@@ -454,7 +454,13 @@ class ConversationAgent:
             )
             return outcome
 
-        request = _minimized_model_request(turn)
+        affirmed_manufacturing_candidates = (
+            _affirmed_manufacturing_candidates(turn)
+        )
+        request = _minimized_model_request(
+            turn,
+            contextual_candidates=affirmed_manufacturing_candidates,
+        )
         trace.record(
             AgentNodeName.MODEL_INPUT_MINIMIZED,
             input_facts=(
@@ -471,11 +477,29 @@ class ConversationAgent:
         evaluation = self._evaluate(request, trace=trace)
         decision = self._skill.merge_evidence_candidates(
             evaluation.decision,
-            _drawing_requirement_candidates(
-                request.drawing_facts,
-                source_message_id=turn.message_id,
+            (
+                *_drawing_requirement_candidates(
+                    request.drawing_facts,
+                    source_message_id=turn.message_id,
+                ),
+                *affirmed_manufacturing_candidates,
             ),
         )
+        if affirmed_manufacturing_candidates:
+            decision = replace(
+                decision,
+                reason_codes=tuple(
+                    dict.fromkeys(
+                        (
+                            *decision.reason_codes,
+                            *(
+                                f"contextual_affirmation:{candidate.field.value}"
+                                for candidate in affirmed_manufacturing_candidates
+                            ),
+                        )
+                    )
+                ),
+            )
         evaluation_error_code = (
             evaluation.validation_error_code or evaluation.model_error_code
         )
@@ -745,6 +769,10 @@ class ConversationAgent:
             format_retry_used=evaluation.format_retry_used,
             degraded_mode=evaluation.degraded_mode,
             thinking_review_used=evaluation.thinking_review_used,
+            customer_confirmed_fields=_customer_confirmed_fields(
+                decision,
+                affirmed_manufacturing_candidates,
+            ),
         )
         trace.record(
             AgentNodeName.CONVERSATION_OUTCOME_PRODUCED,
@@ -1478,7 +1506,11 @@ _QUOTE_CRITICAL_DRAWING_KINDS = frozenset(
 )
 
 
-def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest:
+def _minimized_model_request(
+    turn: ConversationTurn,
+    *,
+    contextual_candidates: tuple[CandidateRequirement, ...] = (),
+) -> ConversationModelRequest:
     recent_messages = tuple(
         ConversationMessage(
             message_id=message.message_id,
@@ -1501,7 +1533,9 @@ def _minimized_model_request(turn: ConversationTurn) -> ConversationModelRequest
         drawing_facts,
         source_message_id=turn.message_id,
     )
-    candidates = _unique_candidates((*message_candidates, *drawing_candidates))
+    candidates = _unique_candidates(
+        (*message_candidates, *drawing_candidates, *contextual_candidates)
+    )
     known_fields = {
         candidate.field for candidate in candidates if candidate.value.lower() != "unknown"
     }
@@ -1654,6 +1688,94 @@ _CLARIFICATION_FIELD_MARKERS: tuple[tuple[RequirementField, tuple[str, ...]], ..
     (RequirementField.DRAWING_UNIT, ("尺寸单位", "inch")),
     (RequirementField.THREAD_SPEC, ("螺纹", "牙底", "深度")),
 )
+_STRONG_AFFIRMATION = re.compile(
+    r"^\s*(?:是的?|对的?|没错|正确|确认)"
+    r"(?:\s*[，,、]\s*(?:是的?|对的?|没错|正确|确认))*"
+    r"\s*[。.!！]?\s*$",
+    re.IGNORECASE,
+)
+_MANUFACTURING_AFFECTED_FIELD_MAP = {
+    "drawing_unit": RequirementField.DRAWING_UNIT,
+    "weight_unit": RequirementField.WEIGHT_UNIT,
+    "thread": RequirementField.THREAD_SPEC,
+    "thread_spec": RequirementField.THREAD_SPEC,
+}
+
+
+def _affirmed_manufacturing_candidates(
+    turn: ConversationTurn,
+) -> tuple[CandidateRequirement, ...]:
+    analysis = turn.manufacturing_analysis
+    if (
+        analysis is None
+        or _STRONG_AFFIRMATION.fullmatch(turn.message_text) is None
+    ):
+        return ()
+    latest_assistant = next(
+        (
+            message
+            for message in reversed(turn.history)
+            if message.role is ConversationRole.ASSISTANT
+        ),
+        None,
+    )
+    if latest_assistant is None:
+        return ()
+    normalized_previous_reply = re.sub(
+        r"\s+",
+        "",
+        latest_assistant.text,
+    ).casefold()
+    sent_keys = frozenset(turn.sent_manufacturing_question_keys)
+    values_by_field: dict[RequirementField, list[str]] = {}
+    field_order: list[RequirementField] = []
+    for question in analysis.customer_question_contexts:
+        if (
+            question.key not in sent_keys
+            or question.affected_field is None
+            or question.suggested_value is None
+            or re.sub(r"\s+", "", question.text).casefold()
+            not in normalized_previous_reply
+        ):
+            continue
+        field = _MANUFACTURING_AFFECTED_FIELD_MAP.get(
+            question.affected_field
+        )
+        if field is None:
+            continue
+        if field not in values_by_field:
+            values_by_field[field] = []
+            field_order.append(field)
+        if question.suggested_value not in values_by_field[field]:
+            values_by_field[field].append(question.suggested_value)
+    return tuple(
+        CandidateRequirement(
+            field=field,
+            value=values_by_field[field][0],
+            source_message_id=turn.message_id,
+        )
+        for field in field_order
+        if len(values_by_field[field]) == 1
+    )
+
+
+def _customer_confirmed_fields(
+    decision: ConversationSkillDecision,
+    affirmed_candidates: tuple[CandidateRequirement, ...],
+) -> tuple[RequirementField, ...]:
+    conflict_fields = {conflict.field for conflict in decision.conflicts}
+    decision_values_by_field: dict[RequirementField, set[str]] = {}
+    for candidate in decision.candidate_requirements:
+        decision_values_by_field.setdefault(candidate.field, set()).add(
+            " ".join(candidate.value.casefold().split())
+        )
+    return tuple(
+        candidate.field
+        for candidate in affirmed_candidates
+        if candidate.field not in conflict_fields
+        and decision_values_by_field.get(candidate.field)
+        == {" ".join(candidate.value.casefold().split())}
+    )
 
 
 def _clarification_question_answered(

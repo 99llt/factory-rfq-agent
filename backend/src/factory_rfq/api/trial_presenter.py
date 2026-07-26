@@ -344,6 +344,11 @@ class TrialPresenter:
                     "field": requirement.field,
                     "value": requirement.current_value or selected.value,
                     "status": candidate_status,
+                    "source_kind": (
+                        "drawing"
+                        if selected.evidence_ref is not None
+                        else "customer_message"
+                    ),
                     "confidence": None,
                     "version": len(requirement.history),
                     "conflicting_values": list(values) if requirement.has_conflict else [],

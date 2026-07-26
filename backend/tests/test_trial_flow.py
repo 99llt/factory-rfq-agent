@@ -197,6 +197,10 @@ class ScriptedConversationAgent:
             skill_version="intake-v1",
             policy_version="policy-v1",
             model_call_count=1,
+            customer_confirmed_fields=tuple(
+                RequirementField(field)
+                for field in data.get("customer_confirmed_fields", ())
+            ),
         )
 
 
@@ -1024,6 +1028,54 @@ class TrialFlowTests(unittest.TestCase):
         assert resumed is not None
         self.assertEqual(resumed.status.value, "completed")
         self.assertEqual(len(agent.turns), 2)
+
+    def test_customer_affirmed_manufacturing_values_are_confirmed_before_intake_is_complete(
+        self,
+    ) -> None:
+        first = self.receive("source-customer-affirmed-units", "是的")
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.ASK_INFORMATION,
+                    "candidates": (
+                        ("weight_unit", "g"),
+                        ("drawing_unit", "mm"),
+                    ),
+                    "customer_confirmed_fields": (
+                        "weight_unit",
+                        "drawing_unit",
+                    ),
+                    "questions": ("请补充期望交期。",),
+                    "draft": "已确认重量单位为 g、图纸尺寸单位为 mm。请补充期望交期。",
+                    "send_policy": SendPolicyDisposition.AUTO_SEND,
+                },
+            ]
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-customer-affirmed-units",
+        )
+
+        completed = worker.run_once()
+
+        self.assertIsNotNone(completed)
+        conversation = self.workspace.view_conversation(first.conversation_id)
+        by_field = {
+            requirement.field: requirement
+            for requirement in conversation.requirements
+        }
+        self.assertEqual(
+            conversation.responses[-1].action,
+            TrialAgentAction.REQUEST_INFORMATION,
+        )
+        self.assertEqual(by_field["weight_unit"].current_value, "g")
+        self.assertTrue(by_field["weight_unit"].current_value_confirmed)
+        self.assertEqual(by_field["drawing_unit"].current_value, "mm")
+        self.assertTrue(by_field["drawing_unit"].current_value_confirmed)
 
     def test_routine_run_auto_confirms_conflict_free_candidates(self) -> None:
         first = self.receive("source-001", "资料齐全")

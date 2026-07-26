@@ -554,6 +554,7 @@ class ManufacturingCustomerQuestion:
     key: str
     text: str
     affected_field: str | None = None
+    suggested_value: str | None = None
     source_review_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -561,6 +562,10 @@ class ManufacturingCustomerQuestion:
             raise ValueError("Manufacturing customer question identity must not be empty.")
         if self.affected_field is not None and not self.affected_field.strip():
             raise ValueError("Manufacturing customer question field must not be empty.")
+        if self.suggested_value is not None and not self.suggested_value.strip():
+            raise ValueError("Manufacturing suggested value must not be empty.")
+        if self.suggested_value is not None and self.affected_field is None:
+            raise ValueError("Manufacturing suggested value requires an affected field.")
         if any(not value.strip() for value in self.source_review_ids):
             raise ValueError("Manufacturing source review ids must not be empty.")
 
@@ -1172,6 +1177,29 @@ class ConversationOutcome:
     format_retry_used: bool = False
     degraded_mode: bool = False
     thinking_review_used: bool = False
+    customer_confirmed_fields: tuple[RequirementField, ...] = ()
+
+    def __post_init__(self) -> None:
+        if len(set(self.customer_confirmed_fields)) != len(
+            self.customer_confirmed_fields
+        ):
+            raise ValueError("Customer-confirmed fields must not contain duplicates.")
+        candidate_fields = {
+            candidate.field for candidate in self.candidate_requirements
+        }
+        if any(
+            field not in candidate_fields for field in self.customer_confirmed_fields
+        ):
+            raise ValueError(
+                "Customer-confirmed fields must identify candidate requirements."
+            )
+        conflict_fields = {conflict.field for conflict in self.conflicts}
+        if any(
+            field in conflict_fields for field in self.customer_confirmed_fields
+        ):
+            raise ValueError(
+                "Conflicting requirements must not be marked customer-confirmed."
+            )
 
 
 class InquiryContextReader(Protocol):

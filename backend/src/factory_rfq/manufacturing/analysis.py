@@ -43,6 +43,7 @@ class _CustomerClarification:
     evidence_refs: tuple[str, ...] = ()
     subject_ref: str | None = None
     source_review_ids: tuple[str, ...] = ()
+    suggested_value: str | None = None
 
 
 class ManufacturingAnalysisModule:
@@ -349,6 +350,7 @@ def _manual_work_items(
         candidate_values: tuple[str, ...] = (),
         subject_ref: str | None = None,
         source_review_ids: tuple[str, ...] = (),
+        suggested_value: str | None = None,
     ) -> None:
         items.append(
             ManualWorkItem(
@@ -364,6 +366,7 @@ def _manual_work_items(
                 candidate_values=candidate_values,
                 subject_ref=subject_ref,
                 source_review_ids=source_review_ids,
+                suggested_value=suggested_value,
             )
         )
 
@@ -398,6 +401,9 @@ def _manual_work_items(
             ),
             source_review_ids=(
                 clarification.source_review_ids if clarification is not None else ()
+            ),
+            suggested_value=(
+                clarification.suggested_value if clarification is not None else None
             ),
         )
     for index, review in enumerate(internal_reviews):
@@ -658,6 +664,7 @@ def _drawing_customer_clarifications(
                 candidate_values=("g", "kg"),
                 evidence_refs=tuple(dict.fromkeys((*refs, *guess_refs))),
                 subject_ref=_single_subject_ref(uncertain_weights),
+                suggested_value=guess,
             )
         )
 
@@ -735,6 +742,7 @@ def _drawing_customer_clarifications(
                 source_review_ids=tuple(
                     sorted(review.id for review in unit_reviews)
                 ),
+                suggested_value=inferred_unit,
             )
         )
 

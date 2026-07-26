@@ -507,15 +507,18 @@ _SOURCE_NAMED_PART = re.compile(
     r"(?:零件名称|产品名称|工件名称|品名)\s*(?:是|为|[:：])\s*"
     r"(?P<value>[^，,。；;\n]{1,30})"
 )
-_SOURCE_QUANTITY = re.compile(
-    r"(?:^|[，,；;、])\s*(?:数量\s*[:：为是]?\s*)?"
-    r"(?P<value>\d+)\s*(?:件|个|套|pcs)(?=\s*(?:[，,；;、。]|$))",
+_SOURCE_QUANTITY_ENTITY = re.compile(
+    r"(?<![\d.])(?P<value>\d+)\s*(?:件|个|套|pcs)(?![A-Za-z])",
     re.IGNORECASE,
 )
-_SOURCE_CONTEXTUAL_QUANTITY = re.compile(
-    r"(?:需要|要|拟|计划|预计)?\s*(?:加工|采购|制作|生产|订购)\s*"
-    r"(?P<value>(?<![\d.])\d+)\s*(?:件|个|套|pcs)"
-    r"(?!\s*(?:孔|洞|螺纹|牙|槽))",
+_QUANTITY_FEATURE_COUNT_PREFIX = re.compile(
+    r"(?:孔|洞|螺纹|牙|槽|穴|工位|测点)(?:数|数量|共|有)?"
+    r"\s*[:：为是]?\s*$",
+    re.IGNORECASE,
+)
+_QUANTITY_FEATURE_COUNT_SUFFIX = re.compile(
+    r"^\s*(?:(?:M|G|R|NPT|Φ|φ|⌀)\s*[\d.]+\s*)?"
+    r"(?:孔|洞|螺纹|牙|槽|穴|工位|测点)",
     re.IGNORECASE,
 )
 _SOURCE_PROCESS = re.compile(
@@ -573,7 +576,7 @@ _SOURCE_VALUE_PATTERNS: tuple[
     (RequirementField.MATERIAL, (_SOURCE_MATERIAL,)),
     (
         RequirementField.QUANTITY,
-        (_SOURCE_QUANTITY, _SOURCE_CONTEXTUAL_QUANTITY),
+        (_SOURCE_QUANTITY_ENTITY,),
     ),
     (RequirementField.PROCESS, (_SOURCE_PROCESS,)),
     (RequirementField.TOLERANCE, (_SOURCE_TOLERANCE,)),
@@ -687,6 +690,8 @@ def _unique_source_value(
     values: list[str] = []
     for pattern in patterns:
         for match in pattern.finditer(message):
+            if _source_match_is_irrelevant(field, message, match):
+                continue
             if _source_match_is_non_asserted(field, message, match):
                 return None
             value = _normalized_source_value(match.group("value"))
@@ -755,18 +760,37 @@ def _source_match_is_non_asserted(
     return False
 
 
+def _source_match_is_irrelevant(
+    field: RequirementField,
+    message: str,
+    match: re.Match[str],
+) -> bool:
+    if field is not RequirementField.QUANTITY:
+        return False
+    prefix = message[max(0, match.start() - 24) : match.start()]
+    suffix = message[match.end() : min(len(message), match.end() + 24)]
+    return (
+        _QUANTITY_FEATURE_COUNT_PREFIX.search(prefix) is not None
+        or _QUANTITY_FEATURE_COUNT_SUFFIX.search(suffix) is not None
+    )
+
+
 def _non_asserted_source_fields(message: str) -> frozenset[RequirementField]:
     fields: set[RequirementField] = set()
     for field, patterns in _SOURCE_VALUE_PATTERNS:
-        has_non_asserted_match = any(
-            _source_match_is_non_asserted(field, message, match)
+        matches = tuple(
+            match
             for pattern in patterns
             for match in pattern.finditer(message)
+            if not _source_match_is_irrelevant(field, message, match)
+        )
+        has_non_asserted_match = any(
+            _source_match_is_non_asserted(field, message, match)
+            for match in matches
         )
         asserted_values = tuple(
             _normalized_source_value(match.group("value"))
-            for pattern in patterns
-            for match in pattern.finditer(message)
+            for match in matches
             if not _source_match_is_non_asserted(field, message, match)
         )
         if has_non_asserted_match or (

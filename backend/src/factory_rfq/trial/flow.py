@@ -2676,6 +2676,7 @@ def _manufacturing_context(
                 key=item.key,
                 text=item.detail,
                 affected_field=item.affected_field,
+                suggested_value=item.suggested_value,
                 source_review_ids=item.source_review_ids,
             )
             for item in snapshot.manual_work_items
@@ -2929,6 +2930,7 @@ def _completion_from_outcome(
 ) -> CompleteAgentRun:
     action = outcome.action
     candidates = outcome.candidate_requirements
+    customer_confirmed_fields = frozenset(outcome.customer_confirmed_fields)
     existing_known = {
         item.field
         for item in existing
@@ -3002,6 +3004,7 @@ def _completion_from_outcome(
                 field=candidate.field.value,
                 value=candidate.value,
                 source_message_id=candidate.source_message_id,
+                confirmed=candidate.field in customer_confirmed_fields,
                 evidence_ref=candidate.evidence_ref,
             )
             for candidate in candidates

@@ -653,6 +653,12 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
   assert.match(html, /待核价/);
   assert.match(html, /有可靠成本后计算/);
   assert.match(html, /PTV\.073\.320\.501/);
+  assert.match(
+    html,
+    /<button class="qa-btn qa-primary" type="button">填写价格并发送<\/button>/,
+  );
+  assert.match(html, /老板录入价格后，询单 Agent 自动发给客户/);
+  assert.doesNotMatch(html, /生成报价草案/);
   assert.match(html, /Ocular Lens Casing/);
   assert.match(html, /客户聊天 · 1 张图纸/);
   assert.match(html, /待办清单/);

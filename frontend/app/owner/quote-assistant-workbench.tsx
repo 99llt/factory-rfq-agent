@@ -231,7 +231,8 @@ export function QuoteAssistantWorkspace({
   const [sent, setSent] = useState(false);
   const todoRef = useRef<HTMLElement | null>(null);
   const replyRef = useRef<HTMLElement | null>(null);
-  const quoteReady = workspace.canGenerateQuote && workspace.freshness === "fresh";
+  const autoQuoteReady = workspace.canGenerateQuote && workspace.freshness === "fresh";
+  const canOpenManualQuote = workspace.freshness === "fresh" && !busy;
   const quantityComplete = workspace.quantity !== null && workspace.requestedDelivery !== null;
   const openActionCount = todos.length + (quantityComplete ? 0 : 1);
   const blockedDetail = openActionCount > 0
@@ -243,9 +244,9 @@ export function QuoteAssistantWorkspace({
     ? { value: "正在重新核算", detail: workspace.freshnessReason ?? "等待最新数据合流" }
     : workspace.freshness === "stale"
       ? { value: "报价信息需更新", detail: workspace.freshnessReason ?? "等待重新分析" }
-      : quoteReady
-        ? { value: "可生成报价草案", detail: "报价条件已经齐全" }
-        : { value: "尚不可正式报价", detail: blockedDetail };
+      : autoQuoteReady
+        ? { value: "自动报价条件已齐", detail: "真实成本和报价条件已经齐全" }
+        : { value: "自动报价暂不可用", detail: blockedDetail };
   const total = workspace.suggestedTotalPrice;
   const expectedMargin = workspace.expectedMarginRate === null ? "—" : `${Math.round(workspace.expectedMarginRate * 1000) / 10}%`;
   const marginDetail = workspace.targetMarginRate === null ? "有可靠成本后计算" : `目标毛利 ${Math.round(workspace.targetMarginRate * 1000) / 10}%`;
@@ -316,9 +317,9 @@ export function QuoteAssistantWorkspace({
           <div className={`qa-qcell${workspace.suggestedUnitPrice === null ? " qa-pending" : ""}`}><div className="qa-lab">建议单价</div><div className="qa-val">{formatMoney(workspace.suggestedUnitPrice, workspace.currency)}</div><div className="qa-sub">{workspace.costDataCompleteness === "complete" ? "成本数据完整" : "真实费率尚未齐全"}</div></div>
           <div className="qa-qcell"><div className="qa-lab">总价</div><div className="qa-val">{total === null ? "—" : formatMoney(total, workspace.currency)}</div><div className="qa-sub">{workspace.quantity === null ? "确认数量后计算" : `${workspace.quantity} 件 · ${workspace.requestedDelivery ?? "交期待确认"}`}</div></div>
           <div className="qa-qcell"><div className="qa-lab">预计毛利</div><div className="qa-val">{expectedMargin}</div><div className="qa-sub">{marginDetail}</div></div>
-          <div className={`qa-qcell ${quoteReady ? "qa-state-ok" : "qa-state-no"}`}><div className="qa-lab">报价状态</div><div className="qa-val">{quoteStatus.value}</div><div className="qa-sub">{quoteStatus.detail}</div></div>
+          <div className={`qa-qcell ${autoQuoteReady ? "qa-state-ok" : "qa-state-no"}`}><div className="qa-lab">自动报价状态</div><div className="qa-val">{quoteStatus.value}</div><div className="qa-sub">{quoteStatus.detail}</div></div>
         </div>
-        <div className="qa-quote-actions"><button className="qa-btn qa-primary" type="button" disabled={!quoteReady || busy} onClick={openQuote}>生成报价草案</button><button className="qa-btn" type="button" onClick={goToTodo}>先处理待办 ↓</button><span className="qa-hint">{quoteReady ? "报价条件已齐，可以生成草案" : openActionCount > 0 ? "完成全部待办后可继续核价" : "待真实成本数据齐全后可生成草案"}</span></div>
+        <div className="qa-quote-actions"><button className="qa-btn qa-primary" type="button" disabled={!canOpenManualQuote} onClick={openQuote}>填写价格并发送</button><button className="qa-btn" type="button" onClick={goToTodo}>查看待办 ↓</button><span className="qa-hint">{canOpenManualQuote ? "老板录入价格后，询单 Agent 自动发给客户" : "等待最新询盘数据同步后即可手工报价"}</span></div>
       </section>
 
       <section className="qa-card qa-todo" ref={todoRef}>

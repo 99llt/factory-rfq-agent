@@ -7,6 +7,8 @@ from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from itertools import count
 from pathlib import Path
+from unittest.mock import patch
+from urllib import error as urllib_error
 
 from PIL import Image
 from sqlalchemy import create_engine
@@ -52,10 +54,12 @@ from factory_rfq.drawing.vision import (
     DrawingVisionExtractionMode,
     DrawingVisionProviderError,
     DrawingVisionProviderHttpError,
+    DrawingVisionProviderTimeout,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
     PdfiumDrawingPageRenderer,
     RenderedDrawingPage,
+    UrllibVisionHttpTransport,
     VisionHttpRequest,
     VisionHttpResponse,
     _bounded_kimi_image,
@@ -1579,6 +1583,40 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             "visual_provider_http_429",
         )
         self.assertTrue(raised.exception.retryable)
+
+    def test_urllib_wrapped_socket_timeout_keeps_timeout_failure_code(
+        self,
+    ) -> None:
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.example/v1",
+                model_id="vision-v1",
+            ),
+            transport=UrllibVisionHttpTransport(),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        with (
+            patch(
+                "factory_rfq.drawing.vision.urllib_request.urlopen",
+                side_effect=urllib_error.URLError(TimeoutError("socket timed out")),
+            ),
+            self.assertRaises(DrawingVisionProviderTimeout) as raised,
+        ):
+            model.analyze(page)
+
+        self.assertEqual(
+            _vision_failure_code(raised.exception),
+            "visual_provider_timeout",
+        )
 
     def test_kimi_input_over_budget_stops_before_chat_completion(self) -> None:
         transport = KimiVisionTransport(estimated_input_tokens=5_001)

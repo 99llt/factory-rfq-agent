@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import socket
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -276,6 +277,10 @@ class UrllibVisionHttpTransport:
                 status_code=error.code,
                 body=error.read().decode("utf-8", errors="replace"),
             )
+        except urllib_error.URLError as error:
+            if isinstance(error.reason, (TimeoutError, socket.timeout)):
+                raise TimeoutError("Drawing vision request timed out.") from error
+            raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -907,13 +912,6 @@ class EvidenceVerifiedDrawingPackageProcessor:
                             completion,
                             extraction_page,
                             planned_region=planned_region,
-                        )
-                        completion = replace(
-                            completion,
-                            candidates=_manufacturing_candidates(
-                                completion,
-                                provider_page,
-                            ),
                         )
                         model_id = completion.model_id
                         extraction_hints.extend(
@@ -1914,33 +1912,13 @@ def _is_manufacturing_candidate(
 ) -> bool:
     if candidate.semantic_role is DrawingVisionSemanticRole.DOCUMENT_CONTROL:
         return False
-    if (
-        candidate.kind is DrawingFactKind.UNRESOLVED_ANNOTATION
-        and candidate.semantic_role is DrawingVisionSemanticRole.UNKNOWN
-        and (
-            page.source_region is not None
-            or page.extraction_mode
-            in {
-                DrawingVisionExtractionMode.FACT_OMISSION_AUDIT,
-                DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION,
-            }
-        )
-    ):
-        # Free-standing plain text without a feature/evidence binding is document
-        # metadata until the provider positively classifies it as manufacturing.
-        # This avoids language-specific stamp blacklists and fails closed.
-        if (
-            page.extraction_mode is DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK
-            and candidate.value.casefold().startswith(("overall size |", "quote feature |"))
-        ):
-            return True
-        return any(
-            (
-                candidate.subject_hint,
-                candidate.feature_label,
-                candidate.binding_evidence_bbox,
-            )
-        )
+    if page.source_region is not None or page.extraction_mode in {
+        DrawingVisionExtractionMode.FACT_OMISSION_AUDIT,
+        DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION,
+    }:
+        # The new regional lane fails closed. Every manufacturing Observation
+        # requires an explicit semantic classification from the provider.
+        return candidate.semantic_role is DrawingVisionSemanticRole.MANUFACTURING_FACT
     return True
 
 
@@ -1981,8 +1959,6 @@ def _merge_completion(
             issues=issues,
         )
     for candidate in completion.candidates:
-        if not _is_manufacturing_candidate(candidate, page):
-            continue
         if (
             page.extraction_mode is DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK
             and _is_scan_placeholder_candidate(candidate)
@@ -2942,8 +2918,31 @@ def _process_shadow_page_extractions(
         )[:80],
     )
     audit_result = _analyze_extraction(vision, audit_page, None)
-    audit_completion = apply_completion(audit_result)
-    if audit_completion is None:
+    if audit_result.error is not None:
+        plan = _mark_extraction_outcome(
+            plan,
+            planned_region=None,
+            status=DrawingCropProcessingStatus.FAILED,
+            attempt_count=audit_result.attempts,
+            candidate_count=0,
+            failure_code=_vision_failure_code(audit_result.error),
+        )
+        return facts, issues, agreed_fields, tuple(hints), plan
+    assert audit_result.completion is not None
+    audit_completion = _completion_on_full_page(
+        audit_result.completion,
+        audit_page,
+        planned_region=None,
+    )
+    if audit_completion.candidates:
+        plan = _mark_extraction_outcome(
+            plan,
+            planned_region=None,
+            status=DrawingCropProcessingStatus.FAILED,
+            attempt_count=audit_result.attempts,
+            candidate_count=0,
+            failure_code="visual_audit_contract_invalid",
+        )
         return facts, issues, agreed_fields, tuple(hints), plan
 
     uncovered_regions = _uncovered_omission_regions(
@@ -2955,7 +2954,7 @@ def _process_shadow_page_extractions(
         planned_region=None,
         status=(
             DrawingCropProcessingStatus.PROCESSED
-            if uncovered_regions or audit_completion.candidates
+            if uncovered_regions
             else DrawingCropProcessingStatus.EMPTY
         ),
         attempt_count=audit_result.attempts,

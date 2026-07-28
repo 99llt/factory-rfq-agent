@@ -180,6 +180,7 @@ class _StaticVision:
                     binding_confidence=0.86,
                     binding_basis="leader",
                     binding_evidence_bbox=(0.15, 0.28, 0.18, 0.09),
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
                 ),
             ),
         )
@@ -285,6 +286,18 @@ class _Lj0124CoverageVision:
             )
         elif image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
             self.audit_known_facts = image.omission_audit_known_facts
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                omission_regions=(
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.72, 0.76, 0.12, 0.06),
+                        confidence=0.9,
+                        semantic_role=(DrawingVisionSemanticRole.MANUFACTURING_FACT),
+                    ),
+                ),
+            )
+        elif image.extraction_mode is DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION:
             candidates = (
                 self._candidate(
                     DrawingFactKind.TECHNICAL_NOTE,
@@ -312,6 +325,7 @@ class _Lj0124CoverageVision:
             page=1,
             normalized_bbox=(0.1, 0.1, 0.2, 0.05),
             confidence=confidence,
+            semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
         )
 
 
@@ -357,12 +371,70 @@ class _DocumentControlNoiseVision(_EmptyVision):
                         semantic_role=DrawingVisionSemanticRole.DOCUMENT_CONTROL,
                     ),
                     DrawingVisionCandidate(
+                        kind=DrawingFactKind.TECHNICAL_NOTE,
+                        value="unclassified administrative label",
+                        visible_text="unclassified administrative label",
+                        page=1,
+                        normalized_bbox=(0.6, 0.1, 0.2, 0.05),
+                        confidence=0.95,
+                    ),
+                    DrawingVisionCandidate(
                         kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
                         value="plain unclassified stamp",
                         visible_text="plain unclassified stamp",
                         page=1,
                         normalized_bbox=(0.35, 0.1, 0.2, 0.05),
                         confidence=0.95,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _DualLaneDocumentControlVision(_DocumentControlNoiseVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if (
+            image.source_region is None
+            and image.planned_region is None
+            and image.extraction_mode
+            in {
+                DrawingVisionExtractionMode.STANDARD,
+                DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK,
+            }
+        ):
+            self.images.append(image)
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.TECHNICAL_NOTE,
+                        value="document status marker",
+                        visible_text="document status marker",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.05),
+                        confidence=0.95,
+                        semantic_role=DrawingVisionSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                ),
+            )
+        return super().analyze(image)
+
+
+class _InvalidAuditCandidateVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.TECHNICAL_NOTE,
+                        value="audit must not create this fact",
+                        visible_text="audit must not create this fact",
+                        page=1,
+                        normalized_bbox=(0.6, 0.6, 0.2, 0.05),
+                        confidence=0.95,
+                        semantic_role=(DrawingVisionSemanticRole.MANUFACTURING_FACT),
                     ),
                 ),
             )
@@ -1195,7 +1267,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
             ).subject_hint
             == "中心内螺纹"
         )
-        self.assertEqual(bound.confidence, 0.86)
+        self.assertGreater(bound.confidence, 0.6)
+        self.assertLess(bound.confidence, 0.86)
 
     def test_shadow_mode_extracts_planned_regions_without_changing_legacy_facts(
         self,
@@ -1288,6 +1361,85 @@ class DrawingIrPipelineTests(unittest.TestCase):
         values = {item.value for item in result.drawing_ir.observations}
         self.assertNotIn("PRODUCTION RELEASED", values)
         self.assertNotIn("plain unclassified stamp", values)
+        self.assertNotIn("unclassified administrative label", values)
+
+    def test_shadow_noise_filter_does_not_change_legacy_report_facts(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        shadow = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_DualLaneDocumentControlVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-shadow-document-control",
+            completed_at=NOW,
+        )
+        legacy = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_DualLaneDocumentControlVision(),
+            ir_mode=DrawingIrMode.LEGACY,
+        ).process(
+            _task(),
+            report_id="report-legacy-document-control",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(shadow.facts, legacy.facts)
+        self.assertTrue(any(fact.value == "document status marker" for fact in shadow.facts))
+        assert shadow.drawing_ir is not None
+        self.assertFalse(
+            any(item.value == "document status marker" for item in shadow.drawing_ir.observations)
+        )
+
+    def test_shadow_ir_rejects_audit_candidates_instead_of_merging_them(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_InvalidAuditCandidateVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-invalid-audit-candidate",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertFalse(
+            any(
+                item.value == "audit must not create this fact"
+                for item in result.drawing_ir.observations
+            )
+        )
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.omission_audit_status.value, "failed")
+        self.assertEqual(
+            page_plan.omission_audit_failure_code,
+            "visual_audit_contract_invalid",
+        )
 
     def test_shadow_ir_locates_uncovered_marks_before_targeted_fact_extraction(
         self,
@@ -1472,7 +1624,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
                 }
             )
         )
-        self.assertEqual(vision.region_attempts[None], 2)
+        self.assertEqual(vision.region_attempts[None], 3)
         assert result.drawing_ir is not None
         page_plan = result.drawing_ir.pages[0]
         crop_by_purpose = {item.purpose: item for item in page_plan.crops}

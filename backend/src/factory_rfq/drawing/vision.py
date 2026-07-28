@@ -60,6 +60,7 @@ from .fact_coordination import (
     stable_observation_id,
 )
 from .ir import (
+    DrawingCropPlan,
     DrawingCropProcessingStatus,
     DrawingExtractionHint,
     DrawingFeatureType,
@@ -67,6 +68,7 @@ from .ir import (
     DrawingIrMode,
     DrawingPagePlan,
     DrawingPageQualityStatus,
+    DrawingRegion,
     DrawingRegionType,
     DrawingRequirementKind,
 )
@@ -479,6 +481,32 @@ class _BudgetedDrawingVisionModel:
         self._lock = Lock()
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self._reserve(image)
+        return self._delegate.analyze(image)
+
+    def reserve_batch(
+        self,
+        images: tuple[RenderedDrawingPage, ...],
+    ) -> tuple[DrawingVisionError | None, ...]:
+        """Reserve provider attempts in caller order before parallel execution."""
+
+        reservations: list[DrawingVisionError | None] = []
+        for image in images:
+            try:
+                self._reserve(image)
+            except DrawingVisionError as error:
+                reservations.append(error)
+            else:
+                reservations.append(None)
+        return tuple(reservations)
+
+    def analyze_reserved(
+        self,
+        image: RenderedDrawingPage,
+    ) -> DrawingVisionCompletion:
+        return self._delegate.analyze(image)
+
+    def _reserve(self, image: RenderedDrawingPage) -> None:
         is_recheck = image.source_region is not None and image.planned_region is None
         page_key = (image.attachment_id, image.page)
         with self._lock:
@@ -499,7 +527,6 @@ class _BudgetedDrawingVisionModel:
             elif is_new_page:
                 self._pages += 1
                 self._page_keys.add(page_key)
-        return self._delegate.analyze(image)
 
 
 class OpenAICompatibleDrawingVisionModel:
@@ -2786,23 +2813,90 @@ def _analyze_extractions_parallel(
         return ()
     if heartbeat is not None:
         heartbeat()
-    with ThreadPoolExecutor(
-        max_workers=min(max_workers, len(extractions)),
-        thread_name_prefix="drawing-region",
-    ) as executor:
-        futures: tuple[Future[_ExtractionAttemptResult], ...] = tuple(
-            executor.submit(
-                _analyze_extraction,
-                vision,
-                extraction_page,
-                planned_region,
-            )
-            for extraction_page, planned_region in extractions
+
+    def run_round(
+        selected: tuple[
+            tuple[RenderedDrawingPage, DrawingRegionType | None],
+            ...,
+        ],
+    ) -> tuple[_ExtractionAttemptResult, ...]:
+        if not selected:
+            return ()
+        reservation_errors = (
+            vision.reserve_batch(tuple(item[0] for item in selected))
+            if isinstance(vision, _BudgetedDrawingVisionModel)
+            else (None,) * len(selected)
         )
-        results = tuple(future.result() for future in futures)
+
+        def analyze_reserved(
+            extraction_page: RenderedDrawingPage,
+            planned_region: DrawingRegionType | None,
+            reservation_error: DrawingVisionError | None,
+        ) -> _ExtractionAttemptResult:
+            if reservation_error is not None:
+                return _ExtractionAttemptResult(
+                    extraction_page=extraction_page,
+                    planned_region=planned_region,
+                    completion=None,
+                    attempts=1,
+                    error=reservation_error,
+                )
+            try:
+                completion = (
+                    vision.analyze_reserved(extraction_page)
+                    if isinstance(vision, _BudgetedDrawingVisionModel)
+                    else vision.analyze(extraction_page)
+                )
+            except DrawingVisionError as error:
+                return _ExtractionAttemptResult(
+                    extraction_page=extraction_page,
+                    planned_region=planned_region,
+                    completion=None,
+                    attempts=1,
+                    error=error,
+                )
+            return _ExtractionAttemptResult(
+                extraction_page=extraction_page,
+                planned_region=planned_region,
+                completion=completion,
+                attempts=1,
+            )
+
+        with ThreadPoolExecutor(
+            max_workers=min(max_workers, len(selected)),
+            thread_name_prefix="drawing-region",
+        ) as executor:
+            futures: tuple[Future[_ExtractionAttemptResult], ...] = tuple(
+                executor.submit(
+                    analyze_reserved,
+                    extraction_page,
+                    planned_region,
+                    reservation_error,
+                )
+                for (
+                    extraction_page,
+                    planned_region,
+                ), reservation_error in zip(
+                    selected,
+                    reservation_errors,
+                    strict=True,
+                )
+            )
+            return tuple(future.result() for future in futures)
+
+    first_results = run_round(extractions)
+    retry_indexes = tuple(
+        index
+        for index, result in enumerate(first_results)
+        if isinstance(result.error, DrawingVisionProviderError) and result.error.retryable
+    )
+    retry_results = run_round(tuple(extractions[index] for index in retry_indexes))
+    merged = list(first_results)
+    for index, retry_result in zip(retry_indexes, retry_results, strict=True):
+        merged[index] = replace(retry_result, attempts=2)
     if heartbeat is not None:
         heartbeat()
-    return results
+    return tuple(merged)
 
 
 def _process_shadow_page_extractions(
@@ -2961,29 +3055,40 @@ def _process_shadow_page_extractions(
         candidate_count=len(uncovered_regions),
         failure_code=None,
     )
+    plan, omission_targets = _append_omission_target_plans(
+        plan,
+        page=page,
+        regions=uncovered_regions,
+    )
     targeted_extractions = tuple(
         (
             replace(
                 _crop(
                     page,
-                    _expanded_omission_bbox(region.normalized_bbox),
+                    target.crop.normalized_bbox,
                     planned_region=None,
                 ),
                 extraction_mode=(DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION),
             ),
             None,
         )
-        for region in uncovered_regions
+        for target in omission_targets
     )
     target_results = _analyze_extractions_parallel(
         vision,
         targeted_extractions,
         heartbeat=heartbeat,
     )
-    target_failures: list[DrawingVisionError] = []
-    for result in target_results:
+    for target, result in zip(omission_targets, target_results, strict=True):
         if result.error is not None:
-            target_failures.append(result.error)
+            plan = _mark_crop_outcome(
+                plan,
+                crop_id=target.crop.id,
+                status=DrawingCropProcessingStatus.FAILED,
+                attempt_count=result.attempts,
+                candidate_count=0,
+                failure_code=_vision_failure_code(result.error),
+            )
             continue
         assert result.completion is not None
         completion = _completion_on_full_page(
@@ -3027,16 +3132,94 @@ def _process_shadow_page_extractions(
             )
             for candidate in manufacturing
         )
-    if target_failures:
-        plan = _mark_extraction_outcome(
+        plan = _mark_crop_outcome(
             plan,
-            planned_region=None,
-            status=DrawingCropProcessingStatus.FAILED,
-            attempt_count=audit_result.attempts,
-            candidate_count=len(uncovered_regions),
-            failure_code=_vision_failure_code(target_failures[0]),
+            crop_id=target.crop.id,
+            status=(
+                DrawingCropProcessingStatus.PROCESSED
+                if manufacturing
+                else DrawingCropProcessingStatus.EMPTY
+            ),
+            attempt_count=result.attempts,
+            candidate_count=len(manufacturing),
+            failure_code=None,
         )
     return facts, issues, agreed_fields, tuple(hints), plan
+
+
+@dataclass(frozen=True, slots=True)
+class _OmissionTargetPlan:
+    region: DrawingRegion
+    crop: DrawingCropPlan
+
+
+def _append_omission_target_plans(
+    plan: DrawingPagePlan,
+    *,
+    page: RenderedDrawingPage,
+    regions: tuple[DrawingOmissionRegion, ...],
+) -> tuple[DrawingPagePlan, tuple[_OmissionTargetPlan, ...]]:
+    targets: list[_OmissionTargetPlan] = []
+    for omission in regions:
+        bbox = _expanded_omission_bbox(omission.normalized_bbox)
+        identity = sha256(
+            (
+                f"{page.attachment_id}:{page.page}:" + ",".join(f"{value:.8f}" for value in bbox)
+            ).encode()
+        ).hexdigest()[:20]
+        region = DrawingRegion(
+            id=f"region:omission:{identity}",
+            attachment_id=page.attachment_id,
+            page=page.page,
+            region_type=DrawingRegionType.UNKNOWN,
+            normalized_bbox=bbox,
+            confidence=omission.confidence,
+            label="uncovered manufacturing annotation",
+        )
+        crop = DrawingCropPlan(
+            id=f"crop:omission:{identity}",
+            attachment_id=page.attachment_id,
+            page=page.page,
+            region_id=region.id,
+            normalized_bbox=bbox,
+            purpose=DrawingRegionType.UNKNOWN,
+            minimum_scale=1.5,
+        )
+        targets.append(_OmissionTargetPlan(region=region, crop=crop))
+    return (
+        replace(
+            plan,
+            regions=(*plan.regions, *(target.region for target in targets)),
+            crops=(*plan.crops, *(target.crop for target in targets)),
+        ),
+        tuple(targets),
+    )
+
+
+def _mark_crop_outcome(
+    plan: DrawingPagePlan,
+    *,
+    crop_id: str,
+    status: DrawingCropProcessingStatus,
+    attempt_count: int,
+    candidate_count: int,
+    failure_code: str | None,
+) -> DrawingPagePlan:
+    return replace(
+        plan,
+        crops=tuple(
+            replace(
+                crop,
+                processing_status=status,
+                attempt_count=attempt_count,
+                candidate_count=candidate_count,
+                failure_code=failure_code,
+            )
+            if crop.id == crop_id
+            else crop
+            for crop in plan.crops
+        ),
+    )
 
 
 def _covered_fact_bboxes(

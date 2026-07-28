@@ -479,6 +479,14 @@ class _TargetedOmissionVision(_EmptyVision):
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
+class _FailTargetedOmissionVision(_TargetedOmissionVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.extraction_mode is DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION:
+            self.images.append(image)
+            raise DrawingVisionProviderError("targeted omission failure")
+        return super().analyze(image)
+
+
 class _ConcurrentRegionalVision(_EmptyVision):
     def __init__(self) -> None:
         super().__init__()
@@ -1489,6 +1497,48 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertGreaterEqual(x + width, 0.77)
         self.assertGreaterEqual(y + height, 0.73)
 
+    def test_failed_targeted_omission_crop_keeps_its_bbox_and_attempts(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_FailTargetedOmissionVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-failed-targeted-omission",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        targeted = [crop for crop in page_plan.crops if crop.purpose is DrawingRegionType.UNKNOWN]
+        self.assertEqual(len(targeted), 1)
+        self.assertEqual(targeted[0].processing_status.value, "failed")
+        self.assertEqual(targeted[0].attempt_count, 2)
+        self.assertEqual(
+            targeted[0].failure_code,
+            "visual_provider_failed",
+        )
+        self.assertEqual(page_plan.omission_audit_status.value, "processed")
+        uncertainty = next(
+            item
+            for item in result.drawing_ir.uncertainties
+            if item.code == "region_extraction_failed"
+            and item.region_ids == (targeted[0].region_id,)
+        )
+        self.assertTrue(uncertainty.evidence_refs)
+
     def test_shadow_ir_overlaps_independent_regional_provider_waits(self) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
         page = RenderedDrawingPage(
@@ -1515,6 +1565,50 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIsNotNone(result.drawing_ir)
         self.assertEqual(vision.regional_calls, 5)
         self.assertGreaterEqual(vision.max_active_regions, 2)
+
+    def test_parallel_region_budget_is_reserved_in_plan_order(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _ConcurrentRegionalVision()
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+            max_provider_calls_per_task=3,
+        ).process(
+            _task(),
+            report_id="report-deterministic-budget-order",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        crops = {crop.purpose: crop for crop in result.drawing_ir.pages[0].crops}
+        self.assertEqual(
+            crops[DrawingRegionType.DRAWING_VIEW].processing_status.value,
+            "empty",
+        )
+        self.assertEqual(
+            crops[DrawingRegionType.DIMENSION_CLUSTER].processing_status.value,
+            "empty",
+        )
+        self.assertTrue(
+            all(
+                crops[purpose].failure_code == "visual_analysis_budget_exceeded"
+                for purpose in (
+                    DrawingRegionType.TITLE_BLOCK,
+                    DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                    DrawingRegionType.GENERAL_TOLERANCE,
+                )
+            )
+        )
 
     def test_shadow_ir_covers_lj0124_quote_facts_without_downstream_side_effects(
         self,

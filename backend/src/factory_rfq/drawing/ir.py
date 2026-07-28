@@ -30,6 +30,14 @@ class DrawingPageQualityStatus(StrEnum):
     UNREADABLE = "unreadable"
 
 
+class DrawingCropProcessingStatus(StrEnum):
+    PLANNED = "planned"
+    PROCESSED = "processed"
+    EMPTY = "empty"
+    UNREADABLE = "unreadable"
+    FAILED = "failed"
+
+
 class DrawingRegionType(StrEnum):
     DRAWING_VIEW = "drawing_view"
     DIMENSION_CLUSTER = "dimension_cluster"
@@ -140,6 +148,12 @@ class DrawingCropPlan:
     normalized_bbox: NormalizedBbox
     purpose: DrawingRegionType
     minimum_scale: float
+    processing_status: DrawingCropProcessingStatus = (
+        DrawingCropProcessingStatus.PLANNED
+    )
+    attempt_count: int = 0
+    candidate_count: int = 0
+    failure_code: str | None = None
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -151,6 +165,23 @@ class DrawingCropPlan:
             raise ValueError("Drawing crop plans require stable identities.")
         if self.page < 1 or self.minimum_scale < 1:
             raise ValueError("Drawing crop plan page and scale must be positive.")
+        if self.attempt_count < 0 or self.candidate_count < 0:
+            raise ValueError("Drawing crop processing counts cannot be negative.")
+        if (
+            self.processing_status is DrawingCropProcessingStatus.PLANNED
+            and (self.attempt_count or self.candidate_count or self.failure_code)
+        ):
+            raise ValueError("Unprocessed drawing crops cannot have processing results.")
+        if (
+            self.processing_status is DrawingCropProcessingStatus.FAILED
+            and not (self.failure_code or "").strip()
+        ):
+            raise ValueError("Failed drawing crops require a failure code.")
+        if (
+            self.processing_status is not DrawingCropProcessingStatus.FAILED
+            and self.failure_code is not None
+        ):
+            raise ValueError("Only failed drawing crops may have a failure code.")
         _validate_bbox(self.normalized_bbox)
 
 
@@ -165,6 +196,12 @@ class DrawingPagePlan:
     crops: tuple[DrawingCropPlan, ...]
     issue_codes: tuple[str, ...] = ()
     retryable: bool = False
+    omission_audit_status: DrawingCropProcessingStatus = (
+        DrawingCropProcessingStatus.PLANNED
+    )
+    omission_audit_attempt_count: int = 0
+    omission_audit_candidate_count: int = 0
+    omission_audit_failure_code: str | None = None
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -179,6 +216,34 @@ class DrawingPagePlan:
             raise ValueError("Drawing page plans require a whole-page reference.")
         if len({item.id for item in self.crops}) != len(self.crops):
             raise ValueError("Drawing page crop ids must be unique.")
+        if (
+            self.omission_audit_attempt_count < 0
+            or self.omission_audit_candidate_count < 0
+        ):
+            raise ValueError("Drawing omission-audit counts cannot be negative.")
+        if (
+            self.omission_audit_status is DrawingCropProcessingStatus.PLANNED
+            and (
+                self.omission_audit_attempt_count
+                or self.omission_audit_candidate_count
+                or self.omission_audit_failure_code
+            )
+        ):
+            raise ValueError(
+                "Unprocessed drawing omission audits cannot have results."
+            )
+        if (
+            self.omission_audit_status is DrawingCropProcessingStatus.FAILED
+            and not (self.omission_audit_failure_code or "").strip()
+        ):
+            raise ValueError("Failed drawing omission audits require a failure code.")
+        if (
+            self.omission_audit_status is not DrawingCropProcessingStatus.FAILED
+            and self.omission_audit_failure_code is not None
+        ):
+            raise ValueError(
+                "Only failed drawing omission audits may have a failure code."
+            )
         if any(
             item.attachment_id != self.attachment_id or item.page != self.page
             for item in self.regions
@@ -577,12 +642,24 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "normalized_bbox": list(crop.normalized_bbox),
                         "purpose": crop.purpose.value,
                         "minimum_scale": crop.minimum_scale,
+                        "processing_status": crop.processing_status.value,
+                        "attempt_count": crop.attempt_count,
+                        "candidate_count": crop.candidate_count,
+                        "failure_code": crop.failure_code,
                         "schema_version": crop.schema_version,
                     }
                     for crop in page.crops
                 ],
                 "issue_codes": list(page.issue_codes),
                 "retryable": page.retryable,
+                "omission_audit_status": page.omission_audit_status.value,
+                "omission_audit_attempt_count": (
+                    page.omission_audit_attempt_count
+                ),
+                "omission_audit_candidate_count": (
+                    page.omission_audit_candidate_count
+                ),
+                "omission_audit_failure_code": page.omission_audit_failure_code,
             }
             for page in value.pages
         ],
@@ -881,6 +958,16 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 normalized_bbox=_bbox(item["normalized_bbox"]),
                 purpose=DrawingRegionType(str(item["purpose"])),
                 minimum_scale=float(item["minimum_scale"]),
+                processing_status=DrawingCropProcessingStatus(
+                    str(item.get("processing_status", "planned"))
+                ),
+                attempt_count=int(item.get("attempt_count", 0)),
+                candidate_count=int(item.get("candidate_count", 0)),
+                failure_code=(
+                    str(item["failure_code"])
+                    if item.get("failure_code") is not None
+                    else None
+                ),
                 schema_version=str(
                     item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
                 ),
@@ -889,6 +976,20 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
         ),
         issue_codes=tuple(str(item) for item in value.get("issue_codes", ())),
         retryable=bool(value.get("retryable", False)),
+        omission_audit_status=DrawingCropProcessingStatus(
+            str(value.get("omission_audit_status", "planned"))
+        ),
+        omission_audit_attempt_count=int(
+            value.get("omission_audit_attempt_count", 0)
+        ),
+        omission_audit_candidate_count=int(
+            value.get("omission_audit_candidate_count", 0)
+        ),
+        omission_audit_failure_code=(
+            str(value["omission_audit_failure_code"])
+            if value.get("omission_audit_failure_code") is not None
+            else None
+        ),
         schema_version=str(
             value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
         ),

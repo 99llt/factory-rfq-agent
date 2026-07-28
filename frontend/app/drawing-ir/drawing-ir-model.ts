@@ -1,5 +1,6 @@
 import type {
   DrawingAnalysisReportResponse,
+  DrawingIrExtractionRun,
   DrawingIrRow,
 } from "./contracts";
 
@@ -56,4 +57,31 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
 
 export function percent(value: number): string {
   return `${Math.round(value * 100)}%`;
+}
+
+export function drawingIrExtractionRuns(
+  report: DrawingAnalysisReportResponse,
+): DrawingIrExtractionRun[] {
+  const ir = report.drawing_ir;
+  if (!ir) return [];
+  return ir.pages.flatMap((page) => [
+    ...page.crops.map((crop) => ({
+      id: crop.id,
+      page: page.page,
+      purpose: crop.purpose,
+      status: crop.processing_status,
+      attemptCount: crop.attempt_count,
+      candidateCount: crop.candidate_count,
+      failureCode: crop.failure_code,
+    })),
+    {
+      id: `${page.attachment_id}:${page.page}:omission-audit`,
+      page: page.page,
+      purpose: "omission_audit",
+      status: page.omission_audit_status,
+      attemptCount: page.omission_audit_attempt_count,
+      candidateCount: page.omission_audit_candidate_count,
+      failureCode: page.omission_audit_failure_code,
+    },
+  ]);
 }

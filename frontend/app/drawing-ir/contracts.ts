@@ -1,5 +1,11 @@
 export type DrawingIrMode = "legacy" | "shadow" | "active";
 export type DrawingBindingStatus = "bound" | "ambiguous" | "unbound";
+export type DrawingExtractionStatus =
+  | "planned"
+  | "processed"
+  | "empty"
+  | "unreadable"
+  | "failed";
 
 export interface DrawingPageQuality {
   width: number;
@@ -34,9 +40,17 @@ export interface DrawingPagePlan {
     normalized_bbox: [number, number, number, number];
     purpose: string;
     minimum_scale: number;
+    processing_status: DrawingExtractionStatus;
+    attempt_count: number;
+    candidate_count: number;
+    failure_code: string | null;
   }>;
   issue_codes: string[];
   retryable: boolean;
+  omission_audit_status: DrawingExtractionStatus;
+  omission_audit_attempt_count: number;
+  omission_audit_candidate_count: number;
+  omission_audit_failure_code: string | null;
 }
 
 export interface DrawingIrObservation {
@@ -157,4 +171,14 @@ export interface DrawingIrRow {
   featureLabel: string;
   subjectHint: string | null;
   quoteRelevant: boolean;
+}
+
+export interface DrawingIrExtractionRun {
+  id: string;
+  page: number;
+  purpose: string;
+  status: DrawingExtractionStatus;
+  attemptCount: number;
+  candidateCount: number;
+  failureCode: string | null;
 }

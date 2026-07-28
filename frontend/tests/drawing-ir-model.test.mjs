@@ -82,3 +82,60 @@ test("legacy reports are represented as unavailable instead of guessed", async (
   const { drawingIrRows } = await loadModel();
   assert.deepEqual(drawingIrRows({ drawing_ir: null }), []);
 });
+
+test("Drawing IR extraction runs expose every crop and the omission audit", async () => {
+  const { drawingIrExtractionRuns } = await loadModel();
+  const runs = drawingIrExtractionRuns({
+    drawing_ir: {
+      pages: [{
+        attachment_id: "attachment-1",
+        page: 1,
+        crops: [{
+          id: "crop-technical",
+          purpose: "technical_requirements",
+          processing_status: "processed",
+          attempt_count: 2,
+          candidate_count: 4,
+          failure_code: null,
+        }, {
+          id: "crop-dimensions",
+          purpose: "dimension_cluster",
+          processing_status: "empty",
+          attempt_count: 1,
+          candidate_count: 0,
+          failure_code: null,
+        }],
+        omission_audit_status: "processed",
+        omission_audit_attempt_count: 1,
+        omission_audit_candidate_count: 1,
+        omission_audit_failure_code: null,
+      }],
+    },
+  });
+
+  assert.deepEqual(runs, [{
+    id: "crop-technical",
+    page: 1,
+    purpose: "technical_requirements",
+    status: "processed",
+    attemptCount: 2,
+    candidateCount: 4,
+    failureCode: null,
+  }, {
+    id: "crop-dimensions",
+    page: 1,
+    purpose: "dimension_cluster",
+    status: "empty",
+    attemptCount: 1,
+    candidateCount: 0,
+    failureCode: null,
+  }, {
+    id: "attachment-1:1:omission-audit",
+    page: 1,
+    purpose: "omission_audit",
+    status: "processed",
+    attemptCount: 1,
+    candidateCount: 1,
+    failureCode: null,
+  }]);
+});

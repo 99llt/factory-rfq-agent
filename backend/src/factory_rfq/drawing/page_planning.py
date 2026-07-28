@@ -78,7 +78,10 @@ def refine_page_plan(
     return replace(
         plan,
         regions=ordered_regions,
-        crops=_crops(plan, ordered_regions),
+        # Crop plans are the regions actually scheduled for extraction. Visual
+        # hints may refine the inspectable layout after extraction, but must not
+        # create new "planned" crops that were never sent to the provider.
+        crops=plan.crops,
     )
 
 

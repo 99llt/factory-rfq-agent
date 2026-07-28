@@ -33,6 +33,7 @@ from factory_rfq.drawing.analysis_module import (
     PackageDrawingFact,
     coordinate_package_facts,
 )
+from factory_rfq.drawing.ir import DrawingIrMode
 from factory_rfq.drawing.model import (
     DrawingAnalysisResult,
     DrawingDisposition,
@@ -3604,6 +3605,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                 ),
                 transport=transport,
             ),
+            ir_mode=DrawingIrMode.LEGACY,
         )
         worker = DrawingAnalysisWorker(
             repository=repository,
@@ -3763,6 +3765,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                 ),
                 renderer=PdfiumDrawingPageRenderer(files=source),
                 vision=model,
+                ir_mode=DrawingIrMode.LEGACY,
             ),
             clock=lambda: NOW,
             id_factory=lambda: f"report-{next(ids):03d}",

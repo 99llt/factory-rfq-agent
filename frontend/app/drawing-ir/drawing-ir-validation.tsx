@@ -4,7 +4,11 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 import { createTrialConsoleGateway } from "../owner/api-client";
 import type { DrawingAnalysisRevisionSummary } from "../owner/trial-contracts";
 import type { DrawingAnalysisReportResponse, DrawingIrRow } from "./contracts";
-import { drawingIrRows, percent } from "./drawing-ir-model";
+import {
+  drawingIrExtractionRuns,
+  drawingIrRows,
+  percent,
+} from "./drawing-ir-model";
 import styles from "./drawing-ir.module.css";
 
 const SESSION_KEY = "factory-rfq-drawing-ir-owner-token";
@@ -37,7 +41,16 @@ const REGION_LABELS: Record<string, string> = {
   title_block: "标题栏",
   technical_requirements: "技术要求",
   general_tolerance: "通用公差区",
+  omission_audit: "整页遗漏检查",
   unknown: "区域待定",
+};
+
+const EXTRACTION_STATUS_LABELS: Record<string, string> = {
+  planned: "尚未执行",
+  processed: "已提取",
+  empty: "已检查，无结果",
+  unreadable: "区域不可读",
+  failed: "提取失败",
 };
 
 async function responseError(response: Response): Promise<Error> {
@@ -219,6 +232,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
 
   const ir = report?.drawing_ir ?? null;
   const rows = report ? drawingIrRows(report) : [];
+  const extractionRuns = report ? drawingIrExtractionRuns(report) : [];
   const visibleRows = showAll ? rows : rows.filter((row) => row.quoteRelevant);
   const boundCount = rows.filter((row) => row.bindingStatus === "bound").length;
 
@@ -267,6 +281,29 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
           <small>质量 {percent(page.quality.score)} · 对比度 {percent(page.quality.contrast)} · 线条密度 {percent(page.quality.edge_density)}</small>
           <em>{page.quality.width} × {page.quality.height}px</em>
         </article>)}
+      </section>
+
+      <section className={styles.extractionRuns}>
+        <header>
+          <div>
+            <span>M4.1 区域执行状态</span>
+            <h2>每个区域是否真的读过</h2>
+          </div>
+          <small>“无结果”与“读取失败”分开显示，不再用空列表冒充完成。</small>
+        </header>
+        <div>
+          {extractionRuns.map((run) => <article
+            key={run.id}
+            data-status={run.status}
+          >
+            <span>第 {run.page} 页 · {REGION_LABELS[run.purpose] ?? run.purpose}</span>
+            <strong>{EXTRACTION_STATUS_LABELS[run.status] ?? run.status}</strong>
+            <small>
+              尝试 {run.attemptCount} 次 · 提取 {run.candidateCount} 项
+              {run.failureCode ? ` · ${run.failureCode}` : ""}
+            </small>
+          </article>)}
+        </div>
       </section>
 
       <section className={styles.listHeader}>

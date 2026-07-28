@@ -41,6 +41,8 @@ from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.vision import (
     DrawingVisionCandidate,
     DrawingVisionCompletion,
+    DrawingVisionExtractionMode,
+    DrawingVisionProviderError,
     EvidenceVerifiedDrawingPackageProcessor,
     RenderedDrawingPage,
     _completion,
@@ -187,6 +189,158 @@ class _EmptyVision:
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _Lj0124CoverageVision:
+    def __init__(self) -> None:
+        self.audit_known_facts: tuple[str, ...] = ()
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        candidates: tuple[DrawingVisionCandidate, ...]
+        if image.planned_region is DrawingRegionType.TITLE_BLOCK:
+            candidates = (
+                self._candidate(DrawingFactKind.PART_NAME, "内套", 0.95),
+                self._candidate(DrawingFactKind.DRAWING_NUMBER, "LJ0124", 0.95),
+                self._candidate(DrawingFactKind.MATERIAL, "HPb59-1", 0.95),
+                self._candidate(DrawingFactKind.WEIGHT, "6 g", 0.92),
+                self._candidate(DrawingFactKind.DECLARED_UNIT, "mm", 0.96),
+                self._candidate(DrawingFactKind.REVISION, "0", 0.92),
+            )
+        elif image.planned_region is DrawingRegionType.DRAWING_VIEW:
+            candidates = (
+                self._candidate(DrawingFactKind.THREAD, "M11×1", 0.94),
+                self._candidate(
+                    DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    "Ø7 +0.2/0",
+                    0.93,
+                ),
+                self._candidate(
+                    DrawingFactKind.SURFACE_ROUGHNESS,
+                    "Ra3.2",
+                    0.91,
+                ),
+            )
+        elif image.planned_region is DrawingRegionType.DIMENSION_CLUSTER:
+            candidates = (
+                self._candidate(
+                    DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    "Ø12.7 0/-0.1",
+                    0.93,
+                ),
+                self._candidate(
+                    DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    "Ø12.9 0/-0.1",
+                    0.93,
+                ),
+                self._candidate(
+                    DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    "10.2±0.1",
+                    0.94,
+                ),
+                self._candidate(
+                    DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    "12.2",
+                    0.94,
+                ),
+                self._candidate(
+                    DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    "槽宽 2",
+                    0.91,
+                ),
+                self._candidate(
+                    DrawingFactKind.SURFACE_ROUGHNESS,
+                    "Ra1.6",
+                    0.91,
+                ),
+            )
+        elif image.planned_region is DrawingRegionType.TECHNICAL_REQUIREMENTS:
+            candidates = (
+                self._candidate(
+                    DrawingFactKind.SURFACE_TREATMENT,
+                    "白镍 3μm≤Ni≤10μm",
+                    0.93,
+                ),
+                self._candidate(DrawingFactKind.TECHNICAL_NOTE, "未注倒角 C0.5", 0.94),
+                self._candidate(
+                    DrawingFactKind.TECHNICAL_NOTE,
+                    "螺纹与 AT13 系列接头配合",
+                    0.92,
+                ),
+                self._candidate(
+                    DrawingFactKind.TECHNICAL_NOTE,
+                    "其余未标尺寸参考 3D",
+                    0.93,
+                ),
+            )
+        elif image.planned_region is DrawingRegionType.GENERAL_TOLERANCE:
+            candidates = (
+                self._candidate(
+                    DrawingFactKind.GENERAL_TOLERANCE,
+                    "未注尺寸公差 ±0.1/±0.2/±0.3/±0.5；角度 ±0.5°",
+                    0.92,
+                ),
+            )
+        elif (
+            image.extraction_mode
+            is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT
+        ):
+            self.audit_known_facts = image.omission_audit_known_facts
+            candidates = (
+                self._candidate(
+                    DrawingFactKind.TECHNICAL_NOTE,
+                    "车削表面清洁，无严重磕碰，去毛刺",
+                    0.9,
+                ),
+            )
+        else:
+            candidates = ()
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=candidates,
+        )
+
+    @staticmethod
+    def _candidate(
+        kind: DrawingFactKind,
+        value: str,
+        confidence: float,
+    ) -> DrawingVisionCandidate:
+        return DrawingVisionCandidate(
+            kind=kind,
+            value=value,
+            visible_text=value,
+            page=1,
+            normalized_bbox=(0.1, 0.1, 0.2, 0.05),
+            confidence=confidence,
+        )
+
+
+class _RetryTechnicalRegionOnceVision(_Lj0124CoverageVision):
+    def __init__(self) -> None:
+        super().__init__()
+        self.region_attempts: dict[DrawingRegionType | None, int] = {}
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        key = image.planned_region
+        self.region_attempts[key] = self.region_attempts.get(key, 0) + 1
+        if (
+            key is DrawingRegionType.TECHNICAL_REQUIREMENTS
+            and self.region_attempts[key] == 1
+        ):
+            raise DrawingVisionProviderError("temporary region failure")
+        return super().analyze(image)
+
+
+class _FailTechnicalRegionVision(_Lj0124CoverageVision):
+    def __init__(self) -> None:
+        super().__init__()
+        self.technical_attempts = 0
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.planned_region is DrawingRegionType.TECHNICAL_REQUIREMENTS:
+            self.technical_attempts += 1
+            raise DrawingVisionProviderError("persistent region failure")
+        return super().analyze(image)
 
 
 class _BrokenIrPipeline:
@@ -907,7 +1061,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertEqual(bound.confidence, 0.86)
 
-    def test_active_mode_extracts_planned_regions_while_shadow_uses_whole_page(
+    def test_shadow_mode_extracts_planned_regions_without_changing_legacy_facts(
         self,
     ) -> None:
         baseline = _report_with_thread_facts()
@@ -919,19 +1073,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
             width=1400,
             height=900,
         )
-        active_vision = _EmptyVision()
         shadow_vision = _EmptyVision()
 
-        active = EvidenceVerifiedDrawingPackageProcessor(
-            deterministic=_StaticProcessor(baseline),
-            renderer=_StaticRenderer(page),
-            vision=active_vision,
-            ir_mode=DrawingIrMode.ACTIVE,
-        ).process(
-            _task(),
-            report_id="report-active-crops",
-            completed_at=NOW,
-        )
         shadow = EvidenceVerifiedDrawingPackageProcessor(
             deterministic=_StaticProcessor(baseline),
             renderer=_StaticRenderer(page),
@@ -942,20 +1085,219 @@ class DrawingIrPipelineTests(unittest.TestCase):
             report_id="report-shadow-page",
             completed_at=NOW,
         )
+        legacy = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_EmptyVision(),
+            ir_mode=DrawingIrMode.LEGACY,
+        ).process(
+            _task(),
+            report_id="report-shadow-page",
+            completed_at=NOW,
+        )
 
-        self.assertIsNotNone(active.drawing_ir)
         self.assertIsNotNone(shadow.drawing_ir)
-        self.assertEqual(len(active_vision.images), 4)
-        self.assertTrue(
-            all(image.planned_region is not None for image in active_vision.images)
-        )
-        self.assertEqual(len(shadow_vision.images), 1)
+        self.assertEqual(shadow.facts, legacy.facts)
+        self.assertEqual(shadow.issues, legacy.issues)
+        self.assertEqual(len(shadow_vision.images), 7)
         self.assertIsNone(shadow_vision.images[0].source_region)
-        self.assertFalse(
-            any(fact.kind is DrawingFactKind.THREAD for fact in active.facts)
+        self.assertIsNone(shadow_vision.images[0].planned_region)
+        self.assertEqual(
+            {
+                image.planned_region
+                for image in shadow_vision.images
+                if image.planned_region is not None
+            },
+            {
+                DrawingRegionType.DRAWING_VIEW,
+                DrawingRegionType.DIMENSION_CLUSTER,
+                DrawingRegionType.TITLE_BLOCK,
+                DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                DrawingRegionType.GENERAL_TOLERANCE,
+            },
+        )
+        self.assertEqual(
+            sum(
+                image.source_region is None and image.planned_region is None
+                for image in shadow_vision.images
+            ),
+            2,
+        )
+
+    def test_shadow_ir_covers_lj0124_quote_facts_without_downstream_side_effects(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _Lj0124CoverageVision()
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-lj0124-coverage",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        self.assertIsNotNone(result.drawing_ir)
+        assert result.drawing_ir is not None
+        observed = {
+            (item.kind, item.value)
+            for item in result.drawing_ir.observations
+        }
+        self.assertTrue(
+            {
+                (DrawingFactKind.PART_NAME, "内套"),
+                (DrawingFactKind.DRAWING_NUMBER, "LJ0124"),
+                (DrawingFactKind.MATERIAL, "HPb59-1"),
+                (DrawingFactKind.WEIGHT, "6 g"),
+                (DrawingFactKind.DECLARED_UNIT, "mm"),
+                (DrawingFactKind.REVISION, "0"),
+                (DrawingFactKind.THREAD, "M11×1"),
+                (DrawingFactKind.DIMENSIONAL_TOLERANCE, "Ø7 +0.2/0"),
+                (DrawingFactKind.DIMENSIONAL_TOLERANCE, "Ø12.7 0/-0.1"),
+                (DrawingFactKind.DIMENSIONAL_TOLERANCE, "Ø12.9 0/-0.1"),
+                (DrawingFactKind.DIMENSIONAL_TOLERANCE, "10.2±0.1"),
+                (DrawingFactKind.DIMENSIONAL_TOLERANCE, "12.2"),
+                (DrawingFactKind.DIMENSIONAL_TOLERANCE, "槽宽 2"),
+                (DrawingFactKind.GENERAL_TOLERANCE, "未注尺寸公差 ±0.1/±0.2/±0.3/±0.5；角度 ±0.5°"),
+                (DrawingFactKind.SURFACE_ROUGHNESS, "Ra3.2"),
+                (DrawingFactKind.SURFACE_ROUGHNESS, "Ra1.6"),
+                (DrawingFactKind.SURFACE_TREATMENT, "白镍 3μm≤Ni≤10μm"),
+                (DrawingFactKind.TECHNICAL_NOTE, "未注倒角 C0.5"),
+                (DrawingFactKind.TECHNICAL_NOTE, "螺纹与 AT13 系列接头配合"),
+                (DrawingFactKind.TECHNICAL_NOTE, "其余未标尺寸参考 3D"),
+                (DrawingFactKind.TECHNICAL_NOTE, "车削表面清洁，无严重磕碰，去毛刺"),
+            }.issubset(observed)
         )
         self.assertTrue(
-            any(fact.kind is DrawingFactKind.THREAD for fact in shadow.facts)
+            all(
+                item.normalized_bbox is not None
+                and item.evidence_ref
+                and item.evidence_text
+                for item in result.drawing_ir.observations
+            )
+        )
+        self.assertIn(
+            "surface_treatment: 白镍 3μm≤Ni≤10μm",
+            vision.audit_known_facts,
+        )
+        self.assertIn(
+            "dimensional_tolerance: Ø12.7 0/-0.1",
+            vision.audit_known_facts,
+        )
+
+    def test_shadow_ir_retries_only_the_failed_crop_and_records_processing_status(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _RetryTechnicalRegionOnceVision()
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-region-retry",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(
+            vision.region_attempts[DrawingRegionType.TECHNICAL_REQUIREMENTS],
+            2,
+        )
+        self.assertTrue(
+            all(
+                attempts == 1
+                for region, attempts in vision.region_attempts.items()
+                if region not in {
+                    None,
+                    DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                }
+            )
+        )
+        self.assertEqual(vision.region_attempts[None], 2)
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        crop_by_purpose = {item.purpose: item for item in page_plan.crops}
+        self.assertEqual(
+            crop_by_purpose[
+                DrawingRegionType.TECHNICAL_REQUIREMENTS
+            ].processing_status.value,
+            "processed",
+        )
+        self.assertEqual(
+            crop_by_purpose[
+                DrawingRegionType.TECHNICAL_REQUIREMENTS
+            ].attempt_count,
+            2,
+        )
+        self.assertTrue(
+            all(item.processing_status.value == "processed" for item in page_plan.crops)
+        )
+        self.assertEqual(page_plan.omission_audit_status.value, "processed")
+        self.assertEqual(page_plan.omission_audit_attempt_count, 1)
+
+    def test_shadow_ir_exposes_a_persistently_failed_crop_and_continues(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _FailTechnicalRegionVision()
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-region-failed",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(vision.technical_attempts, 2)
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        crop_by_purpose = {item.purpose: item for item in page_plan.crops}
+        failed = crop_by_purpose[DrawingRegionType.TECHNICAL_REQUIREMENTS]
+        self.assertEqual(failed.processing_status.value, "failed")
+        self.assertEqual(failed.attempt_count, 2)
+        self.assertEqual(failed.candidate_count, 0)
+        self.assertTrue(failed.failure_code)
+        self.assertEqual(page_plan.omission_audit_status.value, "processed")
+        self.assertTrue(
+            any(
+                item.kind is DrawingFactKind.TECHNICAL_NOTE
+                and item.value == "车削表面清洁，无严重磕碰，去毛刺"
+                for item in result.drawing_ir.observations
+            )
         )
 
     def test_unreadable_page_is_blocked_before_the_vision_provider(self) -> None:
@@ -1017,6 +1359,16 @@ class DrawingIrPipelineTests(unittest.TestCase):
         assert result.drawing_ir is not None
         self.assertEqual(
             result.drawing_ir.pages[0].quality.status.value,
+            "unreadable",
+        )
+        self.assertTrue(
+            all(
+                crop.processing_status.value == "unreadable"
+                for crop in result.drawing_ir.pages[0].crops
+            )
+        )
+        self.assertEqual(
+            result.drawing_ir.pages[0].omission_audit_status.value,
             "unreadable",
         )
 

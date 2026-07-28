@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "dataset_kind": "regression_manifest",
+  "license_source": "repository-owned synthetic test fixtures; CC0-1.0",
+  "owner_decision": "accept",
+  "scope": "Known inquiry and drawing failures frozen before Drawing IR activation.",
+  "baseline": {
+    "git_fixed_point": "1da6dc78a73e74328c1d730995b68edbccf80424",
+    "analysis_version": "m0-regression-v1",
+    "prompt_version": "repository-test-fixture-v1",
+    "model_version": "deterministic-test-double",
+    "attachment_hash_policy": "null means the regression is text/state-only; drawing cases use the synthetic attachment hash pinned by their test fixture"
+  },
+  "cases": [
+    {
+      "case_id": "quantity-not-reasked",
+      "attachment_sha256": null,
+      "test": "test_agent_conversation.ConversationAgentTests.test_pending_drawing_does_not_reask_quantity_stated_after_purchase_intent",
+      "expected": "A quantity already stated by the customer is not asked again."
+    },
+    {
+      "case_id": "customer-unit-confirmation",
+      "attachment_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "test": "test_trial_drawing_review_policy.TrialDrawingReviewPolicyTests.test_weight_unit_confirmation_keeps_the_weight_read_from_the_drawing",
+      "expected": "The drawing remains the source of the weight while the customer confirms only its unit."
+    },
+    {
+      "case_id": "stable-question-deduplication",
+      "attachment_sha256": null,
+      "test": "test_agent_conversation.ConversationAgentTests.test_manufacturing_questions_are_sent_once_by_stable_server_key",
+      "expected": "A sent professional question is not emitted twice."
+    },
+    {
+      "case_id": "thread-ocr-deduplication",
+      "attachment_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "test": "test_manufacturing_analysis.ManufacturingAnalysisModuleTests.test_thread_question_uses_three_normalized_callouts_from_duplicate_ocr",
+      "expected": "OCR aliases do not inflate the physical thread count."
+    },
+    {
+      "case_id": "surface-requirement-scope",
+      "attachment_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "test": "test_agent_conversation.ConversationAgentTests.test_drawing_surface_requirements_are_one_compatible_candidate_set",
+      "expected": "Compatible surface requirements remain one scoped candidate set."
+    },
+    {
+      "case_id": "customer-answer-authoritative-sync",
+      "attachment_sha256": null,
+      "test": "test_trial_flow.TrialFlowTests.test_free_form_customer_answer_syncs_to_authoritative_inquiry",
+      "expected": "A bound customer answer is persisted to the authoritative inquiry state."
+    },
+    {
+      "case_id": "dimension-binding-not-value-merging",
+      "attachment_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "test": "test_drawing_ir_pipeline.DrawingIrPipelineTests.test_feature_graph_does_not_merge_same_thread_text_at_two_locations",
+      "expected": "Equal text at two drawing locations does not prove one physical feature."
+    }
+  ]
+}

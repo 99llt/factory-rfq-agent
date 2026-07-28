@@ -68,6 +68,23 @@ class DrawingBindingStatus(StrEnum):
     UNBOUND = "unbound"
 
 
+class DrawingRelationType(StrEnum):
+    SHOWN_IN_VIEW = "shown_in_view"
+    DIMENSION_APPLIES_TO = "dimension_applies_to"
+    TOLERANCE_APPLIES_TO = "tolerance_applies_to"
+    ROUGHNESS_APPLIES_TO = "roughness_applies_to"
+    TREATMENT_APPLIES_TO = "treatment_applies_to"
+    SAME_FEATURE_ACROSS_VIEWS = "same_feature_across_views"
+    EXCEPTION_TO_GENERAL_RULE = "exception_to_general_rule"
+
+
+class DrawingRequirementKind(StrEnum):
+    FACT = "fact"
+    RULE_DERIVED = "rule_derived"
+    INFERENCE = "inference"
+    UNKNOWN = "unknown"
+
+
 @dataclass(frozen=True, slots=True)
 class DrawingPageQuality:
     width: int
@@ -77,8 +94,10 @@ class DrawingPageQuality:
     score: float
     status: DrawingPageQualityStatus
     reason_codes: tuple[str, ...] = ()
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
         if self.width < 1 or self.height < 1:
             raise ValueError("Drawing page quality requires positive dimensions.")
         for name, value in (
@@ -101,12 +120,37 @@ class DrawingRegion:
     normalized_bbox: NormalizedBbox
     confidence: float
     label: str
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
         if not self.id.strip() or not self.attachment_id.strip() or not self.label.strip():
             raise ValueError("Drawing regions require identity, attachment and label.")
         if self.page < 1 or not 0 <= self.confidence <= 1:
             raise ValueError("Drawing region page or confidence is invalid.")
+        _validate_bbox(self.normalized_bbox)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingCropPlan:
+    id: str
+    attachment_id: str
+    page: int
+    region_id: str
+    normalized_bbox: NormalizedBbox
+    purpose: DrawingRegionType
+    minimum_scale: float
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if any(
+            not value.strip()
+            for value in (self.id, self.attachment_id, self.region_id)
+        ):
+            raise ValueError("Drawing crop plans require stable identities.")
+        if self.page < 1 or self.minimum_scale < 1:
+            raise ValueError("Drawing crop plan page and scale must be positive.")
         _validate_bbox(self.normalized_bbox)
 
 
@@ -117,19 +161,39 @@ class DrawingPagePlan:
     page: int
     quality: DrawingPageQuality
     regions: tuple[DrawingRegion, ...]
+    whole_page_ref: str
+    crops: tuple[DrawingCropPlan, ...]
+    issue_codes: tuple[str, ...] = ()
+    retryable: bool = False
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
         if not self.attachment_id.strip() or len(self.attachment_sha256) != 64:
             raise ValueError("Drawing page plans require attachment identity.")
         if self.page < 1:
             raise ValueError("Drawing page plan page must be positive.")
         if len({item.id for item in self.regions}) != len(self.regions):
             raise ValueError("Drawing page plan region ids must be unique.")
+        if not self.whole_page_ref.strip():
+            raise ValueError("Drawing page plans require a whole-page reference.")
+        if len({item.id for item in self.crops}) != len(self.crops):
+            raise ValueError("Drawing page crop ids must be unique.")
         if any(
             item.attachment_id != self.attachment_id or item.page != self.page
             for item in self.regions
         ):
             raise ValueError("Drawing page plan regions must belong to their page.")
+        region_ids = {item.id for item in self.regions}
+        if any(
+            crop.attachment_id != self.attachment_id
+            or crop.page != self.page
+            or crop.region_id not in region_ids
+            for crop in self.crops
+        ):
+            raise ValueError("Drawing page crops must map to a region on their page.")
+        if any(not item.strip() for item in self.issue_codes):
+            raise ValueError("Drawing page issue codes cannot be empty.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +213,8 @@ class DrawingExtractionHint:
     feature_type: DrawingFeatureType | None = None
     feature_label: str | None = None
     binding_confidence: float | None = None
+    binding_basis: str | None = None
+    binding_evidence_bbox: NormalizedBbox | None = None
 
     def __post_init__(self) -> None:
         if not self.attachment_id.strip() or not self.value.strip() or self.page < 1:
@@ -158,6 +224,10 @@ class DrawingExtractionHint:
             raise ValueError("Drawing extraction feature labels cannot be empty.")
         if self.binding_confidence is not None and not 0 <= self.binding_confidence <= 1:
             raise ValueError("Drawing extraction binding confidence must be normalized.")
+        if self.binding_basis is not None and not self.binding_basis.strip():
+            raise ValueError("Drawing extraction binding basis cannot be empty.")
+        if self.binding_evidence_bbox is not None:
+            _validate_bbox(self.binding_evidence_bbox)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,8 +250,15 @@ class DrawingObservation:
     feature_type_hint: DrawingFeatureType | None = None
     feature_label_hint: str | None = None
     binding_confidence_hint: float | None = None
+    evidence_refs: tuple[str, ...] = ()
+    sources: tuple[str, ...] = ()
+    extractor_version: str = "legacy"
+    binding_basis_hint: str | None = None
+    binding_evidence_bbox: NormalizedBbox | None = None
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
         if any(
             not value.strip()
             for value in (
@@ -200,6 +277,21 @@ class DrawingObservation:
             _validate_bbox(self.normalized_bbox)
         if self.binding_confidence_hint is not None and not 0 <= self.binding_confidence_hint <= 1:
             raise ValueError("Drawing observation binding hint must be normalized.")
+        if not self.extractor_version.strip():
+            raise ValueError("Drawing observations require an extractor version.")
+        if self.evidence_refs and (
+            self.evidence_ref not in self.evidence_refs
+            or len(set(self.evidence_refs)) != len(self.evidence_refs)
+        ):
+            raise ValueError(
+                "Drawing observation evidence refs must be unique and include primary."
+            )
+        if any(not item.strip() for item in self.sources):
+            raise ValueError("Drawing observation sources cannot be empty.")
+        if self.binding_basis_hint is not None and not self.binding_basis_hint.strip():
+            raise ValueError("Drawing observation binding basis cannot be empty.")
+        if self.binding_evidence_bbox is not None:
+            _validate_bbox(self.binding_evidence_bbox)
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,8 +302,10 @@ class DrawingFeature:
     attachment_id: str
     page: int | None
     observation_ids: tuple[str, ...]
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
         if not self.id.strip() or not self.label.strip() or not self.attachment_id.strip():
             raise ValueError("Drawing features require identity, label and attachment.")
         if self.page is not None and self.page < 1:
@@ -229,8 +323,10 @@ class DrawingFeatureBinding:
     confidence: float
     status: DrawingBindingStatus
     reason_codes: tuple[str, ...]
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
         if not self.observation_id.strip() or not 0 <= self.confidence <= 1:
             raise ValueError("Drawing feature bindings require identity and confidence.")
         if self.feature_id is not None and not self.feature_id.strip():
@@ -260,6 +356,107 @@ class DrawingFeatureGraph:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingView:
+    id: str
+    attachment_id: str
+    page: int
+    view_type: str
+    label: str
+    normalized_bbox: NormalizedBbox
+    confidence: float
+    region_id: str
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if any(
+            not value.strip()
+            for value in (
+                self.id,
+                self.attachment_id,
+                self.view_type,
+                self.label,
+                self.region_id,
+            )
+        ):
+            raise ValueError("Drawing views require stable identity and labels.")
+        if self.page < 1 or not 0 <= self.confidence <= 1:
+            raise ValueError("Drawing view page or confidence is invalid.")
+        _validate_bbox(self.normalized_bbox)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingRelation:
+    id: str
+    relation_type: DrawingRelationType
+    source_id: str
+    target_id: str
+    confidence: float
+    status: DrawingBindingStatus
+    evidence_refs: tuple[str, ...]
+    reason_codes: tuple[str, ...]
+    binding_evidence_bbox: NormalizedBbox | None = None
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if any(not value.strip() for value in (self.id, self.source_id, self.target_id)):
+            raise ValueError("Drawing relations require stable endpoints.")
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("Drawing relation confidence must be normalized.")
+        if not self.evidence_refs or any(not item.strip() for item in self.evidence_refs):
+            raise ValueError("Drawing relations require evidence.")
+        if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
+            raise ValueError("Drawing relations require reason codes.")
+        if self.binding_evidence_bbox is not None:
+            _validate_bbox(self.binding_evidence_bbox)
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingRequirement:
+    id: str
+    kind: DrawingRequirementKind
+    field: DrawingFactKind
+    value: str
+    observation_ids: tuple[str, ...]
+    relation_ids: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if not self.id.strip() or not self.value.strip() or not self.observation_ids:
+            raise ValueError("Drawing requirements require identity and observations.")
+        if not self.evidence_refs:
+            raise ValueError("Drawing requirements require evidence.")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingUncertainty:
+    id: str
+    code: str
+    detail: str
+    observation_ids: tuple[str, ...]
+    relation_ids: tuple[str, ...]
+    evidence_refs: tuple[str, ...]
+    impacts_quote: bool
+    retryable: bool
+    required_input: str | None = None
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if any(not value.strip() for value in (self.id, self.code, self.detail)):
+            raise ValueError("Drawing uncertainties require identity, code and detail.")
+        if not self.observation_ids and not self.relation_ids:
+            raise ValueError("Drawing uncertainties require a traceable dependency.")
+        if not self.evidence_refs:
+            raise ValueError("Drawing uncertainties require evidence.")
+        if self.required_input is not None and not self.required_input.strip():
+            raise ValueError("Drawing uncertainty required input cannot be empty.")
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingIR:
     schema_version: str
     mode: DrawingIrMode
@@ -268,24 +465,72 @@ class DrawingIR:
     observations: tuple[DrawingObservation, ...]
     features: tuple[DrawingFeature, ...]
     bindings: tuple[DrawingFeatureBinding, ...]
+    views: tuple[DrawingView, ...] = ()
+    relations: tuple[DrawingRelation, ...] = ()
+    requirements: tuple[DrawingRequirement, ...] = ()
+    uncertainties: tuple[DrawingUncertainty, ...] = ()
+    comparison_fingerprint: str = ""
 
     def __post_init__(self) -> None:
         if self.schema_version != DRAWING_IR_SCHEMA_VERSION:
             raise ValueError("Unsupported Drawing IR schema version.")
         if not self.report_id.strip():
             raise ValueError("Drawing IR requires a report id.")
+        if self.comparison_fingerprint and (
+            len(self.comparison_fingerprint) != 64
+            or any(char not in "0123456789abcdef" for char in self.comparison_fingerprint)
+        ):
+            raise ValueError("Drawing IR comparison fingerprint must be sha256.")
         observation_ids = {item.id for item in self.observations}
         if len(observation_ids) != len(self.observations):
             raise ValueError("Drawing IR observation ids must be unique.")
         if {item.observation_id for item in self.bindings} != observation_ids:
             raise ValueError("Drawing IR requires exactly one binding per observation.")
         graph = DrawingFeatureGraph(self.features, self.bindings)
+        feature_ids = {item.id for item in graph.features}
         if any(
             observation_id not in observation_ids
             for feature in graph.features
             for observation_id in feature.observation_ids
         ):
             raise ValueError("Drawing features must reference known observations.")
+        view_ids = {item.id for item in self.views}
+        relation_ids = {item.id for item in self.relations}
+        known_targets = observation_ids | feature_ids | view_ids
+        if len(view_ids) != len(self.views) or len(relation_ids) != len(self.relations):
+            raise ValueError("Drawing view and relation ids must be unique.")
+        if any(
+            relation.source_id not in observation_ids | feature_ids
+            or relation.target_id not in known_targets
+            for relation in self.relations
+        ):
+            raise ValueError("Drawing relations must reference known graph nodes.")
+        requirement_ids = {item.id for item in self.requirements}
+        uncertainty_ids = {item.id for item in self.uncertainties}
+        if len(requirement_ids) != len(self.requirements):
+            raise ValueError("Drawing requirement ids must be unique.")
+        if len(uncertainty_ids) != len(self.uncertainties):
+            raise ValueError("Drawing uncertainty ids must be unique.")
+        if any(
+            observation_id not in observation_ids
+            for requirement in self.requirements
+            for observation_id in requirement.observation_ids
+        ) or any(
+            relation_id not in relation_ids
+            for requirement in self.requirements
+            for relation_id in requirement.relation_ids
+        ):
+            raise ValueError("Drawing requirements must reference known dependencies.")
+        if any(
+            observation_id not in observation_ids
+            for uncertainty in self.uncertainties
+            for observation_id in uncertainty.observation_ids
+        ) or any(
+            relation_id not in relation_ids
+            for uncertainty in self.uncertainties
+            for relation_id in uncertainty.relation_ids
+        ):
+            raise ValueError("Drawing uncertainties must reference known dependencies.")
 
 
 def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
@@ -298,6 +543,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "attachment_id": page.attachment_id,
                 "attachment_sha256": page.attachment_sha256,
                 "page": page.page,
+                "schema_version": page.schema_version,
                 "quality": {
                     "width": page.quality.width,
                     "height": page.quality.height,
@@ -306,6 +552,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                     "score": page.quality.score,
                     "status": page.quality.status.value,
                     "reason_codes": list(page.quality.reason_codes),
+                    "schema_version": page.quality.schema_version,
                 },
                 "regions": [
                     {
@@ -316,9 +563,26 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "normalized_bbox": list(region.normalized_bbox),
                         "confidence": region.confidence,
                         "label": region.label,
+                        "schema_version": region.schema_version,
                     }
                     for region in page.regions
                 ],
+                "whole_page_ref": page.whole_page_ref,
+                "crops": [
+                    {
+                        "id": crop.id,
+                        "attachment_id": crop.attachment_id,
+                        "page": crop.page,
+                        "region_id": crop.region_id,
+                        "normalized_bbox": list(crop.normalized_bbox),
+                        "purpose": crop.purpose.value,
+                        "minimum_scale": crop.minimum_scale,
+                        "schema_version": crop.schema_version,
+                    }
+                    for crop in page.crops
+                ],
+                "issue_codes": list(page.issue_codes),
+                "retryable": page.retryable,
             }
             for page in value.pages
         ],
@@ -350,6 +614,16 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 ),
                 "feature_label_hint": item.feature_label_hint,
                 "binding_confidence_hint": item.binding_confidence_hint,
+                "evidence_refs": list(item.evidence_refs),
+                "sources": list(item.sources),
+                "extractor_version": item.extractor_version,
+                "binding_basis_hint": item.binding_basis_hint,
+                "binding_evidence_bbox": (
+                    list(item.binding_evidence_bbox)
+                    if item.binding_evidence_bbox is not None
+                    else None
+                ),
+                "schema_version": item.schema_version,
             }
             for item in value.observations
         ],
@@ -361,6 +635,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "attachment_id": item.attachment_id,
                 "page": item.page,
                 "observation_ids": list(item.observation_ids),
+                "schema_version": item.schema_version,
             }
             for item in value.features
         ],
@@ -371,9 +646,72 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "confidence": item.confidence,
                 "status": item.status.value,
                 "reason_codes": list(item.reason_codes),
+                "schema_version": item.schema_version,
             }
             for item in value.bindings
         ],
+        "views": [
+            {
+                "id": item.id,
+                "attachment_id": item.attachment_id,
+                "page": item.page,
+                "view_type": item.view_type,
+                "label": item.label,
+                "normalized_bbox": list(item.normalized_bbox),
+                "confidence": item.confidence,
+                "region_id": item.region_id,
+                "schema_version": item.schema_version,
+            }
+            for item in value.views
+        ],
+        "relations": [
+            {
+                "id": item.id,
+                "relation_type": item.relation_type.value,
+                "source_id": item.source_id,
+                "target_id": item.target_id,
+                "confidence": item.confidence,
+                "status": item.status.value,
+                "evidence_refs": list(item.evidence_refs),
+                "reason_codes": list(item.reason_codes),
+                "binding_evidence_bbox": (
+                    list(item.binding_evidence_bbox)
+                    if item.binding_evidence_bbox is not None
+                    else None
+                ),
+                "schema_version": item.schema_version,
+            }
+            for item in value.relations
+        ],
+        "requirements": [
+            {
+                "id": item.id,
+                "kind": item.kind.value,
+                "field": item.field.value,
+                "value": item.value,
+                "observation_ids": list(item.observation_ids),
+                "relation_ids": list(item.relation_ids),
+                "evidence_refs": list(item.evidence_refs),
+                "schema_version": item.schema_version,
+            }
+            for item in value.requirements
+        ],
+        "uncertainties": [
+            {
+                "id": item.id,
+                "code": item.code,
+                "detail": item.detail,
+                "observation_ids": list(item.observation_ids),
+                "relation_ids": list(item.relation_ids),
+                "evidence_refs": list(item.evidence_refs),
+                "impacts_quote": item.impacts_quote,
+                "retryable": item.retryable,
+                "required_input": item.required_input,
+                "schema_version": item.schema_version,
+            }
+            for item in value.uncertainties
+        ],
+        "comparison_fingerprint": value.comparison_fingerprint,
     }
 
 
@@ -395,6 +733,9 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 attachment_id=str(item["attachment_id"]),
                 page=int(item["page"]) if item.get("page") is not None else None,
                 observation_ids=tuple(str(entry) for entry in item["observation_ids"]),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
             )
             for item in value["features"]
         ),
@@ -409,9 +750,86 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 confidence=float(item["confidence"]),
                 status=DrawingBindingStatus(str(item["status"])),
                 reason_codes=tuple(str(entry) for entry in item["reason_codes"]),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
             )
             for item in value["bindings"]
         ),
+        views=tuple(
+            DrawingView(
+                id=str(item["id"]),
+                attachment_id=str(item["attachment_id"]),
+                page=int(item["page"]),
+                view_type=str(item["view_type"]),
+                label=str(item["label"]),
+                normalized_bbox=_bbox(item["normalized_bbox"]),
+                confidence=float(item["confidence"]),
+                region_id=str(item["region_id"]),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
+            )
+            for item in value.get("views", ())
+        ),
+        relations=tuple(
+            DrawingRelation(
+                id=str(item["id"]),
+                relation_type=DrawingRelationType(str(item["relation_type"])),
+                source_id=str(item["source_id"]),
+                target_id=str(item["target_id"]),
+                confidence=float(item["confidence"]),
+                status=DrawingBindingStatus(str(item["status"])),
+                evidence_refs=tuple(str(entry) for entry in item["evidence_refs"]),
+                reason_codes=tuple(str(entry) for entry in item["reason_codes"]),
+                binding_evidence_bbox=(
+                    _bbox(item["binding_evidence_bbox"])
+                    if item.get("binding_evidence_bbox") is not None
+                    else None
+                ),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
+            )
+            for item in value.get("relations", ())
+        ),
+        requirements=tuple(
+            DrawingRequirement(
+                id=str(item["id"]),
+                kind=DrawingRequirementKind(str(item["kind"])),
+                field=DrawingFactKind(str(item["field"])),
+                value=str(item["value"]),
+                observation_ids=tuple(str(entry) for entry in item["observation_ids"]),
+                relation_ids=tuple(str(entry) for entry in item["relation_ids"]),
+                evidence_refs=tuple(str(entry) for entry in item["evidence_refs"]),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
+            )
+            for item in value.get("requirements", ())
+        ),
+        uncertainties=tuple(
+            DrawingUncertainty(
+                id=str(item["id"]),
+                code=str(item["code"]),
+                detail=str(item["detail"]),
+                observation_ids=tuple(str(entry) for entry in item["observation_ids"]),
+                relation_ids=tuple(str(entry) for entry in item["relation_ids"]),
+                evidence_refs=tuple(str(entry) for entry in item["evidence_refs"]),
+                impacts_quote=bool(item["impacts_quote"]),
+                retryable=bool(item["retryable"]),
+                required_input=(
+                    str(item["required_input"])
+                    if item.get("required_input") is not None
+                    else None
+                ),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
+            )
+            for item in value.get("uncertainties", ())
+        ),
+        comparison_fingerprint=str(value.get("comparison_fingerprint", "")),
     )
 
 
@@ -429,6 +847,9 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             score=float(quality["score"]),
             status=DrawingPageQualityStatus(str(quality["status"])),
             reason_codes=tuple(str(item) for item in quality["reason_codes"]),
+            schema_version=str(
+                quality.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+            ),
         ),
         regions=tuple(
             DrawingRegion(
@@ -439,8 +860,37 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 normalized_bbox=_bbox(item["normalized_bbox"]),
                 confidence=float(item["confidence"]),
                 label=str(item["label"]),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
             )
             for item in value["regions"]
+        ),
+        whole_page_ref=str(
+            value.get(
+                "whole_page_ref",
+                f"drawing:{value['attachment_sha256']}:page:{value['page']}",
+            )
+        ),
+        crops=tuple(
+            DrawingCropPlan(
+                id=str(item["id"]),
+                attachment_id=str(item["attachment_id"]),
+                page=int(item["page"]),
+                region_id=str(item["region_id"]),
+                normalized_bbox=_bbox(item["normalized_bbox"]),
+                purpose=DrawingRegionType(str(item["purpose"])),
+                minimum_scale=float(item["minimum_scale"]),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
+            )
+            for item in value.get("crops", ())
+        ),
+        issue_codes=tuple(str(item) for item in value.get("issue_codes", ())),
+        retryable=bool(value.get("retryable", False)),
+        schema_version=str(
+            value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
         ),
     )
 
@@ -482,6 +932,28 @@ def _observation_from_payload(value: dict[str, Any]) -> DrawingObservation:
             if value.get("binding_confidence_hint") is not None
             else None
         ),
+        evidence_refs=tuple(
+            str(item)
+            for item in value.get("evidence_refs", (str(value["evidence_ref"]),))
+        ),
+        sources=tuple(
+            str(item)
+            for item in value.get("sources", (str(value["source"]),))
+        ),
+        extractor_version=str(value.get("extractor_version", "legacy")),
+        binding_basis_hint=(
+            str(value["binding_basis_hint"])
+            if value.get("binding_basis_hint") is not None
+            else None
+        ),
+        binding_evidence_bbox=(
+            _bbox(value["binding_evidence_bbox"])
+            if value.get("binding_evidence_bbox") is not None
+            else None
+        ),
+        schema_version=str(
+            value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+        ),
     )
 
 
@@ -500,3 +972,8 @@ def _validate_bbox(value: NormalizedBbox) -> None:
         raise ValueError("Drawing IR bbox values must be normalized.")
     if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
         raise ValueError("Drawing IR bbox must have a valid area.")
+
+
+def _validate_schema_version(value: str) -> None:
+    if value != DRAWING_IR_SCHEMA_VERSION:
+        raise ValueError("Unsupported nested Drawing IR schema version.")

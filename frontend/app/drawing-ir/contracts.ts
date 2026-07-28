@@ -25,6 +25,18 @@ export interface DrawingPagePlan {
     confidence: number;
     label: string;
   }>;
+  whole_page_ref: string;
+  crops: Array<{
+    id: string;
+    attachment_id: string;
+    page: number;
+    region_id: string;
+    normalized_bbox: [number, number, number, number];
+    purpose: string;
+    minimum_scale: number;
+  }>;
+  issue_codes: string[];
+  retryable: boolean;
 }
 
 export interface DrawingIrObservation {
@@ -46,6 +58,11 @@ export interface DrawingIrObservation {
   feature_type_hint: string | null;
   feature_label_hint: string | null;
   binding_confidence_hint: number | null;
+  evidence_refs: string[];
+  sources: string[];
+  extractor_version: string;
+  binding_basis_hint: string | null;
+  binding_evidence_bbox: [number, number, number, number] | null;
 }
 
 export interface DrawingIrFeature {
@@ -73,6 +90,48 @@ export interface DrawingIr {
   observations: DrawingIrObservation[];
   features: DrawingIrFeature[];
   bindings: DrawingIrBinding[];
+  views: Array<{
+    id: string;
+    attachment_id: string;
+    page: number;
+    view_type: string;
+    label: string;
+    normalized_bbox: [number, number, number, number];
+    confidence: number;
+    region_id: string;
+  }>;
+  relations: Array<{
+    id: string;
+    relation_type: string;
+    source_id: string;
+    target_id: string;
+    confidence: number;
+    status: DrawingBindingStatus;
+    evidence_refs: string[];
+    reason_codes: string[];
+    binding_evidence_bbox: [number, number, number, number] | null;
+  }>;
+  requirements: Array<{
+    id: string;
+    kind: "fact" | "rule_derived" | "inference" | "unknown";
+    field: string;
+    value: string;
+    observation_ids: string[];
+    relation_ids: string[];
+    evidence_refs: string[];
+  }>;
+  uncertainties: Array<{
+    id: string;
+    code: string;
+    detail: string;
+    observation_ids: string[];
+    relation_ids: string[];
+    evidence_refs: string[];
+    impacts_quote: boolean;
+    retryable: boolean;
+    required_input: string | null;
+  }>;
+  comparison_fingerprint: string;
 }
 
 export interface DrawingAnalysisReportResponse {

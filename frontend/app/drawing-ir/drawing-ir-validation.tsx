@@ -186,7 +186,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
         messageId: revision.messageId,
         analysisRevisionId: revision.id,
         evidenceReference: row.evidenceReference,
-        mode: "page",
+        mode: "crop",
       });
       if (evidenceUrl) URL.revokeObjectURL(evidenceUrl);
       setEvidenceUrl(URL.createObjectURL(blob));
@@ -256,6 +256,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
           <div><dt>观察</dt><dd>{rows.length}</dd></div>
           <div><dt>特征</dt><dd>{ir.features.length}</dd></div>
           <div><dt>已绑定</dt><dd>{boundCount}/{rows.length}</dd></div>
+          <div><dt>不确定项</dt><dd>{ir.uncertainties.length}</dd></div>
         </dl>
       </section>
 

@@ -55,7 +55,11 @@ def build_feature_graph(
             feature_id = _feature_id(key)
             features_by_key[key].append(observation)
             feature_meta[key] = (
-                feature_type,
+                (
+                    feature_type
+                    if status is DrawingBindingStatus.BOUND
+                    else DrawingFeatureType.UNKNOWN_FEATURE
+                ),
                 label,
                 observation.attachment_id,
                 page,
@@ -124,18 +128,47 @@ def _binding_decision(
 
     if observation.feature_label_hint is not None:
         confidence = observation.binding_confidence_hint or 0.8
+        independently_supported = (
+            confidence >= 0.82
+            and observation.binding_basis_hint
+            in {
+                "leader",
+                "arrow",
+                "extension_lines",
+                "view_geometry",
+                "explicit_callout",
+            }
+            and observation.binding_evidence_bbox is not None
+        )
         status = (
             DrawingBindingStatus.BOUND
-            if confidence >= 0.82
+            if independently_supported
             else DrawingBindingStatus.AMBIGUOUS
         )
+        resolved_type = (
+            feature_type
+            if independently_supported
+            else DrawingFeatureType.UNKNOWN_FEATURE
+        )
         return (
-            _localized_key(observation, feature_type, observation.feature_label_hint),
+            _localized_key(
+                observation,
+                resolved_type,
+                observation.feature_label_hint,
+            ),
             observation.feature_label_hint,
             observation.page,
             status,
             round(confidence, 4),
-            ("vision_feature_binding",),
+            (
+                ("vision_feature_binding", "independent_binding_evidence")
+                if independently_supported
+                else (
+                    "vision_feature_binding",
+                    "binding_evidence_missing",
+                    "feature_identity_unconfirmed",
+                )
+            ),
         )
 
     if observation.subject_hint is not None:
@@ -143,7 +176,11 @@ def _binding_decision(
         # evidence that arrows or extension lines actually prove the scope.
         confidence = min(0.69, max(0.4, observation.source_confidence * 0.68))
         return (
-            _localized_key(observation, feature_type, observation.subject_hint),
+            _localized_key(
+                observation,
+                DrawingFeatureType.UNKNOWN_FEATURE,
+                observation.subject_hint,
+            ),
             observation.subject_hint,
             observation.page,
             DrawingBindingStatus.AMBIGUOUS,
@@ -154,7 +191,11 @@ def _binding_decision(
     if observation.normalized_bbox is not None:
         label = f"{_feature_label(feature_type)}（第 {observation.page} 页局部）"
         return (
-            _localized_key(observation, feature_type, label),
+            _localized_key(
+                observation,
+                DrawingFeatureType.UNKNOWN_FEATURE,
+                label,
+            ),
             label,
             observation.page,
             (

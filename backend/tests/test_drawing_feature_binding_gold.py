@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ CASES = (
     / "v1"
     / "cases.jsonl"
 )
+M0_CASES = ROOT / "data" / "drawing-evaluation" / "m0-known-failures-v1.json"
 
 
 def _observation(value: dict[str, Any]) -> DrawingObservation:
@@ -64,10 +66,46 @@ def _observation(value: dict[str, Any]) -> DrawingObservation:
             if value.get("binding_confidence_hint") is not None
             else None
         ),
+        binding_basis_hint=(
+            str(value["binding_basis_hint"])
+            if value.get("binding_basis_hint") is not None
+            else None
+        ),
+        binding_evidence_bbox=(
+            (
+                float(value["binding_evidence_bbox"][0]),
+                float(value["binding_evidence_bbox"][1]),
+                float(value["binding_evidence_bbox"][2]),
+                float(value["binding_evidence_bbox"][3]),
+            )
+            if value.get("binding_evidence_bbox") is not None
+            else None
+        ),
     )
 
 
 class DrawingFeatureBindingGoldTests(unittest.TestCase):
+    def test_m0_regression_manifest_pins_versions_and_drawing_hashes(self) -> None:
+        manifest = json.loads(M0_CASES.read_text(encoding="utf-8"))
+
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(
+            manifest["baseline"]["git_fixed_point"],
+            "1da6dc78a73e74328c1d730995b68edbccf80424",
+        )
+        for field in ("analysis_version", "prompt_version", "model_version"):
+            self.assertTrue(manifest["baseline"][field])
+        self.assertGreaterEqual(len(manifest["cases"]), 6)
+        for case in manifest["cases"]:
+            attachment_sha256 = case["attachment_sha256"]
+            self.assertTrue(
+                attachment_sha256 is None
+                or (
+                    len(attachment_sha256) == 64
+                    and set(attachment_sha256) <= set("0123456789abcdef")
+                )
+            )
+
     def test_versioned_gold_cases(self) -> None:
         cases = tuple(
             json.loads(line)
@@ -77,6 +115,15 @@ class DrawingFeatureBindingGoldTests(unittest.TestCase):
 
         for case in cases:
             with self.subTest(case_id=case["case_id"]):
+                canonical = json.dumps(
+                    case["observations"],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+                self.assertEqual(sha256(canonical).hexdigest(), case["input_sha256"])
+                self.assertEqual(case["license_source"], "synthetic test fixture; CC0-1.0")
+                self.assertEqual(case["owner_decision"], "accept")
                 observations = tuple(
                     _observation(value) for value in case["observations"]
                 )

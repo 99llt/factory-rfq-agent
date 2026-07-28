@@ -58,11 +58,16 @@ from .fact_coordination import (
 from .ir import (
     DrawingExtractionHint,
     DrawingFeatureType,
+    DrawingIR,
     DrawingIrMode,
+    DrawingPagePlan,
+    DrawingPageQualityStatus,
     DrawingRegionType,
+    DrawingRequirementKind,
 )
 from .ir_pipeline import DrawingIrPipeline
 from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
+from .page_planning import plan_drawing_page
 
 LOGGER = logging.getLogger(__name__)
 
@@ -107,6 +112,38 @@ _SCAN_EMBEDDED_PLACEHOLDER_PATTERN = re.compile(
 _VISION_FACTS = tuple(
     item for item in DrawingFactKind if not item.value.startswith("cad_")
 )
+_PLANNED_REGION_FIELDS = {
+    DrawingRegionType.DRAWING_VIEW: frozenset(
+        {
+            DrawingFactKind.THREAD,
+            DrawingFactKind.DIMENSIONAL_TOLERANCE,
+            DrawingFactKind.GEOMETRIC_TOLERANCE,
+            DrawingFactKind.SURFACE_ROUGHNESS,
+            DrawingFactKind.UNRESOLVED_ANNOTATION,
+        }
+    ),
+    DrawingRegionType.TITLE_BLOCK: frozenset(
+        {
+            DrawingFactKind.DRAWING_NUMBER,
+            DrawingFactKind.REVISION,
+            DrawingFactKind.PART_NAME,
+            DrawingFactKind.MATERIAL,
+            DrawingFactKind.WEIGHT,
+            DrawingFactKind.DECLARED_UNIT,
+        }
+    ),
+    DrawingRegionType.TECHNICAL_REQUIREMENTS: frozenset(
+        {
+            DrawingFactKind.SURFACE_TREATMENT,
+            DrawingFactKind.HEAT_TREATMENT,
+            DrawingFactKind.INSPECTION_REQUIREMENT,
+            DrawingFactKind.TECHNICAL_NOTE,
+        }
+    ),
+    DrawingRegionType.GENERAL_TOLERANCE: frozenset(
+        {DrawingFactKind.GENERAL_TOLERANCE}
+    ),
+}
 DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK = 12
 DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK = 4
 DEFAULT_DRAWING_VISION_MAX_COMPLETION_ATTEMPTS_PER_TASK = 16
@@ -224,6 +261,7 @@ class RenderedDrawingPage:
     height: int
     source_region: tuple[float, float, float, float] | None = None
     extraction_mode: DrawingVisionExtractionMode = DrawingVisionExtractionMode.STANDARD
+    planned_region: DrawingRegionType | None = None
 
     def __post_init__(self) -> None:
         if not self.attachment_id.strip() or not self.png_bytes:
@@ -246,6 +284,8 @@ class DrawingVisionCandidate:
     feature_type: DrawingFeatureType | None = None
     feature_label: str | None = None
     binding_confidence: float | None = None
+    binding_basis: str | None = None
+    binding_evidence_bbox: tuple[float, float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if not self.value.strip() or not self.visible_text.strip():
@@ -261,6 +301,20 @@ class DrawingVisionCandidate:
             raise ValueError("Visual candidate feature labels cannot be empty.")
         if self.binding_confidence is not None and not 0 <= self.binding_confidence <= 1:
             raise ValueError("Visual candidate binding confidence must be normalized.")
+        if self.binding_basis is not None and self.binding_basis not in {
+            "leader",
+            "arrow",
+            "extension_lines",
+            "view_geometry",
+            "explicit_callout",
+        }:
+            raise ValueError("Visual candidate binding basis is unsupported.")
+        if self.binding_evidence_bbox is not None:
+            x, y, width, height = self.binding_evidence_bbox
+            if not all(0 <= item <= 1 for item in self.binding_evidence_bbox):
+                raise ValueError("Visual binding evidence bbox must be normalized.")
+            if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
+                raise ValueError("Visual binding evidence bbox must have a valid area.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -334,11 +388,16 @@ class _BudgetedDrawingVisionModel:
         self._max_rechecks = max_rechecks
         self._max_completion_attempts = max_completion_attempts
         self._pages = 0
+        self._page_keys: set[tuple[str, int]] = set()
         self._rechecks = 0
         self._completion_attempts = 0
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
-        is_recheck = image.source_region is not None
+        is_recheck = (
+            image.source_region is not None and image.planned_region is None
+        )
+        page_key = (image.attachment_id, image.page)
+        is_new_page = page_key not in self._page_keys
         if self._completion_attempts >= self._max_completion_attempts:
             raise DrawingVisionBudgetExceeded(
                 "Drawing vision completion-attempt budget was exhausted."
@@ -347,15 +406,16 @@ class _BudgetedDrawingVisionModel:
             raise DrawingVisionBudgetExceeded(
                 "Drawing vision crop-recheck budget was exhausted."
             )
-        if not is_recheck and self._pages >= self._max_pages:
+        if not is_recheck and is_new_page and self._pages >= self._max_pages:
             raise DrawingVisionBudgetExceeded(
                 "Drawing vision page budget was exhausted."
             )
         self._completion_attempts += 1
         if is_recheck:
             self._rechecks += 1
-        else:
+        elif is_new_page:
             self._pages += 1
+            self._page_keys.add(page_key)
         return self._delegate.analyze(image)
 
 
@@ -657,6 +717,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
         attachments = list(report.attachments)
         agreed_fields: set[tuple[str, DrawingFactKind]] = set()
         rendered_pages: list[RenderedDrawingPage] = []
+        page_plans: list[DrawingPagePlan] = []
         extraction_hints: list[DrawingExtractionHint] = []
         budgeted_vision = _BudgetedDrawingVisionModel(
             delegate=self._vision,
@@ -684,6 +745,10 @@ class EvidenceVerifiedDrawingPackageProcessor:
                 if not pages:
                     raise DrawingVisionError("Drawing renderer produced no pages.")
                 rendered_pages.extend(pages)
+                attachment_page_plans = tuple(
+                    plan_drawing_page(page) for page in pages
+                )
+                page_plans.extend(attachment_page_plans)
                 model_id = "unknown"
                 attachment_analysis = next(
                     (
@@ -716,36 +781,80 @@ class EvidenceVerifiedDrawingPackageProcessor:
                         if approved_input_type == input_type
                     )
                 )
-                for page in pages:
+                for page, page_plan in zip(
+                    pages,
+                    attachment_page_plans,
+                    strict=True,
+                ):
                     if heartbeat is not None:
                         heartbeat()
-                    provider_page = replace(page, extraction_mode=extraction_mode)
-                    completion = budgeted_vision.analyze(provider_page)
-                    model_id = completion.model_id
-                    extraction_hints.extend(
-                        DrawingExtractionHint(
-                            attachment_id=provider_page.attachment_id,
-                            page=candidate.page,
-                            kind=candidate.kind,
-                            value=candidate.value,
-                            normalized_bbox=candidate.normalized_bbox,
-                            region_type=candidate.region_type,
-                            feature_type=candidate.feature_type,
-                            feature_label=candidate.feature_label,
-                            binding_confidence=candidate.binding_confidence,
+                    if (
+                        self._ir_mode is DrawingIrMode.ACTIVE
+                        and (
+                            page_plan.quality.status
+                            is DrawingPageQualityStatus.UNREADABLE
+                            or "low_resolution"
+                            in page_plan.quality.reason_codes
                         )
-                        for candidate in completion.candidates
+                    ):
+                        issues.append(
+                            DrawingAnalysisIssue(
+                                code=(
+                                    "drawing_page_unreadable"
+                                    if page_plan.quality.status
+                                    is DrawingPageQualityStatus.UNREADABLE
+                                    else "drawing_page_quality_insufficient"
+                                ),
+                                technical_status=DrawingTechnicalStatus.UNSUPPORTED,
+                                severity=DrawingIssueSeverity.BLOCKER,
+                                attachment_id=attachment.attachment_id,
+                                page=page.page,
+                                reason_codes=page_plan.issue_codes,
+                            )
+                        )
+                        continue
+                    provider_page = replace(page, extraction_mode=extraction_mode)
+                    extraction_pages = _extraction_pages(
+                        provider_page,
+                        page_plan,
+                        mode=self._ir_mode,
                     )
-                    _merge_completion(
-                        completion=completion,
-                        page=provider_page,
-                        vision=budgeted_vision,
-                        facts=facts,
-                        issues=issues,
-                        agreed_fields=agreed_fields,
-                        heartbeat=heartbeat,
-                        approved_fields=approved_fields,
-                    )
+                    for extraction_page, planned_region in extraction_pages:
+                        completion = budgeted_vision.analyze(extraction_page)
+                        completion = _completion_on_full_page(
+                            completion,
+                            extraction_page,
+                            planned_region=planned_region,
+                        )
+                        model_id = completion.model_id
+                        extraction_hints.extend(
+                            DrawingExtractionHint(
+                                attachment_id=provider_page.attachment_id,
+                                page=candidate.page,
+                                kind=candidate.kind,
+                                value=candidate.value,
+                                normalized_bbox=candidate.normalized_bbox,
+                                region_type=candidate.region_type,
+                                feature_type=candidate.feature_type,
+                                feature_label=candidate.feature_label,
+                                binding_confidence=candidate.binding_confidence,
+                                binding_basis=candidate.binding_basis,
+                                binding_evidence_bbox=(
+                                    candidate.binding_evidence_bbox
+                                ),
+                            )
+                            for candidate in completion.candidates
+                        )
+                        _merge_completion(
+                            completion=completion,
+                            page=provider_page,
+                            vision=budgeted_vision,
+                            facts=facts,
+                            issues=issues,
+                            agreed_fields=agreed_fields,
+                            heartbeat=heartbeat,
+                            approved_fields=approved_fields,
+                        )
                 _mark_visual_adapter(attachments, attachment.attachment_id, model_id)
             except DrawingVisionProviderError:
                 raise
@@ -790,14 +899,38 @@ class EvidenceVerifiedDrawingPackageProcessor:
                 pages=tuple(rendered_pages),
                 mode=self._ir_mode,
                 extraction_hints=tuple(extraction_hints),
+                page_plans=tuple(page_plans),
             )
         except Exception:
             LOGGER.exception(
                 "Drawing IR shadow generation failed for report %s.",
                 final_report.report_id,
             )
+            if self._ir_mode is DrawingIrMode.ACTIVE:
+                raise
             return final_report
-        return replace(final_report, drawing_ir=drawing_ir)
+        if self._ir_mode is not DrawingIrMode.ACTIVE:
+            return replace(final_report, drawing_ir=drawing_ir)
+        active_facts = _active_facts_from_ir(final_report.facts, drawing_ir)
+        active_issues = list(final_report.issues)
+        active_attachments = list(final_report.attachments)
+        _refresh_attachment_coordination(
+            active_attachments,
+            list(active_facts),
+            active_issues,
+        )
+        return replace(
+            final_report,
+            drawing_ir=drawing_ir,
+            facts=active_facts,
+            issues=tuple(active_issues),
+            attachments=tuple(active_attachments),
+            technical_status=drawing_report_status(
+                active_facts,
+                tuple(active_issues),
+                tuple(active_attachments),
+            ),
+        )
 
 
 def _drawing_ir_mode_from_environment() -> DrawingIrMode:
@@ -808,6 +941,46 @@ def _drawing_ir_mode_from_environment() -> DrawingIrMode:
         raise ValueError(
             "FACTORY_DRAWING_IR_MODE must be legacy, shadow or active."
         ) from error
+
+
+def _active_facts_from_ir(
+    legacy_facts: tuple[PackageDrawingFact, ...],
+    drawing_ir: DrawingIR,
+) -> tuple[PackageDrawingFact, ...]:
+    """Project only evidence-backed, feature-resolved IR facts in active mode."""
+
+    observations = {item.id: item for item in drawing_ir.observations}
+    evidence_by_ref = {
+        evidence.ref: evidence
+        for fact in legacy_facts
+        for evidence in fact.evidence
+    }
+    projected: list[PackageDrawingFact] = []
+    for requirement in drawing_ir.requirements:
+        if requirement.kind is not DrawingRequirementKind.FACT:
+            continue
+        observation = observations[requirement.observation_ids[0]]
+        evidence = tuple(
+            evidence_by_ref[reference]
+            for reference in requirement.evidence_refs
+            if reference in evidence_by_ref
+        )
+        if not evidence:
+            continue
+        projected.append(
+            PackageDrawingFact(
+                kind=observation.kind,
+                value=observation.value,
+                confidence=observation.source_confidence,
+                technical_status=DrawingTechnicalStatus(
+                    observation.technical_status
+                ),
+                evidence=evidence,
+                subject_ref=observation.subject_ref,
+                subject_hint=observation.subject_hint,
+            )
+        )
+    return tuple(projected)
 
 
 _RELATION_ISSUE_CODES = frozenset(
@@ -1086,7 +1259,9 @@ def _request_payload(
     config: DrawingVisionConfig,
     image: RenderedDrawingPage,
 ) -> dict[str, object]:
-    if image.extraction_mode is DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK:
+    if image.planned_region is not None:
+        extraction_scope = _planned_region_prompt(image.planned_region)
+    elif image.extraction_mode is DrawingVisionExtractionMode.QUOTE_SCAN_FALLBACK:
         extraction_scope = (
             "Dedicated parsers found no reliable machining facts on this raster page. "
             "Extract a compact quote-first fallback in addition to title-block facts. "
@@ -1132,12 +1307,15 @@ def _request_payload(
         "read correctly; it must not include confidence about which physical feature owns "
         "the annotation. For thread, dimension, tolerance, roughness and surface-treatment "
         "candidates also return optional region_type, feature_type, feature_label and "
-        "binding_confidence. region_type must be one of drawing_view, dimension_cluster, "
+        "binding_confidence, binding_basis and binding_evidence_bbox. region_type must "
+        "be one of drawing_view, dimension_cluster, "
         "title_block, technical_requirements, general_tolerance or unknown. feature_type "
         "must be one of part, thread, bore, outer_cylinder, slot, step, overall_envelope, "
         "surface, datum, hole_pattern or unknown_feature. feature_label names only the "
         "visibly supported physical feature. "
         "binding_confidence is confidence that the annotation belongs to that feature. "
+        "binding_basis must be one of leader, arrow, extension_lines, view_geometry or "
+        "explicit_callout, and binding_evidence_bbox must enclose that visual proof. "
         "Use null and a low binding confidence when arrows, extension lines or view context "
         "do not prove the binding. Do not copy confidence into binding_confidence. "
         "For thread and tolerance candidates, include subject_hint as a "
@@ -1180,6 +1358,37 @@ def _request_payload(
     else:
         payload["temperature"] = 0
     return payload
+
+
+def _planned_region_prompt(region: DrawingRegionType) -> str:
+    return {
+        DrawingRegionType.DRAWING_VIEW: (
+            "This image is a drawing-view crop. Extract only visible dimensions, "
+            "per-feature tolerances, geometric tolerances, thread callouts, roughness "
+            "symbols and unresolved feature annotations. Bind annotations only when "
+            "arrows, leaders, extension lines or view geometry are visible. "
+        ),
+        DrawingRegionType.TITLE_BLOCK: (
+            "This image is a title-block crop. Extract only drawing number, revision, "
+            "part name, material, weight and declared unit. "
+        ),
+        DrawingRegionType.TECHNICAL_REQUIREMENTS: (
+            "This image is a technical-requirements crop. Extract only surface treatment, "
+            "heat treatment, inspection requirements and technical notes. "
+        ),
+        DrawingRegionType.GENERAL_TOLERANCE: (
+            "This image is a general-tolerance crop. Extract only the general tolerance "
+            "block; do not emit individual dimensions from nearby views. "
+        ),
+        DrawingRegionType.DIMENSION_CLUSTER: (
+            "This image is a dimension-cluster crop. Extract only visible dimensions, "
+            "tolerances, threads and roughness symbols. "
+        ),
+        DrawingRegionType.UNKNOWN: (
+            "This image is an unclassified crop. Extract only explicitly visible facts "
+            "and keep region_type unknown. "
+        ),
+    }[region]
 
 
 def _input_token_estimate(body: str) -> int:
@@ -1309,6 +1518,8 @@ def _candidate(
         raw_feature_type = value.get("feature_type")
         raw_feature_label = value.get("feature_label")
         raw_binding_confidence = value.get("binding_confidence")
+        raw_binding_basis = value.get("binding_basis")
+        raw_binding_evidence_bbox = value.get("binding_evidence_bbox")
         if raw_feature_label is not None and not isinstance(raw_feature_label, str):
             raise TypeError("Candidate feature_label must be text or null.")
         feature_label = (
@@ -1318,6 +1529,19 @@ def _candidate(
             feature_label = None
         if feature_label is not None and len(feature_label) > 80:
             raise ValueError("Candidate feature_label exceeds the 80-character limit.")
+        binding_evidence_bbox = None
+        if raw_binding_evidence_bbox is not None:
+            if not isinstance(raw_binding_evidence_bbox, list) or len(
+                raw_binding_evidence_bbox
+            ) != 4:
+                raise ValueError("Binding evidence bbox must contain four values.")
+            bounded_binding_bbox = _bounded_evidence_bbox(raw_binding_evidence_bbox)
+            binding_evidence_bbox = (
+                bounded_binding_bbox[0],
+                bounded_binding_bbox[1],
+                bounded_binding_bbox[2],
+                bounded_binding_bbox[3],
+            )
         return DrawingVisionCandidate(
             kind=_vision_fact_kind(str(value["field"])),
             value=candidate_value,
@@ -1352,6 +1576,12 @@ def _candidate(
                 if raw_binding_confidence is not None
                 else None
             ),
+            binding_basis=(
+                str(raw_binding_basis)
+                if raw_binding_basis is not None
+                else None
+            ),
+            binding_evidence_bbox=binding_evidence_bbox,
         )
     except (KeyError, TypeError, ValueError) as error:
         raise DrawingVisionProviderError(
@@ -2273,6 +2503,8 @@ def _bounded_kimi_image(page: RenderedDrawingPage) -> RenderedDrawingPage:
 def _crop(
     page: RenderedDrawingPage,
     bbox: tuple[float, float, float, float],
+    *,
+    planned_region: DrawingRegionType | None = None,
 ) -> RenderedDrawingPage:
     x, y, width, height = bbox
     with Image.open(BytesIO(page.png_bytes)) as image:
@@ -2292,6 +2524,90 @@ def _crop(
         height=cropped.height,
         source_region=bbox,
         extraction_mode=page.extraction_mode,
+        planned_region=planned_region,
+    )
+
+
+def _extraction_pages(
+    page: RenderedDrawingPage,
+    plan: DrawingPagePlan,
+    *,
+    mode: DrawingIrMode,
+) -> tuple[tuple[RenderedDrawingPage, DrawingRegionType | None], ...]:
+    if mode is not DrawingIrMode.ACTIVE:
+        return ((page, None),)
+    purposes = (
+        DrawingRegionType.DRAWING_VIEW,
+        DrawingRegionType.TITLE_BLOCK,
+        DrawingRegionType.TECHNICAL_REQUIREMENTS,
+        DrawingRegionType.GENERAL_TOLERANCE,
+    )
+    selected = tuple(
+        next(
+            (crop for crop in plan.crops if crop.purpose is purpose),
+            None,
+        )
+        for purpose in purposes
+    )
+    return tuple(
+        (
+            _crop(
+                page,
+                crop.normalized_bbox,
+                planned_region=crop.purpose,
+            ),
+            crop.purpose,
+        )
+        for crop in selected
+        if crop is not None
+    ) or ((page, None),)
+
+
+def _completion_on_full_page(
+    completion: DrawingVisionCompletion,
+    extraction_page: RenderedDrawingPage,
+    *,
+    planned_region: DrawingRegionType | None,
+) -> DrawingVisionCompletion:
+    parent = extraction_page.source_region
+    if parent is None:
+        return completion
+    return replace(
+        completion,
+        candidates=tuple(
+            replace(
+                candidate,
+                normalized_bbox=_map_crop_bbox(
+                    parent,
+                    candidate.normalized_bbox,
+                ),
+                region_type=planned_region,
+                binding_evidence_bbox=(
+                    _map_crop_bbox(parent, candidate.binding_evidence_bbox)
+                    if candidate.binding_evidence_bbox is not None
+                    else None
+                ),
+            )
+            for candidate in completion.candidates
+            if (
+                planned_region is None
+                or candidate.kind
+                in _PLANNED_REGION_FIELDS.get(
+                    planned_region,
+                    frozenset(),
+                )
+            )
+        ),
+        instruction_regions=tuple(
+            replace(
+                region,
+                normalized_bbox=_map_crop_bbox(
+                    parent,
+                    region.normalized_bbox,
+                ),
+            )
+            for region in completion.instruction_regions
+        ),
     )
 
 

@@ -1015,3 +1015,13 @@ Interface变化：
 - [ ] M11 老板后台关键数据、置信度和证据交互
 - [ ] M12 LangGraph闭环接入
 - [ ] M13 评测、晋级与正式切换
+
+### M0～M4 完成记录（2026-07-28）
+
+- M0：`legacy / shadow / active` 三态已分出不同语义；legacy保持旧链，shadow只附加比较结果，active按IR的FACT/UNKNOWN投影正式facts并在IR失败时阻断；已冻结带版本和附件哈希策略的已知问题回归清单，比较指纹不受报告ID和运行模式影响。
+- M1：`drawing-ir.v1` 已包含页、区域、裁剪、Observation、View、Feature、Relation、Requirement 和 Uncertainty；旧报告缺少新增字段时仍可解码。
+- M2：画质判断先于视觉模型；active下不可读或低分辨率页面不会继续调用模型，并输出可重试问题码；布局先以机械图纸先验提议，再按实际墨迹范围收紧，保留整图引用和可回映crop。
+- M3：active按主视区、标题栏、技术要求和公差区crop调用提取模型；PDF文本、OCR和视觉即使先形成不同legacy fact，只要是跨提取器、同值、同页、同位置证据，仍合并为一条Observation，同时保留全部证据引用、来源和提取器版本。
+- M4：文字置信度与Feature绑定置信度分离；高绑定分数若没有箭头、引线、尺寸界线或视图几何证据，仍进入`unknown_feature`、UNKNOWN Requirement和Uncertainty；不同位置的相同文字不会自动合并，并已建立跨视图同特征及显式公差覆盖通用规则关系。
+- 人工验收入口：`/drawing-ir`。旧报告不会伪造IR，必须重新分析一张图纸；每项可查看局部图片证据。
+- 自动报价、规则计算、老板正式裁决写回和客户追问闭环仍属于M5以后，不在本次交付范围。

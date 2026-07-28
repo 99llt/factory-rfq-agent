@@ -25,6 +25,8 @@ from factory_rfq.drawing.ir import (
     DrawingFeatureType,
     DrawingIrMode,
     DrawingRegionType,
+    DrawingRelationType,
+    DrawingRequirementKind,
     drawing_ir_from_payload,
     drawing_ir_payload,
 )
@@ -42,6 +44,7 @@ from factory_rfq.drawing.vision import (
     EvidenceVerifiedDrawingPackageProcessor,
     RenderedDrawingPage,
     _completion,
+    _completion_on_full_page,
 )
 from factory_rfq.persistence.drawing_repository import _report, _report_payload
 from factory_rfq.persistence.models import DrawingAnalysisReportRecord
@@ -149,8 +152,12 @@ class _StaticRenderer:
 
 
 class _StaticVision:
+    def __init__(self) -> None:
+        self.calls = 0
+
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         del image
+        self.calls += 1
         return DrawingVisionCompletion(
             model_id="vision-v1",
             candidates=(
@@ -166,9 +173,25 @@ class _StaticVision:
                     feature_type=DrawingFeatureType.THREAD,
                     feature_label="中心内螺纹",
                     binding_confidence=0.86,
+                    binding_basis="leader",
+                    binding_evidence_bbox=(0.15, 0.28, 0.18, 0.09),
                 ),
             ),
         )
+
+
+class _EmptyVision:
+    def __init__(self) -> None:
+        self.images: list[RenderedDrawingPage] = []
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _BrokenIrPipeline:
+    def build(self, **_: object) -> object:
+        raise RuntimeError("synthetic IR failure")
 
 
 def _task() -> DrawingAnalysisTask:
@@ -227,6 +250,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
                                             "feature_type": "thread",
                                             "feature_label": "中心内螺纹",
                                             "binding_confidence": 0.84,
+                                            "binding_basis": "leader",
+                                            "binding_evidence_bbox": [0.16, 0.27, 0.22, 0.11],
                                         }
                                     ],
                                     "instruction_regions": [],
@@ -245,6 +270,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(candidate.feature_type, DrawingFeatureType.THREAD)
         self.assertEqual(candidate.feature_label, "中心内螺纹")
         self.assertEqual(candidate.binding_confidence, 0.84)
+        self.assertEqual(candidate.binding_basis, "leader")
+        self.assertEqual(candidate.binding_evidence_bbox, (0.16, 0.27, 0.22, 0.11))
 
     def test_vision_response_keeps_legacy_candidates_compatible(self) -> None:
         body = json.dumps(
@@ -282,6 +309,61 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIsNone(candidate.region_type)
         self.assertIsNone(candidate.feature_type)
         self.assertIsNone(candidate.binding_confidence)
+        self.assertIsNone(candidate.binding_evidence_bbox)
+
+    def test_overlapping_planned_crops_keep_disjoint_field_scopes(self) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=400,
+            height=200,
+            source_region=(0.6, 0.7, 0.35, 0.25),
+            planned_region=DrawingRegionType.TITLE_BLOCK,
+        )
+        completion = DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.MATERIAL,
+                    value="6061",
+                    visible_text="6061",
+                    page=1,
+                    normalized_bbox=(0.1, 0.2, 0.2, 0.1),
+                    confidence=0.98,
+                ),
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.THREAD,
+                    value="M6x1",
+                    visible_text="M6x1",
+                    page=1,
+                    normalized_bbox=(0.3, 0.3, 0.2, 0.1),
+                    confidence=0.96,
+                ),
+            ),
+        )
+
+        mapped = _completion_on_full_page(
+            completion,
+            page,
+            planned_region=DrawingRegionType.TITLE_BLOCK,
+        )
+
+        self.assertEqual(
+            tuple(item.kind for item in mapped.candidates),
+            (DrawingFactKind.MATERIAL,),
+        )
+        self.assertEqual(
+            mapped.candidates[0].region_type,
+            DrawingRegionType.TITLE_BLOCK,
+        )
+        for actual, expected in zip(
+            mapped.candidates[0].normalized_bbox,
+            (0.635, 0.75, 0.07, 0.025),
+            strict=True,
+        ):
+            self.assertAlmostEqual(actual, expected)
 
     def test_page_plan_exposes_quality_and_generic_regions(self) -> None:
         page = RenderedDrawingPage(
@@ -297,6 +379,9 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         self.assertGreater(plan.quality.score, 0.5)
         self.assertEqual(plan.quality.width, 1400)
+        self.assertTrue(plan.whole_page_ref.endswith(":page:1"))
+        self.assertEqual(len(plan.crops), len(plan.regions))
+        self.assertTrue(all(crop.normalized_bbox for crop in plan.crops))
         self.assertIn(DrawingRegionType.DRAWING_VIEW, {item.region_type for item in plan.regions})
         self.assertIn(DrawingRegionType.TITLE_BLOCK, {item.region_type for item in plan.regions})
         self.assertTrue(all(item.normalized_bbox is not None for item in plan.regions))
@@ -315,6 +400,62 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         self.assertLess(plan.quality.score, 0.5)
         self.assertIn("low_contrast", plan.quality.reason_codes)
+        self.assertIn("drawing_page_low_contrast", plan.issue_codes)
+        self.assertTrue(plan.retryable)
+
+    def test_page_quality_detects_content_clipped_at_the_sheet_edge(self) -> None:
+        image = Image.new("RGB", (1400, 900), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 100, 900, 700), outline="black", width=8)
+        output = BytesIO()
+        image.save(output, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=output.getvalue(),
+            width=1400,
+            height=900,
+        )
+
+        plan = plan_drawing_page(page)
+
+        self.assertIn(
+            "possible_clipped_content",
+            plan.quality.reason_codes,
+        )
+        self.assertEqual(plan.quality.status.value, "unreadable")
+        self.assertIn(
+            "drawing_page_possible_clipped_content",
+            plan.issue_codes,
+        )
+
+    def test_page_quality_detects_severe_page_skew(self) -> None:
+        image = Image.new("RGB", (1400, 900), "white")
+        draw = ImageDraw.Draw(image)
+        for y in range(100, 800, 70):
+            draw.line((100, y, 1300, y), fill="black", width=4)
+        image = image.rotate(
+            6,
+            resample=Image.Resampling.BILINEAR,
+            expand=False,
+            fillcolor="white",
+        )
+        output = BytesIO()
+        image.save(output, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=output.getvalue(),
+            width=1400,
+            height=900,
+        )
+
+        plan = plan_drawing_page(page)
+
+        self.assertIn("severe_page_skew", plan.quality.reason_codes)
+        self.assertEqual(plan.quality.status.value, "unreadable")
 
     def test_observations_preserve_evidence_and_keep_source_confidence_separate(self) -> None:
         report = _report_with_thread_facts()
@@ -336,6 +477,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(material.source_confidence, 0.98)
         self.assertEqual(thread.evidence_ref, report.facts[1].evidence[0].ref)
         self.assertEqual(thread.subject_hint, "中心内螺纹")
+        self.assertEqual(thread.extractor_version, "analyzer-v1/model-v1")
 
     def test_same_physical_evidence_is_one_observation_even_if_legacy_facts_repeat(self) -> None:
         report = _report_with_thread_facts()
@@ -357,6 +499,131 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(len(observations), 3)
         self.assertEqual(len({item.id for item in observations}), 3)
 
+    def test_pdf_and_vision_aliases_at_same_location_merge_into_one_observation(self) -> None:
+        report = _report_with_thread_facts()
+        pdf_evidence = DrawingEvidence(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            text="M11×1",
+            kind=DrawingEvidenceKind.PDF_TEXT,
+            line=12,
+            normalized_bbox=(0.18, 0.32, 0.08, 0.03),
+        )
+        vision_evidence = _evidence("M11x1", (0.181, 0.321, 0.079, 0.029))
+        aliases = replace(
+            report,
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11×1",
+                    confidence=0.97,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(pdf_evidence, vision_evidence),
+                ),
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        observations = build_drawing_observations(aliases, (plan_drawing_page(page),))
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(len(observations[0].evidence_refs), 2)
+        self.assertEqual(set(observations[0].sources), {"pdf_text", "vision"})
+
+    def test_pdf_and_vision_aliases_merge_even_when_legacy_facts_are_separate(
+        self,
+    ) -> None:
+        report = _report_with_thread_facts()
+        pdf_evidence = DrawingEvidence(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            text="M11×1",
+            kind=DrawingEvidenceKind.PDF_TEXT,
+            line=12,
+            normalized_bbox=(0.18, 0.32, 0.08, 0.03),
+        )
+        aliases = replace(
+            report,
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11×1",
+                    confidence=0.97,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(pdf_evidence,),
+                ),
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11x1",
+                    confidence=0.96,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(_evidence("M11x1", (0.181, 0.321, 0.079, 0.029)),),
+                ),
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        observations = build_drawing_observations(
+            aliases,
+            (plan_drawing_page(page),),
+        )
+
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(set(observations[0].sources), {"pdf_text", "vision"})
+
+    def test_nearby_same_source_annotations_do_not_merge_on_bbox_alone(self) -> None:
+        report = _report_with_thread_facts()
+        nearby = replace(
+            report,
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11x1",
+                    confidence=0.97,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(_evidence("M11x1", (0.18, 0.32, 0.08, 0.03)),),
+                ),
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11x1",
+                    confidence=0.96,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(_evidence("M11x1", (0.19, 0.33, 0.08, 0.03)),),
+                ),
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        observations = build_drawing_observations(
+            nearby,
+            (plan_drawing_page(page),),
+        )
+
+        self.assertEqual(len(observations), 2)
+
     def test_feature_graph_does_not_merge_same_thread_text_at_two_locations(self) -> None:
         report = _report_with_thread_facts()
         page = RenderedDrawingPage(
@@ -373,7 +640,13 @@ class DrawingIrPipelineTests(unittest.TestCase):
         graph = build_feature_graph(observations)
 
         thread_features = tuple(
-            item for item in graph.features if item.feature_type is DrawingFeatureType.THREAD
+            item
+            for item in graph.features
+            if any(
+                observation.kind is DrawingFactKind.THREAD
+                and observation.id in item.observation_ids
+                for observation in observations
+            )
         )
         self.assertEqual(len(thread_features), 2)
         thread_bindings = tuple(
@@ -389,6 +662,12 @@ class DrawingIrPipelineTests(unittest.TestCase):
             all(item.status is DrawingBindingStatus.AMBIGUOUS for item in thread_bindings)
         )
         self.assertTrue(all(item.confidence < 1 for item in thread_bindings))
+        self.assertTrue(
+            all(
+                item.feature_type is DrawingFeatureType.UNKNOWN_FEATURE
+                for item in thread_features
+            )
+        )
 
     def test_pipeline_round_trip_and_legacy_report_compatibility(self) -> None:
         report = _report_with_thread_facts()
@@ -412,6 +691,53 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(restored_ir.schema_version, "drawing-ir.v1")
         self.assertEqual(restored_ir.mode, DrawingIrMode.SHADOW)
         self.assertEqual(len(restored_ir.observations), 3)
+        self.assertEqual(len(restored_ir.comparison_fingerprint), 64)
+        self.assertTrue(restored_ir.views)
+        self.assertTrue(
+            any(
+                relation.relation_type is DrawingRelationType.SHOWN_IN_VIEW
+                for relation in restored_ir.relations
+            )
+        )
+        self.assertTrue(restored_ir.uncertainties)
+        ambiguous_ids = {
+            item.observation_id
+            for item in restored_ir.bindings
+            if item.status is not DrawingBindingStatus.BOUND
+        }
+        self.assertTrue(
+            all(
+                requirement.kind is DrawingRequirementKind.UNKNOWN
+                for requirement in restored_ir.requirements
+                if requirement.observation_ids[0] in ambiguous_ids
+            )
+        )
+        material_id = next(
+            item.id
+            for item in restored_ir.observations
+            if item.kind is DrawingFactKind.MATERIAL
+        )
+        self.assertFalse(
+            any(
+                relation.source_id == material_id
+                and relation.relation_type
+                is DrawingRelationType.DIMENSION_APPLIES_TO
+                for relation in restored_ir.relations
+            )
+        )
+        thread_ids = {
+            item.id
+            for item in restored_ir.observations
+            if item.kind is DrawingFactKind.THREAD
+        }
+        self.assertTrue(
+            any(
+                relation.source_id in thread_ids
+                and relation.relation_type
+                is DrawingRelationType.DIMENSION_APPLIES_TO
+                for relation in restored_ir.relations
+            )
+        )
 
         report_with_ir = replace(report, drawing_ir=drawing_ir)
         payload = _report_payload(report_with_ir)
@@ -430,6 +756,106 @@ class DrawingIrPipelineTests(unittest.TestCase):
         del payload["drawing_ir"]
         record.report_payload = payload
         self.assertIsNone(_report(record).drawing_ir)
+
+    def test_comparison_fingerprint_ignores_report_identity_and_mode(self) -> None:
+        report = _report_with_thread_facts()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        shadow = DrawingIrPipeline().build(
+            report=report,
+            pages=(page,),
+            mode=DrawingIrMode.SHADOW,
+        )
+        active = DrawingIrPipeline().build(
+            report=replace(report, report_id="different-report"),
+            pages=(page,),
+            mode=DrawingIrMode.ACTIVE,
+        )
+
+        self.assertEqual(
+            shadow.comparison_fingerprint,
+            active.comparison_fingerprint,
+        )
+
+    def test_semantic_graph_links_cross_view_identity_and_explicit_tolerance(
+        self,
+    ) -> None:
+        baseline = _report_with_thread_facts()
+        report = replace(
+            baseline,
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.GENERAL_TOLERANCE,
+                    value="未注尺寸 ±0.2",
+                    confidence=0.96,
+                    technical_status=DrawingTechnicalStatus.VERIFIED,
+                    evidence=(_evidence("未注尺寸 ±0.2", (0.05, 0.06, 0.2, 0.04)),),
+                ),
+                PackageDrawingFact(
+                    kind=DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    value="Ø12.7 0/-0.1",
+                    confidence=0.97,
+                    technical_status=DrawingTechnicalStatus.VERIFIED,
+                    evidence=(_evidence("Ø12.7 0/-0.1", (0.25, 0.35, 0.14, 0.04)),),
+                    subject_ref="feature:center-bore",
+                ),
+                PackageDrawingFact(
+                    kind=DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    value="Ø12.7",
+                    confidence=0.94,
+                    technical_status=DrawingTechnicalStatus.VERIFIED,
+                    evidence=(
+                        _evidence(
+                            "Ø12.7",
+                            (0.55, 0.35, 0.1, 0.04),
+                            page=2,
+                        ),
+                    ),
+                    subject_ref="feature:center-bore",
+                ),
+            ),
+        )
+        pages = (
+            RenderedDrawingPage(
+                attachment_id="attachment-1",
+                attachment_sha256="a" * 64,
+                page=1,
+                png_bytes=_png(),
+                width=1400,
+                height=900,
+            ),
+            RenderedDrawingPage(
+                attachment_id="attachment-1",
+                attachment_sha256="a" * 64,
+                page=2,
+                png_bytes=_png(),
+                width=1400,
+                height=900,
+            ),
+        )
+
+        drawing_ir = DrawingIrPipeline().build(
+            report=report,
+            pages=pages,
+            mode=DrawingIrMode.SHADOW,
+        )
+
+        relation_types = {item.relation_type for item in drawing_ir.relations}
+        self.assertIn(
+            DrawingRelationType.SAME_FEATURE_ACROSS_VIEWS,
+            relation_types,
+        )
+        self.assertIn(
+            DrawingRelationType.EXCEPTION_TO_GENERAL_RULE,
+            relation_types,
+        )
 
     def test_worker_processor_writes_shadow_ir_without_changing_legacy_facts(self) -> None:
         baseline = _report_with_thread_facts()
@@ -480,6 +906,160 @@ class DrawingIrPipelineTests(unittest.TestCase):
             == "中心内螺纹"
         )
         self.assertEqual(bound.confidence, 0.86)
+
+    def test_active_mode_extracts_planned_regions_while_shadow_uses_whole_page(
+        self,
+    ) -> None:
+        baseline = _report_with_thread_facts()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        active_vision = _EmptyVision()
+        shadow_vision = _EmptyVision()
+
+        active = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=active_vision,
+            ir_mode=DrawingIrMode.ACTIVE,
+        ).process(
+            _task(),
+            report_id="report-active-crops",
+            completed_at=NOW,
+        )
+        shadow = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=shadow_vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-shadow-page",
+            completed_at=NOW,
+        )
+
+        self.assertIsNotNone(active.drawing_ir)
+        self.assertIsNotNone(shadow.drawing_ir)
+        self.assertEqual(len(active_vision.images), 4)
+        self.assertTrue(
+            all(image.planned_region is not None for image in active_vision.images)
+        )
+        self.assertEqual(len(shadow_vision.images), 1)
+        self.assertIsNone(shadow_vision.images[0].source_region)
+        self.assertFalse(
+            any(fact.kind is DrawingFactKind.THREAD for fact in active.facts)
+        )
+        self.assertTrue(
+            any(fact.kind is DrawingFactKind.THREAD for fact in shadow.facts)
+        )
+
+    def test_unreadable_page_is_blocked_before_the_vision_provider(self) -> None:
+        baseline = _report_with_thread_facts()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(blank=True),
+            width=1400,
+            height=900,
+        )
+        vision = _StaticVision()
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.ACTIVE,
+        ).process(
+            _task(),
+            report_id="report-unreadable",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(vision.calls, 0)
+        self.assertTrue(
+            any(issue.code == "drawing_page_unreadable" for issue in result.issues)
+        )
+        self.assertIsNotNone(result.drawing_ir)
+
+    def test_shadow_mode_records_unreadable_quality_without_changing_legacy_flow(
+        self,
+    ) -> None:
+        baseline = _report_with_thread_facts()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(blank=True),
+            width=1400,
+            height=900,
+        )
+        vision = _StaticVision()
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-shadow-unreadable",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(vision.calls, 1)
+        self.assertFalse(
+            any(issue.code == "drawing_page_unreadable" for issue in result.issues)
+        )
+        assert result.drawing_ir is not None
+        self.assertEqual(
+            result.drawing_ir.pages[0].quality.status.value,
+            "unreadable",
+        )
+
+    def test_active_mode_fails_closed_while_shadow_mode_keeps_legacy_report(
+        self,
+    ) -> None:
+        baseline = _report_with_thread_facts()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        shadow = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_StaticVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+            ir_pipeline=_BrokenIrPipeline(),  # type: ignore[arg-type]
+        )
+        active = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_StaticVision(),
+            ir_mode=DrawingIrMode.ACTIVE,
+            ir_pipeline=_BrokenIrPipeline(),  # type: ignore[arg-type]
+        )
+
+        self.assertIsNone(
+            shadow.process(
+                _task(),
+                report_id="report-shadow-failure",
+                completed_at=NOW,
+            ).drawing_ir
+        )
+        with self.assertRaises(RuntimeError):
+            active.process(
+                _task(),
+                report_id="report-active-failure",
+                completed_at=NOW,
+            )
 
     def test_legacy_mode_skips_ir_generation(self) -> None:
         baseline = _report_with_thread_facts()

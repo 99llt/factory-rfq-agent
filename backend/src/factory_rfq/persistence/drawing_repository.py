@@ -27,6 +27,7 @@ from factory_rfq.drawing.analysis_module import (
     DrawingTechnicalStatus,
     PackageDrawingFact,
 )
+from factory_rfq.drawing.ir import drawing_ir_from_payload, drawing_ir_payload
 from factory_rfq.drawing.model import (
     DrawingDisposition,
     DrawingEvidence,
@@ -457,6 +458,11 @@ def _report_payload(report: DrawingAnalysisReport) -> dict[str, Any]:
             for item in report.attachments
         ],
         "versions": _versions_payload(report.versions),
+        "drawing_ir": (
+            drawing_ir_payload(report.drawing_ir)
+            if report.drawing_ir is not None
+            else None
+        ),
     }
 
 
@@ -543,6 +549,11 @@ def _report(record: DrawingAnalysisReportRecord) -> DrawingAnalysisReport:
         versions=_versions(value["versions"]),
         completed_at=record.created_at,
         content_fingerprint=record.content_fingerprint,
+        drawing_ir=(
+            drawing_ir_from_payload(cast(dict[str, Any], value["drawing_ir"]))
+            if value.get("drawing_ir") is not None
+            else None
+        ),
     )
 
 

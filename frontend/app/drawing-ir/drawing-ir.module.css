@@ -1,0 +1,421 @@
+.shell {
+  min-height: 100vh;
+  background:
+    radial-gradient(circle at 10% 0%, rgba(33, 138, 105, 0.13), transparent 30rem),
+    #f3f1eb;
+  color: #18211e;
+  padding: 0 0 72px;
+  font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+}
+
+.topbar {
+  min-height: 74px;
+  padding: 0 5vw;
+  background: #123e32;
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+}
+
+.topbar > div {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.topbar span {
+  color: #9ed2c0;
+  font-size: 12px;
+  letter-spacing: 0.14em;
+}
+
+.topbar a,
+.topbar button,
+.login button,
+.observation button {
+  border: 0;
+  border-radius: 10px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.topbar a {
+  color: #d9efe7;
+  text-decoration: none;
+}
+
+.topbar button {
+  padding: 10px 15px;
+  color: #123e32;
+  background: #e9f5f0;
+}
+
+.hero,
+.quality,
+.listHeader,
+.grid,
+.empty,
+.errorBanner {
+  width: min(1180px, 92vw);
+  margin-inline: auto;
+}
+
+.hero {
+  margin-top: 32px;
+  padding: 34px;
+  box-sizing: border-box;
+  border-radius: 24px;
+  color: #fff;
+  background: linear-gradient(135deg, #174b3d, #286c58);
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  gap: 32px;
+  box-shadow: 0 18px 50px rgba(23, 75, 61, 0.18);
+}
+
+.hero span,
+.listHeader span {
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  opacity: 0.72;
+}
+
+.hero h1 {
+  margin: 8px 0;
+  font-size: clamp(26px, 4vw, 42px);
+}
+
+.hero p {
+  max-width: 660px;
+  margin: 0;
+  color: #cce5dc;
+  line-height: 1.7;
+}
+
+.hero dl {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, 100px);
+  gap: 10px;
+}
+
+.hero dl div {
+  padding: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.hero dt {
+  color: #b9dbcf;
+  font-size: 12px;
+}
+
+.hero dd {
+  margin: 2px 0 0;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.quality {
+  margin-top: 18px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 12px;
+}
+
+.quality article {
+  padding: 17px;
+  border: 1px solid #dfddd5;
+  border-radius: 15px;
+  background: rgba(255, 255, 255, 0.72);
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 5px 10px;
+}
+
+.quality small,
+.quality em {
+  color: #65716d;
+  font-size: 12px;
+  font-style: normal;
+}
+
+.quality small {
+  grid-column: 1 / -1;
+}
+
+.listHeader {
+  margin-top: 38px;
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.listHeader h2 {
+  margin: 6px 0 0;
+}
+
+.listHeader label {
+  font-size: 13px;
+  color: #53605c;
+}
+
+.grid {
+  margin-top: 15px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+  gap: 14px;
+}
+
+.observation {
+  padding: 20px;
+  border: 1px solid #dedbd2;
+  border-radius: 18px;
+  background: #fff;
+  box-shadow: 0 7px 25px rgba(30, 47, 40, 0.05);
+}
+
+.observation header,
+.observation footer,
+.bindingLine {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.observation header {
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.observation header span {
+  color: #60716b;
+  font-size: 12px;
+}
+
+.observation h3 {
+  margin: 4px 0 0;
+  font-size: 19px;
+}
+
+.confidences {
+  display: flex;
+  gap: 7px;
+}
+
+.confidence {
+  min-width: 72px;
+  padding: 7px 9px;
+  border-radius: 10px;
+  display: grid;
+}
+
+.confidence small {
+  font-size: 10px !important;
+}
+
+.confidence strong {
+  font-size: 14px;
+}
+
+.source {
+  background: #e9f3ff;
+  color: #20547e;
+}
+
+.binding {
+  background: #f0ede4;
+  color: #624d19;
+}
+
+.bindingLine {
+  margin-top: 17px;
+  flex-wrap: wrap;
+}
+
+.bindingLine small {
+  color: #75807c;
+}
+
+.status {
+  padding: 4px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+}
+
+.bound {
+  color: #176848;
+  background: #e5f4ed;
+}
+
+.ambiguous {
+  color: #9b5a0a;
+  background: #fff0d7;
+}
+
+.unbound {
+  color: #9c3d34;
+  background: #fae7e4;
+}
+
+.evidenceText {
+  min-height: 42px;
+  margin: 14px 0;
+  padding: 12px;
+  border-radius: 10px;
+  background: #f7f6f2;
+  color: #46504d;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.observation footer {
+  justify-content: space-between;
+  color: #79827f;
+  font-size: 11px;
+}
+
+.observation footer button {
+  padding: 8px 11px;
+  color: #fff;
+  background: #1e5948;
+}
+
+.login,
+.empty {
+  width: min(440px, 88vw);
+  margin: 13vh auto 0;
+  padding: 34px;
+  box-sizing: border-box;
+  border: 1px solid #dedbd2;
+  border-radius: 22px;
+  background: #fff;
+  box-shadow: 0 18px 60px rgba(31, 58, 49, 0.12);
+}
+
+.login h1,
+.empty h2 {
+  margin: 7px 0;
+}
+
+.login p,
+.empty p {
+  color: #65716d;
+  line-height: 1.6;
+}
+
+.login input {
+  width: 100%;
+  margin: 12px 0;
+  padding: 13px;
+  box-sizing: border-box;
+  border: 1px solid #cdd4d1;
+  border-radius: 10px;
+  font: inherit;
+}
+
+.login button {
+  width: 100%;
+  padding: 13px;
+  color: #fff;
+  background: #174b3d;
+}
+
+.error,
+.errorBanner {
+  color: #a63930;
+}
+
+.error {
+  display: block;
+  margin-top: 12px;
+  font-size: 13px;
+}
+
+.errorBanner {
+  margin-top: 18px;
+  padding: 13px 17px;
+  border: 1px solid #e9c4bf;
+  border-radius: 12px;
+  background: #fff0ee;
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  padding: 4vh 4vw;
+  box-sizing: border-box;
+  background: rgba(12, 24, 20, 0.78);
+  display: grid;
+  place-items: center;
+}
+
+.lightbox > div {
+  width: min(1100px, 92vw);
+  max-height: 92vh;
+  padding: 18px;
+  box-sizing: border-box;
+  border-radius: 18px;
+  background: #fff;
+  display: grid;
+  gap: 12px;
+}
+
+.lightbox header,
+.lightbox footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.lightbox header button {
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.lightbox img {
+  max-width: 100%;
+  max-height: 72vh;
+  margin: auto;
+  object-fit: contain;
+  border: 1px solid #dedbd2;
+}
+
+.lightbox footer span {
+  color: #64706c;
+  font-size: 13px;
+}
+
+@media (max-width: 720px) {
+  .topbar,
+  .hero,
+  .listHeader {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .topbar {
+    padding-block: 15px;
+  }
+
+  .hero dl {
+    grid-template-columns: repeat(4, 1fr);
+  }
+
+  .grid {
+    grid-template-columns: 1fr;
+  }
+
+  .observation header {
+    gap: 16px;
+    flex-direction: column;
+  }
+}

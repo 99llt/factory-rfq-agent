@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import math
+import os
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
@@ -54,6 +55,13 @@ from .fact_coordination import (
     coordinate_facts,
     stable_observation_id,
 )
+from .ir import (
+    DrawingExtractionHint,
+    DrawingFeatureType,
+    DrawingIrMode,
+    DrawingRegionType,
+)
+from .ir_pipeline import DrawingIrPipeline
 from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
 
 LOGGER = logging.getLogger(__name__)
@@ -234,6 +242,10 @@ class DrawingVisionCandidate:
     confidence: float
     needs_recheck: bool = False
     subject_hint: str | None = None
+    region_type: DrawingRegionType | None = None
+    feature_type: DrawingFeatureType | None = None
+    feature_label: str | None = None
+    binding_confidence: float | None = None
 
     def __post_init__(self) -> None:
         if not self.value.strip() or not self.visible_text.strip():
@@ -245,6 +257,10 @@ class DrawingVisionCandidate:
             raise ValueError("Visual candidate bbox must be normalized.")
         if width <= 0 or height <= 0 or x + width > 1 or y + height > 1:
             raise ValueError("Visual candidate bbox must have a valid area.")
+        if self.feature_label is not None and not self.feature_label.strip():
+            raise ValueError("Visual candidate feature labels cannot be empty.")
+        if self.binding_confidence is not None and not 0 <= self.binding_confidence <= 1:
+            raise ValueError("Visual candidate binding confidence must be normalized.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -597,6 +613,8 @@ class EvidenceVerifiedDrawingPackageProcessor:
         max_provider_calls_per_task: int = (
             DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK
         ),
+        ir_mode: DrawingIrMode | None = None,
+        ir_pipeline: DrawingIrPipeline | None = None,
     ) -> None:
         if max_pages_per_task < 1:
             raise ValueError("Drawing vision task page budget must be positive.")
@@ -613,6 +631,8 @@ class EvidenceVerifiedDrawingPackageProcessor:
         self._max_pages_per_task = max_pages_per_task
         self._max_rechecks_per_task = max_rechecks_per_task
         self._max_provider_calls_per_task = max_provider_calls_per_task
+        self._ir_mode = ir_mode or _drawing_ir_mode_from_environment()
+        self._ir_pipeline = ir_pipeline or DrawingIrPipeline()
 
     def process(
         self,
@@ -636,6 +656,8 @@ class EvidenceVerifiedDrawingPackageProcessor:
         issues = list(report.issues)
         attachments = list(report.attachments)
         agreed_fields: set[tuple[str, DrawingFactKind]] = set()
+        rendered_pages: list[RenderedDrawingPage] = []
+        extraction_hints: list[DrawingExtractionHint] = []
         budgeted_vision = _BudgetedDrawingVisionModel(
             delegate=self._vision,
             max_pages=self._max_pages_per_task,
@@ -661,6 +683,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
                 pages = self._renderer.render(attachment)
                 if not pages:
                     raise DrawingVisionError("Drawing renderer produced no pages.")
+                rendered_pages.extend(pages)
                 model_id = "unknown"
                 attachment_analysis = next(
                     (
@@ -699,6 +722,20 @@ class EvidenceVerifiedDrawingPackageProcessor:
                     provider_page = replace(page, extraction_mode=extraction_mode)
                     completion = budgeted_vision.analyze(provider_page)
                     model_id = completion.model_id
+                    extraction_hints.extend(
+                        DrawingExtractionHint(
+                            attachment_id=provider_page.attachment_id,
+                            page=candidate.page,
+                            kind=candidate.kind,
+                            value=candidate.value,
+                            normalized_bbox=candidate.normalized_bbox,
+                            region_type=candidate.region_type,
+                            feature_type=candidate.feature_type,
+                            feature_label=candidate.feature_label,
+                            binding_confidence=candidate.binding_confidence,
+                        )
+                        for candidate in completion.candidates
+                    )
                     _merge_completion(
                         completion=completion,
                         page=provider_page,
@@ -734,7 +771,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
         _demote_unverified_critical_facts(facts, issues, agreed_fields)
         _coordinate_final_fact_set(facts, issues)
         _refresh_attachment_coordination(attachments, facts, issues)
-        return replace(
+        final_report = replace(
             report,
             technical_status=drawing_report_status(
                 tuple(facts),
@@ -745,6 +782,32 @@ class EvidenceVerifiedDrawingPackageProcessor:
             issues=tuple(issues),
             attachments=tuple(attachments),
         )
+        if self._ir_mode is DrawingIrMode.LEGACY:
+            return final_report
+        try:
+            drawing_ir = self._ir_pipeline.build(
+                report=final_report,
+                pages=tuple(rendered_pages),
+                mode=self._ir_mode,
+                extraction_hints=tuple(extraction_hints),
+            )
+        except Exception:
+            LOGGER.exception(
+                "Drawing IR shadow generation failed for report %s.",
+                final_report.report_id,
+            )
+            return final_report
+        return replace(final_report, drawing_ir=drawing_ir)
+
+
+def _drawing_ir_mode_from_environment() -> DrawingIrMode:
+    value = os.environ.get("FACTORY_DRAWING_IR_MODE", DrawingIrMode.SHADOW.value)
+    try:
+        return DrawingIrMode(value.strip().casefold())
+    except ValueError as error:
+        raise ValueError(
+            "FACTORY_DRAWING_IR_MODE must be legacy, shadow or active."
+        ) from error
 
 
 _RELATION_ISSUE_CODES = frozenset(
@@ -1065,7 +1128,19 @@ def _request_payload(
         + extraction_scope
         + "Each candidate must contain field, value, "
         "visible_text, bbox=[x,y,width,height] normalized to this image, confidence from 0 to 1, "
-        "and needs_recheck. For thread and tolerance candidates, include subject_hint as a "
+        "and needs_recheck. confidence means only confidence that the visible text was "
+        "read correctly; it must not include confidence about which physical feature owns "
+        "the annotation. For thread, dimension, tolerance, roughness and surface-treatment "
+        "candidates also return optional region_type, feature_type, feature_label and "
+        "binding_confidence. region_type must be one of drawing_view, dimension_cluster, "
+        "title_block, technical_requirements, general_tolerance or unknown. feature_type "
+        "must be one of part, thread, bore, outer_cylinder, slot, step, overall_envelope, "
+        "surface, datum, hole_pattern or unknown_feature. feature_label names only the "
+        "visibly supported physical feature. "
+        "binding_confidence is confidence that the annotation belongs to that feature. "
+        "Use null and a low binding confidence when arrows, extension lines or view context "
+        "do not prove the binding. Do not copy confidence into binding_confidence. "
+        "For thread and tolerance candidates, include subject_hint as a "
         "short human-readable feature or location label (for example, main threaded hole or "
         "two side holes); use null when the location is unknown. subject_hint is only a hint, "
         "never a confirmed feature identity. Older responses may omit it. Each "
@@ -1230,6 +1305,19 @@ def _candidate(
             subject_hint = None
         if subject_hint is not None and len(subject_hint) > 80:
             raise ValueError("Candidate subject_hint exceeds the 80-character limit.")
+        raw_region_type = value.get("region_type")
+        raw_feature_type = value.get("feature_type")
+        raw_feature_label = value.get("feature_label")
+        raw_binding_confidence = value.get("binding_confidence")
+        if raw_feature_label is not None and not isinstance(raw_feature_label, str):
+            raise TypeError("Candidate feature_label must be text or null.")
+        feature_label = (
+            raw_feature_label.strip() if isinstance(raw_feature_label, str) else None
+        )
+        if feature_label == "":
+            feature_label = None
+        if feature_label is not None and len(feature_label) > 80:
+            raise ValueError("Candidate feature_label exceeds the 80-character limit.")
         return DrawingVisionCandidate(
             kind=_vision_fact_kind(str(value["field"])),
             value=candidate_value,
@@ -1244,6 +1332,26 @@ def _candidate(
             confidence=_number(value["confidence"]),
             needs_recheck=value.get("needs_recheck", False) is True,
             subject_hint=subject_hint,
+            region_type=(
+                DrawingRegionType(str(raw_region_type))
+                if raw_region_type is not None
+                else None
+            ),
+            feature_type=(
+                DrawingFeatureType(
+                    "unknown_feature"
+                    if str(raw_feature_type) == "unknown"
+                    else str(raw_feature_type)
+                )
+                if raw_feature_type is not None
+                else None
+            ),
+            feature_label=feature_label,
+            binding_confidence=(
+                _number(raw_binding_confidence)
+                if raw_binding_confidence is not None
+                else None
+            ),
         )
     except (KeyError, TypeError, ValueError) as error:
         raise DrawingVisionProviderError(

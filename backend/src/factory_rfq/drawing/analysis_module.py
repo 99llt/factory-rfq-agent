@@ -27,6 +27,7 @@ from .fact_coordination import (
     coordinate_facts,
     stable_observation_id,
 )
+from .ir import DrawingIR
 from .model import (
     DrawingAnalysisRequest,
     DrawingAnalysisResult,
@@ -311,6 +312,7 @@ class DrawingAnalysisReport:
     versions: DrawingAnalysisVersions
     completed_at: datetime
     content_fingerprint: str = ""
+    drawing_ir: DrawingIR | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -39,10 +40,12 @@ from factory_rfq.drawing.model import (
 from factory_rfq.drawing.observations import build_drawing_observations
 from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.vision import (
+    DrawingOmissionRegion,
     DrawingVisionCandidate,
     DrawingVisionCompletion,
     DrawingVisionExtractionMode,
     DrawingVisionProviderError,
+    DrawingVisionSemanticRole,
     EvidenceVerifiedDrawingPackageProcessor,
     RenderedDrawingPage,
     _completion,
@@ -280,10 +283,7 @@ class _Lj0124CoverageVision:
                     0.92,
                 ),
             )
-        elif (
-            image.extraction_mode
-            is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT
-        ):
+        elif image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
             self.audit_known_facts = image.omission_audit_known_facts
             candidates = (
                 self._candidate(
@@ -323,10 +323,7 @@ class _RetryTechnicalRegionOnceVision(_Lj0124CoverageVision):
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         key = image.planned_region
         self.region_attempts[key] = self.region_attempts.get(key, 0) + 1
-        if (
-            key is DrawingRegionType.TECHNICAL_REQUIREMENTS
-            and self.region_attempts[key] == 1
-        ):
+        if key is DrawingRegionType.TECHNICAL_REQUIREMENTS and self.region_attempts[key] == 1:
             raise DrawingVisionProviderError("temporary region failure")
         return super().analyze(image)
 
@@ -341,6 +338,101 @@ class _FailTechnicalRegionVision(_Lj0124CoverageVision):
             self.technical_attempts += 1
             raise DrawingVisionProviderError("persistent region failure")
         return super().analyze(image)
+
+
+class _DocumentControlNoiseVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.planned_region is DrawingRegionType.DRAWING_VIEW:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="PRODUCTION RELEASED",
+                        visible_text="PRODUCTION RELEASED",
+                        page=1,
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.05),
+                        confidence=0.95,
+                        semantic_role=DrawingVisionSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                        value="plain unclassified stamp",
+                        visible_text="plain unclassified stamp",
+                        page=1,
+                        normalized_bbox=(0.35, 0.1, 0.2, 0.05),
+                        confidence=0.95,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _TargetedOmissionVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                omission_regions=(
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.65, 0.65, 0.12, 0.08),
+                        confidence=0.94,
+                        semantic_role=(DrawingVisionSemanticRole.MANUFACTURING_FACT),
+                    ),
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.8, 0.8, 0.1, 0.05),
+                        confidence=0.96,
+                        semantic_role=DrawingVisionSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                ),
+            )
+        if image.extraction_mode is DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.SURFACE_TREATMENT,
+                        value="white nickel 3-10 um",
+                        visible_text="white nickel 3-10 um",
+                        page=1,
+                        normalized_bbox=(0.05, 0.05, 0.9, 0.6),
+                        confidence=0.93,
+                        semantic_role=(DrawingVisionSemanticRole.MANUFACTURING_FACT),
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _ConcurrentRegionalVision(_EmptyVision):
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._two_regions_started = threading.Event()
+        self.active_regions = 0
+        self.max_active_regions = 0
+        self.regional_calls = 0
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.planned_region is not None:
+            with self._lock:
+                self.regional_calls += 1
+                self.active_regions += 1
+                self.max_active_regions = max(
+                    self.max_active_regions,
+                    self.active_regions,
+                )
+                if self.active_regions >= 2:
+                    self._two_regions_started.set()
+            if not self._two_regions_started.wait(timeout=1):
+                raise AssertionError("Independent drawing regions ran sequentially.")
+            with self._lock:
+                self.active_regions -= 1
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
 class _BrokenIrPipeline:
@@ -383,6 +475,59 @@ def _task() -> DrawingAnalysisTask:
 
 
 class DrawingIrPipelineTests(unittest.TestCase):
+    def test_vision_response_parses_semantic_roles_and_omission_regions(
+        self,
+    ) -> None:
+        body = json.dumps(
+            {
+                "model": "vision-v1",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "candidates": [
+                                        {
+                                            "field": "unresolved_annotation",
+                                            "value": "release stamp",
+                                            "visible_text": "release stamp",
+                                            "bbox": [0.1, 0.1, 0.2, 0.05],
+                                            "confidence": 0.95,
+                                            "needs_recheck": False,
+                                            "semantic_role": "document_control",
+                                        }
+                                    ],
+                                    "omission_regions": [
+                                        {
+                                            "bbox": [0.6, 0.6, 0.1, 0.08],
+                                            "confidence": 0.91,
+                                            "semantic_role": "manufacturing_fact",
+                                        }
+                                    ],
+                                    "instruction_regions": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+            }
+        )
+
+        completion = _completion(
+            body,
+            page=1,
+            configured_model="vision-v1",
+        )
+
+        self.assertEqual(
+            completion.candidates[0].semantic_role,
+            DrawingVisionSemanticRole.DOCUMENT_CONTROL,
+        )
+        self.assertEqual(
+            completion.omission_regions[0].semantic_role,
+            DrawingVisionSemanticRole.MANUFACTURING_FACT,
+        )
+
     def test_vision_response_accepts_optional_feature_binding_semantics(self) -> None:
         body = json.dumps(
             {
@@ -817,10 +962,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertTrue(all(item.confidence < 1 for item in thread_bindings))
         self.assertTrue(
-            all(
-                item.feature_type is DrawingFeatureType.UNKNOWN_FEATURE
-                for item in thread_features
-            )
+            all(item.feature_type is DrawingFeatureType.UNKNOWN_FEATURE for item in thread_features)
         )
 
     def test_pipeline_round_trip_and_legacy_report_compatibility(self) -> None:
@@ -867,28 +1009,22 @@ class DrawingIrPipelineTests(unittest.TestCase):
             )
         )
         material_id = next(
-            item.id
-            for item in restored_ir.observations
-            if item.kind is DrawingFactKind.MATERIAL
+            item.id for item in restored_ir.observations if item.kind is DrawingFactKind.MATERIAL
         )
         self.assertFalse(
             any(
                 relation.source_id == material_id
-                and relation.relation_type
-                is DrawingRelationType.DIMENSION_APPLIES_TO
+                and relation.relation_type is DrawingRelationType.DIMENSION_APPLIES_TO
                 for relation in restored_ir.relations
             )
         )
         thread_ids = {
-            item.id
-            for item in restored_ir.observations
-            if item.kind is DrawingFactKind.THREAD
+            item.id for item in restored_ir.observations if item.kind is DrawingFactKind.THREAD
         }
         self.assertTrue(
             any(
                 relation.source_id in thread_ids
-                and relation.relation_type
-                is DrawingRelationType.DIMENSION_APPLIES_TO
+                and relation.relation_type is DrawingRelationType.DIMENSION_APPLIES_TO
                 for relation in restored_ir.relations
             )
         )
@@ -1124,6 +1260,110 @@ class DrawingIrPipelineTests(unittest.TestCase):
             2,
         )
 
+    def test_shadow_ir_excludes_document_control_and_unclassified_plain_stamps(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_DocumentControlNoiseVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-document-control-noise",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        values = {item.value for item in result.drawing_ir.observations}
+        self.assertNotIn("PRODUCTION RELEASED", values)
+        self.assertNotIn("plain unclassified stamp", values)
+
+    def test_shadow_ir_locates_uncovered_marks_before_targeted_fact_extraction(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _TargetedOmissionVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-targeted-omission",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertTrue(
+            any(
+                item.kind is DrawingFactKind.SURFACE_TREATMENT
+                and item.value == "white nickel 3-10 um"
+                for item in result.drawing_ir.observations
+            )
+        )
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.omission_audit_candidate_count, 1)
+        targeted = [
+            item
+            for item in vision.images
+            if item.extraction_mode is DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION
+        ]
+        self.assertEqual(len(targeted), 1)
+        assert targeted[0].source_region is not None
+        x, y, width, height = targeted[0].source_region
+        self.assertLessEqual(x, 0.65)
+        self.assertLessEqual(y, 0.65)
+        self.assertGreaterEqual(x + width, 0.77)
+        self.assertGreaterEqual(y + height, 0.73)
+
+    def test_shadow_ir_overlaps_independent_regional_provider_waits(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _ConcurrentRegionalVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-concurrent-regions",
+            completed_at=NOW,
+        )
+
+        self.assertIsNotNone(result.drawing_ir)
+        self.assertEqual(vision.regional_calls, 5)
+        self.assertGreaterEqual(vision.max_active_regions, 2)
+
     def test_shadow_ir_covers_lj0124_quote_facts_without_downstream_side_effects(
         self,
     ) -> None:
@@ -1152,10 +1392,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(result.issues, ())
         self.assertIsNotNone(result.drawing_ir)
         assert result.drawing_ir is not None
-        observed = {
-            (item.kind, item.value)
-            for item in result.drawing_ir.observations
-        }
+        observed = {(item.kind, item.value) for item in result.drawing_ir.observations}
         self.assertTrue(
             {
                 (DrawingFactKind.PART_NAME, "内套"),
@@ -1183,9 +1420,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                item.normalized_bbox is not None
-                and item.evidence_ref
-                and item.evidence_text
+                item.normalized_bbox is not None and item.evidence_ref and item.evidence_text
                 for item in result.drawing_ir.observations
             )
         )
@@ -1230,7 +1465,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
             all(
                 attempts == 1
                 for region, attempts in vision.region_attempts.items()
-                if region not in {
+                if region
+                not in {
                     None,
                     DrawingRegionType.TECHNICAL_REQUIREMENTS,
                 }
@@ -1241,15 +1477,11 @@ class DrawingIrPipelineTests(unittest.TestCase):
         page_plan = result.drawing_ir.pages[0]
         crop_by_purpose = {item.purpose: item for item in page_plan.crops}
         self.assertEqual(
-            crop_by_purpose[
-                DrawingRegionType.TECHNICAL_REQUIREMENTS
-            ].processing_status.value,
+            crop_by_purpose[DrawingRegionType.TECHNICAL_REQUIREMENTS].processing_status.value,
             "processed",
         )
         self.assertEqual(
-            crop_by_purpose[
-                DrawingRegionType.TECHNICAL_REQUIREMENTS
-            ].attempt_count,
+            crop_by_purpose[DrawingRegionType.TECHNICAL_REQUIREMENTS].attempt_count,
             2,
         )
         self.assertTrue(
@@ -1331,9 +1563,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
 
         self.assertEqual(vision.calls, 0)
-        self.assertTrue(
-            any(issue.code == "drawing_page_unreadable" for issue in result.issues)
-        )
+        self.assertTrue(any(issue.code == "drawing_page_unreadable" for issue in result.issues))
         self.assertIsNotNone(result.drawing_ir)
 
     def test_shadow_mode_records_unreadable_quality_without_changing_legacy_flow(
@@ -1361,9 +1591,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
 
         self.assertEqual(vision.calls, 1)
-        self.assertFalse(
-            any(issue.code == "drawing_page_unreadable" for issue in result.issues)
-        )
+        self.assertFalse(any(issue.code == "drawing_page_unreadable" for issue in result.issues))
         assert result.drawing_ir is not None
         self.assertEqual(
             result.drawing_ir.pages[0].quality.status.value,

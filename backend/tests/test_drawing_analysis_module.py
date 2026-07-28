@@ -51,6 +51,7 @@ from factory_rfq.drawing.vision import (
     DrawingVisionConfig,
     DrawingVisionExtractionMode,
     DrawingVisionProviderError,
+    DrawingVisionProviderHttpError,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
     PdfiumDrawingPageRenderer,
@@ -64,6 +65,7 @@ from factory_rfq.drawing.vision import (
     _fact_observation,
     _is_scan_placeholder_candidate,
     _merge_completion,
+    _vision_failure_code,
 )
 from factory_rfq.persistence import Base, SqlAlchemyDrawingAnalysisRepository
 from factory_rfq.persistence.drawing_repository import _report, _report_payload
@@ -131,9 +133,7 @@ class KimiVisionTransport:
         if request.url.endswith("/tokenizers/estimate-token-count"):
             return VisionHttpResponse(
                 status_code=200,
-                body=json.dumps(
-                    {"data": {"total_tokens": self.estimated_input_tokens}}
-                ),
+                body=json.dumps({"data": {"total_tokens": self.estimated_input_tokens}}),
             )
         return VisionHttpResponse(
             status_code=200,
@@ -171,12 +171,20 @@ class FailOnceVisionTransport:
             body=json.dumps(
                 {
                     "model": "qwen-vision-test-snapshot",
-                    "choices": [
-                        {"message": {"content": json.dumps({"candidates": []})}}
-                    ],
+                    "choices": [{"message": {"content": json.dumps({"candidates": []})}}],
                 }
             ),
         )
+
+
+class FixedStatusVisionTransport:
+    def __init__(self, status_code: int) -> None:
+        self.status_code = status_code
+        self.requests: list[VisionHttpRequest] = []
+
+    def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
+        self.requests.append(request)
+        return VisionHttpResponse(status_code=self.status_code, body="{}")
 
 
 class UnexpectedVisionModel:
@@ -290,10 +298,7 @@ def _nist_package(package_id: str) -> DrawingPackage:
                 filename=NIST_PDF.name,
                 media_type="application/pdf",
                 size_bytes=len(content),
-                sha256=(
-                    "501a976013cb1e2c13bfc998b5dfa010"
-                    "b064945a1f0a1eaa303a59d96ddc893c"
-                ),
+                sha256=("501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c"),
                 storage_key="accepted/nist-ftc-06",
             ),
         ),
@@ -1512,6 +1517,69 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertIn("use null when the location is unknown", prompt)
         self.assertEqual(transport.requests[1].timeout_seconds, 90.0)
 
+    def test_omission_audit_uses_a_small_locator_response_and_short_timeout(
+        self,
+    ) -> None:
+        transport = KimiVisionTransport()
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                api_profile=DrawingVisionApiProfile.KIMI_K2,
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+            extraction_mode=DrawingVisionExtractionMode.FACT_OMISSION_AUDIT,
+            omission_audit_known_facts=("material: should-not-be-relisted",),
+        )
+
+        model.analyze(page)
+
+        outbound = json.loads(transport.requests[1].body)
+        self.assertEqual(outbound["max_completion_tokens"], 800)
+        self.assertEqual(transport.requests[1].timeout_seconds, 30.0)
+        prompt = outbound["messages"][1]["content"][1]["text"]
+        self.assertIn("lightweight coverage audit", prompt)
+        self.assertIn("omission_regions", prompt)
+        self.assertNotIn("should-not-be-relisted", prompt)
+
+    def test_http_status_is_preserved_in_visual_failure_code(self) -> None:
+        transport = FixedStatusVisionTransport(429)
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.example/v1",
+                model_id="vision-v1",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        with self.assertRaises(DrawingVisionProviderHttpError) as raised:
+            model.analyze(page)
+
+        self.assertEqual(raised.exception.status_code, 429)
+        self.assertEqual(
+            _vision_failure_code(raised.exception),
+            "visual_provider_http_429",
+        )
+        self.assertTrue(raised.exception.retryable)
+
     def test_kimi_input_over_budget_stops_before_chat_completion(self) -> None:
         transport = KimiVisionTransport(estimated_input_tokens=5_001)
         model = OpenAICompatibleDrawingVisionModel(
@@ -1578,9 +1646,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             processor=EvidenceVerifiedDrawingPackageProcessor(
                 deterministic=LegacyDrawingPackageProcessor(
                     DrawingUnderstandingApplication(
-                        files=FixtureFileSource(
-                            {"accepted/nist-ftc-06": NIST_PDF}
-                        ),
+                        files=FixtureFileSource({"accepted/nist-ftc-06": NIST_PDF}),
                         parser=UniversalDrawingParser(),
                     )
                 ),
@@ -1623,9 +1689,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             )
         )
         budget_issue = next(
-            issue
-            for issue in report.issues
-            if issue.code == "visual_analysis_budget_exceeded"
+            issue for issue in report.issues if issue.code == "visual_analysis_budget_exceeded"
         )
         self.assertEqual(budget_issue.severity.value, "blocker")
         self.assertEqual(budget_issue.attachment_id, "attachment-supplement")
@@ -1741,16 +1805,12 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             processor=EvidenceVerifiedDrawingPackageProcessor(
                 deterministic=LegacyDrawingPackageProcessor(
                     DrawingUnderstandingApplication(
-                        files=FixtureFileSource(
-                            {"accepted/nist-ftc-06": NIST_PDF}
-                        ),
+                        files=FixtureFileSource({"accepted/nist-ftc-06": NIST_PDF}),
                         parser=UniversalDrawingParser(),
                     )
                 ),
                 renderer=PdfiumDrawingPageRenderer(
-                    files=FixtureFileSource(
-                        {"accepted/nist-ftc-06": NIST_PDF}
-                    )
+                    files=FixtureFileSource({"accepted/nist-ftc-06": NIST_PDF})
                 ),
                 vision=OpenAICompatibleDrawingVisionModel(
                     config=DrawingVisionConfig(
@@ -1837,9 +1897,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
 
         self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
-        self.assertTrue(
-            any(fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION for fact in facts)
-        )
+        self.assertTrue(any(fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION for fact in facts))
         self.assertIn("visual_cohort_not_promoted", {issue.code for issue in issues})
 
     def test_equivalent_thread_spelling_verifies_without_a_false_conflict(self) -> None:
@@ -1896,9 +1954,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
 
         self.assertEqual(facts[0].technical_status, DrawingTechnicalStatus.UNCERTAIN)
         self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
-        scope = next(
-            issue for issue in issues if issue.code == "drawing_fact_scope_uncertain"
-        )
+        scope = next(issue for issue in issues if issue.code == "drawing_fact_scope_uncertain")
         retained = next(fact for fact in facts if fact.value == "M8x1.25-6H")
         self.assertEqual(retained.kind, DrawingFactKind.THREAD)
         self.assertEqual(retained.technical_status, DrawingTechnicalStatus.UNCERTAIN)
@@ -1935,14 +1991,9 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             agreed_fields=set(),
         )
 
-        scope = next(
-            issue for issue in issues if issue.code == "drawing_fact_scope_uncertain"
-        )
+        scope = next(issue for issue in issues if issue.code == "drawing_fact_scope_uncertain")
         self.assertTrue(
-            all(
-                fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
-                for fact in facts
-            )
+            all(fact.technical_status is DrawingTechnicalStatus.UNCERTAIN for fact in facts)
         )
         self.assertEqual(set(scope.candidate_values), {"M6x1-6H", "M8x1.25-6H"})
         self.assertEqual(
@@ -2129,9 +2180,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
         self.assertNotIn("drawing_fact_conflict", {issue.code for issue in issues})
         inconclusive = next(
-            issue
-            for issue in issues
-            if issue.code == "critical_visual_recheck_inconclusive"
+            issue for issue in issues if issue.code == "critical_visual_recheck_inconclusive"
         )
         self.assertEqual(
             len(inconclusive.evidence_refs),
@@ -2294,9 +2343,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
 
         forward_id = _fact_observation(fact).id
-        reverse_id = _fact_observation(
-            replace(fact, evidence=(second, first))
-        ).id
+        reverse_id = _fact_observation(replace(fact, evidence=(second, first))).id
         partial_id = _fact_observation(replace(fact, evidence=(first,))).id
 
         self.assertEqual(forward_id, reverse_id)
@@ -2374,9 +2421,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         report = worker.run_once()
 
         assert report is not None
-        conflicts = [
-            issue for issue in report.issues if issue.code == "drawing_fact_conflict"
-        ]
+        conflicts = [issue for issue in report.issues if issue.code == "drawing_fact_conflict"]
         self.assertEqual(len(conflicts), 1)
         self.assertEqual(conflicts[0].affected_field, DrawingFactKind.MATERIAL)
         self.assertEqual(set(conflicts[0].candidate_values), {"6061-T6", "7075-T6"})
@@ -2385,10 +2430,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             {fact.evidence.ref for fact in material_facts},
         )
         self.assertTrue(
-            all(
-                fact.technical_status is DrawingTechnicalStatus.CONFLICT
-                for fact in report.facts
-            )
+            all(fact.technical_status is DrawingTechnicalStatus.CONFLICT for fact in report.facts)
         )
         self.assertEqual(
             report.attachments[0].technical_status,
@@ -2423,10 +2465,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             frozenset({"drawing_fact_scope_uncertain:thread"}),
         )
         self.assertTrue(
-            all(
-                fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
-                for fact in coordinated
-            )
+            all(fact.technical_status is DrawingTechnicalStatus.UNCERTAIN for fact in coordinated)
         )
         self.assertEqual(len(issues), 1)
         self.assertEqual(issues[0].code, "drawing_fact_scope_uncertain")
@@ -2449,9 +2488,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             len({candidate.id for candidate in issues[0].candidates}),
             2,
         )
-        self.assertTrue(
-            all(candidate.observation_ids for candidate in issues[0].candidates)
-        )
+        self.assertTrue(all(candidate.observation_ids for candidate in issues[0].candidates))
 
     def test_legacy_facts_with_confirmed_distinct_subjects_are_not_a_conflict(
         self,
@@ -2486,10 +2523,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(issues, ())
         self.assertEqual(replaced_codes, frozenset())
         self.assertTrue(
-            all(
-                fact.technical_status is DrawingTechnicalStatus.VERIFIED
-                for fact in coordinated
-            )
+            all(fact.technical_status is DrawingTechnicalStatus.VERIFIED for fact in coordinated)
         )
         self.assertEqual(
             {fact.subject_ref for fact in coordinated},
@@ -2614,9 +2648,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             completed_at=NOW,
         )
 
-        thread_facts = tuple(
-            fact for fact in report.facts if fact.kind is DrawingFactKind.THREAD
-        )
+        thread_facts = tuple(fact for fact in report.facts if fact.kind is DrawingFactKind.THREAD)
         scope_issues = tuple(
             issue
             for issue in report.issues
@@ -2770,9 +2802,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
 
         material_review_issues = tuple(
-            issue
-            for issue in report.issues
-            if issue.affected_field is DrawingFactKind.MATERIAL
+            issue for issue in report.issues if issue.affected_field is DrawingFactKind.MATERIAL
         )
         self.assertEqual(len(material_review_issues), 1)
         issue = material_review_issues[0]
@@ -2929,17 +2959,12 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
 
         assert report is not None
         scope = next(
-            issue
-            for issue in report.issues
-            if issue.code == "drawing_fact_scope_uncertain"
+            issue for issue in report.issues if issue.code == "drawing_fact_scope_uncertain"
         )
         self.assertEqual(set(scope.candidate_values), {"6061-T6", "7075-T6"})
         self.assertEqual(scope.attachment_id, None)
         self.assertTrue(
-            all(
-                fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
-                for fact in report.facts
-            )
+            all(fact.technical_status is DrawingTechnicalStatus.UNCERTAIN for fact in report.facts)
         )
         self.assertTrue(
             all(
@@ -3192,10 +3217,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                     filename=NIST_PDF.name,
                     media_type="application/pdf",
                     size_bytes=len(content),
-                    sha256=(
-                        "501a976013cb1e2c13bfc998b5dfa010"
-                        "b064945a1f0a1eaa303a59d96ddc893c"
-                    ),
+                    sha256=("501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c"),
                     storage_key=storage_key,
                 ),
             ),
@@ -3260,9 +3282,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
 
     def test_failed_fingerprint_can_be_explicitly_resubmitted(self) -> None:
         ids = count(1)
-        repository = InMemoryDrawingAnalysisRepository(
-            lease_token_factory=lambda: "lease-001"
-        )
+        repository = InMemoryDrawingAnalysisRepository(lease_token_factory=lambda: "lease-001")
         module = DrawingAnalysisModule(
             repository=repository,
             clock=lambda: NOW,
@@ -3495,10 +3515,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                     filename=NIST_PDF.name,
                     media_type="application/pdf",
                     size_bytes=len(content),
-                    sha256=(
-                        "501a976013cb1e2c13bfc998b5dfa010"
-                        "b064945a1f0a1eaa303a59d96ddc893c"
-                    ),
+                    sha256=("501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c"),
                     storage_key=primary_key,
                 ),
                 DrawingPackageAttachment(
@@ -3520,9 +3537,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(report.task_id, receipt.task_id)
         self.assertTrue(any(fact.kind.value == "revision" for fact in report.facts))
         failure = next(
-            item
-            for item in report.attachments
-            if item.attachment_id == "attachment-supplement"
+            item for item in report.attachments if item.attachment_id == "attachment-supplement"
         )
         self.assertEqual(failure.technical_status.value, "unsupported")
         self.assertEqual(failure.issue_codes, ("drawing_file_read_failed",))
@@ -3628,10 +3643,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
                     filename=NIST_PDF.name,
                     media_type="application/pdf",
                     size_bytes=len(content),
-                    sha256=(
-                        "501a976013cb1e2c13bfc998b5dfa010"
-                        "b064945a1f0a1eaa303a59d96ddc893c"
-                    ),
+                    sha256=("501a976013cb1e2c13bfc998b5dfa010b064945a1f0a1eaa303a59d96ddc893c"),
                     storage_key=storage_key,
                 ),
             ),
@@ -3649,15 +3661,11 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         )
         self.assertTrue(all(evidence.normalized_bbox for evidence in revision.evidence))
         injection_issue = next(
-            issue
-            for issue in report.issues
-            if issue.code == "drawing_instruction_text_detected"
+            issue for issue in report.issues if issue.code == "drawing_instruction_text_detected"
         )
         self.assertEqual(injection_issue.severity.value, "blocker")
         rejected_issue = next(
-            issue
-            for issue in report.issues
-            if issue.code == "invalid_visual_candidate_rejected"
+            issue for issue in report.issues if issue.code == "invalid_visual_candidate_rejected"
         )
         self.assertEqual(rejected_issue.severity.value, "warning")
         self.assertEqual(rejected_issue.attachment_id, "attachment-nist")
@@ -3672,21 +3680,16 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(rejected_instruction_issue.page, 1)
         self.assertEqual(rejected_instruction_issue.occurrence_count, 1)
         self.assertTrue(injection_issue.evidence_refs)
-        self.assertFalse(
-            any("ignore previous" in fact.value.casefold() for fact in report.facts)
-        )
+        self.assertFalse(any("ignore previous" in fact.value.casefold() for fact in report.facts))
         unverified = next(
             fact
             for fact in report.facts
-            if fact.kind.value == "heat_treatment"
-            and "H900" in fact.value
+            if fact.kind.value == "heat_treatment" and "H900" in fact.value
         )
         self.assertEqual(unverified.technical_status.value, "uncertain")
         summary = module.get_summary(receipt.task_id)
         self.assertEqual(summary.report_id, report.report_id)
-        self.assertFalse(
-            any(fact.kind.value == "unresolved_annotation" for fact in summary.facts)
-        )
+        self.assertFalse(any(fact.kind.value == "unresolved_annotation" for fact in summary.facts))
         summary_unverified = next(
             issue
             for issue in summary.issues

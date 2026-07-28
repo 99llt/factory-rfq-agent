@@ -213,6 +213,20 @@
   opacity: 0.74;
 }
 
+.extractionRuns aside {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  color: #8c2f20;
+  background: #fdeae5;
+}
+
+.extractionRuns aside p {
+  margin: 6px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 .listHeader {
   margin-top: 38px;
   display: flex;

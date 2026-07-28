@@ -6,6 +6,7 @@ from hashlib import sha256
 
 from .ir import (
     DrawingBindingStatus,
+    DrawingCropProcessingStatus,
     DrawingFeatureGraph,
     DrawingObservation,
     DrawingPagePlan,
@@ -174,7 +175,7 @@ def build_semantic_graph(
         )
         for observation in observations
     )
-    uncertainties = tuple(
+    binding_uncertainties = tuple(
         DrawingUncertainty(
             id=_stable_id(
                 "uncertainty",
@@ -198,12 +199,108 @@ def build_semantic_graph(
         if (binding := bindings_by_observation[observation.id]).status
         is not DrawingBindingStatus.BOUND
     )
+    uncertainties = (
+        *binding_uncertainties,
+        *_extraction_uncertainties(pages),
+    )
     return (
         views,
         tuple(sorted(relations, key=lambda item: item.id)),
         requirements,
         uncertainties,
     )
+
+
+def _extraction_uncertainties(
+    pages: tuple[DrawingPagePlan, ...],
+) -> tuple[DrawingUncertainty, ...]:
+    uncertainties: list[DrawingUncertainty] = []
+    for page in pages:
+        for crop in page.crops:
+            if crop.processing_status is DrawingCropProcessingStatus.PROCESSED:
+                continue
+            code = {
+                DrawingCropProcessingStatus.PLANNED: "region_extraction_not_run",
+                DrawingCropProcessingStatus.EMPTY: "region_extraction_empty",
+                DrawingCropProcessingStatus.UNREADABLE: "region_unreadable",
+                DrawingCropProcessingStatus.FAILED: "region_extraction_failed",
+            }[crop.processing_status]
+            uncertainties.append(
+                DrawingUncertainty(
+                    id=_stable_id("uncertainty", code, crop.id),
+                    code=code,
+                    detail=(
+                        f"第 {page.page} 页 {crop.purpose.value} 区域"
+                        f"提取状态为 {crop.processing_status.value}，"
+                        "该区域是否仍有未提取图纸事实尚不确定。"
+                    ),
+                    observation_ids=(),
+                    relation_ids=(),
+                    region_ids=(crop.region_id,),
+                    evidence_refs=(
+                        _region_evidence_ref(
+                            page.attachment_sha256,
+                            page.page,
+                            crop.normalized_bbox,
+                        ),
+                    ),
+                    impacts_quote=False,
+                    retryable=True,
+                    required_input="重试该区域；仍无结果时人工核对原图",
+                )
+            )
+        if page.omission_audit_status in {
+            DrawingCropProcessingStatus.PLANNED,
+            DrawingCropProcessingStatus.UNREADABLE,
+            DrawingCropProcessingStatus.FAILED,
+        }:
+            code = {
+                DrawingCropProcessingStatus.PLANNED: "omission_audit_not_run",
+                DrawingCropProcessingStatus.UNREADABLE: "omission_audit_unreadable",
+                DrawingCropProcessingStatus.FAILED: "omission_audit_failed",
+            }[page.omission_audit_status]
+            uncertainties.append(
+                DrawingUncertainty(
+                    id=_stable_id(
+                        "uncertainty",
+                        code,
+                        page.attachment_id,
+                        str(page.page),
+                    ),
+                    code=code,
+                    detail=(
+                        f"第 {page.page} 页遗漏检查状态为"
+                        f" {page.omission_audit_status.value}，"
+                        "无法确认本页是否存在静默漏项。"
+                    ),
+                    observation_ids=(),
+                    relation_ids=(),
+                    region_ids=tuple(region.id for region in page.regions),
+                    evidence_refs=(
+                        _region_evidence_ref(
+                            page.attachment_sha256,
+                            page.page,
+                            (0.0, 0.0, 1.0, 1.0),
+                        ),
+                    ),
+                    impacts_quote=False,
+                    retryable=True,
+                    required_input="重新执行整页遗漏检查",
+                )
+            )
+    return tuple(uncertainties)
+
+
+def _region_evidence_ref(
+    attachment_sha256: str,
+    page: int,
+    bbox: tuple[float, float, float, float],
+) -> str:
+    region = ",".join(
+        f"{value:.6f}".rstrip("0").rstrip(".")
+        for value in bbox
+    )
+    return f"drawing:{attachment_sha256}:page:{page}:region:{region}"
 
 
 def _views(pages: tuple[DrawingPagePlan, ...]) -> tuple[DrawingView, ...]:

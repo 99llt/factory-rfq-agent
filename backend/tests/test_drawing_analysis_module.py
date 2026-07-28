@@ -301,7 +301,7 @@ def _nist_package(package_id: str) -> DrawingPackage:
 
 
 class DrawingAnalysisModuleTests(unittest.TestCase):
-    def test_scan_fallback_prompt_requests_compact_quote_dimensions_and_features(
+    def test_scan_fallback_prompt_requests_explicit_dimensions_and_features(
         self,
     ) -> None:
         transport = StaticVisionTransport({"candidates": []})
@@ -331,7 +331,8 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         prompt = outbound["messages"][1]["content"][1]["text"]
         self.assertIn("overall size | <width> x <height> x <depth> mm", prompt)
         self.assertIn("quote feature | <count and visible feature type>", prompt)
-        self.assertIn("quote-relevant envelope dimensions", prompt)
+        self.assertIn("every explicitly visible envelope dimension", prompt)
+        self.assertNotIn("quote-relevant", prompt)
         self.assertIn("deburring and edge-break requirements", prompt)
         self.assertIn("Never return placeholder values", prompt)
         self.assertIn("concise Simplified Chinese", prompt)

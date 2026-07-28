@@ -1299,6 +1299,14 @@ class DrawingIrPipelineTests(unittest.TestCase):
                 for item in result.drawing_ir.observations
             )
         )
+        region_uncertainty = next(
+            item
+            for item in result.drawing_ir.uncertainties
+            if item.code == "region_extraction_failed"
+        )
+        self.assertEqual(region_uncertainty.region_ids, (failed.region_id,))
+        self.assertTrue(region_uncertainty.evidence_refs)
+        self.assertTrue(region_uncertainty.retryable)
 
     def test_unreadable_page_is_blocked_before_the_vision_provider(self) -> None:
         baseline = _report_with_thread_facts()

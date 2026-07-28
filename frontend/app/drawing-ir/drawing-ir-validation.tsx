@@ -235,6 +235,9 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
   const extractionRuns = report ? drawingIrExtractionRuns(report) : [];
   const visibleRows = showAll ? rows : rows.filter((row) => row.quoteRelevant);
   const boundCount = rows.filter((row) => row.bindingStatus === "bound").length;
+  const extractionUncertainties = ir?.uncertainties.filter(
+    (item) => item.region_ids.length > 0,
+  ) ?? [];
 
   return <main className={styles.shell}>
     <nav className={styles.topbar}>
@@ -304,6 +307,13 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
             </small>
           </article>)}
         </div>
+        {extractionUncertainties.length > 0 ? <aside>
+          <strong>本次读取仍有 {extractionUncertainties.length} 个可见不确定项</strong>
+          {extractionUncertainties.map((item) => <p key={item.id}>
+            {item.detail}
+            {item.required_input ? ` 处理：${item.required_input}` : ""}
+          </p>)}
+        </aside> : null}
       </section>
 
       <section className={styles.listHeader}>

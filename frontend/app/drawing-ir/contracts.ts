@@ -143,6 +143,7 @@ export interface DrawingIr {
     evidence_refs: string[];
     impacts_quote: boolean;
     retryable: boolean;
+    region_ids: string[];
     required_input: string | null;
   }>;
   comparison_fingerprint: string;

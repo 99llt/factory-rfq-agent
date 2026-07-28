@@ -506,6 +506,7 @@ class DrawingUncertainty:
     evidence_refs: tuple[str, ...]
     impacts_quote: bool
     retryable: bool
+    region_ids: tuple[str, ...] = ()
     required_input: str | None = None
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
@@ -513,7 +514,7 @@ class DrawingUncertainty:
         _validate_schema_version(self.schema_version)
         if any(not value.strip() for value in (self.id, self.code, self.detail)):
             raise ValueError("Drawing uncertainties require identity, code and detail.")
-        if not self.observation_ids and not self.relation_ids:
+        if not self.observation_ids and not self.relation_ids and not self.region_ids:
             raise ValueError("Drawing uncertainties require a traceable dependency.")
         if not self.evidence_refs:
             raise ValueError("Drawing uncertainties require evidence.")
@@ -547,6 +548,11 @@ class DrawingIR:
         ):
             raise ValueError("Drawing IR comparison fingerprint must be sha256.")
         observation_ids = {item.id for item in self.observations}
+        region_ids = {
+            region.id
+            for page in self.pages
+            for region in page.regions
+        }
         if len(observation_ids) != len(self.observations):
             raise ValueError("Drawing IR observation ids must be unique.")
         if {item.observation_id for item in self.bindings} != observation_ids:
@@ -594,6 +600,10 @@ class DrawingIR:
             relation_id not in relation_ids
             for uncertainty in self.uncertainties
             for relation_id in uncertainty.relation_ids
+        ) or any(
+            region_id not in region_ids
+            for uncertainty in self.uncertainties
+            for region_id in uncertainty.region_ids
         ):
             raise ValueError("Drawing uncertainties must reference known dependencies.")
 
@@ -783,6 +793,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "evidence_refs": list(item.evidence_refs),
                 "impacts_quote": item.impacts_quote,
                 "retryable": item.retryable,
+                "region_ids": list(item.region_ids),
                 "required_input": item.required_input,
                 "schema_version": item.schema_version,
             }
@@ -895,6 +906,9 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 evidence_refs=tuple(str(entry) for entry in item["evidence_refs"]),
                 impacts_quote=bool(item["impacts_quote"]),
                 retryable=bool(item["retryable"]),
+                region_ids=tuple(
+                    str(entry) for entry in item.get("region_ids", ())
+                ),
                 required_input=(
                     str(item["required_input"])
                     if item.get("required_input") is not None

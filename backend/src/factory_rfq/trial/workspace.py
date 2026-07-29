@@ -4457,6 +4457,11 @@ class TrialWorkspace:
                 resolved_task,
                 status=OwnerTaskStatus.RESOLVED,
             )
+        elif event.kind == "customer_confirmation_backfilled":
+            # This was a one-off repair event emitted by a retired local script.
+            # Keep historical logs replayable without reviving that deleted
+            # projection or weakening rejection of any other unknown event.
+            pass
         else:
             raise ValueError(f"unknown trial event kind: {event.kind}")
 

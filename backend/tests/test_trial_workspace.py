@@ -1033,6 +1033,36 @@ class TrialWorkspaceTests(unittest.TestCase):
             ("customer-question:drawing-unit:legacy",),
         )
 
+    def test_retired_customer_confirmation_backfill_event_remains_replayable(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        store.append(
+            (
+                StoredTrialEvent(
+                    kind="customer_confirmation_backfilled",
+                    occurred_at=NOW,
+                    payload_json=json.dumps(
+                        {
+                            "candidate_id": "legacy-candidate",
+                            "command_id": "legacy-repair",
+                            "conversation_id": "legacy-conversation",
+                            "field": "weight_unit",
+                            "source_message_id": "legacy-message",
+                            "value": "g",
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
+                ),
+            )
+        )
+
+        replayed = TrialWorkspace(event_store=store)
+
+        self.assertEqual(replayed.list_conversations(), ())
+
     def test_replay_rejects_a_malformed_manufacturing_question_ledger(
         self,
     ) -> None:

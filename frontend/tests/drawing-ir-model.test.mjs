@@ -73,10 +73,70 @@ test("Drawing IR rows keep OCR confidence and feature-binding confidence separat
 
   assert.equal(rows.length, 1);
   assert.equal(rows[0].sourceConfidence, 0.96);
+  assert.equal(rows[0].normalizedValue, "M11x1");
+  assert.equal(rows[0].normalizationVersion, "drawing-observation.v1");
   assert.equal(rows[0].bindingConfidence, 0.84);
   assert.equal(rows[0].attachmentId, "attachment-1");
   assert.equal(rows[0].featureLabel, "中心内螺纹");
   assert.equal(rows[0].bindingStatus, "bound");
+});
+
+test("M2 region results expose one persisted terminal outcome per M1 region", async () => {
+  const { drawingIrM2RegionResults } = await loadModel();
+  const results = drawingIrM2RegionResults({
+    drawing_ir: {
+      pages: [{
+        regions: [{
+          id: "region-title",
+          region_type: "title_block",
+          label: "标题栏",
+        }, {
+          id: "region-view",
+          region_type: "drawing_view",
+          label: "主视图",
+        }],
+      }],
+      observation_outcomes: [{
+        region_id: "region-title",
+        attachment_id: "attachment-1",
+        page: 1,
+        status: "extracted",
+        observation_ids: ["observation-material"],
+        crop_ids: ["crop-title"],
+        issue_codes: [],
+      }, {
+        region_id: "region-view",
+        attachment_id: "attachment-1",
+        page: 1,
+        status: "needs_review",
+        observation_ids: [],
+        crop_ids: ["crop-view"],
+        issue_codes: ["crop_deferred"],
+      }],
+    },
+  });
+
+  assert.deepEqual(results, [{
+    regionId: "region-title",
+    attachmentId: "attachment-1",
+    page: 1,
+    regionType: "title_block",
+    label: "标题栏",
+    status: "extracted",
+    observationCount: 1,
+    cropCount: 1,
+    issueCodes: [],
+  }, {
+    regionId: "region-view",
+    attachmentId: "attachment-1",
+    page: 1,
+    regionType: "drawing_view",
+    label: "主视图",
+    status: "needs_review",
+    observationCount: 0,
+    cropCount: 1,
+    issueCodes: ["crop_deferred"],
+  }]);
 });
 
 test("legacy reports are represented as unavailable instead of guessed", async () => {
@@ -152,6 +212,37 @@ test("M1 layout statistics distinguish scout gaps from all final pending regions
     }).consistent,
     false,
   );
+});
+
+test("legacy provider fallback statistics do not present fixed boxes as M1 output", async () => {
+  const { drawingIrLayoutStatistics } = await loadModel();
+  const statistics = drawingIrLayoutStatistics({
+    layout_source: "deterministic_fallback",
+    layout_failure_code: "visual_provider_http_429",
+    layout_coverage_ratio: 0,
+    layout_final_coverage_ratio: 0.99,
+    layout_final_coverage_verified: true,
+    layout_repair_attempt_count: 3,
+    layout_unassigned_region_count: 0,
+    layout_pending_region_count: 0,
+    layout_document_control_region_count: 0,
+    layout_evaluation: {
+      status: "failed",
+      reason_codes: ["layout_not_processed"],
+      fingerprint: "b".repeat(64),
+      coverage_ratio: 0.99,
+      pending_region_count: 0,
+      semantic_role_conflict_count: 0,
+      read_task_count: 6,
+      suppressed_duplicate_count: 0,
+      schema_version: "drawing-ir.v1",
+    },
+    regions: [],
+  });
+
+  assert.equal(statistics.acceptanceCoverage, 0);
+  assert.equal(statistics.repairAttemptCount, 0);
+  assert.equal(statistics.finalCoverage, 0.99);
 });
 
 test("Drawing IR extraction runs expose every crop and the omission audit", async () => {

@@ -25,11 +25,13 @@ from factory_rfq.drawing.feature_graph import build_feature_graph
 from factory_rfq.drawing.ir import (
     DrawingBindingStatus,
     DrawingCropProcessingMethod,
+    DrawingCropProcessingStatus,
     DrawingFeatureType,
     DrawingIrMode,
     DrawingLayoutRegion,
     DrawingLayoutSemanticRole,
     DrawingLayoutSource,
+    DrawingObservationRegionStatus,
     DrawingRegionClassificationSource,
     DrawingRegionType,
     DrawingRelationType,
@@ -43,7 +45,11 @@ from factory_rfq.drawing.model import (
     DrawingEvidenceKind,
     DrawingFactKind,
 )
-from factory_rfq.drawing.observations import build_drawing_observations
+from factory_rfq.drawing.observations import (
+    DrawingObservationExtractor,
+    build_drawing_observations,
+    project_binding_observations,
+)
 from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.vision import (
     DrawingOmissionRegion,
@@ -2401,6 +2407,43 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIsNone(candidate.binding_confidence)
         self.assertIsNone(candidate.binding_evidence_bbox)
 
+    def test_m2_reclassifies_an_explicit_ra_callout_out_of_dimensions(self) -> None:
+        body = json.dumps(
+            {
+                "model": "vision-v1",
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "candidates": [
+                                        {
+                                            "field": "dimensional_tolerance",
+                                            "value": "Ra 3.2",
+                                            "visible_text": "Ra 3.2",
+                                            "bbox": [0.4, 0.2, 0.08, 0.04],
+                                            "confidence": 0.94,
+                                            "needs_recheck": False,
+                                            "region_type": "dimension_cluster",
+                                        }
+                                    ],
+                                    "instruction_regions": [],
+                                }
+                            )
+                        }
+                    }
+                ],
+            }
+        )
+
+        candidate = _completion(
+            body,
+            page=1,
+            configured_model="vision-v1",
+        ).candidates[0]
+
+        self.assertIs(candidate.kind, DrawingFactKind.SURFACE_ROUGHNESS)
+
     def test_overlapping_planned_crops_keep_disjoint_field_scopes(self) -> None:
         page = RenderedDrawingPage(
             attachment_id="attachment-1",
@@ -2569,6 +2612,130 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(thread.subject_hint, "中心内螺纹")
         self.assertEqual(thread.extractor_version, "analyzer-v1/model-v1")
 
+    def test_m2_observation_batch_exposes_normalized_facts_and_every_region_outcome(
+        self,
+    ) -> None:
+        report = _report_with_thread_facts()
+        report = replace(
+            report,
+            facts=(
+                *report.facts,
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M42x4(P1)-6g",
+                    confidence=0.95,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(
+                        _evidence(
+                            "M42x4(P1)-6g",
+                            (0.42, 0.45, 0.12, 0.04),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        planned = plan_drawing_page(page)
+        completed = replace(
+            planned,
+            crops=tuple(
+                replace(
+                    crop,
+                    processing_method=DrawingCropProcessingMethod.VISION,
+                    processing_status=(
+                        DrawingCropProcessingStatus.PROCESSED
+                        if crop.purpose
+                        in {
+                            DrawingRegionType.TITLE_BLOCK,
+                            DrawingRegionType.DIMENSION_CLUSTER,
+                        }
+                        else DrawingCropProcessingStatus.EMPTY
+                    ),
+                    attempt_count=1,
+                    candidate_count=(
+                        1
+                        if crop.purpose
+                        in {
+                            DrawingRegionType.TITLE_BLOCK,
+                            DrawingRegionType.DIMENSION_CLUSTER,
+                        }
+                        else 0
+                    ),
+                    elapsed_ms=25,
+                )
+                for crop in planned.crops
+            ),
+        )
+
+        batch = DrawingObservationExtractor().extract(
+            report=report,
+            pages=(completed,),
+        )
+
+        material = next(
+            item
+            for item in batch.observations
+            if item.kind is DrawingFactKind.MATERIAL
+        )
+        self.assertEqual(material.evidence_text, "HPb59-1")
+        self.assertEqual(material.normalized_value, "HPb59-1")
+        self.assertIsNotNone(material.normalized_bbox)
+        normalized_thread = next(
+            item
+            for item in batch.observations
+            if item.value == "M42x4(P1)-6g"
+        )
+        self.assertEqual(normalized_thread.normalized_value, "M42×4(P1)-6g")
+        self.assertTrue(
+            all(
+                item.subject_hint is None
+                and item.feature_type_hint is None
+                and item.feature_label_hint is None
+                and item.binding_confidence_hint is None
+                and item.binding_basis_hint is None
+                and item.binding_evidence_bbox is None
+                for item in batch.observations
+            )
+        )
+        self.assertEqual(len(batch.region_outcomes), len(completed.regions))
+        self.assertEqual(len(batch.fingerprint), 64)
+        self.assertTrue(
+            all(
+                outcome.status
+                in {
+                    DrawingObservationRegionStatus.EXTRACTED,
+                    DrawingObservationRegionStatus.EMPTY,
+                    DrawingObservationRegionStatus.EXCLUDED,
+                    DrawingObservationRegionStatus.FAILED,
+                    DrawingObservationRegionStatus.NEEDS_REVIEW,
+                }
+                for outcome in batch.region_outcomes
+            )
+        )
+        assigned_observation = next(
+            item for item in batch.observations if item.region_id is not None
+        )
+        assigned_outcome = next(
+            outcome
+            for outcome in batch.region_outcomes
+            if outcome.region_id == assigned_observation.region_id
+        )
+        self.assertIs(
+            assigned_outcome.status,
+            DrawingObservationRegionStatus.EXTRACTED,
+        )
+        self.assertIn(
+            assigned_observation.id,
+            assigned_outcome.observation_ids,
+        )
+
     def test_same_physical_evidence_is_one_observation_even_if_legacy_facts_repeat(self) -> None:
         report = _report_with_thread_facts()
         duplicated = replace(report, facts=(*report.facts, report.facts[1]))
@@ -2588,6 +2755,152 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         self.assertEqual(len(observations), 3)
         self.assertEqual(len({item.id for item in observations}), 3)
+
+    def test_m2_does_not_force_an_observation_into_a_distant_same_type_region(
+        self,
+    ) -> None:
+        baseline = _report_with_thread_facts()
+        report = replace(
+            baseline,
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.MATERIAL,
+                    value="6061",
+                    confidence=0.93,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(_evidence("6061", (0.05, 0.05, 0.05, 0.03)),),
+                ),
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        batch = DrawingObservationExtractor().extract(
+            report=report,
+            pages=(plan_drawing_page(page),),
+        )
+
+        self.assertIsNone(batch.observations[0].region_id)
+        self.assertEqual(
+            batch.unassigned_observation_ids,
+            (batch.observations[0].id,),
+        )
+
+    def test_m2_region_outcome_preserves_the_crop_failure_reason(self) -> None:
+        report = _report_with_thread_facts()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        planned = plan_drawing_page(page)
+        deferred_crop = replace(
+            planned.crops[0],
+            processing_method=DrawingCropProcessingMethod.VISION,
+            processing_status=DrawingCropProcessingStatus.DEFERRED,
+            attempt_count=1,
+            elapsed_ms=25,
+            failure_code="visual_extraction_deferred_for_verification_budget",
+        )
+        completed = replace(
+            planned,
+            crops=(deferred_crop, *planned.crops[1:]),
+        )
+
+        batch = DrawingObservationExtractor().extract(
+            report=report,
+            pages=(completed,),
+        )
+        outcome = next(
+            item
+            for item in batch.region_outcomes
+            if item.region_id == deferred_crop.region_id
+        )
+
+        self.assertIs(
+            outcome.status,
+            DrawingObservationRegionStatus.NEEDS_REVIEW,
+        )
+        self.assertIn(
+            "visual_extraction_deferred_for_verification_budget",
+            outcome.issue_codes,
+        )
+
+    def test_binding_projection_keeps_m2_ids_when_legacy_hints_conflict(
+        self,
+    ) -> None:
+        report = _report_with_thread_facts()
+        pdf_evidence = DrawingEvidence(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            text="M11×1",
+            kind=DrawingEvidenceKind.PDF_TEXT,
+            line=12,
+            normalized_bbox=(0.18, 0.32, 0.08, 0.03),
+        )
+        conflicting = replace(
+            report,
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11×1",
+                    confidence=0.97,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(pdf_evidence,),
+                    subject_hint="内螺纹 A",
+                ),
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11x1",
+                    confidence=0.96,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(
+                        _evidence(
+                            "M11x1",
+                            (0.181, 0.321, 0.079, 0.029),
+                        ),
+                    ),
+                    subject_hint="内螺纹 B",
+                ),
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        plan = plan_drawing_page(page)
+        batch = DrawingObservationExtractor().extract(
+            report=conflicting,
+            pages=(plan,),
+        )
+
+        projected = project_binding_observations(
+            observations=batch.observations,
+            report=conflicting,
+            pages=(plan,),
+        )
+
+        self.assertEqual(
+            {item.id for item in projected},
+            {item.id for item in batch.observations},
+        )
+        self.assertEqual(len(projected), 1)
+        self.assertIsNone(projected[0].subject_ref)
+        self.assertIsNone(projected[0].subject_hint)
 
     def test_pdf_and_vision_aliases_at_same_location_merge_into_one_observation(self) -> None:
         report = _report_with_thread_facts()
@@ -2775,9 +3088,30 @@ class DrawingIrPipelineTests(unittest.TestCase):
         restored_ir = drawing_ir_from_payload(drawing_ir_payload(drawing_ir))
 
         self.assertEqual(restored_ir, drawing_ir)
+        with self.assertRaisesRegex(
+            ValueError,
+            "must cover every M1 region",
+        ):
+            replace(
+                drawing_ir,
+                observation_outcomes=drawing_ir.observation_outcomes[:-1],
+            )
+        legacy_without_m2 = replace(
+            drawing_ir,
+            observation_outcomes=(),
+            unassigned_observation_ids=(),
+            observation_fingerprint="",
+        )
+        self.assertFalse(legacy_without_m2.observation_outcomes)
         self.assertEqual(restored_ir.schema_version, "drawing-ir.v1")
         self.assertEqual(restored_ir.mode, DrawingIrMode.SHADOW)
         self.assertEqual(len(restored_ir.observations), 3)
+        self.assertEqual(
+            len(restored_ir.observation_outcomes),
+            len(restored_ir.pages[0].regions),
+        )
+        self.assertEqual(len(restored_ir.observation_fingerprint), 64)
+        self.assertTrue(restored_ir.unassigned_observation_ids)
         self.assertEqual(len(restored_ir.comparison_fingerprint), 64)
         self.assertTrue(restored_ir.views)
         self.assertTrue(
@@ -2976,15 +3310,23 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(result.drawing_ir.mode, DrawingIrMode.SHADOW)
         self.assertEqual(result.facts, legacy_result.facts)
         self.assertEqual(result.issues, legacy_result.issues)
+        self.assertTrue(
+            all(
+                observation.subject_hint is None
+                and observation.feature_type_hint is None
+                and observation.binding_confidence_hint is None
+                for observation in result.drawing_ir.observations
+            )
+        )
+        center_feature = next(
+            item
+            for item in result.drawing_ir.features
+            if item.label == "中心内螺纹"
+        )
         bound = next(
             item
             for item in result.drawing_ir.bindings
-            if next(
-                observation
-                for observation in result.drawing_ir.observations
-                if observation.id == item.observation_id
-            ).subject_hint
-            == "中心内螺纹"
+            if item.feature_id == center_feature.id
         )
         self.assertGreater(bound.confidence, 0.6)
         self.assertLess(bound.confidence, 0.86)
@@ -4321,6 +4663,9 @@ class DrawingIrPipelineTests(unittest.TestCase):
             prompt,
         )
         self.assertIn("unknown_field is invalid", prompt)
+        self.assertNotIn("feature_type", prompt)
+        self.assertNotIn("binding_confidence", prompt)
+        self.assertNotIn("binding_evidence_bbox", prompt)
 
     def test_unknown_crop_requests_evidence_bounded_region_classification(
         self,
@@ -4467,7 +4812,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         assert result.drawing_ir is not None
         self.assertEqual(result.drawing_ir.pages[0].layout_attempt_count, 2)
 
-    def test_shadow_ir_routes_resolved_text_regions_without_a_visual_call(
+    def test_shadow_ir_visually_verifies_partial_text_regions_but_reuses_complete_table(
         self,
     ) -> None:
         facts = (
@@ -4572,8 +4917,12 @@ class DrawingIrPipelineTests(unittest.TestCase):
             {
                 DrawingRegionType.TITLE_BLOCK,
                 DrawingRegionType.TECHNICAL_REQUIREMENTS,
-                DrawingRegionType.GENERAL_TOLERANCE,
-            }.isdisjoint(vision.regional_calls)
+                DrawingRegionType.DIMENSION_CLUSTER,
+            }.issubset(vision.regional_calls)
+        )
+        self.assertNotIn(
+            DrawingRegionType.GENERAL_TOLERANCE,
+            vision.regional_calls,
         )
         assert result.drawing_ir is not None
         crops = {
@@ -4582,11 +4931,11 @@ class DrawingIrPipelineTests(unittest.TestCase):
         }
         self.assertEqual(
             crops[DrawingRegionType.TITLE_BLOCK].processing_method,
-            DrawingCropProcessingMethod.PDF_TEXT,
+            DrawingCropProcessingMethod.VISION,
         )
         self.assertEqual(
             crops[DrawingRegionType.TECHNICAL_REQUIREMENTS].processing_method,
-            DrawingCropProcessingMethod.OCR,
+            DrawingCropProcessingMethod.VISION,
         )
         self.assertEqual(
             crops[DrawingRegionType.GENERAL_TOLERANCE].processing_method,
@@ -4598,11 +4947,11 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertEqual(
             crops[DrawingRegionType.TITLE_BLOCK].candidate_count,
-            2,
+            0,
         )
         self.assertEqual(
             crops[DrawingRegionType.TECHNICAL_REQUIREMENTS].candidate_count,
-            2,
+            0,
         )
 
     def test_shadow_ir_escalates_an_incomplete_technical_text_region_to_vision(

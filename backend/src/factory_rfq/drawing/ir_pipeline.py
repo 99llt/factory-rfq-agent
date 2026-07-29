@@ -17,7 +17,10 @@ from .ir import (
     DrawingPagePlan,
     drawing_ir_payload,
 )
-from .observations import build_drawing_observations
+from .observations import (
+    DrawingObservationExtractor,
+    project_binding_observations,
+)
 from .page_planning import plan_drawing_page, refine_page_plan
 from .semantic_graph import build_semantic_graph
 
@@ -54,15 +57,24 @@ class DrawingIrPipeline:
             )
             for plan in plans
         )
-        observations = build_drawing_observations(
-            report,
-            plans,
+        observation_batch = DrawingObservationExtractor().extract(
+            report=report,
+            pages=plans,
             extraction_hints=extraction_hints,
         )
-        graph = build_feature_graph(observations)
+        observations = observation_batch.observations
+        # The frozen M3 graph consumes a separate compatibility projection.
+        # M2 observations themselves never carry binding/model feature hints.
+        binding_observations = project_binding_observations(
+            observations=observations,
+            report=report,
+            pages=plans,
+            extraction_hints=extraction_hints,
+        )
+        graph = build_feature_graph(binding_observations)
         views, relations, requirements, uncertainties = build_semantic_graph(
             pages=plans,
-            observations=observations,
+            observations=binding_observations,
             feature_graph=graph,
         )
         drawing_ir = DrawingIR(
@@ -73,6 +85,11 @@ class DrawingIrPipeline:
             observations=observations,
             features=graph.features,
             bindings=graph.bindings,
+            observation_outcomes=observation_batch.region_outcomes,
+            unassigned_observation_ids=(
+                observation_batch.unassigned_observation_ids
+            ),
+            observation_fingerprint=observation_batch.fingerprint,
             views=views,
             relations=relations,
             requirements=requirements,

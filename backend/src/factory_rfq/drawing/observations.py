@@ -1,14 +1,21 @@
-"""M3 conversion from coordinated facts to evidence-addressable observations."""
+"""M2 regional fact extraction output and evidence-addressable observations."""
 
 from __future__ import annotations
 
-from dataclasses import replace
+import json
+from dataclasses import dataclass, replace
 from hashlib import sha256
 
 from .analysis_module import DrawingAnalysisReport
+from .fact_coordination import normalize_thread_callout
 from .ir import (
+    DrawingCropPlan,
+    DrawingCropProcessingStatus,
     DrawingExtractionHint,
+    DrawingLayoutSemanticRole,
     DrawingObservation,
+    DrawingObservationRegionOutcome,
+    DrawingObservationRegionStatus,
     DrawingObservationSource,
     DrawingPagePlan,
     DrawingRegion,
@@ -62,6 +69,53 @@ _REGION_FACT_KINDS = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class DrawingObservationBatch:
+    """Complete M2 result; M3 binding and M4 inference are deliberately absent."""
+
+    observations: tuple[DrawingObservation, ...]
+    region_outcomes: tuple[DrawingObservationRegionOutcome, ...]
+    unassigned_observation_ids: tuple[str, ...]
+    fingerprint: str
+
+
+class DrawingObservationExtractor:
+    """Deep M2 interface from M1 page maps and evidence to an observation batch."""
+
+    def extract(
+        self,
+        *,
+        report: DrawingAnalysisReport,
+        pages: tuple[DrawingPagePlan, ...],
+        extraction_hints: tuple[DrawingExtractionHint, ...] = (),
+    ) -> DrawingObservationBatch:
+        observations = _build_drawing_observations(
+            report,
+            pages,
+            extraction_hints=extraction_hints,
+            include_binding_hints=False,
+        )
+        outcomes = _region_outcomes(pages, observations)
+        assigned_ids = {
+            observation_id
+            for outcome in outcomes
+            for observation_id in outcome.observation_ids
+        }
+        unassigned = tuple(
+            item.id for item in observations if item.id not in assigned_ids
+        )
+        return DrawingObservationBatch(
+            observations=observations,
+            region_outcomes=outcomes,
+            unassigned_observation_ids=unassigned,
+            fingerprint=_observation_fingerprint(
+                observations,
+                outcomes,
+                unassigned,
+            ),
+        )
+
+
 def region_type_accepts_fact(
     region_type: DrawingRegionType,
     fact_kind: DrawingFactKind,
@@ -78,6 +132,101 @@ def build_drawing_observations(
     pages: tuple[DrawingPagePlan, ...],
     *,
     extraction_hints: tuple[DrawingExtractionHint, ...] = (),
+) -> tuple[DrawingObservation, ...]:
+    """Compatibility adapter for callers that only need the M2 observations."""
+
+    return _build_drawing_observations(
+        report,
+        pages,
+        extraction_hints=extraction_hints,
+        include_binding_hints=True,
+    )
+
+
+def project_binding_observations(
+    *,
+    observations: tuple[DrawingObservation, ...],
+    report: DrawingAnalysisReport,
+    pages: tuple[DrawingPagePlan, ...],
+    extraction_hints: tuple[DrawingExtractionHint, ...] = (),
+) -> tuple[DrawingObservation, ...]:
+    """Enrich the authoritative M2 facts without changing their identity.
+
+    This is a transitional adapter for the frozen M3 graph.  Conflicting legacy
+    binding hints are discarded rather than splitting or renumbering an M2 fact.
+    """
+
+    candidates = _build_drawing_observations(
+        report,
+        pages,
+        extraction_hints=extraction_hints,
+        include_binding_hints=True,
+    )
+    projected: list[DrawingObservation] = []
+    for observation in observations:
+        matches = tuple(
+            candidate
+            for candidate in candidates
+            if candidate.kind is observation.kind
+            and _normalized(candidate.value) == _normalized(observation.value)
+            and not set(candidate.evidence_refs).isdisjoint(
+                observation.evidence_refs
+            )
+        )
+        signatures = {
+            (
+                item.subject_ref,
+                item.subject_hint,
+                item.feature_type_hint,
+                item.feature_label_hint,
+                item.binding_confidence_hint,
+                item.binding_basis_hint,
+                item.binding_evidence_bbox,
+            )
+            for item in matches
+            if any(
+                (
+                    item.subject_ref,
+                    item.subject_hint,
+                    item.feature_type_hint,
+                    item.feature_label_hint,
+                    item.binding_confidence_hint,
+                    item.binding_basis_hint,
+                    item.binding_evidence_bbox,
+                )
+            )
+        }
+        if len(signatures) != 1:
+            projected.append(observation)
+            continue
+        selected = max(
+            matches,
+            key=lambda item: (
+                len(set(item.evidence_refs).intersection(observation.evidence_refs)),
+                _observation_priority(item),
+            ),
+        )
+        projected.append(
+            replace(
+                observation,
+                subject_ref=selected.subject_ref,
+                subject_hint=selected.subject_hint,
+                feature_type_hint=selected.feature_type_hint,
+                feature_label_hint=selected.feature_label_hint,
+                binding_confidence_hint=selected.binding_confidence_hint,
+                binding_basis_hint=selected.binding_basis_hint,
+                binding_evidence_bbox=selected.binding_evidence_bbox,
+            )
+        )
+    return tuple(projected)
+
+
+def _build_drawing_observations(
+    report: DrawingAnalysisReport,
+    pages: tuple[DrawingPagePlan, ...],
+    *,
+    extraction_hints: tuple[DrawingExtractionHint, ...] = (),
+    include_binding_hints: bool,
 ) -> tuple[DrawingObservation, ...]:
     plans = {(item.attachment_id, item.page): item for item in pages}
     observations: dict[str, DrawingObservation] = {}
@@ -116,17 +265,39 @@ def build_drawing_observations(
                 technical_status=fact.technical_status.value,
                 region_id=region.id if region is not None else None,
                 region_type=region_type,
-                subject_ref=fact.subject_ref,
-                subject_hint=fact.subject_hint,
-                feature_type_hint=hint.feature_type if hint is not None else None,
-                feature_label_hint=hint.feature_label if hint is not None else None,
-                binding_confidence_hint=(hint.binding_confidence if hint is not None else None),
+                subject_ref=fact.subject_ref if include_binding_hints else None,
+                subject_hint=fact.subject_hint if include_binding_hints else None,
+                feature_type_hint=(
+                    hint.feature_type
+                    if include_binding_hints and hint is not None
+                    else None
+                ),
+                feature_label_hint=(
+                    hint.feature_label
+                    if include_binding_hints and hint is not None
+                    else None
+                ),
+                binding_confidence_hint=(
+                    hint.binding_confidence
+                    if include_binding_hints and hint is not None
+                    else None
+                ),
                 evidence_refs=evidence_refs,
                 sources=sources,
                 extractor_version=extractor_version,
-                binding_basis_hint=(hint.binding_basis if hint is not None else None),
+                binding_basis_hint=(
+                    hint.binding_basis
+                    if include_binding_hints and hint is not None
+                    else None
+                ),
                 binding_evidence_bbox=(
-                    hint.binding_evidence_bbox if hint is not None else None
+                    hint.binding_evidence_bbox
+                    if include_binding_hints and hint is not None
+                    else None
+                ),
+                normalized_value=_normalized_observation_value(
+                    fact.kind,
+                    fact.value,
                 ),
             )
             existing = observations.get(observation.id)
@@ -137,6 +308,181 @@ def build_drawing_observations(
     return _coalesce_cross_source_aliases(
         tuple(sorted(observations.values(), key=lambda item: item.id))
     )
+
+
+def _region_outcomes(
+    pages: tuple[DrawingPagePlan, ...],
+    observations: tuple[DrawingObservation, ...],
+) -> tuple[DrawingObservationRegionOutcome, ...]:
+    observations_by_region: dict[str, list[DrawingObservation]] = {}
+    for observation in observations:
+        if observation.region_id is not None:
+            observations_by_region.setdefault(observation.region_id, []).append(
+                observation
+            )
+
+    outcomes: list[DrawingObservationRegionOutcome] = []
+    for page in pages:
+        for region in page.regions:
+            region_observations = tuple(
+                sorted(
+                    observations_by_region.get(region.id, ()),
+                    key=lambda item: item.id,
+                )
+            )
+            crops = tuple(
+                crop
+                for crop in page.crops
+                if crop.region_id == region.id
+                or region.id in crop.source_region_ids
+            )
+            status, issue_codes = _region_outcome_status(
+                region.semantic_role,
+                crops=crops,
+                observations=region_observations,
+            )
+            outcomes.append(
+                DrawingObservationRegionOutcome(
+                    region_id=region.id,
+                    attachment_id=page.attachment_id,
+                    page=page.page,
+                    status=status,
+                    observation_ids=tuple(
+                        item.id for item in region_observations
+                    ),
+                    crop_ids=tuple(sorted(crop.id for crop in crops)),
+                    issue_codes=issue_codes,
+                )
+            )
+    return tuple(
+        sorted(
+            outcomes,
+            key=lambda item: (item.attachment_id, item.page, item.region_id),
+        )
+    )
+
+
+def _normalized_observation_value(
+    kind: DrawingFactKind,
+    value: str,
+) -> str:
+    """Normalize visible notation without adding facts or mechanical meaning."""
+
+    stripped = value.strip()
+    if kind is DrawingFactKind.THREAD:
+        return normalize_thread_callout(stripped) or stripped
+    if kind in {DrawingFactKind.DECLARED_UNIT, DrawingFactKind.CAD_UNIT}:
+        return {
+            "millimeter": "mm",
+            "millimetre": "mm",
+            "毫米": "mm",
+            "inch": "in",
+            "inches": "in",
+            "英寸": "in",
+        }.get(stripped.casefold().rstrip("."), stripped)
+    return stripped
+
+
+def _region_outcome_status(
+    semantic_role: DrawingLayoutSemanticRole,
+    *,
+    crops: tuple[DrawingCropPlan, ...],
+    observations: tuple[DrawingObservation, ...],
+) -> tuple[DrawingObservationRegionStatus, tuple[str, ...]]:
+    if semantic_role is DrawingLayoutSemanticRole.DOCUMENT_CONTROL:
+        return (
+            DrawingObservationRegionStatus.EXCLUDED,
+            ("document_control_excluded_from_m2",),
+        )
+    if not crops:
+        return (
+            DrawingObservationRegionStatus.NEEDS_REVIEW,
+            ("region_not_scheduled_for_m2",),
+        )
+
+    statuses = {crop.processing_status for crop in crops}
+    incomplete = statuses.intersection(
+        {
+            DrawingCropProcessingStatus.PLANNED,
+            DrawingCropProcessingStatus.DEFERRED,
+            DrawingCropProcessingStatus.UNREADABLE,
+            DrawingCropProcessingStatus.FAILED,
+        }
+    )
+    issues: list[str] = []
+    if incomplete:
+        issues.extend(
+            f"crop_{status.value}"
+            for status in sorted(incomplete, key=lambda item: item.value)
+        )
+        issues.extend(
+            sorted(
+                {
+                    crop.failure_code
+                    for crop in crops
+                    if crop.processing_status in incomplete
+                    and crop.failure_code is not None
+                }
+            )
+        )
+    if any(
+        item.normalized_bbox is None or not item.evidence_ref.strip()
+        for item in observations
+    ):
+        issues.append("observation_image_evidence_missing")
+
+    if observations:
+        if issues:
+            return DrawingObservationRegionStatus.NEEDS_REVIEW, tuple(issues)
+        return DrawingObservationRegionStatus.EXTRACTED, ()
+    if DrawingCropProcessingStatus.FAILED in statuses:
+        return DrawingObservationRegionStatus.FAILED, tuple(issues)
+    if incomplete:
+        return DrawingObservationRegionStatus.NEEDS_REVIEW, tuple(issues)
+    candidate_count = sum(crop.candidate_count for crop in crops)
+    if candidate_count:
+        return (
+            DrawingObservationRegionStatus.NEEDS_REVIEW,
+            ("crop_candidates_missing_from_observation_batch",),
+        )
+    return DrawingObservationRegionStatus.EMPTY, ()
+
+
+def _observation_fingerprint(
+    observations: tuple[DrawingObservation, ...],
+    outcomes: tuple[DrawingObservationRegionOutcome, ...],
+    unassigned: tuple[str, ...],
+) -> str:
+    payload = {
+        "observations": [
+            {
+                "id": item.id,
+                "kind": item.kind.value,
+                "normalized_value": item.normalized_value or item.value,
+                "evidence_ref": item.evidence_ref,
+                "region_id": item.region_id,
+            }
+            for item in observations
+        ],
+        "outcomes": [
+            {
+                "region_id": item.region_id,
+                "status": item.status.value,
+                "observation_ids": item.observation_ids,
+                "issue_codes": item.issue_codes,
+            }
+            for item in outcomes
+        ],
+        "unassigned": unassigned,
+    }
+    return sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
 def _matching_hint(
@@ -175,13 +521,13 @@ def _best_region(
     if not typed:
         return None
     if evidence.normalized_bbox is None:
-        return max(typed, key=lambda item: item.confidence)
+        return None
     center_x = evidence.normalized_bbox[0] + evidence.normalized_bbox[2] / 2
     center_y = evidence.normalized_bbox[1] + evidence.normalized_bbox[3] / 2
     containing = tuple(
         item for item in typed if _contains(item.normalized_bbox, center_x, center_y)
     )
-    return max(containing or typed, key=lambda item: item.confidence)
+    return max(containing, key=lambda item: item.confidence, default=None)
 
 
 def _region_type(
@@ -296,10 +642,34 @@ def _same_observation_alias(
         and left.subject_ref != right.subject_ref
     ):
         return False
+    left_binding = _binding_hint_signature(left)
+    right_binding = _binding_hint_signature(right)
     return not (
-        left.feature_label_hint is not None
-        and right.feature_label_hint is not None
-        and left.feature_label_hint != right.feature_label_hint
+        any(left_binding)
+        and any(right_binding)
+        and left_binding != right_binding
+    )
+
+
+def _binding_hint_signature(
+    observation: DrawingObservation,
+) -> tuple[
+    str | None,
+    str | None,
+    object,
+    str | None,
+    float | None,
+    str | None,
+    tuple[float, float, float, float] | None,
+]:
+    return (
+        observation.subject_ref,
+        observation.subject_hint,
+        observation.feature_type_hint,
+        observation.feature_label_hint,
+        observation.binding_confidence_hint,
+        observation.binding_basis_hint,
+        observation.binding_evidence_bbox,
     )
 
 

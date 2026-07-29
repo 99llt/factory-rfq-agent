@@ -1,6 +1,7 @@
 import type {
   DrawingAnalysisReportResponse,
   DrawingIrExtractionRun,
+  DrawingIrM2RegionResult,
   DrawingIrRow,
   DrawingPagePlan,
 } from "./contracts";
@@ -36,6 +37,9 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
       id: observation.id,
       kind: observation.kind,
       value: observation.value,
+      normalizedValue: observation.normalized_value ?? observation.value,
+      normalizationVersion: observation.normalization_version
+        ?? "drawing-observation.v1",
       evidenceText: observation.evidence_text,
       evidenceReference: observation.evidence_ref,
       attachmentId: observation.attachment_id,
@@ -43,6 +47,7 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
       regionType: observation.region_type,
       source: observation.source,
       sourceConfidence: observation.source_confidence,
+      extractorVersion: observation.extractor_version,
       bindingConfidence: binding?.confidence ?? 0,
       bindingStatus: binding?.status ?? "unbound",
       bindingReasons: binding?.reason_codes ?? ["missing_binding"],
@@ -53,6 +58,30 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
         ?? "未绑定特征",
       subjectHint: observation.subject_hint,
       quoteRelevant: QUOTE_RELEVANT_KINDS.has(observation.kind),
+    };
+  });
+}
+
+export function drawingIrM2RegionResults(
+  report: DrawingAnalysisReportResponse,
+): DrawingIrM2RegionResult[] {
+  const ir = report.drawing_ir;
+  if (!ir) return [];
+  const regions = new Map(
+    ir.pages.flatMap((page) => page.regions).map((region) => [region.id, region]),
+  );
+  return (ir.observation_outcomes ?? []).map((outcome) => {
+    const region = regions.get(outcome.region_id);
+    return {
+      regionId: outcome.region_id,
+      attachmentId: outcome.attachment_id,
+      page: outcome.page,
+      regionType: region?.region_type ?? "unknown",
+      label: region?.label ?? outcome.region_id,
+      status: outcome.status,
+      observationCount: outcome.observation_ids.length,
+      cropCount: outcome.crop_ids.length,
+      issueCodes: outcome.issue_codes,
     };
   });
 }

@@ -6,12 +6,14 @@ import type { DrawingAnalysisRevisionSummary } from "../owner/trial-contracts";
 import type {
   DrawingAnalysisReportResponse,
   DrawingIrExtractionRun,
+  DrawingIrM2RegionResult,
   DrawingIrRow,
   DrawingPagePlan,
 } from "./contracts";
 import {
   drawingIrExtractionRuns,
   drawingIrLayoutStatistics,
+  drawingIrM2RegionResults,
   drawingIrRows,
   percent,
 } from "./drawing-ir-model";
@@ -122,6 +124,17 @@ const M1_REASON_LABELS: Record<string, string> = {
   layout_duplicate_read_tasks: "仍有重复读取任务",
 };
 
+const M2_REGION_STATUS_LABELS: Record<
+  DrawingIrM2RegionResult["status"],
+  string
+> = {
+  extracted: "已提取",
+  empty: "已检查，无事实",
+  excluded: "不属于 M2 事实提取",
+  failed: "提取失败",
+  needs_review: "待复核",
+};
+
 function elapsedLabel(method: string, elapsedMs: number | null): string {
   if (method === "pdf_text" || method === "ocr") return "复用前置解析";
   if (elapsedMs === null) return "耗时未记录";
@@ -170,23 +183,16 @@ function ObservationCard({
       </div>
       <div className={styles.confidences}>
         <Confidence label="文字识别" value={row.sourceConfidence} tone="source" />
-        <Confidence label="特征绑定" value={row.bindingConfidence} tone="binding" />
       </div>
     </header>
     <div className={styles.bindingLine}>
-      <span className={`${styles.status} ${styles[row.bindingStatus]}`}>
-        {row.bindingStatus === "bound"
-          ? "已绑定"
-          : row.bindingStatus === "ambiguous"
-            ? "绑定待核"
-            : "未绑定"}
-      </span>
-      <strong>{row.featureLabel}</strong>
-      <small>{row.featureType} · {REGION_LABELS[row.regionType] ?? row.regionType} · 第 {row.page} 页</small>
+      <span className={`${styles.status} ${styles.bound}`}>图纸事实</span>
+      <strong>规范值：{row.normalizedValue}</strong>
+      <small>{REGION_LABELS[row.regionType] ?? row.regionType} · 第 {row.page} 页 · {row.source}</small>
     </div>
     <p className={styles.evidenceText}>图纸原文：{row.evidenceText}</p>
     <footer>
-      <span>依据：{row.bindingReasons.join("、")}</span>
+      <span>提取器：{row.extractorVersion} · 规范化：{row.normalizationVersion}</span>
       <button type="button" onClick={() => onEvidence(row)}>查看图片证据</button>
     </footer>
   </article>;
@@ -362,15 +368,23 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
 
   const ir = report?.drawing_ir ?? null;
   const rows = report ? drawingIrRows(report) : [];
+  const m2RegionResults = report ? drawingIrM2RegionResults(report) : [];
   const extractionRuns = report ? drawingIrExtractionRuns(report) : [];
   const layoutStatistics = layoutPage
     ? drawingIrLayoutStatistics(layoutPage)
     : null;
   const visibleRows = showAll ? rows : rows.filter((row) => row.quoteRelevant);
-  const boundCount = rows.filter((row) => row.bindingStatus === "bound").length;
-  const extractionUncertainties = ir?.uncertainties.filter(
-    (item) => item.region_ids.length > 0,
-  ) ?? [];
+  const extractedRegionCount = m2RegionResults.filter(
+    (item) => (
+      item.status === "extracted"
+      || item.status === "empty"
+      || item.status === "excluded"
+    ),
+  ).length;
+  const unassignedObservationCount = ir?.unassigned_observation_ids?.length ?? 0;
+  const reviewRegionCount = (
+    m2RegionResults.length - extractedRegionCount + unassignedObservationCount
+  );
 
   return <main className={styles.shell}>
     <nav className={styles.topbar}>
@@ -398,15 +412,15 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       <section className={styles.hero}>
         <div>
           <span>{ir.schema_version} · {ir.mode === "shadow" ? "影子运行" : ir.mode}</span>
-          <h1>图纸理解不再是一个黑盒结论</h1>
-          <p>每条结果同时展示“文字有没有读对”和“有没有绑到正确特征”。两者不会再混成一个置信度。</p>
+          <h1>M2 区域事实提取验收</h1>
+          <p>这里只核对图纸明确写了什么：原文、规范值、文字置信度和图片证据。特征绑定、规则和制造推断不参与本阶段验收。</p>
         </div>
         <dl>
           <div><dt>页面</dt><dd>{ir.pages.length}</dd></div>
-          <div><dt>观察</dt><dd>{rows.length}</dd></div>
-          <div><dt>特征</dt><dd>{ir.features.length}</dd></div>
-          <div><dt>已绑定</dt><dd>{boundCount}/{rows.length}</dd></div>
-          <div><dt>不确定项</dt><dd>{ir.uncertainties.length}</dd></div>
+          <div><dt>事实</dt><dd>{rows.length}</dd></div>
+          <div><dt>区域终态</dt><dd>{m2RegionResults.length}</dd></div>
+          <div><dt>已完成</dt><dd>{extractedRegionCount}</dd></div>
+          <div><dt>待处理</dt><dd>{reviewRegionCount}</dd></div>
         </dl>
       </section>
 
@@ -518,6 +532,41 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       <section className={styles.extractionRuns}>
         <header>
           <div>
+            <span>M2 区域终态</span>
+            <h2>每个 M1 区域是否已经完成事实提取</h2>
+          </div>
+          <small>
+            稳定指纹 {ir.observation_fingerprint?.slice(0, 12) || "旧报告未记录"}
+          </small>
+        </header>
+        <div>
+          {m2RegionResults.map((result) => <article
+            key={result.regionId}
+            data-status={result.status}
+          >
+            <span>第 {result.page} 页 · {REGION_LABELS[result.regionType] ?? result.label}</span>
+            <strong>{M2_REGION_STATUS_LABELS[result.status]}</strong>
+            <small>
+              事实 {result.observationCount} 项 · 读取子块 {result.cropCount} 个
+            </small>
+            {result.issueCodes.length
+              ? <small>原因：{result.issueCodes.join("、")}</small>
+              : <small>该区域已有明确终态</small>}
+          </article>)}
+        </div>
+        {m2RegionResults.length === 0 ? <aside>
+          <strong>这是旧版报告，没有持久化 M2 区域终态，请用最新代码重新分析。</strong>
+        </aside> : null}
+        {unassignedObservationCount > 0 ? <aside>
+          <strong>
+            还有 {unassignedObservationCount} 条事实没有落入任何 M1 区域，M2 不能通过。
+          </strong>
+        </aside> : null}
+      </section>
+
+      <section className={styles.extractionRuns}>
+        <header>
+          <div>
             <span>M2 区域识别路由</span>
             <h2>每个区域用了什么方法、花了多久</h2>
           </div>
@@ -553,19 +602,12 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
             </button>
           </article>)}
         </div>
-        {extractionUncertainties.length > 0 ? <aside>
-          <strong>本次读取仍有 {extractionUncertainties.length} 个可见不确定项</strong>
-          {extractionUncertainties.map((item) => <p key={item.id}>
-            {item.detail}
-            {item.required_input ? ` 处理：${item.required_input}` : ""}
-          </p>)}
-        </aside> : null}
       </section>
 
       <section className={styles.listHeader}>
         <div>
           <span>最近报告 {ir.report_id}</span>
-          <h2>关键标注与特征绑定</h2>
+          <h2>M2 图纸事实逐项核对</h2>
         </div>
         <label>
           <input
@@ -598,8 +640,8 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src={evidenceUrl} alt={`${evidenceRow.value} 的图纸证据`} />
         <footer>
-          <strong>{evidenceRow.value}</strong>
-          <span>{evidenceRow.featureLabel} · 文字 {percent(evidenceRow.sourceConfidence)} · 绑定 {percent(evidenceRow.bindingConfidence)}</span>
+          <strong>{evidenceRow.normalizedValue}</strong>
+          <span>原文：{evidenceRow.evidenceText} · 文字置信度 {percent(evidenceRow.sourceConfidence)}</span>
         </footer>
       </div>
     </div> : null}

@@ -92,6 +92,16 @@ class DrawingObservationSource(StrEnum):
     CAD = "cad"
 
 
+class DrawingObservationRegionStatus(StrEnum):
+    """Terminal M2 result for one M1 region."""
+
+    EXTRACTED = "extracted"
+    EMPTY = "empty"
+    EXCLUDED = "excluded"
+    FAILED = "failed"
+    NEEDS_REVIEW = "needs_review"
+
+
 class DrawingFeatureType(StrEnum):
     PART = "part"
     THREAD = "thread"
@@ -580,6 +590,8 @@ class DrawingObservation:
     extractor_version: str = "legacy"
     binding_basis_hint: str | None = None
     binding_evidence_bbox: NormalizedBbox | None = None
+    normalized_value: str | None = None
+    normalization_version: str = "drawing-observation.v1"
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -617,6 +629,47 @@ class DrawingObservation:
             raise ValueError("Drawing observation binding basis cannot be empty.")
         if self.binding_evidence_bbox is not None:
             _validate_bbox(self.binding_evidence_bbox)
+        if self.normalized_value is not None and not self.normalized_value.strip():
+            raise ValueError("Drawing observation normalized values cannot be empty.")
+        if not self.normalization_version.strip():
+            raise ValueError("Drawing observations require a normalization version.")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingObservationRegionOutcome:
+    """Inspectable M2 completion state for one region from the M1 page map."""
+
+    region_id: str
+    attachment_id: str
+    page: int
+    status: DrawingObservationRegionStatus
+    observation_ids: tuple[str, ...] = ()
+    crop_ids: tuple[str, ...] = ()
+    issue_codes: tuple[str, ...] = ()
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if not self.region_id.strip() or not self.attachment_id.strip() or self.page < 1:
+            raise ValueError("Drawing observation outcomes require a bounded region.")
+        if len(set(self.observation_ids)) != len(self.observation_ids):
+            raise ValueError("Drawing observation outcome ids must be unique.")
+        if len(set(self.crop_ids)) != len(self.crop_ids):
+            raise ValueError("Drawing observation crop ids must be unique.")
+        if len(set(self.issue_codes)) != len(self.issue_codes) or any(
+            not item.strip() for item in self.issue_codes
+        ):
+            raise ValueError("Drawing observation outcome issue codes must be unique.")
+        if (
+            self.status is DrawingObservationRegionStatus.EXTRACTED
+            and not self.observation_ids
+        ):
+            raise ValueError("Extracted drawing regions require observations.")
+        if (
+            self.status is DrawingObservationRegionStatus.EMPTY
+            and self.observation_ids
+        ):
+            raise ValueError("Empty drawing regions cannot reference observations.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -791,6 +844,9 @@ class DrawingIR:
     observations: tuple[DrawingObservation, ...]
     features: tuple[DrawingFeature, ...]
     bindings: tuple[DrawingFeatureBinding, ...]
+    observation_outcomes: tuple[DrawingObservationRegionOutcome, ...] = ()
+    unassigned_observation_ids: tuple[str, ...] = ()
+    observation_fingerprint: str = ""
     views: tuple[DrawingView, ...] = ()
     relations: tuple[DrawingRelation, ...] = ()
     requirements: tuple[DrawingRequirement, ...] = ()
@@ -815,6 +871,45 @@ class DrawingIR:
         }
         if len(observation_ids) != len(self.observations):
             raise ValueError("Drawing IR observation ids must be unique.")
+        if self.observation_fingerprint and (
+            len(self.observation_fingerprint) != 64
+            or any(
+                char not in "0123456789abcdef"
+                for char in self.observation_fingerprint
+            )
+        ):
+            raise ValueError("Drawing IR observation fingerprint must be sha256.")
+        outcome_region_ids = tuple(
+            item.region_id for item in self.observation_outcomes
+        )
+        if len(set(outcome_region_ids)) != len(outcome_region_ids):
+            raise ValueError("Drawing IR requires one M2 outcome per region.")
+        if (
+            self.observation_outcomes or self.observation_fingerprint
+        ) and set(outcome_region_ids) != region_ids:
+            raise ValueError(
+                "Current Drawing IR M2 output must cover every M1 region."
+            )
+        if any(
+            outcome.region_id not in region_ids
+            or any(
+                observation_id not in observation_ids
+                for observation_id in outcome.observation_ids
+            )
+            for outcome in self.observation_outcomes
+        ):
+            raise ValueError("Drawing M2 outcomes must reference known IR nodes.")
+        if (
+            len(set(self.unassigned_observation_ids))
+            != len(self.unassigned_observation_ids)
+            or any(
+                observation_id not in observation_ids
+                for observation_id in self.unassigned_observation_ids
+            )
+        ):
+            raise ValueError(
+                "Drawing M2 unassigned observations must reference known facts."
+            )
         if {item.observation_id for item in self.bindings} != observation_ids:
             raise ValueError("Drawing IR requires exactly one binding per observation.")
         graph = DrawingFeatureGraph(self.features, self.bindings)
@@ -1034,10 +1129,27 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                     if item.binding_evidence_bbox is not None
                     else None
                 ),
+                "normalized_value": item.normalized_value or item.value,
+                "normalization_version": item.normalization_version,
                 "schema_version": item.schema_version,
             }
             for item in value.observations
         ],
+        "observation_outcomes": [
+            {
+                "region_id": item.region_id,
+                "attachment_id": item.attachment_id,
+                "page": item.page,
+                "status": item.status.value,
+                "observation_ids": list(item.observation_ids),
+                "crop_ids": list(item.crop_ids),
+                "issue_codes": list(item.issue_codes),
+                "schema_version": item.schema_version,
+            }
+            for item in value.observation_outcomes
+        ],
+        "unassigned_observation_ids": list(value.unassigned_observation_ids),
+        "observation_fingerprint": value.observation_fingerprint,
         "features": [
             {
                 "id": item.id,
@@ -1137,6 +1249,30 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
             _observation_from_payload(cast(dict[str, Any], item))
             for item in value["observations"]
         ),
+        observation_outcomes=tuple(
+            DrawingObservationRegionOutcome(
+                region_id=str(item["region_id"]),
+                attachment_id=str(item["attachment_id"]),
+                page=int(item["page"]),
+                status=DrawingObservationRegionStatus(str(item["status"])),
+                observation_ids=tuple(
+                    str(entry) for entry in item.get("observation_ids", ())
+                ),
+                crop_ids=tuple(str(entry) for entry in item.get("crop_ids", ())),
+                issue_codes=tuple(
+                    str(entry) for entry in item.get("issue_codes", ())
+                ),
+                schema_version=str(
+                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                ),
+            )
+            for item in value.get("observation_outcomes", ())
+        ),
+        unassigned_observation_ids=tuple(
+            str(item)
+            for item in value.get("unassigned_observation_ids", ())
+        ),
+        observation_fingerprint=str(value.get("observation_fingerprint", "")),
         features=tuple(
             DrawingFeature(
                 id=str(item["id"]),
@@ -1516,6 +1652,10 @@ def _observation_from_payload(value: dict[str, Any]) -> DrawingObservation:
             _bbox(value["binding_evidence_bbox"])
             if value.get("binding_evidence_bbox") is not None
             else None
+        ),
+        normalized_value=str(value.get("normalized_value", value["value"])),
+        normalization_version=str(
+            value.get("normalization_version", "drawing-observation.v1")
         ),
         schema_version=str(
             value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)

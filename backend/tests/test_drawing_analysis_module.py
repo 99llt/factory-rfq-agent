@@ -1516,9 +1516,9 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
             f"drawing:{'a' * 64}",
         )
         prompt = outbound["messages"][1]["content"][1]["text"]
-        self.assertIn("subject_hint", prompt)
-        self.assertIn("short human-readable feature or location label", prompt)
-        self.assertIn("use null when the location is unknown", prompt)
+        self.assertNotIn("subject_hint", prompt)
+        self.assertNotIn("binding_confidence", prompt)
+        self.assertIn("Do not identify the owning hole", prompt)
         self.assertEqual(transport.requests[1].timeout_seconds, 90.0)
 
     def test_omission_audit_uses_a_small_locator_response_and_short_timeout(

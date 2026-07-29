@@ -121,6 +121,25 @@ export interface DrawingIrObservation {
   extractor_version: string;
   binding_basis_hint: string | null;
   binding_evidence_bbox: [number, number, number, number] | null;
+  normalized_value?: string;
+  normalization_version?: string;
+}
+
+export type DrawingObservationRegionStatus =
+  | "extracted"
+  | "empty"
+  | "excluded"
+  | "failed"
+  | "needs_review";
+
+export interface DrawingIrObservationRegionOutcome {
+  region_id: string;
+  attachment_id: string;
+  page: number;
+  status: DrawingObservationRegionStatus;
+  observation_ids: string[];
+  crop_ids: string[];
+  issue_codes: string[];
 }
 
 export interface DrawingIrFeature {
@@ -146,6 +165,9 @@ export interface DrawingIr {
   report_id: string;
   pages: DrawingPagePlan[];
   observations: DrawingIrObservation[];
+  observation_outcomes?: DrawingIrObservationRegionOutcome[];
+  unassigned_observation_ids?: string[];
+  observation_fingerprint?: string;
   features: DrawingIrFeature[];
   bindings: DrawingIrBinding[];
   views: Array<{
@@ -203,6 +225,8 @@ export interface DrawingIrRow {
   id: string;
   kind: string;
   value: string;
+  normalizedValue: string;
+  normalizationVersion: string;
   evidenceText: string;
   evidenceReference: string;
   attachmentId: string;
@@ -210,6 +234,7 @@ export interface DrawingIrRow {
   regionType: string;
   source: string;
   sourceConfidence: number;
+  extractorVersion: string;
   bindingConfidence: number;
   bindingStatus: DrawingBindingStatus;
   bindingReasons: string[];
@@ -217,6 +242,18 @@ export interface DrawingIrRow {
   featureLabel: string;
   subjectHint: string | null;
   quoteRelevant: boolean;
+}
+
+export interface DrawingIrM2RegionResult {
+  regionId: string;
+  attachmentId: string;
+  page: number;
+  regionType: string;
+  label: string;
+  status: DrawingObservationRegionStatus;
+  observationCount: number;
+  cropCount: number;
+  issueCodes: string[];
 }
 
 export interface DrawingIrExtractionRun {

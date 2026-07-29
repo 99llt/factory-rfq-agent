@@ -38,6 +38,7 @@ from factory_rfq.persistence import (
     SqlAlchemyPersistence,
     SqlAlchemyUnitOfWork,
 )
+from factory_rfq.persistence.codec import inquiry_from_snapshot, inquiry_to_snapshot
 
 
 class PersistenceTests(unittest.TestCase):
@@ -94,6 +95,46 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual(restored.version, 1)
         self.assertEqual(restored.audit_events, inquiry.audit_events)
         self.assertEqual(audit, tuple(inquiry.audit_events))
+
+    def test_historical_requirement_fields_do_not_break_snapshot_replay(self) -> None:
+        inquiry = self._received_inquiry()
+        snapshot = inquiry_to_snapshot(inquiry)
+        snapshot["requirements"] = {
+            "material": "6061",
+            "quantity": 100,
+            "drawing_unit": "mm",
+            "weight_unit": "g",
+            "thread_spec": "M11x1",
+            "inspection_requirement": "镀后检验",
+            "customer_clarifications": {"coating_thickness": "50±10μm"},
+        }
+
+        restored = inquiry_from_snapshot(snapshot, tuple(inquiry.audit_events))
+
+        self.assertEqual(restored.requirements.material, "6061")
+        self.assertEqual(restored.requirements.quantity, 100)
+        self.assertEqual(restored.requirements.drawing_unit, "mm")
+        self.assertEqual(restored.requirements.weight_unit, "g")
+        self.assertEqual(restored.requirements.thread_spec, "M11x1")
+
+    def test_snapshot_round_trip_preserves_current_requirement_fields(self) -> None:
+        inquiry = replace(
+            self._received_inquiry(),
+            requirements=RequirementSet(
+                material="6061",
+                quantity=100,
+                drawing_unit="mm",
+                weight_unit="g",
+                thread_spec="M11x1",
+            ),
+        )
+
+        restored = inquiry_from_snapshot(
+            inquiry_to_snapshot(inquiry),
+            tuple(inquiry.audit_events),
+        )
+
+        self.assertEqual(restored.requirements, inquiry.requirements)
 
     def test_command_inbox_replays_completed_result_and_rejects_conflicting_reuse(self) -> None:
         received_at = datetime(2026, 7, 13, 10, 1, tzinfo=UTC)

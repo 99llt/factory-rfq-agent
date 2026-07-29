@@ -1,7 +1,7 @@
 "use client";
 
 import { FormEvent, useEffect, useMemo, useState } from "react";
-import { createTrialConsoleGateway } from "../owner/api-client";
+import { createTrialConsoleGateway, FactoryApiError } from "../owner/api-client";
 import type { DrawingAnalysisRevisionSummary } from "../owner/trial-contracts";
 import type {
   DrawingAnalysisReportResponse,
@@ -142,7 +142,7 @@ function elapsedLabel(method: string, elapsedMs: number | null): string {
   return `${(elapsedMs / 1000).toFixed(1)} 秒`;
 }
 
-async function responseError(response: Response): Promise<Error> {
+async function responseError(response: Response): Promise<FactoryApiError> {
   let detail = `请求失败（${response.status}）`;
   try {
     const body = await response.json() as { detail?: unknown };
@@ -150,7 +150,7 @@ async function responseError(response: Response): Promise<Error> {
   } catch {
     // Keep the status-based message.
   }
-  return new Error(detail);
+  return new FactoryApiError(detail, response.status);
 }
 
 function Confidence({
@@ -240,6 +240,14 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       setRevision(activeRevision);
       setReport(nextReport);
     } catch (cause) {
+      if (cause instanceof FactoryApiError && cause.status === 401) {
+        sessionStorage.removeItem(SESSION_KEY);
+        setToken("");
+        setRevision(null);
+        setReport(null);
+        setError("登录已失效，请重新登录。");
+        return;
+      }
       setError(cause instanceof Error ? cause.message : "Drawing IR 加载失败。");
     } finally {
       setBusy(false);

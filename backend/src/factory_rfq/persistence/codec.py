@@ -59,6 +59,23 @@ def _quote_from_dict(data: dict[str, Any]) -> QuoteDraft:
     )
 
 
+_RETIRED_REQUIREMENT_FIELDS = frozenset(
+    {
+        "customer_clarifications",
+        "inspection_requirement",
+    }
+)
+
+
+def _requirements_from_dict(data: dict[str, Any]) -> RequirementSet:
+    current_fields = RequirementSet.__dataclass_fields__.keys()
+    unexpected_fields = set(data).difference(current_fields, _RETIRED_REQUIREMENT_FIELDS)
+    if unexpected_fields:
+        names = ", ".join(sorted(unexpected_fields))
+        raise TypeError(f"Persisted requirements contain unknown fields: {names}")
+    return RequirementSet(**{name: data[name] for name in current_fields if name in data})
+
+
 def inquiry_to_snapshot(inquiry: Inquiry) -> dict[str, Any]:
     requirements = (
         None
@@ -71,6 +88,9 @@ def inquiry_to_snapshot(inquiry: Inquiry) -> dict[str, Any]:
             "tolerance": inquiry.requirements.tolerance,
             "surface_treatment": inquiry.requirements.surface_treatment,
             "requested_delivery_date": inquiry.requirements.requested_delivery_date,
+            "drawing_unit": inquiry.requirements.drawing_unit,
+            "weight_unit": inquiry.requirements.weight_unit,
+            "thread_spec": inquiry.requirements.thread_spec,
         }
     )
     risk = (
@@ -190,7 +210,9 @@ def inquiry_from_snapshot(data: dict[str, Any], audit_events: tuple[AuditEvent, 
         updated_at=datetime.fromisoformat(data["updated_at"]),
         operating_mode=OperatingMode(data.get("operating_mode", OperatingMode.LIVE.value)),
         attachments=tuple(ArchivedAttachmentRef(**item) for item in data["attachments"]),
-        requirements=None if requirements_data is None else RequirementSet(**requirements_data),
+        requirements=(
+            None if requirements_data is None else _requirements_from_dict(requirements_data)
+        ),
         missing_fields=tuple(data["missing_fields"]),
         risk_assessment=(
             None

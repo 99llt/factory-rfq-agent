@@ -1736,23 +1736,15 @@ def _layout_scout_request_payload(
             + ". Correct those problems while preserving valid regions. "
         )
     prompt = (
-        "Perform the single M1 whole-page coarse scan for this machining drawing. "
-        "First build the page map, then capture only facts that are clearly legible at "
-        "this overview resolution. Do not guess and do not attempt a dense, exhaustive "
-        "transcription. Return one JSON object with candidates, omission_regions=[], "
-        "instruction_regions=[] and layout_regions. Each candidate must use the normal "
-        "fact contract: field, value, visible_text, bbox, confidence, region_type and "
-        "semantic_role=manufacturing_fact. field must be one of: "
-        + ", ".join(item.value for item in _VISION_FACTS)
-        + ". Locate the actual layout on this page; "
+        "Build only a coarse page map for this machining drawing. Do not read or "
+        "transcribe dimensions, material, part numbers, tolerances or technical facts. "
+        "Return one JSON object with candidates=[], omission_regions=[], "
+        "instruction_regions=[] and layout_regions. Locate the actual layout on this "
+        "page; "
         "never assume the title block is at the lower right. Return 2 to 16 "
         "meaningful regions and separate individual main, section, top, side, detail "
         "or isometric views instead of one page-sized drawing-view box. Each layout "
-        "region contains region_type, label, bbox, confidence, semantic_role and "
-        "detail_scan_required. Set detail_scan_required=false only when every visible "
-        "manufacturing fact in that region is clearly legible and is included in "
-        "candidates. Set it true for dense dimensions, small or blurred text, uncertain "
-        "symbols, incomplete reading, unknown regions or any possible omission. "
+        "region contains region_type, label, bbox, confidence and semantic_role. "
         "region_type must be drawing_view, dimension_cluster, title_block, "
         "technical_requirements, general_tolerance or unknown. label is a concise "
         "Simplified Chinese layout label such as 主视图, A-A剖视图, 标题栏 or 技术要求; "
@@ -1765,7 +1757,8 @@ def _layout_scout_request_payload(
         "unknown when its purpose is unclear. bbox=[x,y,width,height] is normalized "
         "to the whole page. Use tight boxes with a small safety margin; do not cut "
         "visible text, arrows or view outlines. Avoid duplicate boxes for the same "
-        "content. This M1 decision controls M2: M2 will read only regions marked true. "
+        "content. M1 only maps the page; M2 will extract facts from the resulting "
+        "manufacturing regions. "
         + repair_scope
         + "Output JSON only."
     )
@@ -1788,7 +1781,7 @@ def _layout_scout_request_payload(
                 ],
             },
         ],
-        "max_completion_tokens": min(config.max_output_tokens, 3_000),
+        "max_completion_tokens": min(config.max_output_tokens, 1_200),
     }
     if config.api_profile is DrawingVisionApiProfile.KIMI_K2:
         payload["thinking"] = {"type": "disabled"}
@@ -3706,44 +3699,22 @@ def _analyze_extractions_parallel(
 def _m1_coarse_completion(
     completion: DrawingVisionCompletion,
 ) -> DrawingVisionCompletion:
-    """Fail closed when M1 cannot prove a region is complete at overview scale."""
+    """Keep M1 map-only; every non-administrative region is routed to M2."""
 
-    manufacturing_candidates = tuple(
-        candidate
-        for candidate in completion.candidates
-        if candidate.semantic_role
-        is DrawingVisionSemanticRole.MANUFACTURING_FACT
+    regions = tuple(
+        replace(
+            region,
+            detail_scan_required=(
+                region.semantic_role
+                is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+            ),
+        )
+        for region in completion.layout_regions
     )
-    rejected = bool(completion.rejected_candidate_count)
-    regions: list[DrawingLayoutRegion] = []
-    for region in completion.layout_regions:
-        if region.semantic_role is DrawingLayoutSemanticRole.DOCUMENT_CONTROL:
-            regions.append(replace(region, detail_scan_required=False))
-            continue
-        candidates = tuple(
-            candidate
-            for candidate in manufacturing_candidates
-            if _candidate_center_in_bbox(candidate, region.normalized_bbox)
-        )
-        can_finish_in_m1 = (
-            not region.detail_scan_required
-            and not rejected
-            and region.region_type is not DrawingRegionType.UNKNOWN
-            and region.semantic_role is DrawingLayoutSemanticRole.MANUFACTURING
-            and region.confidence >= 0.85
-            and bool(candidates)
-            and all(
-                candidate.confidence >= 0.85 and not candidate.needs_recheck
-                for candidate in candidates
-            )
-        )
-        regions.append(
-            replace(region, detail_scan_required=not can_finish_in_m1)
-        )
     return replace(
         completion,
-        candidates=manufacturing_candidates,
-        layout_regions=tuple(regions),
+        candidates=(),
+        layout_regions=regions,
     )
 
 
@@ -3815,7 +3786,6 @@ def _process_shadow_page_extractions(
 ]:
     hints: list[DrawingExtractionHint] = []
     layout_base_plan = plan
-    selected_layout_completion: DrawingVisionCompletion | None = None
 
     layout_result = _analyze_extraction(
         vision,
@@ -3830,10 +3800,11 @@ def _process_shadow_page_extractions(
         )
     else:
         assert layout_result.completion is not None
-        layout_completion = _m1_coarse_completion(layout_result.completion)
+        raw_layout_completion = layout_result.completion
         if (
-            layout_completion.omission_regions
-            or not layout_completion.layout_regions
+            raw_layout_completion.candidates
+            or raw_layout_completion.omission_regions
+            or not raw_layout_completion.layout_regions
         ):
             plan = mark_layout_fallback(
                 plan,
@@ -3841,13 +3812,13 @@ def _process_shadow_page_extractions(
                 failure_code="visual_layout_contract_invalid",
             )
         else:
+            layout_completion = _m1_coarse_completion(raw_layout_completion)
             plan = apply_dynamic_layout(
                 plan,
                 page,
                 layout_completion.layout_regions,
                 attempt_count=layout_result.attempts,
             )
-            selected_layout_completion = layout_completion
     repair_reasons = layout_repair_reason_codes(plan)
     if repair_reasons and layout_result.error is None:
         repair_result = _analyze_extraction(
@@ -3865,6 +3836,7 @@ def _process_shadow_page_extractions(
         if (
             repair_result.error is None
             and repair_result.completion is not None
+            and not repair_result.completion.candidates
             and not repair_result.completion.omission_regions
             and repair_result.completion.layout_regions
         ):
@@ -3890,7 +3862,6 @@ def _process_shadow_page_extractions(
                         )
                     ),
                 )
-                selected_layout_completion = repair_completion
             else:
                 plan = replace(
                     plan,
@@ -3930,71 +3901,6 @@ def _process_shadow_page_extractions(
             agreed_fields,
             tuple(hints),
             defer_m2_for_failed_layout(plan),
-        )
-
-    if selected_layout_completion is not None:
-        m1_candidates_with_regions = tuple(
-            (
-                candidate,
-                _candidate_region_id(plan, candidate),
-            )
-            for candidate in selected_layout_completion.candidates
-        )
-        m1_candidates = tuple(
-            candidate
-            for candidate, region_id in m1_candidates_with_regions
-            if region_id is not None
-        )
-        if len(m1_candidates) != len(m1_candidates_with_regions):
-            plan = replace(
-                plan,
-                issue_codes=tuple(
-                    dict.fromkeys(
-                        (
-                            *plan.issue_codes,
-                            "drawing_m1_candidate_outside_layout",
-                        )
-                    )
-                ),
-            )
-        m1_completion = replace(
-            selected_layout_completion,
-            candidates=m1_candidates,
-            layout_regions=(),
-        )
-        prior_issue_count = len(issues)
-        _merge_completion(
-            completion=m1_completion,
-            page=_layout_scout_page(page),
-            vision=vision,
-            facts=facts,
-            issues=issues,
-            agreed_fields=agreed_fields,
-            heartbeat=heartbeat,
-            preserve_recheck_failure=True,
-            allow_rechecks=False,
-        )
-        plan = _append_visible_visual_issue_codes(
-            plan,
-            issues[prior_issue_count:],
-        )
-        hints.extend(
-            DrawingExtractionHint(
-                attachment_id=page.attachment_id,
-                page=candidate.page,
-                kind=candidate.kind,
-                value=candidate.value,
-                normalized_bbox=candidate.normalized_bbox,
-                region_id=region_id,
-                region_type=candidate.region_type,
-                feature_type=candidate.feature_type,
-                feature_label=candidate.feature_label,
-                binding_confidence=candidate.binding_confidence,
-                binding_basis=candidate.binding_basis,
-                binding_evidence_bbox=candidate.binding_evidence_bbox,
-            )
-            for candidate, region_id in m1_candidates_with_regions
-            if region_id is not None
         )
 
     def apply_completion(

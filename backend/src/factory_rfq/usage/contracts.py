@@ -12,6 +12,8 @@ from typing import Protocol
 class ModelOperation(StrEnum):
     INQUIRY_TEXT = "inquiry_text"
     DRAWING_VISION = "drawing_vision"
+    PART_SUMMARY = "part_summary"
+    PROFESSIONAL_REASONING = "professional_reasoning"
 
 
 class ModelCallStatus(StrEnum):

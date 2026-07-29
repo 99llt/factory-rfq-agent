@@ -13,6 +13,8 @@ const SESSION_KEY = "factory-rfq-owner-usage-token";
 const OPERATION_LABELS: Record<ModelOperation, string> = {
   inquiry_text: "询盘文字",
   drawing_vision: "图纸视觉",
+  part_summary: "零件摘要",
+  professional_reasoning: "专业推理",
 };
 
 function number(value: number): string {

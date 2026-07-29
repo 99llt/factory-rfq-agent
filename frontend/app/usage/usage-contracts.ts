@@ -1,6 +1,8 @@
 export type ModelOperation =
   | "inquiry_text"
-  | "drawing_vision";
+  | "drawing_vision"
+  | "part_summary"
+  | "professional_reasoning";
 
 export type ModelCallStatus = "succeeded" | "failed";
 

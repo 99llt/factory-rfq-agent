@@ -336,25 +336,14 @@ class _ValidM1EmptyVision(_EmptyVision):
 
 
 class _SelectiveM2Vision(_EmptyVision):
-    """M1 finishes the title block; M2 must read only the unresolved view."""
+    """M1 maps the page; M2 extracts facts from each manufacturing region."""
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
         if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
             return DrawingVisionCompletion(
                 model_id="vision-v1",
-                candidates=(
-                    DrawingVisionCandidate(
-                        kind=DrawingFactKind.DRAWING_NUMBER,
-                        value="LJ0124",
-                        visible_text="图号 LJ0124",
-                        page=1,
-                        normalized_bbox=(0.72, 0.82, 0.12, 0.04),
-                        confidence=0.97,
-                        region_type=DrawingRegionType.TITLE_BLOCK,
-                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
-                    ),
-                ),
+                candidates=(),
                 layout_regions=(
                     DrawingLayoutRegion(
                         region_type=DrawingRegionType.DRAWING_VIEW,
@@ -371,6 +360,22 @@ class _SelectiveM2Vision(_EmptyVision):
                         confidence=0.97,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
                         detail_scan_required=False,
+                    ),
+                ),
+            )
+        if image.planned_region is DrawingRegionType.TITLE_BLOCK:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.DRAWING_NUMBER,
+                        value="LJ0124",
+                        visible_text="图号 LJ0124",
+                        page=1,
+                        normalized_bbox=(0.2, 0.2, 0.4, 0.2),
+                        confidence=0.97,
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
                     ),
                 ),
             )
@@ -2031,7 +2036,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         self.assertTrue(normalized.layout_regions[0].detail_scan_required)
 
-    def test_m2_reads_only_regions_m1_marked_incomplete_and_skips_whole_page_audit(
+    def test_m1_maps_and_m2_reads_each_manufacturing_region_without_whole_page_audit(
         self,
     ) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
@@ -2065,11 +2070,12 @@ class DrawingIrPipelineTests(unittest.TestCase):
             ),
             1,
         )
-        self.assertFalse(
-            any(
+        self.assertEqual(
+            sum(
                 image.planned_region is DrawingRegionType.TITLE_BLOCK
                 for image in vision.images
-            )
+            ),
+            1,
         )
         self.assertNotIn(DrawingVisionExtractionMode.FACT_OMISSION_AUDIT, modes)
         self.assertNotIn(
@@ -2087,8 +2093,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
             for region in result.drawing_ir.pages[0].regions
             if region.region_type is DrawingRegionType.TITLE_BLOCK
         )
-        self.assertFalse(title_region.detail_scan_required)
-        self.assertFalse(
+        self.assertTrue(title_region.detail_scan_required)
+        self.assertTrue(
             any(
                 crop.region_id == title_region.id
                 for crop in result.drawing_ir.pages[0].crops
@@ -4897,6 +4903,38 @@ class DrawingIrPipelineTests(unittest.TestCase):
             prompt,
         )
         self.assertIn("layout_coverage_below_threshold", prompt)
+
+    def test_m1_layout_scout_is_map_only_and_keeps_a_small_output_budget(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+            extraction_mode=DrawingVisionExtractionMode.LAYOUT_SCOUT,
+        )
+
+        payload = _request_payload(
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.example/v1",
+                model_id="vision-v1",
+                api_profile=DrawingVisionApiProfile.KIMI_K2,
+            ),
+            page,
+        )
+
+        self.assertEqual(payload["max_completion_tokens"], 1_200)
+        messages = payload["messages"]
+        assert isinstance(messages, list)
+        prompt = messages[1]["content"][1]["text"]
+        self.assertIn("Build only a coarse page map", prompt)
+        self.assertIn("candidates=[]", prompt)
+        self.assertIn("Do not read or transcribe dimensions", prompt)
+        self.assertNotIn("normal fact contract", prompt)
 
     def test_shadow_ir_changes_the_image_before_retrying_a_provider_failure(
         self,

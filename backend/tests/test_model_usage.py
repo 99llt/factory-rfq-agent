@@ -216,6 +216,50 @@ class ModelUsageTests(unittest.TestCase):
         self.assertEqual(records[0].call.image_tokens, 2_500)
         self.assertEqual(records[0].call.correlation_ref, "drawing:task-001:page:1")
 
+    def test_jsonl_store_keeps_legacy_model_operations_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model-usage.jsonl"
+            path.write_text(
+                "\n".join(
+                    json.dumps(
+                        {
+                            "id": f"usage-legacy-{operation}",
+                            "occurred_at": self.now.isoformat(),
+                            "operation": operation,
+                            "provider": "api.deepseek.com",
+                            "model_id": "deepseek-v4-pro",
+                            "status": "succeeded",
+                            "input_tokens": 100,
+                            "output_tokens": 20,
+                            "text_input_tokens": None,
+                            "image_tokens": None,
+                            "cached_input_tokens": 0,
+                            "reasoning_tokens": 10,
+                            "usage_reported": True,
+                            "provider_request_id": f"{operation}-request-001",
+                            "correlation_ref": None,
+                        },
+                        separators=(",", ":"),
+                    )
+                    for operation in ("part_summary", "professional_reasoning")
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            records = JsonlModelUsageStore(
+                path,
+                clock=lambda: self.now,
+                id_factory=lambda: "unused",
+            ).list_records(since=self.now - timedelta(days=1))
+
+        self.assertEqual(len(records), 2)
+        self.assertIs(records[0].call.operation, ModelOperation.PART_SUMMARY)
+        self.assertIs(
+            records[1].call.operation,
+            ModelOperation.PROFESSIONAL_REASONING,
+        )
+
     def test_summary_combines_text_and_visual_without_double_counting(self) -> None:
         text_source = TrialWorkspaceUsageSource(
             _RunWorkspace(

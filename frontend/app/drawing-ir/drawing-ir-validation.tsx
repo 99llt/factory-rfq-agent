@@ -399,7 +399,11 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                   data-role={region.semantic_role}
                 >
                   {REGION_LABELS[region.region_type] ?? region.label}
-                  <small>{region.label} · {percent(region.confidence)}</small>
+                  <small>
+                    {region.classification_source === "local_reread"
+                      ? `粗扫：${REGION_LABELS[region.initial_region_type ?? "unknown"] ?? region.initial_region_type} → 局部重读：${REGION_LABELS[region.region_type] ?? region.region_type} · ${region.classification_evidence_refs.length} 项证据`
+                      : `${region.label} · ${percent(region.confidence)}`}
+                  </small>
                 </span>)}
               </div>
               <button
@@ -530,7 +534,9 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                 height: `${height * 100}%`,
               }}
             >
-              {region.label}
+              {region.classification_source === "local_reread"
+                ? `${REGION_LABELS[region.initial_region_type ?? "unknown"] ?? region.initial_region_type} → ${REGION_LABELS[region.region_type] ?? region.region_type}`
+                : region.label}
             </span>;
           })}
         </div>

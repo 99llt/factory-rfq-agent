@@ -28,6 +28,7 @@ from factory_rfq.drawing.ir import (
     DrawingIrMode,
     DrawingLayoutSemanticRole,
     DrawingLayoutSource,
+    DrawingRegionClassificationSource,
     DrawingRegionType,
     DrawingRelationType,
     DrawingRequirementKind,
@@ -306,6 +307,117 @@ class _PartialDynamicLayoutVision(_EmptyVision):
                 ),
             )
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _UnknownRegionReclassifiedVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.UNKNOWN,
+                        label="unclassified visible region",
+                        normalized_bbox=(0.02, 0.02, 0.96, 0.96),
+                        confidence=0.94,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        if image.planned_region is DrawingRegionType.UNKNOWN:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.WEIGHT,
+                        value="36.429 g",
+                        visible_text="Weight 36.429 g",
+                        page=1,
+                        normalized_bbox=(0.76, 0.82, 0.18, 0.05),
+                        confidence=0.96,
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _MixedUnknownRegionVision(_UnknownRegionReclassifiedVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.planned_region is not DrawingRegionType.UNKNOWN:
+            return super().analyze(image)
+        self.images.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.WEIGHT,
+                    value="36.429 g",
+                    visible_text="Weight 36.429 g",
+                    page=1,
+                    normalized_bbox=(0.74, 0.82, 0.20, 0.05),
+                    confidence=0.96,
+                    region_type=DrawingRegionType.TITLE_BLOCK,
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                ),
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.SURFACE_TREATMENT,
+                    value="hard anodized",
+                    visible_text="Hard anodized",
+                    page=1,
+                    normalized_bbox=(0.10, 0.72, 0.20, 0.05),
+                    confidence=0.94,
+                    region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                ),
+            ),
+        )
+
+
+class _InvalidUnknownRegionClassificationVision(_UnknownRegionReclassifiedVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.planned_region is not DrawingRegionType.UNKNOWN:
+            return super().analyze(image)
+        self.images.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.WEIGHT,
+                    value="36.429 g",
+                    visible_text="Weight 36.429 g",
+                    page=1,
+                    normalized_bbox=(0.74, 0.82, 0.20, 0.05),
+                    confidence=0.96,
+                    region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                ),
+            ),
+        )
+
+
+class _MissingUnknownRegionClassificationVision(_UnknownRegionReclassifiedVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.planned_region is not DrawingRegionType.UNKNOWN:
+            return super().analyze(image)
+        self.images.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.WEIGHT,
+                    value="36.429 g",
+                    visible_text="Weight 36.429 g",
+                    page=1,
+                    normalized_bbox=(0.74, 0.82, 0.20, 0.05),
+                    confidence=0.96,
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                ),
+            ),
+        )
 
 
 class _WholePageScoutOnlyVision(_EmptyVision):
@@ -713,6 +825,7 @@ class _TargetedOmissionVision(_EmptyVision):
                         page=1,
                         normalized_bbox=(0.05, 0.05, 0.9, 0.6),
                         confidence=0.93,
+                        region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
                         semantic_role=(DrawingVisionSemanticRole.MANUFACTURING_FACT),
                     ),
                 ),
@@ -1075,6 +1188,185 @@ def _task() -> DrawingAnalysisTask:
 
 
 class DrawingIrPipelineTests(unittest.TestCase):
+    def test_shadow_ir_reclassifies_a_clear_unknown_region_from_local_evidence(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_UnknownRegionReclassifiedVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-reclassified-unknown-region",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        observation = next(
+            item
+            for item in result.drawing_ir.observations
+            if item.kind is DrawingFactKind.WEIGHT
+        )
+        self.assertIs(observation.region_type, DrawingRegionType.TITLE_BLOCK)
+        self.assertIsNotNone(observation.region_id)
+        assert observation.region_id is not None
+        region = next(
+            item for item in page_plan.regions if item.id == observation.region_id
+        )
+        self.assertIs(region.region_type, DrawingRegionType.TITLE_BLOCK)
+        self.assertIs(region.initial_region_type, DrawingRegionType.UNKNOWN)
+        self.assertIs(
+            region.classification_source,
+            DrawingRegionClassificationSource.LOCAL_REREAD,
+        )
+        self.assertIn(observation.evidence_ref, region.classification_evidence_refs)
+        crop = next(item for item in page_plan.crops if item.region_id == region.id)
+        self.assertIs(crop.purpose, DrawingRegionType.TITLE_BLOCK)
+        self.assertEqual(crop.processing_status.value, "processed")
+
+    def test_shadow_ir_keeps_a_mixed_unknown_region_pending(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_MixedUnknownRegionVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-mixed-unknown-region",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(
+            {region.region_type for region in page_plan.regions},
+            {DrawingRegionType.UNKNOWN},
+        )
+        observations = {
+            item.kind: item for item in result.drawing_ir.observations
+        }
+        self.assertIs(
+            observations[DrawingFactKind.WEIGHT].region_type,
+            DrawingRegionType.TITLE_BLOCK,
+        )
+        self.assertIs(
+            observations[DrawingFactKind.SURFACE_TREATMENT].region_type,
+            DrawingRegionType.TECHNICAL_REQUIREMENTS,
+        )
+        self.assertTrue(
+            all(item.normalized_bbox is not None for item in observations.values())
+        )
+        self.assertTrue(
+            all(
+                item.evidence_ref and item.evidence_ref in item.evidence_refs
+                for item in observations.values()
+            )
+        )
+
+    def test_shadow_ir_rejects_a_field_region_type_mismatch(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_InvalidUnknownRegionClassificationVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-invalid-unknown-region-classification",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        assert result.drawing_ir is not None
+        observation = next(
+            item
+            for item in result.drawing_ir.observations
+            if item.kind is DrawingFactKind.WEIGHT
+        )
+        self.assertIs(observation.region_type, DrawingRegionType.UNKNOWN)
+        self.assertEqual(
+            {region.region_type for region in result.drawing_ir.pages[0].regions},
+            {DrawingRegionType.UNKNOWN},
+        )
+
+    def test_shadow_ir_keeps_a_missing_region_type_pending_with_evidence(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_MissingUnknownRegionClassificationVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-missing-unknown-region-classification",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        assert result.drawing_ir is not None
+        observation = next(
+            item
+            for item in result.drawing_ir.observations
+            if item.kind is DrawingFactKind.WEIGHT
+        )
+        self.assertIs(observation.region_type, DrawingRegionType.UNKNOWN)
+        self.assertIsNotNone(observation.normalized_bbox)
+        self.assertTrue(observation.evidence_ref)
+        self.assertIn(observation.evidence_ref, observation.evidence_refs)
+        region = result.drawing_ir.pages[0].regions[0]
+        self.assertIs(region.region_type, DrawingRegionType.UNKNOWN)
+        self.assertIs(
+            region.classification_source,
+            DrawingRegionClassificationSource.INITIAL_LAYOUT,
+        )
+        self.assertEqual(region.classification_evidence_refs, ())
+
     def test_shadow_pipeline_uses_the_dynamic_layout_map_before_regional_extraction(
         self,
     ) -> None:
@@ -2347,6 +2639,44 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         page_plan = result.drawing_ir.pages[0]
         self.assertEqual(page_plan.omission_audit_candidate_count, 1)
+        recovered_observation = next(
+            item
+            for item in result.drawing_ir.observations
+            if item.kind is DrawingFactKind.SURFACE_TREATMENT
+        )
+        self.assertIs(
+            recovered_observation.region_type,
+            DrawingRegionType.TECHNICAL_REQUIREMENTS,
+        )
+        assert recovered_observation.region_id is not None
+        recovered_region = next(
+            item
+            for item in page_plan.regions
+            if item.id == recovered_observation.region_id
+        )
+        self.assertIs(
+            recovered_region.region_type,
+            DrawingRegionType.TECHNICAL_REQUIREMENTS,
+        )
+        self.assertIs(
+            recovered_region.initial_region_type,
+            DrawingRegionType.UNKNOWN,
+        )
+        self.assertIs(
+            recovered_region.classification_source,
+            DrawingRegionClassificationSource.LOCAL_REREAD,
+        )
+        self.assertIn(
+            recovered_observation.evidence_ref,
+            recovered_region.classification_evidence_refs,
+        )
+        recovered_crop = next(
+            item for item in page_plan.crops if item.region_id == recovered_region.id
+        )
+        self.assertIs(
+            recovered_crop.purpose,
+            DrawingRegionType.TECHNICAL_REQUIREMENTS,
+        )
         targeted = [
             item
             for item in vision.images
@@ -2592,7 +2922,8 @@ class DrawingIrPipelineTests(unittest.TestCase):
             vision.region_attempts[DrawingRegionType.TITLE_BLOCK],
             2,
         )
-        self.assertEqual(vision.region_attempts[None], 3)
+        self.assertEqual(vision.region_attempts[None], 2)
+        self.assertEqual(vision.region_attempts[DrawingRegionType.UNKNOWN], 1)
         assert result.drawing_ir is not None
         page_plan = result.drawing_ir.pages[0]
         crop_by_purpose = {item.purpose: item for item in page_plan.crops}
@@ -2937,6 +3268,36 @@ class DrawingIrPipelineTests(unittest.TestCase):
             prompt,
         )
         self.assertIn("unknown_field is invalid", prompt)
+
+    def test_unknown_crop_requests_evidence_bounded_region_classification(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+            planned_region=DrawingRegionType.UNKNOWN,
+        )
+
+        payload = _request_payload(
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.example/v1",
+                model_id="vision-v1",
+            ),
+            page,
+        )
+
+        self.assertEqual(payload["max_completion_tokens"], 2_400)
+        messages = payload["messages"]
+        assert isinstance(messages, list)
+        prompt = messages[1]["content"][1]["text"]
+        self.assertIn("Classify each candidate's region_type", prompt)
+        self.assertIn("only when the visible content and layout support", prompt)
+        self.assertIn("otherwise keep it unknown", prompt)
 
     def test_shadow_ir_changes_the_image_before_retrying_a_provider_failure(
         self,

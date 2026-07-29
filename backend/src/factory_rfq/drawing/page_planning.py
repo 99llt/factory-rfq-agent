@@ -21,6 +21,7 @@ from .ir import (
     DrawingPageQuality,
     DrawingPageQualityStatus,
     DrawingRegion,
+    DrawingRegionClassificationSource,
     DrawingRegionType,
     NormalizedBbox,
 )
@@ -91,6 +92,77 @@ def refine_page_plan(
         # hints may refine the inspectable layout after extraction, but must not
         # create new "planned" crops that were never sent to the provider.
         crops=plan.crops,
+    )
+
+
+def reclassify_unknown_region_from_local_evidence(
+    plan: DrawingPagePlan,
+    *,
+    source_region: NormalizedBbox,
+    region_type: DrawingRegionType,
+    confidence: float,
+    evidence_refs: tuple[str, ...],
+) -> DrawingPagePlan:
+    """Apply one unanimous local reread while preserving the coarse classification."""
+
+    if (
+        region_type is DrawingRegionType.UNKNOWN
+        or not 0 <= confidence <= 1
+        or not evidence_refs
+    ):
+        return plan
+    matched_regions = tuple(
+        region
+        for region in plan.regions
+        if region.region_type is DrawingRegionType.UNKNOWN
+        and region.normalized_bbox == source_region
+    )
+    matched_crops = tuple(
+        crop
+        for crop in plan.crops
+        if crop.purpose is DrawingRegionType.UNKNOWN
+        and crop.normalized_bbox == source_region
+    )
+    if not matched_regions or not matched_crops:
+        return plan
+    was_layout_unassigned = any(
+        region.semantic_role is DrawingLayoutSemanticRole.UNKNOWN
+        for region in matched_regions
+    )
+    return replace(
+        plan,
+        regions=tuple(
+            replace(
+                region,
+                region_type=region_type,
+                confidence=min(region.confidence, confidence),
+                label=f"{region_type.value} (local reread)",
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                initial_region_type=DrawingRegionType.UNKNOWN,
+                classification_source=(
+                    DrawingRegionClassificationSource.LOCAL_REREAD
+                ),
+                classification_evidence_refs=evidence_refs,
+            )
+            if region in matched_regions
+            else region
+            for region in plan.regions
+        ),
+        crops=tuple(
+            replace(crop, purpose=region_type)
+            if crop in matched_crops
+            else crop
+            for crop in plan.crops
+        ),
+        issue_codes=tuple(
+            dict.fromkeys(
+                (*plan.issue_codes, "drawing_region_reclassified_from_evidence")
+            )
+        ),
+        layout_unassigned_region_count=max(
+            0,
+            plan.layout_unassigned_region_count - int(was_layout_unassigned),
+        ),
     )
 
 

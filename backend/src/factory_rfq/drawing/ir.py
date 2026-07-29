@@ -66,6 +66,11 @@ class DrawingLayoutSource(StrEnum):
     VISION = "vision"
 
 
+class DrawingRegionClassificationSource(StrEnum):
+    INITIAL_LAYOUT = "initial_layout"
+    LOCAL_REREAD = "local_reread"
+
+
 class DrawingLayoutSemanticRole(StrEnum):
     MANUFACTURING = "manufacturing"
     DOCUMENT_CONTROL = "document_control"
@@ -173,6 +178,11 @@ class DrawingRegion:
     label: str
     source: DrawingLayoutSource = DrawingLayoutSource.DETERMINISTIC_FALLBACK
     semantic_role: DrawingLayoutSemanticRole = DrawingLayoutSemanticRole.UNKNOWN
+    initial_region_type: DrawingRegionType | None = None
+    classification_source: DrawingRegionClassificationSource = (
+        DrawingRegionClassificationSource.INITIAL_LAYOUT
+    )
+    classification_evidence_refs: tuple[str, ...] = ()
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -181,6 +191,21 @@ class DrawingRegion:
             raise ValueError("Drawing regions require identity, attachment and label.")
         if self.page < 1 or not 0 <= self.confidence <= 1:
             raise ValueError("Drawing region page or confidence is invalid.")
+        if self.classification_source is DrawingRegionClassificationSource.LOCAL_REREAD:
+            if (
+                self.initial_region_type is None
+                or self.initial_region_type is self.region_type
+                or not self.classification_evidence_refs
+            ):
+                raise ValueError(
+                    "Locally reclassified regions require an initial type and evidence."
+                )
+        elif self.initial_region_type is not None or self.classification_evidence_refs:
+            raise ValueError(
+                "Initial-layout regions cannot carry reclassification history."
+            )
+        if any(not item.strip() for item in self.classification_evidence_refs):
+            raise ValueError("Drawing region classification evidence cannot be empty.")
         _validate_bbox(self.normalized_bbox)
 
 
@@ -751,6 +776,15 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "label": region.label,
                         "source": region.source.value,
                         "semantic_role": region.semantic_role.value,
+                        "initial_region_type": (
+                            region.initial_region_type.value
+                            if region.initial_region_type is not None
+                            else None
+                        ),
+                        "classification_source": region.classification_source.value,
+                        "classification_evidence_refs": list(
+                            region.classification_evidence_refs
+                        ),
                         "schema_version": region.schema_version,
                     }
                     for region in page.regions
@@ -1086,6 +1120,18 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 ),
                 semantic_role=DrawingLayoutSemanticRole(
                     str(item.get("semantic_role", "unknown"))
+                ),
+                initial_region_type=(
+                    DrawingRegionType(str(item["initial_region_type"]))
+                    if item.get("initial_region_type") is not None
+                    else None
+                ),
+                classification_source=DrawingRegionClassificationSource(
+                    str(item.get("classification_source", "initial_layout"))
+                ),
+                classification_evidence_refs=tuple(
+                    str(reference)
+                    for reference in item.get("classification_evidence_refs", ())
                 ),
                 schema_version=str(
                     item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)

@@ -42,6 +42,35 @@ _TOLERANCE_FACTS = frozenset(
         DrawingFactKind.GEOMETRIC_TOLERANCE,
     }
 )
+_VIEW_FACTS = frozenset(
+    {
+        DrawingFactKind.THREAD,
+        DrawingFactKind.DIMENSIONAL_TOLERANCE,
+        DrawingFactKind.GEOMETRIC_TOLERANCE,
+        DrawingFactKind.SURFACE_ROUGHNESS,
+        DrawingFactKind.UNRESOLVED_ANNOTATION,
+    }
+)
+_REGION_FACT_KINDS = {
+    DrawingRegionType.TITLE_BLOCK: _TITLE_FACTS,
+    DrawingRegionType.TECHNICAL_REQUIREMENTS: _TECHNICAL_FACTS,
+    DrawingRegionType.GENERAL_TOLERANCE: frozenset(
+        {DrawingFactKind.GENERAL_TOLERANCE}
+    ),
+    DrawingRegionType.DRAWING_VIEW: _VIEW_FACTS,
+    DrawingRegionType.DIMENSION_CLUSTER: _VIEW_FACTS,
+}
+
+
+def region_type_accepts_fact(
+    region_type: DrawingRegionType,
+    fact_kind: DrawingFactKind,
+) -> bool:
+    """Validate an observed field against drawing-region semantics, not prompt policy."""
+
+    if region_type is DrawingRegionType.UNKNOWN:
+        return True
+    return fact_kind in _REGION_FACT_KINDS[region_type]
 
 
 def build_drawing_observations(

@@ -79,11 +79,13 @@ from .ir import (
 )
 from .ir_pipeline import DrawingIrPipeline
 from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
+from .observations import region_type_accepts_fact
 from .page_planning import (
     apply_dynamic_layout,
     mark_layout_fallback,
     mark_layout_unreadable,
     plan_drawing_page,
+    reclassify_unknown_region_from_local_evidence,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -1569,8 +1571,9 @@ def _request_payload(
         "watermarks are document_control and never manufacturing facts. confidence means "
         "only confidence that the visible text was "
         "read correctly; it must not include confidence about which physical feature owns "
-        "the annotation. For thread, dimension, tolerance, roughness and surface-treatment "
-        "candidates also return optional region_type, feature_type, feature_label and "
+        "the annotation. For every candidate in an unclassified crop, and for thread, "
+        "dimension, tolerance, roughness and surface-treatment candidates in other "
+        "crops, also return region_type plus optional feature_type, feature_label and "
         "binding_confidence, binding_basis and binding_evidence_bbox. region_type must "
         "be one of drawing_view, dimension_cluster, "
         "title_block, technical_requirements, general_tolerance or unknown. feature_type "
@@ -1740,8 +1743,12 @@ def _planned_region_prompt(region: DrawingRegionType) -> str:
             "and do not calculate or apply default tolerances. "
         ),
         DrawingRegionType.UNKNOWN: (
-            "This image is an unclassified crop. Extract only explicitly visible facts "
-            "and keep region_type unknown. "
+            "This image is an unclassified crop. Extract only explicitly visible facts. "
+            "Classify each candidate's region_type as title_block, "
+            "technical_requirements, general_tolerance, drawing_view or "
+            "dimension_cluster only when the visible content and layout support that "
+            "classification; otherwise keep it unknown. Do not infer manufacturing "
+            "meaning to classify the region. "
         ),
     }[region]
 
@@ -3606,6 +3613,12 @@ def _process_shadow_page_extractions(
             elapsed_ms=result.elapsed_ms,
             retry_strategy=result.retry_strategy,
         )
+        plan = _reclassify_unknown_extraction(
+            plan,
+            planned_region=result.planned_region,
+            source_region=result.extraction_page.source_region,
+            candidates=manufacturing,
+        )
         return completion
 
     plan = _prepare_m2_extraction_plan(
@@ -3702,7 +3715,7 @@ def _process_shadow_page_extractions(
                 _crop(
                     page,
                     target.crop.normalized_bbox,
-                    planned_region=None,
+                    planned_region=DrawingRegionType.UNKNOWN,
                 ),
                 extraction_mode=(DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION),
             ),
@@ -3734,6 +3747,19 @@ def _process_shadow_page_extractions(
             result.completion,
             result.extraction_page,
             planned_region=None,
+        )
+        completion = replace(
+            completion,
+            candidates=tuple(
+                replace(
+                    candidate,
+                    region_type=_candidate_region_type_for_crop(
+                        candidate,
+                        DrawingRegionType.UNKNOWN,
+                    ),
+                )
+                for candidate in completion.candidates
+            ),
         )
         manufacturing = _manufacturing_candidates(
             completion,
@@ -3790,6 +3816,12 @@ def _process_shadow_page_extractions(
             failure_code=None,
             elapsed_ms=result.elapsed_ms,
             retry_strategy=result.retry_strategy,
+        )
+        plan = _reclassify_unknown_extraction(
+            plan,
+            planned_region=DrawingRegionType.UNKNOWN,
+            source_region=target.crop.normalized_bbox,
+            candidates=manufacturing,
         )
     return facts, issues, agreed_fields, tuple(hints), plan
 
@@ -4597,7 +4629,10 @@ def _completion_on_full_page(
                     parent,
                     candidate.normalized_bbox,
                 ),
-                region_type=planned_region,
+                region_type=_candidate_region_type_for_crop(
+                    candidate,
+                    planned_region,
+                ),
                 binding_evidence_bbox=(
                     _map_crop_bbox(parent, candidate.binding_evidence_bbox)
                     if candidate.binding_evidence_bbox is not None
@@ -4631,6 +4666,66 @@ def _completion_on_full_page(
             )
             for region in completion.omission_regions
         ),
+    )
+
+
+def _candidate_region_type_for_crop(
+    candidate: DrawingVisionCandidate,
+    planned_region: DrawingRegionType | None,
+) -> DrawingRegionType | None:
+    if planned_region is None:
+        return candidate.region_type
+    if planned_region is not DrawingRegionType.UNKNOWN:
+        return planned_region
+    candidate_region = candidate.region_type
+    if candidate_region is None or candidate_region is DrawingRegionType.UNKNOWN:
+        return DrawingRegionType.UNKNOWN
+    if not region_type_accepts_fact(candidate_region, candidate.kind):
+        return DrawingRegionType.UNKNOWN
+    return candidate_region
+
+
+def _reclassify_unknown_extraction(
+    plan: DrawingPagePlan,
+    *,
+    planned_region: DrawingRegionType | None,
+    source_region: tuple[float, float, float, float] | None,
+    candidates: tuple[DrawingVisionCandidate, ...],
+) -> DrawingPagePlan:
+    if (
+        planned_region is not DrawingRegionType.UNKNOWN
+        or source_region is None
+        or not candidates
+    ):
+        return plan
+    inferred_types = {candidate.region_type for candidate in candidates}
+    if (
+        len(inferred_types) != 1
+        or None in inferred_types
+        or DrawingRegionType.UNKNOWN in inferred_types
+    ):
+        return plan
+    inferred = next(iter(inferred_types))
+    assert isinstance(inferred, DrawingRegionType)
+    evidence_refs = tuple(
+        dict.fromkeys(
+            DrawingEvidence(
+                attachment_id=plan.attachment_id,
+                attachment_sha256=plan.attachment_sha256,
+                page=plan.page,
+                text=candidate.visible_text,
+                kind=DrawingEvidenceKind.VISION_REGION,
+                normalized_bbox=candidate.normalized_bbox,
+            ).ref
+            for candidate in candidates
+        )
+    )
+    return reclassify_unknown_region_from_local_evidence(
+        plan,
+        source_region=source_region,
+        region_type=inferred,
+        confidence=min(candidate.confidence for candidate in candidates),
+        evidence_refs=evidence_refs,
     )
 
 

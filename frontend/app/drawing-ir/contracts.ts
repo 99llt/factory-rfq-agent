@@ -36,6 +36,9 @@ export interface DrawingPagePlan {
     label: string;
     source: "deterministic_fallback" | "vision";
     semantic_role: "manufacturing" | "document_control" | "unknown";
+    initial_region_type: string | null;
+    classification_source: "initial_layout" | "local_reread";
+    classification_evidence_refs: string[];
   }>;
   whole_page_ref: string;
   crops: Array<{

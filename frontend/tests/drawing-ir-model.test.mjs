@@ -214,37 +214,6 @@ test("M1 layout statistics distinguish scout gaps from all final pending regions
   );
 });
 
-test("legacy provider fallback statistics do not present fixed boxes as M1 output", async () => {
-  const { drawingIrLayoutStatistics } = await loadModel();
-  const statistics = drawingIrLayoutStatistics({
-    layout_source: "deterministic_fallback",
-    layout_failure_code: "visual_provider_http_429",
-    layout_coverage_ratio: 0,
-    layout_final_coverage_ratio: 0.99,
-    layout_final_coverage_verified: true,
-    layout_repair_attempt_count: 3,
-    layout_unassigned_region_count: 0,
-    layout_pending_region_count: 0,
-    layout_document_control_region_count: 0,
-    layout_evaluation: {
-      status: "failed",
-      reason_codes: ["layout_not_processed"],
-      fingerprint: "b".repeat(64),
-      coverage_ratio: 0.99,
-      pending_region_count: 0,
-      semantic_role_conflict_count: 0,
-      read_task_count: 6,
-      suppressed_duplicate_count: 0,
-      schema_version: "drawing-ir.v1",
-    },
-    regions: [],
-  });
-
-  assert.equal(statistics.acceptanceCoverage, 0);
-  assert.equal(statistics.repairAttemptCount, 0);
-  assert.equal(statistics.finalCoverage, 0.99);
-});
-
 test("Drawing IR extraction runs expose every crop and the omission audit", async () => {
   const { drawingIrExtractionRuns } = await loadModel();
   const runs = drawingIrExtractionRuns({

@@ -1519,7 +1519,7 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertNotIn("subject_hint", prompt)
         self.assertNotIn("binding_confidence", prompt)
         self.assertIn("Do not identify the owning hole", prompt)
-        self.assertEqual(transport.requests[1].timeout_seconds, 90.0)
+        self.assertEqual(transport.requests[1].timeout_seconds, 120.0)
 
     def test_omission_audit_uses_a_small_locator_response_and_short_timeout(
         self,

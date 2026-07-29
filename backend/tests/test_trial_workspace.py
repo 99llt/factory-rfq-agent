@@ -1717,6 +1717,116 @@ class TrialWorkspacePendingDrawingTests(unittest.TestCase):
         self.assertEqual(restored.review_items, ())
         self.assertEqual(restored.schema_version, 1)
 
+    def test_legacy_grouped_dimension_decision_replays_against_raw_candidates(
+        self,
+    ) -> None:
+        store = InMemoryTrialEventStore()
+        workspace = self.make_workspace(store)
+        attachment = _pending_attachment()
+        receipt = self.receive_pending(
+            workspace,
+            attachment,
+            source_message_id="source-legacy-grouped-review",
+        )
+        candidates = tuple(
+            DrawingReviewCandidateSnapshot(
+                id=f"fact-coordination-candidate:{suffix}",
+                value=value,
+                confidence=0.9,
+                subject_ref=f"drawing-review-subject:{suffix}",
+                subject_status="confirmed",
+            )
+            for suffix, value in (
+                ("dimension-a", "dimension text cluster | nominal 5.1"),
+                ("dimension-b", "dimension text cluster | nominal 23.9"),
+                ("dimension-c", "dimension text cluster | nominal 42"),
+            )
+        )
+        snapshot = DrawingAnalysisSnapshot(
+            attachment_id=attachment.id,
+            attachment_sha256=attachment.sha256,
+            disposition="review_required",
+            facts=(),
+            blocker_codes=("drawing_fact_scope_uncertain",),
+            parser_version="fixture-v2",
+            review_items=(
+                DrawingReviewItemSnapshot(
+                    id="drawing-review-item:raw-unresolved-dimensions",
+                    review_type=DrawingReviewType.UNCERTAIN,
+                    code="drawing_fact_scope_uncertain",
+                    severity="warning",
+                    affected_field="unresolved_annotation",
+                    candidates=candidates,
+                    relation="scope_uncertain",
+                    resolution_mode="choose_one",
+                ),
+            ),
+        )
+        self.settle_initial(
+            workspace,
+            message_id=receipt.message_id,
+            analyses=(snapshot,),
+        )
+        revision = workspace.drawing_analysis_revisions_for_message(
+            receipt.message_id
+        )[-1]
+        accepted = candidates[:2]
+        store.append(
+            (
+                StoredTrialEvent(
+                    kind="drawing_review_decided",
+                    occurred_at=NOW,
+                    payload_json=json.dumps(
+                        {
+                            "id": "legacy-grouped-decision",
+                            "command_id": "legacy-grouped-command",
+                            "message_id": receipt.message_id,
+                            "review_item_id": (
+                                "drawing-review-item-grouped:legacy-test"
+                            ),
+                            "action": "accept_candidates",
+                            "decided_by": "owner-001",
+                            "candidate_id": None,
+                            "resolved_value": None,
+                            "subject_ref": None,
+                            "accepted_candidates": [
+                                {
+                                    "candidate_id": candidate.id,
+                                    "subject_ref": candidate.subject_ref,
+                                    "subject_label": None,
+                                    "candidate_value": candidate.value,
+                                }
+                                for candidate in accepted
+                            ],
+                            "note": "legacy grouped decision",
+                            "supersedes_decision_id": None,
+                            "analysis_revision_id": revision.id,
+                            "inherited_from_decision_id": None,
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    ),
+                ),
+            )
+        )
+
+        replayed = self.make_workspace(store)
+        decisions = replayed.drawing_review_decisions(
+            "drawing-review-item-grouped:legacy-test",
+            message_id=receipt.message_id,
+        )
+
+        self.assertEqual(len(decisions), 1)
+        self.assertEqual(
+            decisions[0].review_item_id,
+            "drawing-review-item-grouped:legacy-test",
+        )
+        self.assertEqual(
+            tuple(item.candidate_id for item in decisions[0].accepted_candidates),
+            tuple(item.id for item in accepted),
+        )
+
     def complete_work(
         self,
         workspace: TrialWorkspace,

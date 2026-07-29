@@ -5447,6 +5447,30 @@ def _find_drawing_review_item(
         if item.id == review_item_id
     )
     if not matches:
+        if (
+            review_item_id.startswith("drawing-review-item-grouped:legacy-")
+            and candidate_ids
+        ):
+            containing = tuple(
+                item
+                for analysis in revision.analyses
+                for item in drawing_review_items(analysis)
+                if candidate_ids <= {candidate.id for candidate in item.candidates}
+            )
+            if len(containing) == 1:
+                selected = containing[0]
+                return replace(
+                    selected,
+                    id=review_item_id,
+                    affected_field="dimensional_tolerance",
+                    relation="scope_uncertain",
+                    resolution_mode="accept_candidates",
+                    candidates=tuple(
+                        candidate
+                        for candidate in selected.candidates
+                        if candidate.id in candidate_ids
+                    ),
+                )
         raise KeyError(review_item_id)
     if len(matches) > 1:
         raise ValueError("drawing review item identity is not unique on the message")

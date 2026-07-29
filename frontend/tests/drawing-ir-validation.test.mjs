@@ -24,6 +24,9 @@ test("locally reclassified regions show coarse and reread provenance", async () 
   assert.match(source, /classification_source === "local_reread"/);
   assert.match(source, /粗扫：/);
   assert.match(source, /局部重读：/);
+  assert.match(source, /initial_semantic_role/);
+  assert.match(source, /制造信息/);
+  assert.match(source, /角色待定/);
   assert.match(source, /classification_evidence_refs\.length/);
 });
 
@@ -35,13 +38,16 @@ test("M1.1 page map exposes truthful final statistics and an acceptance signal",
   const source = await readFile(componentUrl, "utf8");
 
   assert.match(source, /粗扫覆盖/);
-  assert.match(source, /最终覆盖/);
+  assert.match(source, /降级框覆盖/);
   assert.match(source, /当前待定/);
   assert.match(source, /粗扫待定/);
   assert.match(source, /文控/);
   assert.match(source, /M1\.1 统计一致/);
+  assert.match(source, /固定降级框统计一致（不代表 M1 通过）/);
   assert.match(source, /M1\.1 统计未验证，本页不能通过/);
   assert.match(source, /M1\.1 统计不一致，本页不能通过/);
+  assert.match(source, /模型请求/);
+  assert.doesNotMatch(source, /粗扫 \{page\.layout_attempt_count\} 次/);
 });
 
 test("M1.5 page map exposes one final verdict with actionable reasons", async () => {

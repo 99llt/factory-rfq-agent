@@ -6,6 +6,7 @@ import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
 from io import BytesIO
+from unittest.mock import patch
 
 from PIL import Image, ImageDraw
 
@@ -52,9 +53,12 @@ from factory_rfq.drawing.vision import (
     DrawingVisionConfig,
     DrawingVisionExtractionMode,
     DrawingVisionProviderError,
+    DrawingVisionProviderHttpError,
     DrawingVisionSemanticRole,
     EvidenceVerifiedDrawingPackageProcessor,
     RenderedDrawingPage,
+    _analyze_extraction,
+    _analyze_extractions_parallel,
     _completion,
     _completion_on_full_page,
     _request_payload,
@@ -1213,6 +1217,24 @@ class _MixedSemanticRoleRepairVision(_EmptyVision):
                     ),
                 ),
             )
+        if image.planned_region is DrawingRegionType.UNKNOWN:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.MATERIAL,
+                        value="HPb59-1",
+                        visible_text="材料 HPb59-1",
+                        page=1,
+                        normalized_bbox=(0.10, 0.20, 0.30, 0.08),
+                        confidence=0.96,
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        semantic_role=(
+                            DrawingVisionSemanticRole.MANUFACTURING_FACT
+                        ),
+                    ),
+                ),
+            )
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
@@ -1363,6 +1385,49 @@ class _RetryWithChangedImageVision(_EmptyVision):
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
+class _MisclassifiedNamedRegionVision(_EmptyVision):
+    def __init__(self, *, region_confidence: float = 0.97) -> None:
+        super().__init__()
+        self.region_confidence = region_confidence
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="粗扫误判的标题栏",
+                        normalized_bbox=(0.02, 0.02, 0.96, 0.96),
+                        confidence=0.94,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        if image.planned_region is DrawingRegionType.TITLE_BLOCK:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.TECHNICAL_NOTE,
+                        value="未注倒角 C0.5",
+                        visible_text="未注倒角 C0.5",
+                        page=1,
+                        normalized_bbox=(0.10, 0.20, 0.30, 0.08),
+                        confidence=0.97,
+                        region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                        region_confidence=self.region_confidence,
+                        semantic_role=(
+                            DrawingVisionSemanticRole.MANUFACTURING_FACT
+                        ),
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
 class _RetryLayoutWithChangedImageVision(_EmptyVision):
     def __init__(self) -> None:
         super().__init__()
@@ -1386,6 +1451,29 @@ class _RetryLayoutWithChangedImageVision(_EmptyVision):
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
                     ),
                 ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _RateLimitedLayoutVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode in {
+            DrawingVisionExtractionMode.LAYOUT_SCOUT,
+            DrawingVisionExtractionMode.LAYOUT_REPAIR,
+        }:
+            raise DrawingVisionProviderHttpError(429)
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _RateLimitedThenSuccessfulVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if len(self.images) == 1:
+            raise DrawingVisionProviderHttpError(
+                429,
+                provider_error_type="rate_limit_reached_error",
+                retry_after_seconds=9,
             )
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
@@ -1884,7 +1972,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertTrue(page_plan.layout_final_coverage_verified)
 
-    def test_shadow_layout_repairs_a_drawing_identity_region_once(self) -> None:
+    def test_shadow_layout_defers_soft_uncertainty_to_local_extraction(self) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
         page = RenderedDrawingPage(
             attachment_id="attachment-1",
@@ -1903,7 +1991,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             ir_mode=DrawingIrMode.SHADOW,
         ).process(
             _task(),
-            report_id="report-layout-repair",
+            report_id="report-layout-soft-uncertainty",
             completed_at=NOW,
         )
 
@@ -1911,23 +1999,16 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(result.issues, ())
         assert result.drawing_ir is not None
         page_plan = result.drawing_ir.pages[0]
-        self.assertEqual(page_plan.layout_repair_attempt_count, 1)
-        self.assertIn("drawing_layout_repair_applied", page_plan.issue_codes)
-        title = next(
-            region
-            for region in page_plan.regions
-            if region.region_type is DrawingRegionType.TITLE_BLOCK
+        self.assertEqual(page_plan.layout_repair_attempt_count, 0)
+        self.assertNotIn("drawing_layout_repair_applied", page_plan.issue_codes)
+        self.assertEqual(
+            page_plan.layout_evaluation.status.value,
+            "needs_review",
         )
-        self.assertIs(
-            title.semantic_role,
-            DrawingLayoutSemanticRole.MANUFACTURING,
-        )
-        self.assertFalse(
+        self.assertTrue(
             any(
-                region.label == "图号标注区"
-                and region.semantic_role
-                is DrawingLayoutSemanticRole.DOCUMENT_CONTROL
-                for region in page_plan.regions
+                image.planned_region is DrawingRegionType.UNKNOWN
+                for image in vision.images
             )
         )
         self.assertEqual(
@@ -1939,7 +2020,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
                 }
                 for image in vision.images
             ),
-            2,
+            1,
         )
 
     def test_legacy_page_payload_derives_new_layout_counts(self) -> None:
@@ -2096,6 +2177,93 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertEqual(page_plan.omission_audit_status.value, "deferred")
 
+    def test_rate_limited_layout_does_not_run_semantic_repair_after_transport_retries(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _RateLimitedLayoutVision()
+
+        with patch("factory_rfq.drawing.vision.time.sleep"):
+            result = EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=_StaticProcessor(baseline),
+                renderer=_StaticRenderer(page),
+                vision=vision,
+                ir_mode=DrawingIrMode.SHADOW,
+            ).process(
+                _task(),
+                report_id="report-rate-limited-layout",
+                completed_at=NOW,
+            )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.layout_attempt_count, 3)
+        self.assertEqual(page_plan.layout_repair_attempt_count, 0)
+        self.assertEqual(
+            page_plan.layout_failure_code,
+            "visual_provider_http_429",
+        )
+        self.assertEqual(page_plan.layout_evaluation.status.value, "failed")
+        self.assertEqual(page_plan.layout_evaluation.coverage_ratio, 0)
+        self.assertFalse(
+            any(image.planned_region is not None for image in vision.images)
+        )
+
+    def test_rate_limit_retry_waits_without_downscaling_the_drawing(self) -> None:
+        vision = _RateLimitedThenSuccessfulVision()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+            extraction_mode=DrawingVisionExtractionMode.LAYOUT_SCOUT,
+        )
+
+        with patch("factory_rfq.drawing.vision.time.sleep") as sleep:
+            result = _analyze_extraction(vision, page, None)
+
+        self.assertEqual(result.attempts, 2)
+        sleep.assert_called_once_with(9)
+        self.assertEqual(vision.images[0].png_bytes, vision.images[1].png_bytes)
+        self.assertEqual(vision.images[0].width, vision.images[1].width)
+        self.assertEqual(vision.images[0].height, vision.images[1].height)
+        self.assertEqual(result.retry_strategy, "rate_limit_backoff")
+
+    def test_parallel_region_rate_limit_waits_once_without_downscaling(self) -> None:
+        vision = _RateLimitedThenSuccessfulVision()
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+            planned_region=DrawingRegionType.DIMENSION_CLUSTER,
+        )
+
+        with patch("factory_rfq.drawing.vision.time.sleep") as sleep:
+            results = _analyze_extractions_parallel(
+                vision,
+                ((page, DrawingRegionType.DIMENSION_CLUSTER),),
+                heartbeat=None,
+            )
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0].attempts, 2)
+        sleep.assert_called_once_with(9)
+        self.assertEqual(vision.images[0].png_bytes, vision.images[1].png_bytes)
+        self.assertEqual(results[0].retry_strategy, "rate_limit_backoff")
+
     def test_vision_response_parses_semantic_roles_and_omission_regions(
         self,
     ) -> None:
@@ -2167,6 +2335,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
                                             "confidence": 0.96,
                                             "needs_recheck": False,
                                             "region_type": "dimension_cluster",
+                                            "region_confidence": 0.93,
                                             "feature_type": "thread",
                                             "feature_label": "中心内螺纹",
                                             "binding_confidence": 0.84,
@@ -2187,6 +2356,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         candidate = completion.candidates[0]
         self.assertEqual(candidate.region_type, DrawingRegionType.DIMENSION_CLUSTER)
+        self.assertEqual(candidate.region_confidence, 0.93)
         self.assertEqual(candidate.feature_type, DrawingFeatureType.THREAD)
         self.assertEqual(candidate.feature_label, "中心内螺纹")
         self.assertEqual(candidate.binding_confidence, 0.84)
@@ -3747,7 +3917,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             any(crop.region_id == identity.id for crop in page_plan.crops)
         )
 
-    def test_shadow_layout_repairs_a_mixed_identity_and_approval_block(
+    def test_shadow_layout_sends_a_mixed_identity_block_to_local_extraction(
         self,
     ) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
@@ -3768,43 +3938,182 @@ class DrawingIrPipelineTests(unittest.TestCase):
             ir_mode=DrawingIrMode.SHADOW,
         ).process(
             _task(),
-            report_id="report-mixed-layout-role-repair",
+            report_id="report-mixed-layout-role-local-extraction",
             completed_at=NOW,
         )
 
         assert result.drawing_ir is not None
         page_plan = result.drawing_ir.pages[0]
-        self.assertEqual(page_plan.layout_repair_attempt_count, 1)
-        self.assertEqual(page_plan.layout_evaluation.status.value, "passed")
+        self.assertEqual(page_plan.layout_repair_attempt_count, 0)
+        self.assertEqual(
+            page_plan.layout_evaluation.status.value,
+            "passed",
+        )
         self.assertEqual(
             page_plan.layout_evaluation.semantic_role_conflict_count,
             0,
         )
-        self.assertFalse(
-            any(
-                region.label == "标题栏、材料、重量及审批"
-                for region in page_plan.regions
-            )
+        self.assertNotIn(
+            "layout_semantic_role_conflicts",
+            page_plan.layout_evaluation.reason_codes,
         )
-        identity = next(
-            region for region in page_plan.regions if region.label == "材料和重量"
+        self.assertIn("drawing_m1_layout_passed", page_plan.issue_codes)
+        self.assertNotIn("drawing_m1_layout_needs_review", page_plan.issue_codes)
+        material = next(
+            observation
+            for observation in result.drawing_ir.observations
+            if observation.kind is DrawingFactKind.MATERIAL
         )
-        approval = next(
-            region for region in page_plan.regions if region.label == "审批签字区"
+        assert material.region_id is not None
+        mixed = next(
+            region
+            for region in page_plan.regions
+            if region.id == material.region_id
         )
         self.assertIs(
-            identity.semantic_role,
+            mixed.semantic_role,
             DrawingLayoutSemanticRole.MANUFACTURING,
         )
         self.assertIs(
-            approval.semantic_role,
-            DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+            mixed.initial_semantic_role,
+            DrawingLayoutSemanticRole.UNKNOWN,
+        )
+        self.assertIs(
+            mixed.classification_source,
+            DrawingRegionClassificationSource.LOCAL_REREAD,
+        )
+        self.assertIn(material.evidence_ref, mixed.classification_evidence_refs)
+        self.assertTrue(
+            any(crop.region_id == mixed.id for crop in page_plan.crops)
         )
         self.assertTrue(
-            any(crop.region_id == identity.id for crop in page_plan.crops)
+            any(
+                image.planned_region is DrawingRegionType.UNKNOWN
+                for image in vision.images
+            )
         )
-        self.assertFalse(
-            any(crop.region_id == approval.id for crop in page_plan.crops)
+        self.assertEqual(
+            sum(
+                image.extraction_mode
+                in {
+                    DrawingVisionExtractionMode.LAYOUT_SCOUT,
+                    DrawingVisionExtractionMode.LAYOUT_REPAIR,
+                }
+                for image in vision.images
+            ),
+            1,
+        )
+        restored = drawing_ir_from_payload(
+            drawing_ir_payload(result.drawing_ir)
+        )
+        restored_region = next(
+            region
+            for region in restored.pages[0].regions
+            if region.id == mixed.id
+        )
+        self.assertIs(
+            restored_region.initial_semantic_role,
+            DrawingLayoutSemanticRole.UNKNOWN,
+        )
+
+    def test_shadow_local_read_relabels_a_confident_but_wrong_coarse_region(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _MisclassifiedNamedRegionVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-local-reclassification",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        note = next(
+            observation
+            for observation in result.drawing_ir.observations
+            if observation.kind is DrawingFactKind.TECHNICAL_NOTE
+        )
+        assert note.region_id is not None
+        region = next(
+            item for item in page_plan.regions if item.id == note.region_id
+        )
+        self.assertIs(
+            region.region_type,
+            DrawingRegionType.TECHNICAL_REQUIREMENTS,
+        )
+        self.assertIs(region.initial_region_type, DrawingRegionType.TITLE_BLOCK)
+        self.assertIs(
+            region.classification_source,
+            DrawingRegionClassificationSource.LOCAL_REREAD,
+        )
+        self.assertIn(note.evidence_ref, region.classification_evidence_refs)
+        self.assertEqual(page_plan.layout_repair_attempt_count, 0)
+        self.assertEqual(
+            sum(
+                image.extraction_mode
+                in {
+                    DrawingVisionExtractionMode.LAYOUT_SCOUT,
+                    DrawingVisionExtractionMode.LAYOUT_REPAIR,
+                }
+                for image in vision.images
+            ),
+            1,
+        )
+
+    def test_shadow_local_read_does_not_relabel_from_weak_region_evidence(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _MisclassifiedNamedRegionVision(region_confidence=0.60)
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-weak-local-reclassification",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        note = next(
+            observation
+            for observation in result.drawing_ir.observations
+            if observation.kind is DrawingFactKind.TECHNICAL_NOTE
+        )
+        self.assertIsNone(note.region_id)
+        region = page_plan.regions[0]
+        self.assertIs(region.region_type, DrawingRegionType.TITLE_BLOCK)
+        self.assertIsNone(region.initial_region_type)
+        self.assertIs(
+            region.classification_source,
+            DrawingRegionClassificationSource.INITIAL_LAYOUT,
         )
 
     def test_shadow_ir_keeps_a_nested_local_dimension_cluster_separate(
@@ -3970,7 +4279,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             "empty",
         )
 
-    def test_planned_title_crop_uses_only_its_field_scope_and_small_output_budget(
+    def test_planned_title_crop_prefers_its_scope_but_allows_local_reclassification(
         self,
     ) -> None:
         page = RenderedDrawingPage(
@@ -3997,8 +4306,18 @@ class DrawingIrPipelineTests(unittest.TestCase):
         assert isinstance(messages, list)
         prompt = messages[1]["content"][1]["text"]
         self.assertIn(
-            "Allowed fields for this crop: declared_unit, drawing_number, material, "
-            "part_name, revision, weight.",
+            "Primary fields for the proposed crop type: declared_unit, drawing_number, "
+            "material, part_name, revision, weight.",
+            prompt,
+        )
+        self.assertIn("The planned crop type is only a coarse-scan hypothesis", prompt)
+        self.assertIn(
+            "region_confidence is confidence that the local crop belongs to region_type",
+            prompt,
+        )
+        self.assertIn(
+            "A candidate outside these primary fields is allowed only when its "
+            "explicit region_type identifies the different visible region",
             prompt,
         )
         self.assertIn("unknown_field is invalid", prompt)

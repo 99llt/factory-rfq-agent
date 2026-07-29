@@ -49,6 +49,7 @@ class DrawingCropProcessingMethod(StrEnum):
 
 class DrawingCropRetryStrategy(StrEnum):
     DOWNSCALED_AFTER_PROVIDER_FAILURE = "downscaled_after_provider_failure"
+    RATE_LIMIT_BACKOFF = "rate_limit_backoff"
     REPEAT_AFTER_EMPTY_RESULT = "repeat_after_empty_result"
 
 
@@ -186,6 +187,7 @@ class DrawingRegion:
     source: DrawingLayoutSource = DrawingLayoutSource.DETERMINISTIC_FALLBACK
     semantic_role: DrawingLayoutSemanticRole = DrawingLayoutSemanticRole.UNKNOWN
     initial_region_type: DrawingRegionType | None = None
+    initial_semantic_role: DrawingLayoutSemanticRole | None = None
     classification_source: DrawingRegionClassificationSource = (
         DrawingRegionClassificationSource.INITIAL_LAYOUT
     )
@@ -200,14 +202,25 @@ class DrawingRegion:
             raise ValueError("Drawing region page or confidence is invalid.")
         if self.classification_source is DrawingRegionClassificationSource.LOCAL_REREAD:
             if (
-                self.initial_region_type is None
-                or self.initial_region_type is self.region_type
+                (
+                    self.initial_region_type is None
+                    or self.initial_region_type is self.region_type
+                )
+                and (
+                    self.initial_semantic_role is None
+                    or self.initial_semantic_role is self.semantic_role
+                )
                 or not self.classification_evidence_refs
             ):
                 raise ValueError(
-                    "Locally reclassified regions require an initial type and evidence."
+                    "Locally reclassified regions require a changed coarse "
+                    "classification and evidence."
                 )
-        elif self.initial_region_type is not None or self.classification_evidence_refs:
+        elif (
+            self.initial_region_type is not None
+            or self.initial_semantic_role is not None
+            or self.classification_evidence_refs
+        ):
             raise ValueError(
                 "Initial-layout regions cannot carry reclassification history."
             )
@@ -892,6 +905,11 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                             if region.initial_region_type is not None
                             else None
                         ),
+                        "initial_semantic_role": (
+                            region.initial_semantic_role.value
+                            if region.initial_semantic_role is not None
+                            else None
+                        ),
                         "classification_source": region.classification_source.value,
                         "classification_evidence_refs": list(
                             region.classification_evidence_refs
@@ -1254,6 +1272,11 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             initial_region_type=(
                 DrawingRegionType(str(item["initial_region_type"]))
                 if item.get("initial_region_type") is not None
+                else None
+            ),
+            initial_semantic_role=(
+                DrawingLayoutSemanticRole(str(item["initial_semantic_role"]))
+                if item.get("initial_semantic_role") is not None
                 else None
             ),
             classification_source=DrawingRegionClassificationSource(

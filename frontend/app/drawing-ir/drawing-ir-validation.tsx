@@ -51,6 +51,31 @@ const REGION_LABELS: Record<string, string> = {
   unknown: "区域待定",
 };
 
+const SEMANTIC_ROLE_LABELS: Record<string, string> = {
+  manufacturing: "制造信息",
+  document_control: "文控信息",
+  unknown: "角色待定",
+};
+
+function regionClassificationTrace(
+  region: DrawingPagePlan["regions"][number],
+  compact = false,
+): string {
+  const initialType = region.initial_region_type ?? region.region_type;
+  const initialRole = region.initial_semantic_role ?? region.semantic_role;
+  const coarse = [
+    REGION_LABELS[initialType] ?? initialType,
+    SEMANTIC_ROLE_LABELS[initialRole] ?? initialRole,
+  ].join(compact ? "/" : " · ");
+  const reread = [
+    REGION_LABELS[region.region_type] ?? region.region_type,
+    SEMANTIC_ROLE_LABELS[region.semantic_role] ?? region.semantic_role,
+  ].join(compact ? "/" : " · ");
+  return compact
+    ? `${coarse} → ${reread}`
+    : `粗扫：${coarse} → 局部重读：${reread}`;
+}
+
 const EXTRACTION_STATUS_LABELS: Record<string, string> = {
   planned: "尚未执行",
   deferred: "为复核与查漏预留预算，本区域已延后",
@@ -71,7 +96,15 @@ const EXTRACTION_METHOD_LABELS: Record<string, string> = {
 
 const RETRY_STRATEGY_LABELS: Record<string, string> = {
   downscaled_after_provider_failure: "首次失败后缩小图像再读",
+  rate_limit_backoff: "模型限流后按服务端要求等待重试",
   repeat_after_empty_result: "空结果后复核一次",
+};
+
+const PROVIDER_FAILURE_LABELS: Record<string, string> = {
+  visual_provider_http_429: "模型服务限流或过载（旧报告未记录细分原因）",
+  visual_provider_rate_limited: "模型服务触发组织限速",
+  visual_provider_overloaded: "模型服务节点过载",
+  visual_provider_quota_exceeded: "模型账户余额或额度不足",
 };
 
 const M1_ACCEPTANCE_LABELS: Record<string, string> = {
@@ -428,24 +461,31 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                   : null}
                 <small>
                   粗扫覆盖 {percent(statistics.scoutCoverage)}
-                  {" · "}最终覆盖 {percent(statistics.finalCoverage)}
+                  {" · "}{page.layout_source === "vision"
+                    ? "最终覆盖"
+                    : "降级框覆盖"} {percent(statistics.finalCoverage)}
                   {" · "}区域 {page.regions.length}
                 </small>
                 <small>
                   当前待定 {statistics.pendingCount}
                   {" · "}粗扫待定 {statistics.scoutPendingCount}
                   {" · "}文控 {statistics.documentControlCount}
-                  {" · "}粗扫 {page.layout_attempt_count} 次
+                  {" · "}模型请求 {page.layout_attempt_count} 次
                 </small>
                 <em data-consistent={statistics.consistent}>
                   {!statistics.finalCoverageVerified
                     ? "M1.1 统计未验证，本页不能通过"
+                    : page.layout_source !== "vision" && statistics.consistent
+                    ? "固定降级框统计一致（不代表 M1 通过）"
                     : statistics.consistent
                     ? "M1.1 统计一致"
                     : "M1.1 统计不一致，本页不能通过"}
                 </em>
                 {page.layout_failure_code
-                  ? <em>降级原因：{page.layout_failure_code}</em>
+                  ? <em>
+                      降级原因：{PROVIDER_FAILURE_LABELS[page.layout_failure_code]
+                        ?? page.layout_failure_code}
+                    </em>
                   : null}
               </div>
               <div className={styles.regionChips}>
@@ -457,7 +497,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                   {REGION_LABELS[region.region_type] ?? region.label}
                   <small>
                     {region.classification_source === "local_reread"
-                      ? `粗扫：${REGION_LABELS[region.initial_region_type ?? "unknown"] ?? region.initial_region_type} → 局部重读：${REGION_LABELS[region.region_type] ?? region.region_type} · ${region.classification_evidence_refs.length} 项证据`
+                      ? `${regionClassificationTrace(region)} · ${region.classification_evidence_refs.length} 项证据`
                       : `${region.label} · ${percent(region.confidence)}`}
                   </small>
                 </span>)}
@@ -592,7 +632,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
               }}
             >
               {region.classification_source === "local_reread"
-                ? `${REGION_LABELS[region.initial_region_type ?? "unknown"] ?? region.initial_region_type} → ${REGION_LABELS[region.region_type] ?? region.region_type}`
+                ? regionClassificationTrace(region, true)
                 : region.label}
             </span>;
           })}

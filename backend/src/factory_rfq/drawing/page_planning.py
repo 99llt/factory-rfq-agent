@@ -102,7 +102,7 @@ def refine_page_plan(
     )
 
 
-def reclassify_unknown_region_from_local_evidence(
+def reclassify_provisional_region_from_local_evidence(
     plan: DrawingPagePlan,
     *,
     source_region: NormalizedBbox,
@@ -110,7 +110,7 @@ def reclassify_unknown_region_from_local_evidence(
     confidence: float,
     evidence_refs: tuple[str, ...],
 ) -> DrawingPagePlan:
-    """Apply one unanimous local reread while preserving the coarse classification."""
+    """Resolve a coarse type or semantic-role uncertainty from local evidence."""
 
     if (
         region_type is DrawingRegionType.UNKNOWN
@@ -121,19 +121,28 @@ def reclassify_unknown_region_from_local_evidence(
     matched_regions = tuple(
         region
         for region in plan.regions
-        if region.region_type is DrawingRegionType.UNKNOWN
+        if (
+            region.region_type is DrawingRegionType.UNKNOWN
+            or region.semantic_role is DrawingLayoutSemanticRole.UNKNOWN
+            or region.region_type is not region_type
+        )
         and region.normalized_bbox == source_region
     )
     matched_crops = tuple(
         crop
         for crop in plan.crops
-        if crop.purpose is DrawingRegionType.UNKNOWN
-        and crop.normalized_bbox == source_region
+        if crop.normalized_bbox == source_region
     )
     if not matched_regions or not matched_crops:
         return plan
-    was_layout_unassigned = any(
+    layout_unassigned_count = sum(
         region.semantic_role is DrawingLayoutSemanticRole.UNKNOWN
+        and region.region_type is DrawingRegionType.UNKNOWN
+        for region in matched_regions
+    )
+    pending_count = sum(
+        region.region_type is DrawingRegionType.UNKNOWN
+        and region.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
         for region in matched_regions
     )
     return replace(
@@ -145,7 +154,17 @@ def reclassify_unknown_region_from_local_evidence(
                 confidence=min(region.confidence, confidence),
                 label=f"{region_type.value} (local reread)",
                 semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
-                initial_region_type=DrawingRegionType.UNKNOWN,
+                initial_region_type=(
+                    region.region_type
+                    if region.region_type is not region_type
+                    else None
+                ),
+                initial_semantic_role=(
+                    region.semantic_role
+                    if region.semantic_role
+                    is not DrawingLayoutSemanticRole.MANUFACTURING
+                    else None
+                ),
                 classification_source=(
                     DrawingRegionClassificationSource.LOCAL_REREAD
                 ),
@@ -168,11 +187,11 @@ def reclassify_unknown_region_from_local_evidence(
         ),
         layout_unassigned_region_count=max(
             0,
-            plan.layout_unassigned_region_count - int(was_layout_unassigned),
+            plan.layout_unassigned_region_count - layout_unassigned_count,
         ),
         layout_pending_region_count=max(
             0,
-            plan.layout_pending_region_count - len(matched_regions),
+            plan.layout_pending_region_count - pending_count,
         ),
     )
 
@@ -207,7 +226,7 @@ def evaluate_layout_acceptance(
     plan: DrawingPagePlan,
     page: RenderedDrawingPage,
 ) -> DrawingPagePlan:
-    """Freeze the M1 map verdict before any M2 omission regions are appended."""
+    """Freeze or refresh the M1 map verdict before omission regions are appended."""
 
     plan = finalize_layout_statistics(plan, page)
     role_conflict_count = _layout_semantic_role_conflict_count(plan)
@@ -218,9 +237,14 @@ def evaluate_layout_acceptance(
     duplicate_read_task_count = _duplicate_physical_read_count(plan.crops)
     reasons: list[str] = []
     layout_processed = _layout_is_processed(plan)
+    acceptance_coverage = (
+        plan.layout_final_coverage_ratio
+        if layout_processed
+        else plan.layout_coverage_ratio
+    )
     if not layout_processed:
         reasons.append("layout_not_processed")
-    if plan.layout_final_coverage_ratio < _M1_LAYOUT_ACCEPTANCE_COVERAGE:
+    if acceptance_coverage < _M1_LAYOUT_ACCEPTANCE_COVERAGE:
         reasons.append("layout_coverage_below_90_percent")
     if plan.layout_pending_region_count:
         reasons.append("layout_pending_regions")
@@ -230,7 +254,7 @@ def evaluate_layout_acceptance(
         reasons.append("layout_duplicate_read_tasks")
     if (
         not layout_processed
-        or plan.layout_final_coverage_ratio < _M1_LAYOUT_HARD_FAILURE_COVERAGE
+        or acceptance_coverage < _M1_LAYOUT_HARD_FAILURE_COVERAGE
     ):
         status = DrawingLayoutAcceptanceStatus.FAILED
     elif reasons:
@@ -241,7 +265,7 @@ def evaluate_layout_acceptance(
         status=status,
         reason_codes=tuple(reasons),
         fingerprint=_layout_fingerprint(plan),
-        coverage_ratio=plan.layout_final_coverage_ratio,
+        coverage_ratio=acceptance_coverage,
         pending_region_count=plan.layout_pending_region_count,
         semantic_role_conflict_count=role_conflict_count,
         read_task_count=len(plan.crops),
@@ -256,7 +280,11 @@ def evaluate_layout_acceptance(
         issue_codes=tuple(
             dict.fromkeys(
                 (
-                    *plan.issue_codes,
+                    *(
+                        code
+                        for code in plan.issue_codes
+                        if not code.startswith("drawing_m1_layout_")
+                    ),
                     f"drawing_m1_layout_{status.value}",
                 )
             )
@@ -395,7 +423,11 @@ def apply_dynamic_layout(
         )
     )
     crop_regions = tuple(
-        item
+        (
+            replace(item, region_type=DrawingRegionType.UNKNOWN)
+            if item.semantic_role is DrawingLayoutSemanticRole.UNKNOWN
+            else item
+        )
         for item in ordered
         if item.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
     )
@@ -511,12 +543,11 @@ def layout_repair_reason_codes(
     reasons: list[str] = []
     if not _layout_is_processed(plan):
         reasons.append("layout_initial_map_invalid")
-    if plan.layout_coverage_ratio < _M1_LAYOUT_ACCEPTANCE_COVERAGE:
-        reasons.append("layout_scout_coverage_low")
-    if plan.layout_unassigned_region_count:
-        reasons.append("layout_unassigned_regions")
-    if _layout_semantic_role_conflict_count(plan):
-        reasons.append("layout_semantic_role_conflict")
+        return tuple(reasons)
+    if plan.layout_coverage_ratio < _M1_LAYOUT_HARD_FAILURE_COVERAGE:
+        reasons.append("layout_scout_coverage_critically_low")
+    if not plan.crops:
+        reasons.append("layout_has_no_extractable_regions")
     return tuple(reasons)
 
 

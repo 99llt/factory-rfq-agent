@@ -2,6 +2,7 @@ export type DrawingIrMode = "legacy" | "shadow" | "active";
 export type DrawingBindingStatus = "bound" | "ambiguous" | "unbound";
 export type DrawingCropRetryStrategy =
   | "downscaled_after_provider_failure"
+  | "rate_limit_backoff"
   | "repeat_after_empty_result";
 export type DrawingExtractionStatus =
   | "planned"
@@ -37,6 +38,7 @@ export interface DrawingPagePlan {
     source: "deterministic_fallback" | "vision";
     semantic_role: "manufacturing" | "document_control" | "unknown";
     initial_region_type: string | null;
+    initial_semantic_role: "manufacturing" | "document_control" | "unknown" | null;
     classification_source: "initial_layout" | "local_reread";
     classification_evidence_refs: string[];
   }>;

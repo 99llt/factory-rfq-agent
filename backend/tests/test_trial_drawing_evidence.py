@@ -39,6 +39,7 @@ def _analysis(*, value: str, evidence_ref: str) -> DrawingAnalysisSnapshot:
         facts=(),
         blocker_codes=(),
         parser_version="fixture-v3",
+        pages_processed=1,
         review_items=(
             DrawingReviewItemSnapshot(
                 id=f"review:{value}",
@@ -120,6 +121,59 @@ class TrialDrawingEvidenceSourceTests(unittest.TestCase):
         self.assertEqual(source.analysis_revision_id, self.v1.id)
         self.assertEqual(source.attachment, self.attachment)
         self.assertEqual(source.evidence.excerpt, "6061-T6")
+
+    def test_page_map_reference_opens_even_when_no_fact_owns_that_reference(
+        self,
+    ) -> None:
+        page_ref = f"drawing:{SHA}:page:1"
+
+        source = self.workspace.drawing_evidence_source(
+            self.message_id,
+            self.v1.id,
+            page_ref,
+        )
+
+        self.assertEqual(source.analysis_revision_id, self.v1.id)
+        self.assertEqual(source.attachment, self.attachment)
+        self.assertEqual(source.evidence.ref, page_ref)
+        self.assertEqual(source.evidence.page, 1)
+        self.assertIsNone(source.evidence.normalized_bbox)
+
+    def test_page_map_reference_cannot_escape_the_revision_page_count(self) -> None:
+        with self.assertRaises(KeyError):
+            self.workspace.drawing_evidence_source(
+                self.message_id,
+                self.v1.id,
+                f"drawing:{SHA}:page:2",
+            )
+
+    def test_region_crop_reference_opens_without_a_fact_owning_the_tile(
+        self,
+    ) -> None:
+        crop_ref = f"drawing:{SHA}:page:1:region:0.1,0.2,0.3,0.4"
+
+        source = self.workspace.drawing_evidence_source(
+            self.message_id,
+            self.v1.id,
+            crop_ref,
+        )
+
+        self.assertEqual(source.evidence.ref, crop_ref)
+        self.assertEqual(source.evidence.kind, "vision_region")
+        self.assertEqual(
+            source.evidence.normalized_bbox,
+            (0.1, 0.2, 0.3, 0.4),
+        )
+
+    def test_region_crop_reference_rejects_coordinates_outside_the_page(
+        self,
+    ) -> None:
+        with self.assertRaises(KeyError):
+            self.workspace.drawing_evidence_source(
+                self.message_id,
+                self.v1.id,
+                f"drawing:{SHA}:page:1:region:0.9,0.9,0.3,0.3",
+            )
 
 
 if __name__ == "__main__":

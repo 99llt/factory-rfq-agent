@@ -37,6 +37,7 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
       value: observation.value,
       evidenceText: observation.evidence_text,
       evidenceReference: observation.evidence_ref,
+      attachmentId: observation.attachment_id,
       page: observation.page,
       regionType: observation.region_type,
       source: observation.source,
@@ -67,21 +68,50 @@ export function drawingIrExtractionRuns(
   return ir.pages.flatMap((page) => [
     ...page.crops.map((crop) => ({
       id: crop.id,
+      attachmentId: crop.attachment_id,
       page: page.page,
       purpose: crop.purpose,
+      evidenceReference: drawingRegionReference(
+        page.attachment_sha256,
+        page.page,
+        crop.normalized_bbox,
+      ),
+      method: crop.processing_method,
       status: crop.processing_status,
       attemptCount: crop.attempt_count,
       candidateCount: crop.candidate_count,
       failureCode: crop.failure_code,
+      elapsedMs: crop.elapsed_ms,
+      tileIndex: crop.tile_index,
+      tileCount: crop.tile_count,
+      retryStrategy: crop.retry_strategy,
     })),
     {
       id: `${page.attachment_id}:${page.page}:omission-audit`,
+      attachmentId: page.attachment_id,
       page: page.page,
       purpose: "omission_audit",
+      evidenceReference: page.whole_page_ref,
+      method: "vision_audit",
       status: page.omission_audit_status,
       attemptCount: page.omission_audit_attempt_count,
       candidateCount: page.omission_audit_candidate_count,
       failureCode: page.omission_audit_failure_code,
+      elapsedMs: null,
+      tileIndex: 1,
+      tileCount: 1,
+      retryStrategy: null,
     },
   ]);
+}
+
+function drawingRegionReference(
+  sha256: string,
+  page: number,
+  bbox: [number, number, number, number],
+): string {
+  const locator = bbox
+    .map((value) => value.toFixed(6).replace(/0+$/, "").replace(/\.$/, ""))
+    .join(",");
+  return `drawing:${sha256}:page:${page}:region:${locator}`;
 }

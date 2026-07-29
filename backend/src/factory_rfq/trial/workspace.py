@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
+from math import isfinite
 from threading import RLock
 from typing import cast
 from uuid import uuid4
@@ -153,6 +154,68 @@ class DrawingEvidenceSource:
     analysis_revision_id: str
     attachment: ArchivedAttachmentRef
     evidence: DrawingEvidenceSnapshot
+
+
+def _drawing_page_map_evidence(
+    revision: DrawingAnalysisRevision,
+    evidence_ref: str,
+) -> DrawingEvidenceSnapshot | None:
+    """Resolve a revision-owned whole-page or region reference without a fact."""
+
+    parts = evidence_ref.split(":")
+    if (
+        len(parts) not in {4, 6}
+        or parts[0] != "drawing"
+        or parts[2] != "page"
+        or not parts[3].isascii()
+        or not parts[3].isdigit()
+        or (len(parts) == 6 and parts[4] != "region")
+    ):
+        return None
+    page = int(parts[3])
+    if page < 1:
+        return None
+    matches = tuple(
+        analysis
+        for analysis in revision.analyses
+        if analysis.attachment_sha256 == parts[1]
+        and analysis.pages_processed >= page
+    )
+    if len(matches) != 1:
+        return None
+    analysis = matches[0]
+    normalized_bbox: tuple[float, float, float, float] | None = None
+    kind = "drawing_page_map"
+    excerpt = f"第 {page} 页整页分区图"
+    if len(parts) == 6:
+        raw_bbox = parts[5].split(",")
+        if len(raw_bbox) != 4:
+            return None
+        try:
+            values = tuple(float(item) for item in raw_bbox)
+        except ValueError:
+            return None
+        if (
+            len(values) != 4
+            or not all(isfinite(item) and 0 <= item <= 1 for item in values)
+            or values[2] <= 0
+            or values[3] <= 0
+            or values[0] + values[2] > 1
+            or values[1] + values[3] > 1
+        ):
+            return None
+        normalized_bbox = values
+        kind = "vision_region"
+        excerpt = f"第 {page} 页 M2 区域子块"
+    return DrawingEvidenceSnapshot(
+        attachment_id=analysis.attachment_id,
+        attachment_sha256=analysis.attachment_sha256,
+        ref=evidence_ref,
+        page=page,
+        kind=kind,
+        excerpt=excerpt,
+        normalized_bbox=normalized_bbox,
+    )
 
 
 @dataclass(slots=True)
@@ -1160,7 +1223,13 @@ class TrialWorkspace:
             )
         }
         if not matches:
-            raise KeyError(evidence_ref)
+            page_evidence = _drawing_page_map_evidence(
+                revision,
+                evidence_ref,
+            )
+            if page_evidence is None:
+                raise KeyError(evidence_ref)
+            matches = {page_evidence}
         if len(matches) != 1:
             raise ValueError("drawing evidence ref is ambiguous on the requested revision")
         evidence = next(iter(matches))

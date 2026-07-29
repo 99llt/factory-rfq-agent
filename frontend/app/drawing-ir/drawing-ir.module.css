@@ -54,6 +54,7 @@
 
 .hero,
 .quality,
+.layoutMaps,
 .extractionRuns,
 .listHeader,
 .grid,
@@ -149,6 +150,112 @@
   grid-column: 1 / -1;
 }
 
+.layoutMaps {
+  margin-top: 18px;
+  padding: 20px;
+  box-sizing: border-box;
+  border: 1px solid #dfddd5;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.layoutMaps > header {
+  display: flex;
+  align-items: end;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.layoutMaps h2 {
+  margin: 5px 0 0;
+  font-size: 20px;
+}
+
+.layoutMaps header span,
+.layoutMaps header small {
+  color: #65716d;
+  font-size: 12px;
+}
+
+.layoutCards {
+  margin-top: 14px;
+  display: grid;
+  gap: 12px;
+}
+
+.layoutCards > article {
+  padding: 15px;
+  border: 1px solid #e0ded7;
+  border-radius: 14px;
+  background: #fff;
+  display: grid;
+  grid-template-columns: minmax(180px, 0.8fr) minmax(280px, 2fr) auto;
+  align-items: center;
+  gap: 14px;
+}
+
+.layoutSummary {
+  display: grid;
+  gap: 3px;
+}
+
+.layoutSummary span,
+.layoutSummary small,
+.layoutSummary em {
+  color: #68736f;
+  font-size: 11px;
+  font-style: normal;
+}
+
+.layoutSummary em {
+  color: #9c3d34;
+}
+
+.regionChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.regionChips > span {
+  padding: 7px 9px;
+  border-radius: 9px;
+  color: #20547e;
+  background: #e9f3ff;
+  font-size: 12px;
+  display: grid;
+  gap: 2px;
+}
+
+.regionChips > span[data-region="unknown"] {
+  color: #8b5a00;
+  background: #fff0d7;
+}
+
+.regionChips > span[data-role="document_control"] {
+  color: #68736f;
+  background: #efefec;
+}
+
+.regionChips small {
+  font-size: 9px;
+  opacity: 0.76;
+}
+
+.layoutCards button {
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 9px;
+  color: #fff;
+  background: #1e5948;
+  cursor: pointer;
+}
+
+.layoutCards button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
 .extractionRuns {
   margin-top: 18px;
   padding: 20px;
@@ -211,6 +318,21 @@
   font-size: 11px;
   color: inherit;
   opacity: 0.74;
+}
+
+.extractionRuns article button {
+  width: max-content;
+  margin-top: 5px;
+  padding: 6px 9px;
+  border: 1px solid rgba(30, 89, 72, 0.22);
+  color: #1e5948;
+  background: rgba(255, 255, 255, 0.7);
+  cursor: pointer;
+}
+
+.extractionRuns article button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
 }
 
 .extractionRuns aside {
@@ -468,6 +590,60 @@
   border: 1px solid #dedbd2;
 }
 
+.layoutCanvas {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  max-height: 72vh;
+  margin: auto;
+}
+
+.layoutCanvas img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 72vh;
+}
+
+.layoutBox {
+  position: absolute;
+  box-sizing: border-box;
+  border: 2px solid #2474a6;
+  background: rgba(36, 116, 166, 0.09);
+  color: #174a6c;
+  font-size: 11px;
+  font-weight: 700;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.layoutBox[data-region="title_block"] {
+  border-color: #6b50a1;
+  background: rgba(107, 80, 161, 0.1);
+  color: #4d347c;
+}
+
+.layoutBox[data-region="technical_requirements"],
+.layoutBox[data-region="general_tolerance"] {
+  border-color: #16805e;
+  background: rgba(22, 128, 94, 0.1);
+  color: #0e5c43;
+}
+
+.layoutBox[data-region="unknown"] {
+  border-color: #d07a00;
+  background: rgba(255, 174, 51, 0.15);
+  color: #8b5100;
+}
+
+.layoutBox[data-role="document_control"] {
+  border-style: dashed;
+  border-color: #7a807e;
+  background: rgba(90, 96, 94, 0.08);
+  color: #505755;
+}
+
 .lightbox footer span {
   color: #64706c;
   font-size: 13px;
@@ -490,6 +666,12 @@
   }
 
   .grid {
+    grid-template-columns: 1fr;
+  }
+
+  .layoutMaps > header,
+  .layoutCards > article {
+    align-items: stretch;
     grid-template-columns: 1fr;
   }
 

@@ -38,12 +38,36 @@ class DrawingCropProcessingStatus(StrEnum):
     FAILED = "failed"
 
 
+class DrawingCropProcessingMethod(StrEnum):
+    UNASSIGNED = "unassigned"
+    PDF_TEXT = "pdf_text"
+    OCR = "ocr"
+    VISION = "vision"
+    VISION_TILED = "vision_tiled"
+
+
+class DrawingCropRetryStrategy(StrEnum):
+    DOWNSCALED_AFTER_PROVIDER_FAILURE = "downscaled_after_provider_failure"
+    REPEAT_AFTER_EMPTY_RESULT = "repeat_after_empty_result"
+
+
 class DrawingRegionType(StrEnum):
     DRAWING_VIEW = "drawing_view"
     DIMENSION_CLUSTER = "dimension_cluster"
     TITLE_BLOCK = "title_block"
     TECHNICAL_REQUIREMENTS = "technical_requirements"
     GENERAL_TOLERANCE = "general_tolerance"
+    UNKNOWN = "unknown"
+
+
+class DrawingLayoutSource(StrEnum):
+    DETERMINISTIC_FALLBACK = "deterministic_fallback"
+    VISION = "vision"
+
+
+class DrawingLayoutSemanticRole(StrEnum):
+    MANUFACTURING = "manufacturing"
+    DOCUMENT_CONTROL = "document_control"
     UNKNOWN = "unknown"
 
 
@@ -120,6 +144,24 @@ class DrawingPageQuality:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingLayoutRegion:
+    """One coarse whole-page region proposal; it never carries drawing facts."""
+
+    region_type: DrawingRegionType
+    label: str
+    normalized_bbox: NormalizedBbox
+    confidence: float
+    semantic_role: DrawingLayoutSemanticRole = DrawingLayoutSemanticRole.UNKNOWN
+
+    def __post_init__(self) -> None:
+        if not self.label.strip() or len(self.label) > 80:
+            raise ValueError("Drawing layout regions require a concise label.")
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("Drawing layout confidence must be normalized.")
+        _validate_bbox(self.normalized_bbox)
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingRegion:
     id: str
     attachment_id: str
@@ -128,6 +170,8 @@ class DrawingRegion:
     normalized_bbox: NormalizedBbox
     confidence: float
     label: str
+    source: DrawingLayoutSource = DrawingLayoutSource.DETERMINISTIC_FALLBACK
+    semantic_role: DrawingLayoutSemanticRole = DrawingLayoutSemanticRole.UNKNOWN
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -148,12 +192,19 @@ class DrawingCropPlan:
     normalized_bbox: NormalizedBbox
     purpose: DrawingRegionType
     minimum_scale: float
+    processing_method: DrawingCropProcessingMethod = (
+        DrawingCropProcessingMethod.UNASSIGNED
+    )
     processing_status: DrawingCropProcessingStatus = (
         DrawingCropProcessingStatus.PLANNED
     )
     attempt_count: int = 0
     candidate_count: int = 0
     failure_code: str | None = None
+    elapsed_ms: int | None = None
+    tile_index: int = 1
+    tile_count: int = 1
+    retry_strategy: DrawingCropRetryStrategy | None = None
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -165,11 +216,32 @@ class DrawingCropPlan:
             raise ValueError("Drawing crop plans require stable identities.")
         if self.page < 1 or self.minimum_scale < 1:
             raise ValueError("Drawing crop plan page and scale must be positive.")
+        if not isinstance(self.processing_method, DrawingCropProcessingMethod):
+            raise ValueError("Drawing crop processing method is unsupported.")
         if self.attempt_count < 0 or self.candidate_count < 0:
             raise ValueError("Drawing crop processing counts cannot be negative.")
+        if self.elapsed_ms is not None and self.elapsed_ms < 0:
+            raise ValueError("Drawing crop elapsed time cannot be negative.")
+        if self.tile_count < 1 or not 1 <= self.tile_index <= self.tile_count:
+            raise ValueError("Drawing crop tile position is invalid.")
+        if self.tile_count > 1 and (
+            self.processing_method is not DrawingCropProcessingMethod.VISION_TILED
+        ):
+            raise ValueError("Tiled drawing crops require the tiled vision method.")
+        if self.retry_strategy is not None and not isinstance(
+            self.retry_strategy,
+            DrawingCropRetryStrategy,
+        ):
+            raise ValueError("Drawing crop retry strategy is unsupported.")
         if (
             self.processing_status is DrawingCropProcessingStatus.PLANNED
-            and (self.attempt_count or self.candidate_count or self.failure_code)
+            and (
+                self.attempt_count
+                or self.candidate_count
+                or self.failure_code
+                or self.elapsed_ms is not None
+                or self.retry_strategy is not None
+            )
         ):
             raise ValueError("Unprocessed drawing crops cannot have processing results.")
         if (
@@ -196,6 +268,12 @@ class DrawingPagePlan:
     crops: tuple[DrawingCropPlan, ...]
     issue_codes: tuple[str, ...] = ()
     retryable: bool = False
+    layout_source: DrawingLayoutSource = DrawingLayoutSource.DETERMINISTIC_FALLBACK
+    layout_status: DrawingCropProcessingStatus = DrawingCropProcessingStatus.PLANNED
+    layout_attempt_count: int = 0
+    layout_coverage_ratio: float = 0
+    layout_unassigned_region_count: int = 0
+    layout_failure_code: str | None = None
     omission_audit_status: DrawingCropProcessingStatus = (
         DrawingCropProcessingStatus.PLANNED
     )
@@ -216,6 +294,32 @@ class DrawingPagePlan:
             raise ValueError("Drawing page plans require a whole-page reference.")
         if len({item.id for item in self.crops}) != len(self.crops):
             raise ValueError("Drawing page crop ids must be unique.")
+        if (
+            self.layout_attempt_count < 0
+            or self.layout_unassigned_region_count < 0
+            or not 0 <= self.layout_coverage_ratio <= 1
+        ):
+            raise ValueError("Drawing layout planning metrics are invalid.")
+        if (
+            self.layout_status is DrawingCropProcessingStatus.PLANNED
+            and (
+                self.layout_attempt_count
+                or self.layout_coverage_ratio
+                or self.layout_unassigned_region_count
+                or self.layout_failure_code
+            )
+        ):
+            raise ValueError("Unprocessed drawing layouts cannot have results.")
+        if (
+            self.layout_status is DrawingCropProcessingStatus.FAILED
+            and not (self.layout_failure_code or "").strip()
+        ):
+            raise ValueError("Failed drawing layouts require a failure code.")
+        if (
+            self.layout_status is not DrawingCropProcessingStatus.FAILED
+            and self.layout_failure_code is not None
+        ):
+            raise ValueError("Only failed drawing layouts may have a failure code.")
         if (
             self.omission_audit_attempt_count < 0
             or self.omission_audit_candidate_count < 0
@@ -638,6 +742,8 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "normalized_bbox": list(region.normalized_bbox),
                         "confidence": region.confidence,
                         "label": region.label,
+                        "source": region.source.value,
+                        "semantic_role": region.semantic_role.value,
                         "schema_version": region.schema_version,
                     }
                     for region in page.regions
@@ -652,16 +758,33 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "normalized_bbox": list(crop.normalized_bbox),
                         "purpose": crop.purpose.value,
                         "minimum_scale": crop.minimum_scale,
+                        "processing_method": crop.processing_method.value,
                         "processing_status": crop.processing_status.value,
                         "attempt_count": crop.attempt_count,
                         "candidate_count": crop.candidate_count,
                         "failure_code": crop.failure_code,
+                        "elapsed_ms": crop.elapsed_ms,
+                        "tile_index": crop.tile_index,
+                        "tile_count": crop.tile_count,
+                        "retry_strategy": (
+                            crop.retry_strategy.value
+                            if crop.retry_strategy is not None
+                            else None
+                        ),
                         "schema_version": crop.schema_version,
                     }
                     for crop in page.crops
                 ],
                 "issue_codes": list(page.issue_codes),
                 "retryable": page.retryable,
+                "layout_source": page.layout_source.value,
+                "layout_status": page.layout_status.value,
+                "layout_attempt_count": page.layout_attempt_count,
+                "layout_coverage_ratio": page.layout_coverage_ratio,
+                "layout_unassigned_region_count": (
+                    page.layout_unassigned_region_count
+                ),
+                "layout_failure_code": page.layout_failure_code,
                 "omission_audit_status": page.omission_audit_status.value,
                 "omission_audit_attempt_count": (
                     page.omission_audit_attempt_count
@@ -951,6 +1074,12 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 normalized_bbox=_bbox(item["normalized_bbox"]),
                 confidence=float(item["confidence"]),
                 label=str(item["label"]),
+                source=DrawingLayoutSource(
+                    str(item.get("source", "deterministic_fallback"))
+                ),
+                semantic_role=DrawingLayoutSemanticRole(
+                    str(item.get("semantic_role", "unknown"))
+                ),
                 schema_version=str(
                     item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
                 ),
@@ -972,6 +1101,9 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 normalized_bbox=_bbox(item["normalized_bbox"]),
                 purpose=DrawingRegionType(str(item["purpose"])),
                 minimum_scale=float(item["minimum_scale"]),
+                processing_method=DrawingCropProcessingMethod(
+                    str(item.get("processing_method", "unassigned"))
+                ),
                 processing_status=DrawingCropProcessingStatus(
                     str(item.get("processing_status", "planned"))
                 ),
@@ -982,6 +1114,18 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                     if item.get("failure_code") is not None
                     else None
                 ),
+                elapsed_ms=(
+                    int(item["elapsed_ms"])
+                    if item.get("elapsed_ms") is not None
+                    else None
+                ),
+                tile_index=int(item.get("tile_index", 1)),
+                tile_count=int(item.get("tile_count", 1)),
+                retry_strategy=(
+                    DrawingCropRetryStrategy(str(item["retry_strategy"]))
+                    if item.get("retry_strategy") is not None
+                    else None
+                ),
                 schema_version=str(
                     item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
                 ),
@@ -990,6 +1134,22 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
         ),
         issue_codes=tuple(str(item) for item in value.get("issue_codes", ())),
         retryable=bool(value.get("retryable", False)),
+        layout_source=DrawingLayoutSource(
+            str(value.get("layout_source", "deterministic_fallback"))
+        ),
+        layout_status=DrawingCropProcessingStatus(
+            str(value.get("layout_status", "planned"))
+        ),
+        layout_attempt_count=int(value.get("layout_attempt_count", 0)),
+        layout_coverage_ratio=float(value.get("layout_coverage_ratio", 0)),
+        layout_unassigned_region_count=int(
+            value.get("layout_unassigned_region_count", 0)
+        ),
+        layout_failure_code=(
+            str(value["layout_failure_code"])
+            if value.get("layout_failure_code") is not None
+            else None
+        ),
         omission_audit_status=DrawingCropProcessingStatus(
             str(value.get("omission_audit_status", "planned"))
         ),

@@ -3,7 +3,12 @@
 import { FormEvent, useEffect, useMemo, useState } from "react";
 import { createTrialConsoleGateway } from "../owner/api-client";
 import type { DrawingAnalysisRevisionSummary } from "../owner/trial-contracts";
-import type { DrawingAnalysisReportResponse, DrawingIrRow } from "./contracts";
+import type {
+  DrawingAnalysisReportResponse,
+  DrawingIrExtractionRun,
+  DrawingIrRow,
+  DrawingPagePlan,
+} from "./contracts";
 import {
   drawingIrExtractionRuns,
   drawingIrRows,
@@ -52,6 +57,27 @@ const EXTRACTION_STATUS_LABELS: Record<string, string> = {
   unreadable: "区域不可读",
   failed: "提取失败",
 };
+
+const EXTRACTION_METHOD_LABELS: Record<string, string> = {
+  unassigned: "未选择识别方式",
+  pdf_text: "PDF 文字层＋字段解析",
+  ocr: "OCR＋字段解析",
+  vision: "多模态视觉",
+  vision_tiled: "多模态视觉（密集区拆分）",
+  vision_audit: "多模态遗漏定位",
+};
+
+const RETRY_STRATEGY_LABELS: Record<string, string> = {
+  downscaled_after_provider_failure: "首次失败后缩小图像再读",
+  repeat_after_empty_result: "空结果后复核一次",
+};
+
+function elapsedLabel(method: string, elapsedMs: number | null): string {
+  if (method === "pdf_text" || method === "ocr") return "复用前置解析";
+  if (elapsedMs === null) return "耗时未记录";
+  if (elapsedMs < 1000) return `${elapsedMs} ms`;
+  return `${(elapsedMs / 1000).toFixed(1)} 秒`;
+}
 
 async function responseError(response: Response): Promise<Error> {
   let detail = `请求失败（${response.status}）`;
@@ -130,6 +156,10 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
   const [error, setError] = useState("");
   const [evidenceUrl, setEvidenceUrl] = useState("");
   const [evidenceRow, setEvidenceRow] = useState<DrawingIrRow | null>(null);
+  const [layoutUrl, setLayoutUrl] = useState("");
+  const [layoutPage, setLayoutPage] = useState<DrawingPagePlan | null>(null);
+  const [extractionUrl, setExtractionUrl] = useState("");
+  const [extractionRun, setExtractionRun] = useState<DrawingIrExtractionRun | null>(null);
 
   const loadLatest = async (accessToken: string) => {
     setBusy(true);
@@ -174,6 +204,14 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
     if (evidenceUrl) URL.revokeObjectURL(evidenceUrl);
   }, [evidenceUrl]);
 
+  useEffect(() => () => {
+    if (layoutUrl) URL.revokeObjectURL(layoutUrl);
+  }, [layoutUrl]);
+
+  useEffect(() => () => {
+    if (extractionUrl) URL.revokeObjectURL(extractionUrl);
+  }, [extractionUrl]);
+
   const login = async (event: FormEvent) => {
     event.preventDefault();
     setBusy(true);
@@ -206,6 +244,48 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       setEvidenceRow(row);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "图片证据加载失败。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const showLayout = async (page: DrawingPagePlan) => {
+    if (!token || !revision) return;
+    setBusy(true);
+    setError("");
+    try {
+      const blob = await gateway.fetchDrawingEvidenceImage(token, {
+        messageId: revision.messageId,
+        analysisRevisionId: revision.id,
+        evidenceReference: page.whole_page_ref,
+        mode: "page",
+      });
+      if (layoutUrl) URL.revokeObjectURL(layoutUrl);
+      setLayoutUrl(URL.createObjectURL(blob));
+      setLayoutPage(page);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "图纸区域地图加载失败。");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const showExtractionRun = async (run: DrawingIrExtractionRun) => {
+    if (!token || !revision) return;
+    setBusy(true);
+    setError("");
+    try {
+      const blob = await gateway.fetchDrawingEvidenceImage(token, {
+        messageId: revision.messageId,
+        analysisRevisionId: revision.id,
+        evidenceReference: run.evidenceReference,
+        mode: run.purpose === "omission_audit" ? "page" : "crop",
+      });
+      if (extractionUrl) URL.revokeObjectURL(extractionUrl);
+      setExtractionUrl(URL.createObjectURL(blob));
+      setExtractionRun(run);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "区域子块加载失败。");
     } finally {
       setBusy(false);
     }
@@ -286,13 +366,60 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
         </article>)}
       </section>
 
+      <section className={styles.layoutMaps}>
+        <header>
+          <div>
+            <span>M1 动态图纸地图</span>
+            <h2>粗扫实际把图纸分成了哪些区域</h2>
+          </div>
+          <small>橙色待定区域表示粗扫没有静默忽略，而是保留下来继续精读。</small>
+        </header>
+        <div className={styles.layoutCards}>
+          {ir.pages.map((page) => <article key={`layout:${page.attachment_id}:${page.page}`}>
+              <div className={styles.layoutSummary}>
+                <span>第 {page.page} 页</span>
+                <strong>
+                  {page.layout_source === "vision" ? "动态分区" : "固定分区降级"}
+                </strong>
+                <small>
+                  覆盖 {percent(page.layout_coverage_ratio)}
+                  {" · "}区域 {page.regions.length}
+                  {" · "}待定 {page.layout_unassigned_region_count}
+                  {" · "}粗扫 {page.layout_attempt_count} 次
+                </small>
+                {page.layout_failure_code
+                  ? <em>降级原因：{page.layout_failure_code}</em>
+                  : null}
+              </div>
+              <div className={styles.regionChips}>
+                {page.regions.map((region) => <span
+                  key={region.id}
+                  data-region={region.region_type}
+                  data-role={region.semantic_role}
+                >
+                  {REGION_LABELS[region.region_type] ?? region.label}
+                  <small>{region.label} · {percent(region.confidence)}</small>
+                </span>)}
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void showLayout(page)}
+                title="在原图上逐框核对粗扫分区"
+              >
+                在原图上核对这些区域
+              </button>
+            </article>)}
+        </div>
+      </section>
+
       <section className={styles.extractionRuns}>
         <header>
           <div>
-            <span>M4.1 区域执行状态</span>
-            <h2>每个区域是否真的读过</h2>
+            <span>M2 区域识别路由</span>
+            <h2>每个区域用了什么方法、花了多久</h2>
           </div>
-          <small>“无结果”与“读取失败”分开显示，不再用空列表冒充完成。</small>
+          <small>文字层、OCR和视觉模型分开显示；密集区拆成的子块也会逐项保留。</small>
         </header>
         <div>
           {extractionRuns.map((run) => <article
@@ -302,9 +429,26 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
             <span>第 {run.page} 页 · {REGION_LABELS[run.purpose] ?? run.purpose}</span>
             <strong>{EXTRACTION_STATUS_LABELS[run.status] ?? run.status}</strong>
             <small>
-              尝试 {run.attemptCount} 次 · 提取 {run.candidateCount} 项
-              {run.failureCode ? ` · ${run.failureCode}` : ""}
+              方式：{EXTRACTION_METHOD_LABELS[run.method] ?? run.method}
+              {run.tileCount > 1 ? ` · 子块 ${run.tileIndex}/${run.tileCount}` : ""}
+              {" · "}{elapsedLabel(run.method, run.elapsedMs)}
             </small>
+            <small>
+              {run.method === "pdf_text" || run.method === "ocr"
+                ? `复用 ${run.candidateCount} 项前置结构化结果`
+                : `尝试 ${run.attemptCount} 次 · 提取 ${run.candidateCount} 项`}
+              {run.failureCode ? ` · ${run.failureCode}` : ""}
+              {run.retryStrategy
+                ? ` · ${RETRY_STRATEGY_LABELS[run.retryStrategy] ?? run.retryStrategy}`
+                : ""}
+            </small>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void showExtractionRun(run)}
+            >
+              查看这个区域
+            </button>
           </article>)}
         </div>
         {extractionUncertainties.length > 0 ? <aside>
@@ -354,6 +498,76 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
         <footer>
           <strong>{evidenceRow.value}</strong>
           <span>{evidenceRow.featureLabel} · 文字 {percent(evidenceRow.sourceConfidence)} · 绑定 {percent(evidenceRow.bindingConfidence)}</span>
+        </footer>
+      </div>
+    </div> : null}
+
+    {layoutUrl && layoutPage ? <div className={styles.lightbox} role="dialog" aria-modal="true">
+      <div>
+        <header>
+          <span>动态分区图 · 第 {layoutPage.page} 页</span>
+          <button onClick={() => {
+            URL.revokeObjectURL(layoutUrl);
+            setLayoutUrl("");
+            setLayoutPage(null);
+          }}>关闭</button>
+        </header>
+        <div className={styles.layoutCanvas}>
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={layoutUrl} alt={`第 ${layoutPage.page} 页动态分区图`} />
+          {layoutPage.regions.map((region) => {
+            const [x, y, width, height] = region.normalized_bbox;
+            return <span
+              key={region.id}
+              className={styles.layoutBox}
+              data-region={region.region_type}
+              data-role={region.semantic_role}
+              style={{
+                left: `${x * 100}%`,
+                top: `${y * 100}%`,
+                width: `${width * 100}%`,
+                height: `${height * 100}%`,
+              }}
+            >
+              {region.label}
+            </span>;
+          })}
+        </div>
+        <footer>
+          <strong>
+            {layoutPage.layout_source === "vision" ? "模型动态分区" : "固定分区降级"}
+          </strong>
+          <span>
+            墨迹覆盖 {percent(layoutPage.layout_coverage_ratio)}
+            {" · "}未覆盖候选 {layoutPage.layout_unassigned_region_count}
+          </span>
+        </footer>
+      </div>
+    </div> : null}
+
+    {extractionUrl && extractionRun ? <div className={styles.lightbox} role="dialog" aria-modal="true">
+      <div>
+        <header>
+          <span>
+            第 {extractionRun.page} 页 · {REGION_LABELS[extractionRun.purpose] ?? extractionRun.purpose}
+            {extractionRun.tileCount > 1
+              ? ` · 子块 ${extractionRun.tileIndex}/${extractionRun.tileCount}`
+              : ""}
+          </span>
+          <button onClick={() => {
+            URL.revokeObjectURL(extractionUrl);
+            setExtractionUrl("");
+            setExtractionRun(null);
+          }}>关闭</button>
+        </header>
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={extractionUrl} alt="区域识别所使用的原图子块" />
+        <footer>
+          <strong>{EXTRACTION_METHOD_LABELS[extractionRun.method] ?? extractionRun.method}</strong>
+          <span>
+            {EXTRACTION_STATUS_LABELS[extractionRun.status] ?? extractionRun.status}
+            {" · "}{elapsedLabel(extractionRun.method, extractionRun.elapsedMs)}
+          </span>
         </footer>
       </div>
     </div> : null}

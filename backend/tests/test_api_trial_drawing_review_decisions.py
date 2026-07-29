@@ -218,6 +218,42 @@ class ApiTrialDrawingReviewDecisionTests(unittest.TestCase):
         self.assertEqual(response.headers["content-type"], "image/png")
         self.assertEqual(response.content, b"\x89PNG\r\n\x1a\nowner-evidence")
 
+    def test_owner_can_open_a_page_map_without_any_fact_reference(self) -> None:
+        response = self.client.get(
+            (
+                f"/api/v1/trial/drawing-messages/{self.message_id}/revisions/"
+                f"{self.analysis_revision_id}/evidence-image"
+            ),
+            headers={"Authorization": "Bearer owner"},
+            params={
+                "evidence_ref": f"drawing:{SHA}:page:1",
+                "mode": "page",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "image/png")
+        self.assertEqual(response.content, b"\x89PNG\r\n\x1a\nowner-evidence")
+
+    def test_owner_can_open_a_region_tile_without_any_fact_reference(self) -> None:
+        response = self.client.get(
+            (
+                f"/api/v1/trial/drawing-messages/{self.message_id}/revisions/"
+                f"{self.analysis_revision_id}/evidence-image"
+            ),
+            headers={"Authorization": "Bearer owner"},
+            params={
+                "evidence_ref": (
+                    f"drawing:{SHA}:page:1:region:0.1,0.2,0.3,0.4"
+                ),
+                "mode": "crop",
+            },
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "image/png")
+        self.assertEqual(response.content, b"\x89PNG\r\n\x1a\nowner-evidence")
+
     def test_evidence_image_rejects_a_reference_not_in_the_revision(self) -> None:
         response = self.client.get(
             (

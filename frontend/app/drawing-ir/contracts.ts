@@ -1,5 +1,8 @@
 export type DrawingIrMode = "legacy" | "shadow" | "active";
 export type DrawingBindingStatus = "bound" | "ambiguous" | "unbound";
+export type DrawingCropRetryStrategy =
+  | "downscaled_after_provider_failure"
+  | "repeat_after_empty_result";
 export type DrawingExtractionStatus =
   | "planned"
   | "processed"
@@ -30,6 +33,8 @@ export interface DrawingPagePlan {
     normalized_bbox: [number, number, number, number];
     confidence: number;
     label: string;
+    source: "deterministic_fallback" | "vision";
+    semantic_role: "manufacturing" | "document_control" | "unknown";
   }>;
   whole_page_ref: string;
   crops: Array<{
@@ -40,13 +45,29 @@ export interface DrawingPagePlan {
     normalized_bbox: [number, number, number, number];
     purpose: string;
     minimum_scale: number;
+    processing_method:
+      | "unassigned"
+      | "pdf_text"
+      | "ocr"
+      | "vision"
+      | "vision_tiled";
     processing_status: DrawingExtractionStatus;
     attempt_count: number;
     candidate_count: number;
     failure_code: string | null;
+    elapsed_ms: number | null;
+    tile_index: number;
+    tile_count: number;
+    retry_strategy: DrawingCropRetryStrategy | null;
   }>;
   issue_codes: string[];
   retryable: boolean;
+  layout_source: "deterministic_fallback" | "vision";
+  layout_status: DrawingExtractionStatus;
+  layout_attempt_count: number;
+  layout_coverage_ratio: number;
+  layout_unassigned_region_count: number;
+  layout_failure_code: string | null;
   omission_audit_status: DrawingExtractionStatus;
   omission_audit_attempt_count: number;
   omission_audit_candidate_count: number;
@@ -161,6 +182,7 @@ export interface DrawingIrRow {
   value: string;
   evidenceText: string;
   evidenceReference: string;
+  attachmentId: string;
   page: number;
   regionType: string;
   source: string;
@@ -176,10 +198,17 @@ export interface DrawingIrRow {
 
 export interface DrawingIrExtractionRun {
   id: string;
+  attachmentId: string;
   page: number;
   purpose: string;
+  evidenceReference: string;
+  method: string;
   status: DrawingExtractionStatus;
   attemptCount: number;
   candidateCount: number;
   failureCode: string | null;
+  elapsedMs: number | null;
+  tileIndex: number;
+  tileCount: number;
+  retryStrategy: DrawingCropRetryStrategy | null;
 }

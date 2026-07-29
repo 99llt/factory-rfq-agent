@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import replace
 from hashlib import sha256
 from io import BytesIO
@@ -11,7 +12,11 @@ from PIL import Image, ImageFilter, ImageStat, UnidentifiedImageError
 
 from .ir import (
     DrawingCropPlan,
+    DrawingCropProcessingStatus,
     DrawingExtractionHint,
+    DrawingLayoutRegion,
+    DrawingLayoutSemanticRole,
+    DrawingLayoutSource,
     DrawingPagePlan,
     DrawingPageQuality,
     DrawingPageQualityStatus,
@@ -59,6 +64,10 @@ def refine_page_plan(
 ) -> DrawingPagePlan:
     """Add evidence-localized regions while preserving conservative fallbacks."""
 
+    if plan.layout_source is DrawingLayoutSource.VISION:
+        # The dynamic page map is already the provider's coarse layout. Fact-
+        # sized evidence boxes must not be promoted into dozens of fake regions.
+        return plan
     regions = {item.id: item for item in plan.regions}
     for hint in hints:
         region_type = hint.region_type
@@ -82,6 +91,317 @@ def refine_page_plan(
         # hints may refine the inspectable layout after extraction, but must not
         # create new "planned" crops that were never sent to the provider.
         crops=plan.crops,
+    )
+
+
+def apply_dynamic_layout(
+    plan: DrawingPagePlan,
+    page: RenderedDrawingPage,
+    proposals: tuple[DrawingLayoutRegion, ...],
+    *,
+    attempt_count: int,
+) -> DrawingPagePlan:
+    """Replace generic priors with one validated, inspectable whole-page map."""
+
+    accepted = _accepted_layout_regions(proposals)
+    if not accepted:
+        return mark_layout_fallback(
+            plan,
+            attempt_count=attempt_count,
+            failure_code="drawing_layout_empty",
+        )
+    coverage = _ink_coverage_ratio(
+        page,
+        tuple(item.normalized_bbox for item in accepted),
+    )
+    if coverage < 0.35:
+        return mark_layout_fallback(
+            plan,
+            attempt_count=attempt_count,
+            failure_code="drawing_layout_coverage_insufficient",
+        )
+
+    regions = [
+        DrawingRegion(
+            id=_region_id(page, item.region_type, item.normalized_bbox),
+            attachment_id=page.attachment_id,
+            page=page.page,
+            region_type=item.region_type,
+            normalized_bbox=_expanded_bbox(item.normalized_bbox),
+            confidence=item.confidence,
+            label=item.label,
+            source=DrawingLayoutSource.VISION,
+            semantic_role=item.semantic_role,
+        )
+        for item in accepted
+    ]
+    unassigned_bboxes = _uncovered_ink_regions(
+        page,
+        tuple(item.normalized_bbox for item in accepted),
+    )
+    for index, bbox in enumerate(unassigned_bboxes, start=1):
+        expanded = _expanded_bbox(bbox)
+        regions.append(
+            DrawingRegion(
+                id=_region_id(page, DrawingRegionType.UNKNOWN, expanded),
+                attachment_id=page.attachment_id,
+                page=page.page,
+                region_type=DrawingRegionType.UNKNOWN,
+                normalized_bbox=expanded,
+                confidence=0.45,
+                label=f"粗扫未覆盖区域 {index}",
+                source=DrawingLayoutSource.VISION,
+                semantic_role=DrawingLayoutSemanticRole.UNKNOWN,
+            )
+        )
+    ordered = tuple(
+        sorted(
+            regions,
+            key=lambda item: (
+                item.normalized_bbox[1],
+                item.normalized_bbox[0],
+                item.region_type.value,
+            ),
+        )
+    )
+    crop_regions = tuple(
+        item
+        for item in ordered
+        if item.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+    )
+    issue_codes = tuple(
+        dict.fromkeys(
+            (
+                *plan.issue_codes,
+                "drawing_layout_dynamic",
+                *(
+                    ("drawing_layout_unassigned_regions",)
+                    if unassigned_bboxes
+                    else ()
+                ),
+            )
+        )
+    )
+    return replace(
+        plan,
+        regions=ordered,
+        crops=_crops(page, crop_regions),
+        issue_codes=issue_codes,
+        layout_source=DrawingLayoutSource.VISION,
+        layout_status=DrawingCropProcessingStatus.PROCESSED,
+        layout_attempt_count=attempt_count,
+        layout_coverage_ratio=round(coverage, 4),
+        layout_unassigned_region_count=len(unassigned_bboxes),
+        layout_failure_code=None,
+    )
+
+
+def mark_layout_fallback(
+    plan: DrawingPagePlan,
+    *,
+    attempt_count: int,
+    failure_code: str,
+) -> DrawingPagePlan:
+    return replace(
+        plan,
+        issue_codes=tuple(
+            dict.fromkeys((*plan.issue_codes, "drawing_layout_fallback"))
+        ),
+        layout_source=DrawingLayoutSource.DETERMINISTIC_FALLBACK,
+        layout_status=DrawingCropProcessingStatus.FAILED,
+        layout_attempt_count=attempt_count,
+        layout_coverage_ratio=0,
+        layout_unassigned_region_count=0,
+        layout_failure_code=failure_code,
+    )
+
+
+def mark_layout_unreadable(plan: DrawingPagePlan) -> DrawingPagePlan:
+    return replace(
+        plan,
+        layout_source=DrawingLayoutSource.DETERMINISTIC_FALLBACK,
+        layout_status=DrawingCropProcessingStatus.UNREADABLE,
+        layout_attempt_count=0,
+        layout_coverage_ratio=0,
+        layout_unassigned_region_count=0,
+        layout_failure_code=None,
+    )
+
+
+def _accepted_layout_regions(
+    proposals: tuple[DrawingLayoutRegion, ...],
+) -> tuple[DrawingLayoutRegion, ...]:
+    accepted: list[DrawingLayoutRegion] = []
+    for proposal in sorted(
+        proposals,
+        key=lambda item: item.confidence,
+        reverse=True,
+    ):
+        if proposal.confidence < 0.35:
+            continue
+        if any(
+            proposal.region_type is prior.region_type
+            and _bbox_overlap_ratio(
+                proposal.normalized_bbox,
+                prior.normalized_bbox,
+            )
+            >= 0.85
+            for prior in accepted
+        ):
+            continue
+        accepted.append(proposal)
+    return tuple(accepted[:16])
+
+
+def _ink_coverage_ratio(
+    page: RenderedDrawingPage,
+    bboxes: tuple[NormalizedBbox, ...],
+) -> float:
+    try:
+        with Image.open(BytesIO(page.png_bytes)) as source:
+            grayscale = source.convert("L")
+            grayscale.thumbnail((360, 360))
+            pixels = grayscale.tobytes()
+            ink = 0
+            covered = 0
+            for y in range(grayscale.height):
+                normalized_y = (y + 0.5) / grayscale.height
+                for x in range(grayscale.width):
+                    if pixels[y * grayscale.width + x] >= 210:
+                        continue
+                    normalized_x = (x + 0.5) / grayscale.width
+                    if _is_outer_page_margin(normalized_x, normalized_y):
+                        continue
+                    ink += 1
+                    if any(
+                        left <= normalized_x <= left + width
+                        and top <= normalized_y <= top + height
+                        for left, top, width, height in bboxes
+                    ):
+                        covered += 1
+    except (OSError, UnidentifiedImageError):
+        return 0
+    return covered / ink if ink else 0
+
+
+def _uncovered_ink_regions(
+    page: RenderedDrawingPage,
+    bboxes: tuple[NormalizedBbox, ...],
+) -> tuple[NormalizedBbox, ...]:
+    columns = 24
+    rows = 16
+    try:
+        with Image.open(BytesIO(page.png_bytes)) as source:
+            grayscale = source.convert("L")
+            grayscale.thumbnail((480, 320))
+            pixels = grayscale.tobytes()
+            cell_counts = [[0 for _ in range(columns)] for _ in range(rows)]
+            for y in range(grayscale.height):
+                normalized_y = (y + 0.5) / grayscale.height
+                row = min(rows - 1, int(normalized_y * rows))
+                for x in range(grayscale.width):
+                    if pixels[y * grayscale.width + x] >= 210:
+                        continue
+                    normalized_x = (x + 0.5) / grayscale.width
+                    if _is_outer_page_margin(normalized_x, normalized_y):
+                        continue
+                    if any(
+                        left <= normalized_x <= left + width
+                        and top <= normalized_y <= top + height
+                        for left, top, width, height in bboxes
+                    ):
+                        continue
+                    column = min(columns - 1, int(normalized_x * columns))
+                    cell_counts[row][column] += 1
+    except (OSError, UnidentifiedImageError):
+        return ()
+
+    minimum_cell_ink = max(
+        3,
+        round(grayscale.width * grayscale.height / columns / rows * 0.015),
+    )
+    occupied = {
+        (row, column)
+        for row in range(rows)
+        for column in range(columns)
+        if cell_counts[row][column] >= minimum_cell_ink
+    }
+    groups: list[tuple[int, tuple[tuple[int, int], ...]]] = []
+    while occupied:
+        start = occupied.pop()
+        pending = deque((start,))
+        group = [start]
+        while pending:
+            row, column = pending.popleft()
+            for next_row, next_column in (
+                (row - 1, column),
+                (row + 1, column),
+                (row, column - 1),
+                (row, column + 1),
+            ):
+                neighbor = (next_row, next_column)
+                if neighbor in occupied:
+                    occupied.remove(neighbor)
+                    pending.append(neighbor)
+                    group.append(neighbor)
+        ink_count = sum(cell_counts[row][column] for row, column in group)
+        groups.append((ink_count, tuple(group)))
+
+    regions: list[NormalizedBbox] = []
+    for _, cells in sorted(groups, reverse=True)[:4]:
+        group_rows = tuple(item[0] for item in cells)
+        group_columns = tuple(item[1] for item in cells)
+        row_span = max(group_rows) - min(group_rows) + 1
+        column_span = max(group_columns) - min(group_columns) + 1
+        touches_page_edges = sum(
+            (
+                min(group_rows) == 0,
+                max(group_rows) == rows - 1,
+                min(group_columns) == 0,
+                max(group_columns) == columns - 1,
+            )
+        )
+        cell_density = len(cells) / (row_span * column_span)
+        if touches_page_edges >= 3 and cell_density <= 0.35:
+            # A thin perimeter spanning nearly the full raster is normally the
+            # sheet frame, not manufacturing content that needs another crop.
+            continue
+        left = min(group_columns) / columns
+        top = min(group_rows) / rows
+        right = (max(group_columns) + 1) / columns
+        bottom = (max(group_rows) + 1) / rows
+        regions.append((left, top, right - left, bottom - top))
+    return tuple(regions)
+
+
+def _is_outer_page_margin(normalized_x: float, normalized_y: float) -> bool:
+    margin = 0.018
+    return (
+        normalized_x < margin
+        or normalized_x > 1 - margin
+        or normalized_y < margin
+        or normalized_y > 1 - margin
+    )
+
+
+def _bbox_overlap_ratio(
+    left: NormalizedBbox,
+    right: NormalizedBbox,
+) -> float:
+    left_x, left_y, left_width, left_height = left
+    right_x, right_y, right_width, right_height = right
+    overlap_width = max(
+        0.0,
+        min(left_x + left_width, right_x + right_width) - max(left_x, right_x),
+    )
+    overlap_height = max(
+        0.0,
+        min(left_y + left_height, right_y + right_height) - max(left_y, right_y),
+    )
+    intersection = overlap_width * overlap_height
+    return intersection / max(
+        min(left_width * left_height, right_width * right_height),
+        1e-12,
     )
 
 
@@ -259,6 +579,12 @@ def _generic_layout(
                 "标题栏候选区",
             ),
             (
+                DrawingRegionType.TITLE_BLOCK,
+                (0.82, 0.02, 0.16, 0.18),
+                0.54,
+                "右上角图号与文档信息候选区",
+            ),
+            (
                 DrawingRegionType.GENERAL_TOLERANCE,
                 (0.02, 0.02, 0.30, 0.24),
                 0.45,
@@ -289,6 +615,12 @@ def _generic_layout(
             (0.58, 0.72, 0.40, 0.26),
             0.64,
             "标题栏候选区",
+        ),
+        (
+            DrawingRegionType.TITLE_BLOCK,
+            (0.62, 0.02, 0.36, 0.18),
+            0.50,
+            "右上角图号与文档信息候选区",
         ),
         (
             DrawingRegionType.GENERAL_TOLERANCE,

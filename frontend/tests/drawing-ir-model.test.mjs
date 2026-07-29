@@ -74,6 +74,7 @@ test("Drawing IR rows keep OCR confidence and feature-binding confidence separat
   assert.equal(rows.length, 1);
   assert.equal(rows[0].sourceConfidence, 0.96);
   assert.equal(rows[0].bindingConfidence, 0.84);
+  assert.equal(rows[0].attachmentId, "attachment-1");
   assert.equal(rows[0].featureLabel, "中心内螺纹");
   assert.equal(rows[0].bindingStatus, "bound");
 });
@@ -89,21 +90,37 @@ test("Drawing IR extraction runs expose every crop and the omission audit", asyn
     drawing_ir: {
       pages: [{
         attachment_id: "attachment-1",
+        attachment_sha256: "a".repeat(64),
         page: 1,
+        whole_page_ref: `drawing:${"a".repeat(64)}:page:1`,
         crops: [{
           id: "crop-technical",
+          attachment_id: "attachment-1",
+          normalized_bbox: [0.1, 0.2, 0.3, 0.1],
           purpose: "technical_requirements",
+          processing_method: "ocr",
           processing_status: "processed",
           attempt_count: 2,
           candidate_count: 4,
           failure_code: null,
+          elapsed_ms: 1840,
+          tile_index: 1,
+          tile_count: 1,
+          retry_strategy: "downscaled_after_provider_failure",
         }, {
           id: "crop-dimensions",
+          attachment_id: "attachment-1",
+          normalized_bbox: [0.2, 0.3, 0.4, 0.2],
           purpose: "dimension_cluster",
+          processing_method: "vision_tiled",
           processing_status: "empty",
           attempt_count: 1,
           candidate_count: 0,
           failure_code: null,
+          elapsed_ms: 920,
+          tile_index: 2,
+          tile_count: 3,
+          retry_strategy: null,
         }],
         omission_audit_status: "processed",
         omission_audit_attempt_count: 1,
@@ -115,27 +132,48 @@ test("Drawing IR extraction runs expose every crop and the omission audit", asyn
 
   assert.deepEqual(runs, [{
     id: "crop-technical",
+    attachmentId: "attachment-1",
     page: 1,
     purpose: "technical_requirements",
+    evidenceReference: `drawing:${"a".repeat(64)}:page:1:region:0.1,0.2,0.3,0.1`,
+    method: "ocr",
     status: "processed",
     attemptCount: 2,
     candidateCount: 4,
     failureCode: null,
+    elapsedMs: 1840,
+    tileIndex: 1,
+    tileCount: 1,
+    retryStrategy: "downscaled_after_provider_failure",
   }, {
     id: "crop-dimensions",
+    attachmentId: "attachment-1",
     page: 1,
     purpose: "dimension_cluster",
+    evidenceReference: `drawing:${"a".repeat(64)}:page:1:region:0.2,0.3,0.4,0.2`,
+    method: "vision_tiled",
     status: "empty",
     attemptCount: 1,
     candidateCount: 0,
     failureCode: null,
+    elapsedMs: 920,
+    tileIndex: 2,
+    tileCount: 3,
+    retryStrategy: null,
   }, {
     id: "attachment-1:1:omission-audit",
+    attachmentId: "attachment-1",
     page: 1,
     purpose: "omission_audit",
+    evidenceReference: `drawing:${"a".repeat(64)}:page:1`,
+    method: "vision_audit",
     status: "processed",
     attemptCount: 1,
     candidateCount: 1,
     failureCode: null,
+    elapsedMs: null,
+    tileIndex: 1,
+    tileCount: 1,
+    retryStrategy: null,
   }]);
 });

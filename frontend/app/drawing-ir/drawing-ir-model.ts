@@ -65,9 +65,18 @@ export interface DrawingIrLayoutStatistics {
   scoutCoverage: number;
   finalCoverage: number;
   finalCoverageVerified: boolean;
+  repairAttemptCount: number;
   scoutPendingCount: number;
   pendingCount: number;
   documentControlCount: number;
+  acceptanceStatus: DrawingPagePlan["layout_evaluation"]["status"];
+  acceptanceReasons: string[];
+  acceptanceFingerprint: string;
+  acceptanceCoverage: number;
+  acceptancePendingCount: number;
+  semanticRoleConflictCount: number;
+  readTaskCount: number;
+  suppressedDuplicateCount: number;
   consistent: boolean;
 }
 
@@ -85,9 +94,22 @@ export function drawingIrLayoutStatistics(
     scoutCoverage: page.layout_coverage_ratio,
     finalCoverage: page.layout_final_coverage_ratio,
     finalCoverageVerified: page.layout_final_coverage_verified,
+    repairAttemptCount: page.layout_repair_attempt_count,
     scoutPendingCount: page.layout_unassigned_region_count,
     pendingCount: page.layout_pending_region_count,
     documentControlCount: page.layout_document_control_region_count,
+    acceptanceStatus: page.layout_evaluation.status,
+    acceptanceReasons: page.layout_evaluation.reason_codes,
+    acceptanceFingerprint: page.layout_evaluation.fingerprint,
+    acceptanceCoverage: page.layout_evaluation.coverage_ratio,
+    acceptancePendingCount: page.layout_evaluation.pending_region_count,
+    semanticRoleConflictCount: (
+      page.layout_evaluation.semantic_role_conflict_count
+    ),
+    readTaskCount: page.layout_evaluation.read_task_count,
+    suppressedDuplicateCount: (
+      page.layout_evaluation.suppressed_duplicate_count
+    ),
     consistent: (
       page.layout_final_coverage_verified
       && page.layout_pending_region_count === actualPendingCount

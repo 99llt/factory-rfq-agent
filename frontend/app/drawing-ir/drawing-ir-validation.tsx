@@ -74,6 +74,21 @@ const RETRY_STRATEGY_LABELS: Record<string, string> = {
   repeat_after_empty_result: "空结果后复核一次",
 };
 
+const M1_ACCEPTANCE_LABELS: Record<string, string> = {
+  unverified: "M1 未验证",
+  passed: "M1 通过",
+  needs_review: "M1 需核对",
+  failed: "M1 失败",
+};
+
+const M1_REASON_LABELS: Record<string, string> = {
+  layout_not_processed: "动态地图没有成功生成",
+  layout_coverage_below_90_percent: "布局覆盖低于 90%",
+  layout_pending_regions: "仍有区域类型待定",
+  layout_semantic_role_conflicts: "制造信息与文控角色存在冲突",
+  layout_duplicate_read_tasks: "仍有重复读取任务",
+};
+
 function elapsedLabel(method: string, elapsedMs: number | null): string {
   if (method === "pdf_text" || method === "ocr") return "复用前置解析";
   if (elapsedMs === null) return "耗时未记录";
@@ -388,6 +403,29 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                 <strong>
                   {page.layout_source === "vision" ? "动态分区" : "固定分区降级"}
                 </strong>
+                <strong data-acceptance={statistics.acceptanceStatus}>
+                  {M1_ACCEPTANCE_LABELS[statistics.acceptanceStatus]}
+                </strong>
+                <small>
+                  M1 覆盖 {percent(statistics.acceptanceCoverage)}
+                  {" · "}M1 待定 {statistics.acceptancePendingCount}
+                  {" · "}角色冲突 {statistics.semanticRoleConflictCount}
+                </small>
+                <small>
+                  读取任务 {statistics.readTaskCount}
+                  {" · "}合并重复 {statistics.suppressedDuplicateCount}
+                  {" · "}布局修复 {statistics.repairAttemptCount} 次
+                </small>
+                {statistics.acceptanceReasons.length
+                  ? <em>{statistics.acceptanceReasons
+                      .map((reason) => M1_REASON_LABELS[reason] ?? reason)
+                      .join("；")}</em>
+                  : null}
+                {statistics.acceptanceFingerprint
+                  ? <small>
+                      稳定指纹 {statistics.acceptanceFingerprint.slice(0, 12)}
+                    </small>
+                  : null}
                 <small>
                   粗扫覆盖 {percent(statistics.scoutCoverage)}
                   {" · "}最终覆盖 {percent(statistics.finalCoverage)}

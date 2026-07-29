@@ -215,6 +215,19 @@
   color: #1e5948;
 }
 
+.layoutSummary strong[data-acceptance="passed"] {
+  color: #1e5948;
+}
+
+.layoutSummary strong[data-acceptance="needs_review"] {
+  color: #8b5a00;
+}
+
+.layoutSummary strong[data-acceptance="failed"],
+.layoutSummary strong[data-acceptance="unverified"] {
+  color: #9c3d34;
+}
+
 .regionChips {
   display: flex;
   flex-wrap: wrap;

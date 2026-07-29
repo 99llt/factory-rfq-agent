@@ -69,6 +69,7 @@ from .ir import (
     DrawingFeatureType,
     DrawingIR,
     DrawingIrMode,
+    DrawingLayoutAcceptanceStatus,
     DrawingLayoutRegion,
     DrawingLayoutSemanticRole,
     DrawingPagePlan,
@@ -82,10 +83,14 @@ from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
 from .observations import region_type_accepts_fact
 from .page_planning import (
     apply_dynamic_layout,
+    defer_m2_for_failed_layout,
+    evaluate_layout_acceptance,
     finalize_layout_statistics,
+    layout_repair_reason_codes,
     mark_layout_fallback,
     mark_layout_unreadable,
     plan_drawing_page,
+    prefer_repaired_layout,
     reclassify_unknown_region_from_local_evidence,
 )
 
@@ -315,6 +320,7 @@ class DrawingVisionExtractionMode(StrEnum):
     STANDARD = "standard"
     QUOTE_SCAN_FALLBACK = "quote_scan_fallback"
     LAYOUT_SCOUT = "layout_scout"
+    LAYOUT_REPAIR = "layout_repair"
     FACT_OMISSION_AUDIT = "fact_omission_audit"
     OMISSION_REGION_EXTRACTION = "omission_region_extraction"
 
@@ -417,6 +423,8 @@ class RenderedDrawingPage:
         tuple[float, float, float, float],
         ...,
     ] = ()
+    layout_repair_region_summaries: tuple[str, ...] = ()
+    layout_repair_reason_codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.attachment_id.strip() or not self.png_bytes:
@@ -1481,7 +1489,10 @@ def _request_payload(
     config: DrawingVisionConfig,
     image: RenderedDrawingPage,
 ) -> dict[str, object]:
-    if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+    if image.extraction_mode in {
+        DrawingVisionExtractionMode.LAYOUT_SCOUT,
+        DrawingVisionExtractionMode.LAYOUT_REPAIR,
+    }:
         return _layout_scout_request_payload(config, image)
     candidate_limit = 15
     allowed_fields = _VISION_FACTS
@@ -1655,6 +1666,16 @@ def _layout_scout_request_payload(
     config: DrawingVisionConfig,
     image: RenderedDrawingPage,
 ) -> dict[str, object]:
+    repair_scope = ""
+    if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_REPAIR:
+        repair_scope = (
+            "This is the single allowed repair pass. Return a complete replacement "
+            "page map, not a patch. The prior map was rejected for: "
+            + ", ".join(image.layout_repair_reason_codes)
+            + ". Prior regions: "
+            + " | ".join(image.layout_repair_region_summaries)
+            + ". Correct those problems while preserving valid regions. "
+        )
     prompt = (
         "Build only a coarse page map for this machining drawing. Do not read or "
         "transcribe dimensions, material, part numbers, tolerances or technical facts. "
@@ -1668,13 +1689,17 @@ def _layout_scout_request_payload(
         "technical_requirements, general_tolerance or unknown. label is a concise "
         "Simplified Chinese layout label such as 主视图, A-A剖视图, 标题栏 or 技术要求; "
         "it must describe only the region type, never quote drawing content. "
-        "semantic_role must be manufacturing, document_control or unknown. Mark "
+        "semantic_role must be manufacturing, document_control or unknown. A title "
+        "block and drawing-identity fields such as drawing number, part name, material, "
+        "weight and revision are manufacturing regions, not document_control. Mark "
         "approval tables, release stamps, confidentiality text, revision workflow "
         "areas and watermarks as document_control. Preserve a meaningful block as "
         "unknown when its purpose is unclear. bbox=[x,y,width,height] is normalized "
         "to the whole page. Use tight boxes with a small safety margin; do not cut "
         "visible text, arrows or view outlines. Avoid duplicate boxes for the same "
-        "content. Output JSON only."
+        "content. "
+        + repair_scope
+        + "Output JSON only."
     )
     image_url = "data:image/png;base64," + base64.b64encode(image.png_bytes).decode("ascii")
     payload: dict[str, object] = {
@@ -1700,7 +1725,10 @@ def _layout_scout_request_payload(
     if config.api_profile is DrawingVisionApiProfile.KIMI_K2:
         payload["thinking"] = {"type": "disabled"}
         payload["response_format"] = {"type": "json_object"}
-        payload["prompt_cache_key"] = f"drawing-layout:{image.attachment_sha256}"
+        payload["prompt_cache_key"] = (
+            f"drawing-layout-{image.extraction_mode.value}:"
+            f"{image.attachment_sha256}"
+        )
     else:
         payload["temperature"] = 0
     return payload
@@ -3496,6 +3524,7 @@ def _process_shadow_page_extractions(
     DrawingPagePlan,
 ]:
     hints: list[DrawingExtractionHint] = []
+    layout_base_plan = plan
 
     layout_result = _analyze_extraction(
         vision,
@@ -3528,6 +3557,86 @@ def _process_shadow_page_extractions(
                 layout_completion.layout_regions,
                 attempt_count=layout_result.attempts,
             )
+    repair_reasons = layout_repair_reason_codes(plan)
+    if repair_reasons:
+        repair_result = _analyze_extraction(
+            vision,
+            _layout_repair_page(
+                page,
+                plan=plan,
+                reason_codes=repair_reasons,
+            ),
+            None,
+        )
+        total_layout_attempts = (
+            layout_result.attempts + repair_result.attempts
+        )
+        if (
+            repair_result.error is None
+            and repair_result.completion is not None
+            and not repair_result.completion.candidates
+            and not repair_result.completion.omission_regions
+            and repair_result.completion.layout_regions
+        ):
+            repaired_plan = apply_dynamic_layout(
+                layout_base_plan,
+                page,
+                repair_result.completion.layout_regions,
+                attempt_count=total_layout_attempts,
+                repair_attempt_count=repair_result.attempts,
+            )
+            if prefer_repaired_layout(plan, repaired_plan):
+                plan = replace(
+                    repaired_plan,
+                    issue_codes=tuple(
+                        dict.fromkeys(
+                            (
+                                *repaired_plan.issue_codes,
+                                "drawing_layout_repair_applied",
+                            )
+                        )
+                    ),
+                )
+            else:
+                plan = replace(
+                    plan,
+                    layout_attempt_count=total_layout_attempts,
+                    layout_repair_attempt_count=repair_result.attempts,
+                    issue_codes=tuple(
+                        dict.fromkeys(
+                            (
+                                *plan.issue_codes,
+                                "drawing_layout_repair_not_improved",
+                            )
+                        )
+                    ),
+                )
+        else:
+            plan = replace(
+                plan,
+                layout_attempt_count=total_layout_attempts,
+                layout_repair_attempt_count=repair_result.attempts,
+                issue_codes=tuple(
+                    dict.fromkeys(
+                        (
+                            *plan.issue_codes,
+                            "drawing_layout_repair_failed",
+                        )
+                    )
+                ),
+            )
+    plan = evaluate_layout_acceptance(plan, page)
+    if (
+        plan.layout_evaluation.status
+        is DrawingLayoutAcceptanceStatus.FAILED
+    ):
+        return (
+            facts,
+            issues,
+            agreed_fields,
+            tuple(hints),
+            defer_m2_for_failed_layout(plan),
+        )
 
     def apply_completion(
         result: _ExtractionAttemptResult,
@@ -3978,6 +4087,28 @@ def _layout_scout_page(page: RenderedDrawingPage) -> RenderedDrawingPage:
         extraction_mode=DrawingVisionExtractionMode.LAYOUT_SCOUT,
         planned_region=None,
         source_region=None,
+    )
+
+
+def _layout_repair_page(
+    page: RenderedDrawingPage,
+    *,
+    plan: DrawingPagePlan,
+    reason_codes: tuple[str, ...],
+) -> RenderedDrawingPage:
+    scout = _layout_scout_page(page)
+    summaries = tuple(
+        (
+            f"{region.region_type.value}/{region.semantic_role.value}/"
+            + ",".join(f"{value:.3f}" for value in region.normalized_bbox)
+        )
+        for region in plan.regions
+    )
+    return replace(
+        scout,
+        extraction_mode=DrawingVisionExtractionMode.LAYOUT_REPAIR,
+        layout_repair_region_summaries=summaries,
+        layout_repair_reason_codes=reason_codes,
     )
 
 
@@ -4544,7 +4675,16 @@ def _ordered_semantic_crops(
                 if crop.purpose is DrawingRegionType.TITLE_BLOCK
                 and crop.processing_status is DrawingCropProcessingStatus.PLANNED
             ),
-            key=lambda crop: confidence_by_region.get(crop.region_id, 0),
+            key=lambda crop: max(
+                (
+                    confidence_by_region.get(region_id, 0)
+                    for region_id in (
+                        crop.source_region_ids
+                        or (crop.region_id,)
+                    )
+                ),
+                default=0,
+            ),
             reverse=True,
         )
     )

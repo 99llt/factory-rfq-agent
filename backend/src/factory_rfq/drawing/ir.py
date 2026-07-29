@@ -8,7 +8,7 @@ in shadow mode.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, cast
 
@@ -75,6 +75,13 @@ class DrawingLayoutSemanticRole(StrEnum):
     MANUFACTURING = "manufacturing"
     DOCUMENT_CONTROL = "document_control"
     UNKNOWN = "unknown"
+
+
+class DrawingLayoutAcceptanceStatus(StrEnum):
+    UNVERIFIED = "unverified"
+    PASSED = "passed"
+    NEEDS_REVIEW = "needs_review"
+    FAILED = "failed"
 
 
 class DrawingObservationSource(StrEnum):
@@ -227,6 +234,60 @@ def drawing_layout_region_counts(
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingLayoutEvaluation:
+    status: DrawingLayoutAcceptanceStatus = (
+        DrawingLayoutAcceptanceStatus.UNVERIFIED
+    )
+    reason_codes: tuple[str, ...] = ()
+    fingerprint: str = ""
+    coverage_ratio: float = 0
+    pending_region_count: int = 0
+    semantic_role_conflict_count: int = 0
+    read_task_count: int = 0
+    suppressed_duplicate_count: int = 0
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        if not 0 <= self.coverage_ratio <= 1:
+            raise ValueError("Drawing layout evaluation coverage is invalid.")
+        if any(
+            value < 0
+            for value in (
+                self.pending_region_count,
+                self.semantic_role_conflict_count,
+                self.read_task_count,
+                self.suppressed_duplicate_count,
+            )
+        ):
+            raise ValueError("Drawing layout evaluation counts cannot be negative.")
+        if len(set(self.reason_codes)) != len(self.reason_codes) or any(
+            not item.strip() for item in self.reason_codes
+        ):
+            raise ValueError("Drawing layout evaluation reasons must be unique.")
+        if self.status is DrawingLayoutAcceptanceStatus.UNVERIFIED:
+            if self.fingerprint:
+                raise ValueError(
+                    "Unverified drawing layouts cannot claim a fingerprint."
+                )
+        elif (
+            len(self.fingerprint) != 64
+            or any(char not in "0123456789abcdef" for char in self.fingerprint)
+        ):
+            raise ValueError("Verified drawing layout fingerprints must be sha256.")
+        if (
+            self.status is DrawingLayoutAcceptanceStatus.PASSED
+            and self.reason_codes
+        ):
+            raise ValueError("Passed drawing layouts cannot carry failure reasons.")
+        if self.status in {
+            DrawingLayoutAcceptanceStatus.NEEDS_REVIEW,
+            DrawingLayoutAcceptanceStatus.FAILED,
+        } and not self.reason_codes:
+            raise ValueError("Unaccepted drawing layouts require reason codes.")
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingCropPlan:
     id: str
     attachment_id: str
@@ -248,6 +309,7 @@ class DrawingCropPlan:
     tile_index: int = 1
     tile_count: int = 1
     retry_strategy: DrawingCropRetryStrategy | None = None
+    source_region_ids: tuple[str, ...] = ()
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -267,6 +329,17 @@ class DrawingCropPlan:
             raise ValueError("Drawing crop elapsed time cannot be negative.")
         if self.tile_count < 1 or not 1 <= self.tile_index <= self.tile_count:
             raise ValueError("Drawing crop tile position is invalid.")
+        if (
+            len(set(self.source_region_ids)) != len(self.source_region_ids)
+            or any(not item.strip() for item in self.source_region_ids)
+            or (
+                self.source_region_ids
+                and self.region_id not in self.source_region_ids
+            )
+        ):
+            raise ValueError(
+                "Drawing crop source regions must be unique and include its primary."
+            )
         if self.tile_count > 1 and (
             self.processing_method is not DrawingCropProcessingMethod.VISION_TILED
         ):
@@ -320,6 +393,7 @@ class DrawingPagePlan:
     layout_source: DrawingLayoutSource = DrawingLayoutSource.DETERMINISTIC_FALLBACK
     layout_status: DrawingCropProcessingStatus = DrawingCropProcessingStatus.PLANNED
     layout_attempt_count: int = 0
+    layout_repair_attempt_count: int = 0
     layout_coverage_ratio: float = 0
     layout_final_coverage_ratio: float = 0
     layout_final_coverage_verified: bool = False
@@ -327,6 +401,9 @@ class DrawingPagePlan:
     layout_pending_region_count: int = 0
     layout_document_control_region_count: int = 0
     layout_failure_code: str | None = None
+    layout_evaluation: DrawingLayoutEvaluation = field(
+        default_factory=DrawingLayoutEvaluation
+    )
     omission_audit_status: DrawingCropProcessingStatus = (
         DrawingCropProcessingStatus.PLANNED
     )
@@ -349,6 +426,7 @@ class DrawingPagePlan:
             raise ValueError("Drawing page crop ids must be unique.")
         if (
             self.layout_attempt_count < 0
+            or self.layout_repair_attempt_count < 0
             or self.layout_unassigned_region_count < 0
             or self.layout_pending_region_count < 0
             or self.layout_document_control_region_count < 0
@@ -360,6 +438,7 @@ class DrawingPagePlan:
             self.layout_status is DrawingCropProcessingStatus.PLANNED
             and (
                 self.layout_attempt_count
+                or self.layout_repair_attempt_count
                 or self.layout_coverage_ratio
                 or self.layout_final_coverage_ratio
                 or self.layout_final_coverage_verified
@@ -418,6 +497,10 @@ class DrawingPagePlan:
             crop.attachment_id != self.attachment_id
             or crop.page != self.page
             or crop.region_id not in region_ids
+            or any(
+                source_region_id not in region_ids
+                for source_region_id in crop.source_region_ids
+            )
             for crop in self.crops
         ):
             raise ValueError("Drawing page crops must map to a region on their page.")
@@ -840,6 +923,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                             if crop.retry_strategy is not None
                             else None
                         ),
+                        "source_region_ids": list(crop.source_region_ids),
                         "schema_version": crop.schema_version,
                     }
                     for crop in page.crops
@@ -849,6 +933,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "layout_source": page.layout_source.value,
                 "layout_status": page.layout_status.value,
                 "layout_attempt_count": page.layout_attempt_count,
+                "layout_repair_attempt_count": page.layout_repair_attempt_count,
                 "layout_coverage_ratio": page.layout_coverage_ratio,
                 "layout_final_coverage_ratio": page.layout_final_coverage_ratio,
                 "layout_final_coverage_verified": (
@@ -862,6 +947,27 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                     page.layout_document_control_region_count
                 ),
                 "layout_failure_code": page.layout_failure_code,
+                "layout_evaluation": {
+                    "status": page.layout_evaluation.status.value,
+                    "reason_codes": list(
+                        page.layout_evaluation.reason_codes
+                    ),
+                    "fingerprint": page.layout_evaluation.fingerprint,
+                    "coverage_ratio": page.layout_evaluation.coverage_ratio,
+                    "pending_region_count": (
+                        page.layout_evaluation.pending_region_count
+                    ),
+                    "semantic_role_conflict_count": (
+                        page.layout_evaluation.semantic_role_conflict_count
+                    ),
+                    "read_task_count": (
+                        page.layout_evaluation.read_task_count
+                    ),
+                    "suppressed_duplicate_count": (
+                        page.layout_evaluation.suppressed_duplicate_count
+                    ),
+                    "schema_version": page.layout_evaluation.schema_version,
+                },
                 "omission_audit_status": page.omission_audit_status.value,
                 "omission_audit_attempt_count": (
                     page.omission_audit_attempt_count
@@ -1126,6 +1232,10 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
 
 def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
     quality = cast(dict[str, Any], value["quality"])
+    layout_evaluation = cast(
+        dict[str, Any],
+        value.get("layout_evaluation", {}),
+    )
     regions = tuple(
         DrawingRegion(
             id=str(item["id"]),
@@ -1219,6 +1329,13 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                     if item.get("retry_strategy") is not None
                     else None
                 ),
+                source_region_ids=tuple(
+                    str(reference)
+                    for reference in item.get(
+                        "source_region_ids",
+                        (str(item["region_id"]),),
+                    )
+                ),
                 schema_version=str(
                     item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
                 ),
@@ -1234,6 +1351,9 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             str(value.get("layout_status", "planned"))
         ),
         layout_attempt_count=int(value.get("layout_attempt_count", 0)),
+        layout_repair_attempt_count=int(
+            value.get("layout_repair_attempt_count", 0)
+        ),
         layout_coverage_ratio=float(value.get("layout_coverage_ratio", 0)),
         layout_final_coverage_ratio=float(
             value.get(
@@ -1263,6 +1383,40 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             str(value["layout_failure_code"])
             if value.get("layout_failure_code") is not None
             else None
+        ),
+        layout_evaluation=DrawingLayoutEvaluation(
+            status=DrawingLayoutAcceptanceStatus(
+                str(layout_evaluation.get("status", "unverified"))
+            ),
+            reason_codes=tuple(
+                str(item)
+                for item in layout_evaluation.get("reason_codes", ())
+            ),
+            fingerprint=str(layout_evaluation.get("fingerprint", "")),
+            coverage_ratio=float(
+                layout_evaluation.get("coverage_ratio", 0)
+            ),
+            pending_region_count=int(
+                layout_evaluation.get("pending_region_count", 0)
+            ),
+            semantic_role_conflict_count=int(
+                layout_evaluation.get(
+                    "semantic_role_conflict_count",
+                    0,
+                )
+            ),
+            read_task_count=int(
+                layout_evaluation.get("read_task_count", 0)
+            ),
+            suppressed_duplicate_count=int(
+                layout_evaluation.get("suppressed_duplicate_count", 0)
+            ),
+            schema_version=str(
+                layout_evaluation.get(
+                    "schema_version",
+                    DRAWING_IR_SCHEMA_VERSION,
+                )
+            ),
         ),
         omission_audit_status=DrawingCropProcessingStatus(
             str(value.get("omission_audit_status", "planned"))

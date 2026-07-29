@@ -63,12 +63,14 @@ export interface DrawingPagePlan {
     tile_index: number;
     tile_count: number;
     retry_strategy: DrawingCropRetryStrategy | null;
+    source_region_ids: string[];
   }>;
   issue_codes: string[];
   retryable: boolean;
   layout_source: "deterministic_fallback" | "vision";
   layout_status: DrawingExtractionStatus;
   layout_attempt_count: number;
+  layout_repair_attempt_count: number;
   layout_coverage_ratio: number;
   layout_final_coverage_ratio: number;
   layout_final_coverage_verified: boolean;
@@ -76,6 +78,17 @@ export interface DrawingPagePlan {
   layout_pending_region_count: number;
   layout_document_control_region_count: number;
   layout_failure_code: string | null;
+  layout_evaluation: {
+    status: "unverified" | "passed" | "needs_review" | "failed";
+    reason_codes: string[];
+    fingerprint: string;
+    coverage_ratio: number;
+    pending_region_count: number;
+    semantic_role_conflict_count: number;
+    read_task_count: number;
+    suppressed_duplicate_count: number;
+    schema_version: string;
+  };
   omission_audit_status: DrawingExtractionStatus;
   omission_audit_attempt_count: number;
   omission_audit_candidate_count: number;

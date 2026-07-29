@@ -43,3 +43,20 @@ test("M1.1 page map exposes truthful final statistics and an acceptance signal",
   assert.match(source, /M1\.1 统计未验证，本页不能通过/);
   assert.match(source, /M1\.1 统计不一致，本页不能通过/);
 });
+
+test("M1.5 page map exposes one final verdict with actionable reasons", async () => {
+  const componentUrl = new URL(
+    "../app/drawing-ir/drawing-ir-validation.tsx",
+    import.meta.url,
+  );
+  const source = await readFile(componentUrl, "utf8");
+
+  assert.match(source, /M1 通过/);
+  assert.match(source, /M1 需核对/);
+  assert.match(source, /M1 失败/);
+  assert.match(source, /布局覆盖低于 90%/);
+  assert.match(source, /角色冲突/);
+  assert.match(source, /读取任务/);
+  assert.match(source, /合并重复/);
+  assert.match(source, /稳定指纹/);
+});

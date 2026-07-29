@@ -237,7 +237,10 @@ def _extraction_uncertainties(
                     ),
                     observation_ids=(),
                     relation_ids=(),
-                    region_ids=(crop.region_id,),
+                    region_ids=(
+                        crop.source_region_ids
+                        or (crop.region_id,)
+                    ),
                     evidence_refs=(
                         _region_evidence_ref(
                             page.attachment_sha256,

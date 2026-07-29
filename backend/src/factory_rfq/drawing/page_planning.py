@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
 from dataclasses import replace
 from hashlib import sha256
@@ -14,6 +15,8 @@ from .ir import (
     DrawingCropPlan,
     DrawingCropProcessingStatus,
     DrawingExtractionHint,
+    DrawingLayoutAcceptanceStatus,
+    DrawingLayoutEvaluation,
     DrawingLayoutRegion,
     DrawingLayoutSemanticRole,
     DrawingLayoutSource,
@@ -29,6 +32,9 @@ from .ir import (
 
 if TYPE_CHECKING:
     from .vision import RenderedDrawingPage
+
+_M1_LAYOUT_ACCEPTANCE_COVERAGE = 0.9
+_M1_LAYOUT_HARD_FAILURE_COVERAGE = 0.6
 
 
 def plan_drawing_page(page: RenderedDrawingPage) -> DrawingPagePlan:
@@ -197,12 +203,131 @@ def finalize_layout_statistics(
     )
 
 
+def evaluate_layout_acceptance(
+    plan: DrawingPagePlan,
+    page: RenderedDrawingPage,
+) -> DrawingPagePlan:
+    """Freeze the M1 map verdict before any M2 omission regions are appended."""
+
+    plan = finalize_layout_statistics(plan, page)
+    role_conflict_count = _layout_semantic_role_conflict_count(plan)
+    eligible_region_count = sum(
+        region.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+        for region in plan.regions
+    )
+    duplicate_read_task_count = _duplicate_physical_read_count(plan.crops)
+    reasons: list[str] = []
+    layout_processed = _layout_is_processed(plan)
+    if not layout_processed:
+        reasons.append("layout_not_processed")
+    if plan.layout_final_coverage_ratio < _M1_LAYOUT_ACCEPTANCE_COVERAGE:
+        reasons.append("layout_coverage_below_90_percent")
+    if plan.layout_pending_region_count:
+        reasons.append("layout_pending_regions")
+    if role_conflict_count:
+        reasons.append("layout_semantic_role_conflicts")
+    if duplicate_read_task_count:
+        reasons.append("layout_duplicate_read_tasks")
+    if (
+        not layout_processed
+        or plan.layout_final_coverage_ratio < _M1_LAYOUT_HARD_FAILURE_COVERAGE
+    ):
+        status = DrawingLayoutAcceptanceStatus.FAILED
+    elif reasons:
+        status = DrawingLayoutAcceptanceStatus.NEEDS_REVIEW
+    else:
+        status = DrawingLayoutAcceptanceStatus.PASSED
+    evaluation = DrawingLayoutEvaluation(
+        status=status,
+        reason_codes=tuple(reasons),
+        fingerprint=_layout_fingerprint(plan),
+        coverage_ratio=plan.layout_final_coverage_ratio,
+        pending_region_count=plan.layout_pending_region_count,
+        semantic_role_conflict_count=role_conflict_count,
+        read_task_count=len(plan.crops),
+        suppressed_duplicate_count=max(
+            0,
+            eligible_region_count - len(plan.crops),
+        ),
+    )
+    return replace(
+        plan,
+        layout_evaluation=evaluation,
+        issue_codes=tuple(
+            dict.fromkeys(
+                (
+                    *plan.issue_codes,
+                    f"drawing_m1_layout_{status.value}",
+                )
+            )
+        ),
+    )
+
+
+def defer_m2_for_failed_layout(plan: DrawingPagePlan) -> DrawingPagePlan:
+    if plan.layout_evaluation.status is not DrawingLayoutAcceptanceStatus.FAILED:
+        return plan
+    return replace(
+        plan,
+        crops=tuple(
+            replace(
+                crop,
+                processing_status=DrawingCropProcessingStatus.DEFERRED,
+                failure_code="drawing_m2_blocked_by_m1_gate",
+            )
+            if crop.processing_status is DrawingCropProcessingStatus.PLANNED
+            else crop
+            for crop in plan.crops
+        ),
+        omission_audit_status=DrawingCropProcessingStatus.DEFERRED,
+        issue_codes=tuple(
+            dict.fromkeys(
+                (
+                    *plan.issue_codes,
+                    "drawing_m2_blocked_by_m1_gate",
+                )
+            )
+        ),
+    )
+
+
+def _layout_fingerprint(plan: DrawingPagePlan) -> str:
+    def quantized_bbox(bbox: NormalizedBbox) -> tuple[float, ...]:
+        return tuple(round(value / 0.02) * 0.02 for value in bbox)
+
+    payload = {
+        "regions": sorted(
+            (
+                region.region_type.value,
+                region.semantic_role.value,
+                quantized_bbox(region.normalized_bbox),
+            )
+            for region in plan.regions
+        ),
+        "reads": sorted(
+            (
+                crop.purpose.value,
+                quantized_bbox(crop.normalized_bbox),
+            )
+            for crop in plan.crops
+        ),
+    }
+    return sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+
+
 def apply_dynamic_layout(
     plan: DrawingPagePlan,
     page: RenderedDrawingPage,
     proposals: tuple[DrawingLayoutRegion, ...],
     *,
     attempt_count: int,
+    repair_attempt_count: int = 0,
 ) -> DrawingPagePlan:
     """Replace generic priors with one validated, inspectable whole-page map."""
 
@@ -298,6 +423,7 @@ def apply_dynamic_layout(
         layout_source=DrawingLayoutSource.VISION,
         layout_status=DrawingCropProcessingStatus.PROCESSED,
         layout_attempt_count=attempt_count,
+        layout_repair_attempt_count=repair_attempt_count,
         layout_coverage_ratio=round(scout_coverage, 4),
         layout_final_coverage_ratio=round(scout_coverage, 4),
         layout_final_coverage_verified=False,
@@ -322,6 +448,7 @@ def mark_layout_fallback(
         layout_source=DrawingLayoutSource.DETERMINISTIC_FALLBACK,
         layout_status=DrawingCropProcessingStatus.FAILED,
         layout_attempt_count=attempt_count,
+        layout_repair_attempt_count=0,
         layout_coverage_ratio=0,
         layout_final_coverage_ratio=0,
         layout_final_coverage_verified=False,
@@ -338,6 +465,7 @@ def mark_layout_unreadable(plan: DrawingPagePlan) -> DrawingPagePlan:
         layout_source=DrawingLayoutSource.DETERMINISTIC_FALLBACK,
         layout_status=DrawingCropProcessingStatus.UNREADABLE,
         layout_attempt_count=0,
+        layout_repair_attempt_count=0,
         layout_coverage_ratio=0,
         layout_final_coverage_ratio=0,
         layout_final_coverage_verified=False,
@@ -357,6 +485,10 @@ def _accepted_layout_regions(
         key=lambda item: item.confidence,
         reverse=True,
     ):
+        proposal = replace(
+            proposal,
+            semantic_role=_normalized_layout_semantic_role(proposal),
+        )
         if proposal.confidence < 0.35:
             continue
         if any(
@@ -371,6 +503,137 @@ def _accepted_layout_regions(
             continue
         accepted.append(proposal)
     return tuple(accepted[:16])
+
+
+def layout_repair_reason_codes(
+    plan: DrawingPagePlan,
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if not _layout_is_processed(plan):
+        reasons.append("layout_initial_map_invalid")
+    if plan.layout_coverage_ratio < _M1_LAYOUT_ACCEPTANCE_COVERAGE:
+        reasons.append("layout_scout_coverage_low")
+    if plan.layout_unassigned_region_count:
+        reasons.append("layout_unassigned_regions")
+    if _layout_semantic_role_conflict_count(plan):
+        reasons.append("layout_semantic_role_conflict")
+    return tuple(reasons)
+
+
+def prefer_repaired_layout(
+    initial: DrawingPagePlan,
+    repaired: DrawingPagePlan,
+) -> bool:
+    if not _layout_is_processed(repaired):
+        return False
+    return _layout_quality_key(repaired) > _layout_quality_key(initial)
+
+
+def _layout_quality_key(plan: DrawingPagePlan) -> tuple[int, int, int, float]:
+    processed = int(_layout_is_processed(plan))
+    return (
+        processed,
+        -_layout_semantic_role_conflict_count(plan),
+        -plan.layout_unassigned_region_count,
+        plan.layout_coverage_ratio,
+    )
+
+
+def _layout_is_processed(plan: DrawingPagePlan) -> bool:
+    return (
+        plan.layout_source is DrawingLayoutSource.VISION
+        and plan.layout_status is DrawingCropProcessingStatus.PROCESSED
+    )
+
+
+def _layout_semantic_role_conflict_count(plan: DrawingPagePlan) -> int:
+    return sum(
+        (
+            _looks_like_drawing_identity_label(region.label)
+            and _looks_like_document_control_label(region.label)
+        )
+        or (
+            region.region_type is DrawingRegionType.UNKNOWN
+            and region.semantic_role is DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+            and _looks_like_drawing_identity_label(region.label)
+        )
+        for region in plan.regions
+    )
+
+
+def _looks_like_drawing_identity_label(label: str) -> bool:
+    normalized = label.casefold().replace(".", " ")
+    return any(
+        token in normalized
+        for token in (
+            "图号",
+            "标题栏",
+            "零件名称",
+            "材料",
+            "重量",
+            "版本",
+            "drawing no",
+            "drawing number",
+            "dwg no",
+            "part name",
+            "material",
+            "weight",
+            "revision",
+        )
+    )
+
+
+def _looks_like_document_control_label(label: str) -> bool:
+    normalized = label.casefold().replace(".", " ")
+    return any(
+        token in normalized
+        for token in (
+            "审批",
+            "批准",
+            "发布",
+            "发放",
+            "受控文件",
+            "保密",
+            "水印",
+            "签字",
+            "会签",
+            "approval",
+            "approved",
+            "release stamp",
+            "release status",
+            "release workflow",
+            "document release",
+            "production released",
+            "drawing released",
+            "confidential",
+            "watermark",
+            "controlled document",
+            "document status",
+            "control status",
+            "revision table",
+            "revision workflow",
+            "change history",
+            "signature",
+        )
+    )
+
+
+def _normalized_layout_semantic_role(
+    proposal: DrawingLayoutRegion,
+) -> DrawingLayoutSemanticRole:
+    has_identity = _looks_like_drawing_identity_label(proposal.label)
+    has_document_control = _looks_like_document_control_label(proposal.label)
+    if has_identity and has_document_control:
+        # Keep the mixed block readable while forcing the one allowed split repair.
+        return DrawingLayoutSemanticRole.UNKNOWN
+    if has_document_control:
+        return DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+    if (
+        proposal.region_type is not DrawingRegionType.UNKNOWN
+        or has_identity
+    ):
+        return DrawingLayoutSemanticRole.MANUFACTURING
+    return proposal.semantic_role
 
 
 def _ink_coverage_ratio(
@@ -831,7 +1094,7 @@ def _crops(
 ) -> tuple[DrawingCropPlan, ...]:
     return tuple(
         DrawingCropPlan(
-            id=_crop_id(page, region),
+            id=_crop_id(page, region, source_region_ids),
             attachment_id=page.attachment_id,
             page=page.page,
             region_id=region.id,
@@ -848,62 +1111,99 @@ def _crops(
                 }
                 else 1.0
             ),
+            source_region_ids=source_region_ids,
         )
-        for region in _deduplicated_extraction_regions(regions)
+        for region, source_region_ids in _deduplicated_extraction_regions(regions)
     )
 
 
 def _deduplicated_extraction_regions(
     regions: tuple[DrawingRegion, ...],
-) -> tuple[DrawingRegion, ...]:
-    """Read one physical view once even when layout gives it two semantics."""
+) -> tuple[tuple[DrawingRegion, tuple[str, ...]], ...]:
+    """Read one physical region once even when the layout gives it two types."""
 
-    mergeable = {
-        DrawingRegionType.DRAWING_VIEW,
-        DrawingRegionType.DIMENSION_CLUSTER,
-    }
-    selected: list[DrawingRegion] = []
+    selected: list[tuple[DrawingRegion, tuple[str, ...]]] = []
     for region in regions:
-        if region.region_type not in mergeable:
-            selected.append(region)
-            continue
         matched_index = next(
             (
                 index
-                for index, prior in enumerate(selected)
+                for index, (prior, _) in enumerate(selected)
                 if region.source is DrawingLayoutSource.VISION
                 and prior.source is DrawingLayoutSource.VISION
-                and prior.region_type in mergeable
-                and _bbox_area_similarity(
+                and _same_physical_region(
                     prior.normalized_bbox,
                     region.normalized_bbox,
                 )
-                >= 0.75
-                and _bbox_overlap_ratio(
-                    prior.normalized_bbox,
-                    region.normalized_bbox,
-                )
-                >= 0.85
             ),
             None,
         )
         if matched_index is None:
-            selected.append(region)
+            selected.append((region, (region.id,)))
             continue
-        prior = selected[matched_index]
-        preferred = (
-            region
-            if region.region_type is DrawingRegionType.DRAWING_VIEW
-            else prior
-        )
-        selected[matched_index] = replace(
-            preferred,
-            normalized_bbox=_bbox_union(
-                prior.normalized_bbox,
-                region.normalized_bbox,
-            ),
+        prior, source_region_ids = selected[matched_index]
+        selected[matched_index] = (
+            _merged_extraction_region(prior, region),
+            tuple(sorted({*source_region_ids, region.id})),
         )
     return tuple(selected)
+
+
+def _merged_extraction_region(
+    left: DrawingRegion,
+    right: DrawingRegion,
+) -> DrawingRegion:
+    preferred = max((left, right), key=lambda item: item.confidence)
+    region_types = {left.region_type, right.region_type}
+    if region_types <= {
+        DrawingRegionType.DRAWING_VIEW,
+        DrawingRegionType.DIMENSION_CLUSTER,
+    }:
+        purpose = DrawingRegionType.DRAWING_VIEW
+    elif len(region_types) == 1:
+        purpose = preferred.region_type
+    else:
+        # Mixed semantic scopes use the evidence-bounded all-fields policy.
+        purpose = DrawingRegionType.UNKNOWN
+    return replace(
+        preferred,
+        region_type=purpose,
+        normalized_bbox=_bbox_union(
+            left.normalized_bbox,
+            right.normalized_bbox,
+        ),
+        label=(
+            preferred.label
+            if len(region_types) == 1
+            else "overlapping mixed extraction region"
+        ),
+        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+    )
+
+
+def _duplicate_physical_read_count(
+    crops: tuple[DrawingCropPlan, ...],
+) -> int:
+    selected: list[NormalizedBbox] = []
+    duplicate_count = 0
+    for crop in crops:
+        if any(
+            _same_physical_region(prior, crop.normalized_bbox)
+            for prior in selected
+        ):
+            duplicate_count += 1
+        else:
+            selected.append(crop.normalized_bbox)
+    return duplicate_count
+
+
+def _same_physical_region(
+    left: NormalizedBbox,
+    right: NormalizedBbox,
+) -> bool:
+    return (
+        _bbox_area_similarity(left, right) >= 0.75
+        and _bbox_overlap_ratio(left, right) >= 0.85
+    )
 
 
 def _bbox_area_similarity(left: NormalizedBbox, right: NormalizedBbox) -> float:
@@ -930,8 +1230,14 @@ def _bbox_union(left: NormalizedBbox, right: NormalizedBbox) -> NormalizedBbox:
 def _crop_id(
     page: RenderedDrawingPage | DrawingPagePlan,
     region: DrawingRegion,
+    source_region_ids: tuple[str, ...],
 ) -> str:
-    raw = f"{page.attachment_id}|{page.page}|{region.id}|crop"
+    source_key = (
+        region.id
+        if len(source_region_ids) == 1
+        else "+".join(sorted(source_region_ids))
+    )
+    raw = f"{page.attachment_id}|{page.page}|{source_key}|crop"
     return f"crop-{sha256(raw.encode()).hexdigest()[:16]}"
 
 

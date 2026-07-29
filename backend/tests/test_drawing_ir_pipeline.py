@@ -26,6 +26,7 @@ from factory_rfq.drawing.ir import (
     DrawingCropProcessingMethod,
     DrawingFeatureType,
     DrawingIrMode,
+    DrawingLayoutRegion,
     DrawingLayoutSemanticRole,
     DrawingLayoutSource,
     DrawingRegionClassificationSource,
@@ -44,8 +45,8 @@ from factory_rfq.drawing.model import (
 from factory_rfq.drawing.observations import build_drawing_observations
 from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.vision import (
-    DrawingLayoutRegion,
     DrawingOmissionRegion,
+    DrawingVisionApiProfile,
     DrawingVisionCandidate,
     DrawingVisionCompletion,
     DrawingVisionConfig,
@@ -262,6 +263,67 @@ class _EmptyVision:
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
+def _valid_m1_layout_completion() -> DrawingVisionCompletion:
+    """Return a complete, non-overlapping page map for M2-focused tests."""
+
+    return DrawingVisionCompletion(
+        model_id="vision-v1",
+        candidates=(),
+        layout_regions=(
+            DrawingLayoutRegion(
+                region_type=DrawingRegionType.GENERAL_TOLERANCE,
+                label="general-tolerance",
+                normalized_bbox=(0.0, 0.0, 0.25, 0.2),
+                confidence=0.96,
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            ),
+            DrawingLayoutRegion(
+                region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                label="technical-requirements",
+                normalized_bbox=(0.0, 0.2, 0.25, 0.55),
+                confidence=0.96,
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            ),
+            DrawingLayoutRegion(
+                region_type=DrawingRegionType.DRAWING_VIEW,
+                label="drawing-view",
+                normalized_bbox=(0.25, 0.0, 0.4, 0.75),
+                confidence=0.96,
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            ),
+            DrawingLayoutRegion(
+                region_type=DrawingRegionType.DIMENSION_CLUSTER,
+                label="dimension-cluster",
+                normalized_bbox=(0.65, 0.0, 0.35, 0.75),
+                confidence=0.96,
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            ),
+            DrawingLayoutRegion(
+                region_type=DrawingRegionType.TITLE_BLOCK,
+                label="title-block-left",
+                normalized_bbox=(0.0, 0.75, 0.55, 0.25),
+                confidence=0.96,
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            ),
+            DrawingLayoutRegion(
+                region_type=DrawingRegionType.TITLE_BLOCK,
+                label="title-block-right",
+                normalized_bbox=(0.55, 0.75, 0.45, 0.25),
+                confidence=0.96,
+                semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            ),
+        ),
+    )
+
+
+class _ValidM1EmptyVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
 class _DynamicLayoutVision(_EmptyVision):
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
@@ -347,6 +409,61 @@ class _LayoutStatisticsVision(_EmptyVision):
             )
         if image.extraction_mode is DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION:
             raise DrawingVisionProviderError("targeted omission failure")
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _RepairingLayoutVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="主视图",
+                        normalized_bbox=(0.03, 0.03, 0.70, 0.72),
+                        confidence=0.95,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.UNKNOWN,
+                        label="图号标注区",
+                        normalized_bbox=(0.65, 0.75, 0.33, 0.22),
+                        confidence=0.91,
+                        semantic_role=DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                ),
+            )
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_REPAIR:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="主视图",
+                        normalized_bbox=(0.03, 0.03, 0.75, 0.72),
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DIMENSION_CLUSTER,
+                        label="右上尺寸区",
+                        normalized_bbox=(0.80, 0.05, 0.17, 0.22),
+                        confidence=0.93,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="标题栏",
+                        normalized_bbox=(0.65, 0.75, 0.33, 0.22),
+                        confidence=0.95,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
@@ -508,6 +625,8 @@ class _EmptyThenRecoveredTargetVision(_EmptyVision):
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
             return DrawingVisionCompletion(
                 model_id="vision-v1",
@@ -548,6 +667,8 @@ class _MultipleEmptyThenRecoveredTargetVision(_EmptyVision):
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
             return DrawingVisionCompletion(
                 model_id="vision-v1",
@@ -595,6 +716,8 @@ class _Lj0124CoverageVision:
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         candidates: tuple[DrawingVisionCandidate, ...]
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.planned_region is DrawingRegionType.TITLE_BLOCK:
             candidates = (
                 self._candidate(DrawingFactKind.PART_NAME, "内套", 0.95),
@@ -751,6 +874,8 @@ class _FailTechnicalRegionVision(_Lj0124CoverageVision):
 class _DocumentControlNoiseVision(_EmptyVision):
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.planned_region is DrawingRegionType.DRAWING_VIEW:
             return DrawingVisionCompletion(
                 model_id="vision-v1",
@@ -817,6 +942,8 @@ class _DualLaneDocumentControlVision(_DocumentControlNoiseVision):
 class _InvalidAuditCandidateVision(_EmptyVision):
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
             return DrawingVisionCompletion(
                 model_id="vision-v1",
@@ -838,6 +965,8 @@ class _InvalidAuditCandidateVision(_EmptyVision):
 class _TargetedOmissionVision(_EmptyVision):
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
             return DrawingVisionCompletion(
                 model_id="vision-v1",
@@ -893,6 +1022,8 @@ class _ConcurrentRegionalVision(_EmptyVision):
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return _valid_m1_layout_completion()
         if image.planned_region is not None:
             with self._lock:
                 self.regional_calls += 1
@@ -962,6 +1093,123 @@ class _OverlappingViewAndDimensionLayoutVision(_EmptyVision):
                         normalized_bbox=shared_bbox,
                         confidence=0.90,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _OverlappingMixedLayoutVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            shared_bbox = (0.02, 0.02, 0.96, 0.92)
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="part identity block",
+                        normalized_bbox=shared_bbox,
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                        label="technical requirements",
+                        normalized_bbox=shared_bbox,
+                        confidence=0.90,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _SemanticRoleGuardVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="quick release machining view",
+                        normalized_bbox=(0.02, 0.02, 0.50, 0.92),
+                        confidence=0.97,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="approval and release stamp",
+                        normalized_bbox=(0.52, 0.02, 0.22, 0.92),
+                        confidence=0.95,
+                        semantic_role=DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="material and weight",
+                        normalized_bbox=(0.74, 0.02, 0.24, 0.92),
+                        confidence=0.94,
+                        semantic_role=DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _MixedSemanticRoleRepairVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="main view",
+                        normalized_bbox=(0.02, 0.02, 0.60, 0.92),
+                        confidence=0.97,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="标题栏、材料、重量及审批",
+                        normalized_bbox=(0.62, 0.02, 0.36, 0.92),
+                        confidence=0.95,
+                        semantic_role=DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                ),
+            )
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_REPAIR:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="main view",
+                        normalized_bbox=(0.02, 0.02, 0.60, 0.92),
+                        confidence=0.97,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="材料和重量",
+                        normalized_bbox=(0.62, 0.02, 0.18, 0.92),
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.UNKNOWN,
+                        label="审批签字区",
+                        normalized_bbox=(0.80, 0.02, 0.18, 0.92),
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
                     ),
                 ),
             )
@@ -1102,7 +1350,7 @@ class _RetryWithChangedImageVision(_EmptyVision):
                     DrawingLayoutRegion(
                         region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
                         label="技术要求",
-                        normalized_bbox=(0.08, 0.1, 0.46, 0.3),
+                        normalized_bbox=(0.02, 0.02, 0.96, 0.92),
                         confidence=0.96,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
                     ),
@@ -1463,6 +1711,37 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertEqual(result.drawing_ir.observations, ())
 
+    def test_m1_layout_fingerprint_is_stable_across_replays(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        fingerprints: list[str] = []
+        for report_id in ("report-layout-replay-1", "report-layout-replay-2"):
+            result = EvidenceVerifiedDrawingPackageProcessor(
+                deterministic=_StaticProcessor(baseline),
+                renderer=_StaticRenderer(page),
+                vision=_DynamicLayoutVision(),
+                ir_mode=DrawingIrMode.SHADOW,
+            ).process(
+                _task(),
+                report_id=report_id,
+                completed_at=NOW,
+            )
+            assert result.drawing_ir is not None
+            evaluation = result.drawing_ir.pages[0].layout_evaluation
+            self.assertEqual(evaluation.status.value, "passed")
+            self.assertEqual(len(evaluation.fingerprint), 64)
+            fingerprints.append(evaluation.fingerprint)
+
+        self.assertEqual(fingerprints[0], fingerprints[1])
+
     def test_layout_scout_response_parses_regions_without_creating_facts(
         self,
     ) -> None:
@@ -1605,6 +1884,64 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertTrue(page_plan.layout_final_coverage_verified)
 
+    def test_shadow_layout_repairs_a_drawing_identity_region_once(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png_with_uncovered_block(),
+            width=1400,
+            height=900,
+        )
+        vision = _RepairingLayoutVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-layout-repair",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.layout_repair_attempt_count, 1)
+        self.assertIn("drawing_layout_repair_applied", page_plan.issue_codes)
+        title = next(
+            region
+            for region in page_plan.regions
+            if region.region_type is DrawingRegionType.TITLE_BLOCK
+        )
+        self.assertIs(
+            title.semantic_role,
+            DrawingLayoutSemanticRole.MANUFACTURING,
+        )
+        self.assertFalse(
+            any(
+                region.label == "图号标注区"
+                and region.semantic_role
+                is DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+                for region in page_plan.regions
+            )
+        )
+        self.assertEqual(
+            sum(
+                image.extraction_mode
+                in {
+                    DrawingVisionExtractionMode.LAYOUT_SCOUT,
+                    DrawingVisionExtractionMode.LAYOUT_REPAIR,
+                }
+                for image in vision.images
+            ),
+            2,
+        )
+
     def test_legacy_page_payload_derives_new_layout_counts(self) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
         page = RenderedDrawingPage(
@@ -1629,10 +1966,14 @@ class DrawingIrPipelineTests(unittest.TestCase):
         assert result.drawing_ir is not None
         payload = drawing_ir_payload(result.drawing_ir)
         page_payload = payload["pages"][0]
+        page_payload.pop("layout_repair_attempt_count")
         page_payload.pop("layout_final_coverage_ratio")
         page_payload.pop("layout_final_coverage_verified")
         page_payload.pop("layout_pending_region_count")
         page_payload.pop("layout_document_control_region_count")
+        page_payload.pop("layout_evaluation")
+        for crop_payload in page_payload["crops"]:
+            crop_payload.pop("source_region_ids")
 
         restored = drawing_ir_from_payload(payload).pages[0]
 
@@ -1641,7 +1982,18 @@ class DrawingIrPipelineTests(unittest.TestCase):
             restored.layout_coverage_ratio,
         )
         self.assertFalse(restored.layout_final_coverage_verified)
+        self.assertEqual(restored.layout_repair_attempt_count, 0)
+        self.assertEqual(
+            restored.layout_evaluation.status.value,
+            "unverified",
+        )
         self.assertEqual(restored.layout_document_control_region_count, 1)
+        self.assertTrue(
+            all(
+                crop.source_region_ids == (crop.region_id,)
+                for crop in restored.crops
+            )
+        )
         self.assertGreater(
             restored.layout_pending_region_count,
             restored.layout_unassigned_region_count,
@@ -1684,6 +2036,65 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
         self.assertIn("drawing_layout_fallback", page_plan.issue_codes)
         self.assertGreater(len(page_plan.crops), 0)
+
+    def test_failed_m1_layout_gate_defers_m2_region_reads(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _EmptyVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-m1-gate-failed",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.issues, ())
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.layout_evaluation.status.value, "failed")
+        self.assertIn(
+            "layout_not_processed",
+            page_plan.layout_evaluation.reason_codes,
+        )
+        self.assertFalse(
+            any(image.planned_region is not None for image in vision.images)
+        )
+        self.assertEqual(
+            [
+                image.extraction_mode
+                for image in vision.images
+                if image.extraction_mode
+                in {
+                    DrawingVisionExtractionMode.LAYOUT_SCOUT,
+                    DrawingVisionExtractionMode.LAYOUT_REPAIR,
+                }
+            ],
+            [
+                DrawingVisionExtractionMode.LAYOUT_SCOUT,
+                DrawingVisionExtractionMode.LAYOUT_REPAIR,
+            ],
+        )
+        self.assertTrue(page_plan.crops)
+        self.assertTrue(
+            all(
+                crop.processing_status.value == "deferred"
+                for crop in page_plan.crops
+            )
+        )
+        self.assertEqual(page_plan.omission_audit_status.value, "deferred")
 
     def test_vision_response_parses_semantic_roles_and_omission_regions(
         self,
@@ -2420,7 +2831,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             width=1400,
             height=900,
         )
-        shadow_vision = _EmptyVision()
+        shadow_vision = _ValidM1EmptyVision()
 
         shadow = EvidenceVerifiedDrawingPackageProcessor(
             deterministic=_StaticProcessor(baseline),
@@ -3203,7 +3614,198 @@ class DrawingIrPipelineTests(unittest.TestCase):
             regional_images[0].planned_region,
             DrawingRegionType.DRAWING_VIEW,
         )
-        self.assertEqual(len(result.drawing_ir.pages[0].crops), 1)
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(len(page_plan.crops), 1)
+        self.assertEqual(page_plan.layout_evaluation.read_task_count, 1)
+        self.assertEqual(
+            page_plan.layout_evaluation.suppressed_duplicate_count,
+            1,
+        )
+
+    def test_shadow_ir_deduplicates_any_two_types_on_one_physical_region(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _OverlappingMixedLayoutVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-overlapping-mixed-layout",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        regional_images = tuple(
+            image for image in vision.images if image.planned_region is not None
+        )
+        self.assertEqual(len(regional_images), 1)
+        self.assertEqual(
+            regional_images[0].planned_region,
+            DrawingRegionType.UNKNOWN,
+        )
+        page_plan = result.drawing_ir.pages[0]
+        crop = page_plan.crops[0]
+        self.assertEqual(
+            set(crop.source_region_ids),
+            {
+                region.id
+                for region in page_plan.regions
+                if region.label in {
+                    "part identity block",
+                    "technical requirements",
+                }
+            },
+        )
+        restored_crop = drawing_ir_from_payload(
+            drawing_ir_payload(result.drawing_ir)
+        ).pages[0].crops[0]
+        self.assertEqual(
+            restored_crop.source_region_ids,
+            crop.source_region_ids,
+        )
+        self.assertEqual(page_plan.layout_evaluation.status.value, "passed")
+        self.assertEqual(page_plan.layout_evaluation.read_task_count, 1)
+        self.assertEqual(
+            page_plan.layout_evaluation.suppressed_duplicate_count,
+            1,
+        )
+        self.assertNotIn(
+            "layout_duplicate_read_tasks",
+            page_plan.layout_evaluation.reason_codes,
+        )
+
+    def test_shadow_layout_keeps_document_control_but_recovers_identity_fields(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_SemanticRoleGuardVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-layout-semantic-guard",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        approval = next(
+            region
+            for region in page_plan.regions
+            if region.label == "approval and release stamp"
+        )
+        identity = next(
+            region
+            for region in page_plan.regions
+            if region.label == "material and weight"
+        )
+        machining_view = next(
+            region
+            for region in page_plan.regions
+            if region.label == "quick release machining view"
+        )
+        self.assertIs(
+            approval.semantic_role,
+            DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+        )
+        self.assertIs(
+            identity.semantic_role,
+            DrawingLayoutSemanticRole.MANUFACTURING,
+        )
+        self.assertIs(
+            machining_view.semantic_role,
+            DrawingLayoutSemanticRole.MANUFACTURING,
+        )
+        self.assertFalse(
+            any(crop.region_id == approval.id for crop in page_plan.crops)
+        )
+        self.assertTrue(
+            any(crop.region_id == identity.id for crop in page_plan.crops)
+        )
+
+    def test_shadow_layout_repairs_a_mixed_identity_and_approval_block(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _MixedSemanticRoleRepairVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-mixed-layout-role-repair",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.layout_repair_attempt_count, 1)
+        self.assertEqual(page_plan.layout_evaluation.status.value, "passed")
+        self.assertEqual(
+            page_plan.layout_evaluation.semantic_role_conflict_count,
+            0,
+        )
+        self.assertFalse(
+            any(
+                region.label == "标题栏、材料、重量及审批"
+                for region in page_plan.regions
+            )
+        )
+        identity = next(
+            region for region in page_plan.regions if region.label == "材料和重量"
+        )
+        approval = next(
+            region for region in page_plan.regions if region.label == "审批签字区"
+        )
+        self.assertIs(
+            identity.semantic_role,
+            DrawingLayoutSemanticRole.MANUFACTURING,
+        )
+        self.assertIs(
+            approval.semantic_role,
+            DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+        )
+        self.assertTrue(
+            any(crop.region_id == identity.id for crop in page_plan.crops)
+        )
+        self.assertFalse(
+            any(crop.region_id == approval.id for crop in page_plan.crops)
+        )
 
     def test_shadow_ir_keeps_a_nested_local_dimension_cluster_separate(
         self,
@@ -3430,6 +4032,49 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIn("Classify each candidate's region_type", prompt)
         self.assertIn("only when the visible content and layout support", prompt)
         self.assertIn("otherwise keep it unknown", prompt)
+
+    def test_layout_repair_requests_one_complete_map_and_keeps_identity_manufacturing(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+            extraction_mode=DrawingVisionExtractionMode.LAYOUT_REPAIR,
+            layout_repair_region_summaries=(
+                "drawing_view|manufacturing|main-view|0.02,0.02,0.70,0.70",
+            ),
+            layout_repair_reason_codes=("layout_coverage_below_threshold",),
+        )
+
+        payload = _request_payload(
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.example/v1",
+                model_id="vision-v1",
+                api_profile=DrawingVisionApiProfile.KIMI_K2,
+            ),
+            page,
+        )
+
+        self.assertEqual(
+            payload["prompt_cache_key"],
+            f"drawing-layout-layout_repair:{'a' * 64}",
+        )
+        messages = payload["messages"]
+        assert isinstance(messages, list)
+        prompt = messages[1]["content"][1]["text"]
+        self.assertIn("single allowed repair pass", prompt)
+        self.assertIn("complete replacement page map, not a patch", prompt)
+        self.assertIn(
+            "drawing number, part name, material, weight and revision are "
+            "manufacturing regions",
+            prompt,
+        )
+        self.assertIn("layout_coverage_below_threshold", prompt)
 
     def test_shadow_ir_changes_the_image_before_retrying_a_provider_failure(
         self,

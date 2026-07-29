@@ -49,7 +49,7 @@ const REGION_LABELS: Record<string, string> = {
   title_block: "标题栏",
   technical_requirements: "技术要求",
   general_tolerance: "通用公差区",
-  omission_audit: "整页遗漏检查",
+  omission_audit: "M4 整页遗漏检查",
   unknown: "区域待定",
 };
 
@@ -80,7 +80,7 @@ function regionClassificationTrace(
 
 const EXTRACTION_STATUS_LABELS: Record<string, string> = {
   planned: "尚未执行",
-  deferred: "为复核与查漏预留预算，本区域已延后",
+  deferred: "尚未执行，已明确延后",
   processed: "已提取",
   empty: "已检查，无结果",
   unreadable: "区域不可读",
@@ -393,6 +393,8 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
   const reviewRegionCount = (
     m2RegionResults.length - extractedRegionCount + unassignedObservationCount
   );
+  const m2HasResult = m2RegionResults.length > 0;
+  const m2Passed = m2HasResult && reviewRegionCount === 0;
 
   return <main className={styles.shell}>
     <nav className={styles.topbar}>
@@ -521,6 +523,12 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                     {region.classification_source === "local_reread"
                       ? `${regionClassificationTrace(region)} · ${region.classification_evidence_refs.length} 项证据`
                       : `${region.label} · ${percent(region.confidence)}`}
+                    {" · "}
+                    {region.semantic_role === "document_control"
+                      ? "文控跳过"
+                      : region.detail_scan_required === false
+                      ? "M1 已读完"
+                      : "转 M2 精扫"}
                   </small>
                 </span>)}
               </div>
@@ -547,6 +555,15 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
             稳定指纹 {ir.observation_fingerprint?.slice(0, 12) || "旧报告未记录"}
           </small>
         </header>
+        <aside data-verdict={m2Passed ? "passed" : "blocked"}>
+          <strong>
+            {m2Passed
+              ? "M2 已完成，等待人工验收。"
+              : m2HasResult
+              ? `M2 未完成：还有 ${reviewRegionCount} 项待处理。`
+              : "M2 未完成：当前报告没有区域终态。"}
+          </strong>
+        </aside>
         <div>
           {m2RegionResults.map((result) => <article
             key={result.regionId}
@@ -562,7 +579,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
               : <small>该区域已有明确终态</small>}
           </article>)}
         </div>
-        {m2RegionResults.length === 0 ? <aside>
+        {!m2HasResult ? <aside>
           <strong>这是旧版报告，没有持久化 M2 区域终态，请用最新代码重新分析。</strong>
         </aside> : null}
         {unassignedObservationCount > 0 ? <aside>

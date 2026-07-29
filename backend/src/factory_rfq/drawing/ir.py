@@ -169,19 +169,22 @@ class DrawingPageQuality:
 
 @dataclass(frozen=True, slots=True)
 class DrawingLayoutRegion:
-    """One coarse whole-page region proposal; it never carries drawing facts."""
+    """One coarse M1 region and whether it still needs an M2 detail read."""
 
     region_type: DrawingRegionType
     label: str
     normalized_bbox: NormalizedBbox
     confidence: float
     semantic_role: DrawingLayoutSemanticRole = DrawingLayoutSemanticRole.UNKNOWN
+    detail_scan_required: bool = True
 
     def __post_init__(self) -> None:
         if not self.label.strip() or len(self.label) > 80:
             raise ValueError("Drawing layout regions require a concise label.")
         if not 0 <= self.confidence <= 1:
             raise ValueError("Drawing layout confidence must be normalized.")
+        if not isinstance(self.detail_scan_required, bool):
+            raise ValueError("Drawing layout detail-scan decision must be boolean.")
         _validate_bbox(self.normalized_bbox)
 
 
@@ -196,6 +199,7 @@ class DrawingRegion:
     label: str
     source: DrawingLayoutSource = DrawingLayoutSource.DETERMINISTIC_FALLBACK
     semantic_role: DrawingLayoutSemanticRole = DrawingLayoutSemanticRole.UNKNOWN
+    detail_scan_required: bool = True
     initial_region_type: DrawingRegionType | None = None
     initial_semantic_role: DrawingLayoutSemanticRole | None = None
     classification_source: DrawingRegionClassificationSource = (
@@ -210,6 +214,8 @@ class DrawingRegion:
             raise ValueError("Drawing regions require identity, attachment and label.")
         if self.page < 1 or not 0 <= self.confidence <= 1:
             raise ValueError("Drawing region page or confidence is invalid.")
+        if not isinstance(self.detail_scan_required, bool):
+            raise ValueError("Drawing region detail-scan decision must be boolean.")
         if self.classification_source is DrawingRegionClassificationSource.LOCAL_REREAD:
             if (
                 (
@@ -544,6 +550,7 @@ class DrawingExtractionHint:
     kind: DrawingFactKind
     value: str
     normalized_bbox: NormalizedBbox
+    region_id: str | None = None
     region_type: DrawingRegionType | None = None
     feature_type: DrawingFeatureType | None = None
     feature_label: str | None = None
@@ -554,6 +561,8 @@ class DrawingExtractionHint:
     def __post_init__(self) -> None:
         if not self.attachment_id.strip() or not self.value.strip() or self.page < 1:
             raise ValueError("Drawing extraction hints require a bounded observation.")
+        if self.region_id is not None and not self.region_id.strip():
+            raise ValueError("Drawing extraction region ids cannot be empty.")
         _validate_bbox(self.normalized_bbox)
         if self.feature_label is not None and not self.feature_label.strip():
             raise ValueError("Drawing extraction feature labels cannot be empty.")
@@ -995,6 +1004,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "label": region.label,
                         "source": region.source.value,
                         "semantic_role": region.semantic_role.value,
+                        "detail_scan_required": region.detail_scan_required,
                         "initial_region_type": (
                             region.initial_region_type.value
                             if region.initial_region_type is not None
@@ -1405,6 +1415,7 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             semantic_role=DrawingLayoutSemanticRole(
                 str(item.get("semantic_role", "unknown"))
             ),
+            detail_scan_required=bool(item.get("detail_scan_required", True)),
             initial_region_type=(
                 DrawingRegionType(str(item["initial_region_type"]))
                 if item.get("initial_region_type") is not None

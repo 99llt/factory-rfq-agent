@@ -246,7 +246,18 @@ def _build_drawing_observations(
                 if hint is not None and hint.region_type is not None
                 else _region_type(fact.kind, primary)
             )
-            region = _best_region(plan, region_type, primary)
+            region = next(
+                (
+                    item
+                    for item in plan.regions
+                    if hint is not None
+                    and hint.region_id is not None
+                    and item.id == hint.region_id
+                ),
+                None,
+            ) if plan is not None else None
+            if region is None:
+                region = _best_region(plan, region_type, primary)
             evidence_refs = tuple(sorted({item.ref for item in evidence_group}))
             sources = tuple(
                 sorted({_source(item.kind).value for item in evidence_group})
@@ -338,6 +349,7 @@ def _region_outcomes(
             )
             status, issue_codes = _region_outcome_status(
                 region.semantic_role,
+                detail_scan_required=region.detail_scan_required,
                 crops=crops,
                 observations=region_observations,
             )
@@ -386,6 +398,7 @@ def _normalized_observation_value(
 def _region_outcome_status(
     semantic_role: DrawingLayoutSemanticRole,
     *,
+    detail_scan_required: bool,
     crops: tuple[DrawingCropPlan, ...],
     observations: tuple[DrawingObservation, ...],
 ) -> tuple[DrawingObservationRegionStatus, tuple[str, ...]]:
@@ -395,6 +408,13 @@ def _region_outcome_status(
             ("document_control_excluded_from_m2",),
         )
     if not crops:
+        if not detail_scan_required:
+            return (
+                DrawingObservationRegionStatus.EXTRACTED
+                if observations
+                else DrawingObservationRegionStatus.EMPTY,
+                (),
+            )
         return (
             DrawingObservationRegionStatus.NEEDS_REVIEW,
             ("region_not_scheduled_for_m2",),
@@ -517,17 +537,26 @@ def _best_region(
 ) -> DrawingRegion | None:
     if plan is None:
         return None
-    typed = tuple(item for item in plan.regions if item.region_type is region_type)
-    if not typed:
-        return None
     if evidence.normalized_bbox is None:
         return None
     center_x = evidence.normalized_bbox[0] + evidence.normalized_bbox[2] / 2
     center_y = evidence.normalized_bbox[1] + evidence.normalized_bbox[3] / 2
     containing = tuple(
-        item for item in typed if _contains(item.normalized_bbox, center_x, center_y)
+        item
+        for item in plan.regions
+        if item.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+        and _contains(item.normalized_bbox, center_x, center_y)
     )
-    return max(containing, key=lambda item: item.confidence, default=None)
+    return max(
+        containing,
+        key=lambda item: (
+            int(item.region_type is region_type),
+            int(item.semantic_role is DrawingLayoutSemanticRole.MANUFACTURING),
+            item.confidence,
+            -(item.normalized_bbox[2] * item.normalized_bbox[3]),
+        ),
+        default=None,
+    )
 
 
 def _region_type(

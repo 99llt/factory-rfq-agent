@@ -361,6 +361,11 @@
   background: #fdeae5;
 }
 
+.extractionRuns aside[data-verdict="passed"] {
+  color: #155c45;
+  background: #e3f5ed;
+}
+
 .extractionRuns aside p {
   margin: 6px 0 0;
   font-size: 12px;

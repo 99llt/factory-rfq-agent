@@ -66,3 +66,16 @@ test("M1.5 page map exposes one final verdict with actionable reasons", async ()
   assert.match(source, /合并重复/);
   assert.match(source, /稳定指纹/);
 });
+
+test("M1 routing and the single M2 completion verdict are visible", async () => {
+  const componentUrl = new URL(
+    "../app/drawing-ir/drawing-ir-validation.tsx",
+    import.meta.url,
+  );
+  const source = await readFile(componentUrl, "utf8");
+
+  assert.match(source, /M1 已读完/);
+  assert.match(source, /转 M2 精扫/);
+  assert.match(source, /M2 已完成，等待人工验收/);
+  assert.match(source, /M2 未完成：还有/);
+});

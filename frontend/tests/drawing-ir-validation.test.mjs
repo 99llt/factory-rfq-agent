@@ -26,3 +26,20 @@ test("locally reclassified regions show coarse and reread provenance", async () 
   assert.match(source, /局部重读：/);
   assert.match(source, /classification_evidence_refs\.length/);
 });
+
+test("M1.1 page map exposes truthful final statistics and an acceptance signal", async () => {
+  const componentUrl = new URL(
+    "../app/drawing-ir/drawing-ir-validation.tsx",
+    import.meta.url,
+  );
+  const source = await readFile(componentUrl, "utf8");
+
+  assert.match(source, /粗扫覆盖/);
+  assert.match(source, /最终覆盖/);
+  assert.match(source, /当前待定/);
+  assert.match(source, /粗扫待定/);
+  assert.match(source, /文控/);
+  assert.match(source, /M1\.1 统计一致/);
+  assert.match(source, /M1\.1 统计未验证，本页不能通过/);
+  assert.match(source, /M1\.1 统计不一致，本页不能通过/);
+});

@@ -209,6 +209,23 @@ class DrawingRegion:
         _validate_bbox(self.normalized_bbox)
 
 
+def drawing_layout_region_counts(
+    regions: tuple[DrawingRegion, ...],
+) -> tuple[int, int]:
+    """Return current unresolved-manufacturing and document-control region counts."""
+
+    pending_region_count = sum(
+        region.region_type is DrawingRegionType.UNKNOWN
+        and region.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+        for region in regions
+    )
+    document_control_region_count = sum(
+        region.semantic_role is DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+        for region in regions
+    )
+    return pending_region_count, document_control_region_count
+
+
 @dataclass(frozen=True, slots=True)
 class DrawingCropPlan:
     id: str
@@ -304,7 +321,11 @@ class DrawingPagePlan:
     layout_status: DrawingCropProcessingStatus = DrawingCropProcessingStatus.PLANNED
     layout_attempt_count: int = 0
     layout_coverage_ratio: float = 0
+    layout_final_coverage_ratio: float = 0
+    layout_final_coverage_verified: bool = False
     layout_unassigned_region_count: int = 0
+    layout_pending_region_count: int = 0
+    layout_document_control_region_count: int = 0
     layout_failure_code: str | None = None
     omission_audit_status: DrawingCropProcessingStatus = (
         DrawingCropProcessingStatus.PLANNED
@@ -329,7 +350,10 @@ class DrawingPagePlan:
         if (
             self.layout_attempt_count < 0
             or self.layout_unassigned_region_count < 0
+            or self.layout_pending_region_count < 0
+            or self.layout_document_control_region_count < 0
             or not 0 <= self.layout_coverage_ratio <= 1
+            or not 0 <= self.layout_final_coverage_ratio <= 1
         ):
             raise ValueError("Drawing layout planning metrics are invalid.")
         if (
@@ -337,7 +361,11 @@ class DrawingPagePlan:
             and (
                 self.layout_attempt_count
                 or self.layout_coverage_ratio
+                or self.layout_final_coverage_ratio
+                or self.layout_final_coverage_verified
                 or self.layout_unassigned_region_count
+                or self.layout_pending_region_count
+                or self.layout_document_control_region_count
                 or self.layout_failure_code
             )
         ):
@@ -822,8 +850,16 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "layout_status": page.layout_status.value,
                 "layout_attempt_count": page.layout_attempt_count,
                 "layout_coverage_ratio": page.layout_coverage_ratio,
+                "layout_final_coverage_ratio": page.layout_final_coverage_ratio,
+                "layout_final_coverage_verified": (
+                    page.layout_final_coverage_verified
+                ),
                 "layout_unassigned_region_count": (
                     page.layout_unassigned_region_count
+                ),
+                "layout_pending_region_count": page.layout_pending_region_count,
+                "layout_document_control_region_count": (
+                    page.layout_document_control_region_count
                 ),
                 "layout_failure_code": page.layout_failure_code,
                 "omission_audit_status": page.omission_audit_status.value,
@@ -1090,6 +1126,42 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
 
 def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
     quality = cast(dict[str, Any], value["quality"])
+    regions = tuple(
+        DrawingRegion(
+            id=str(item["id"]),
+            attachment_id=str(item["attachment_id"]),
+            page=int(item["page"]),
+            region_type=DrawingRegionType(str(item["region_type"])),
+            normalized_bbox=_bbox(item["normalized_bbox"]),
+            confidence=float(item["confidence"]),
+            label=str(item["label"]),
+            source=DrawingLayoutSource(
+                str(item.get("source", "deterministic_fallback"))
+            ),
+            semantic_role=DrawingLayoutSemanticRole(
+                str(item.get("semantic_role", "unknown"))
+            ),
+            initial_region_type=(
+                DrawingRegionType(str(item["initial_region_type"]))
+                if item.get("initial_region_type") is not None
+                else None
+            ),
+            classification_source=DrawingRegionClassificationSource(
+                str(item.get("classification_source", "initial_layout"))
+            ),
+            classification_evidence_refs=tuple(
+                str(reference)
+                for reference in item.get("classification_evidence_refs", ())
+            ),
+            schema_version=str(
+                item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+            ),
+        )
+        for item in value["regions"]
+    )
+    legacy_pending_count, legacy_document_control_count = (
+        drawing_layout_region_counts(regions)
+    )
     return DrawingPagePlan(
         attachment_id=str(value["attachment_id"]),
         attachment_sha256=str(value["attachment_sha256"]),
@@ -1106,39 +1178,7 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 quality.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
             ),
         ),
-        regions=tuple(
-            DrawingRegion(
-                id=str(item["id"]),
-                attachment_id=str(item["attachment_id"]),
-                page=int(item["page"]),
-                region_type=DrawingRegionType(str(item["region_type"])),
-                normalized_bbox=_bbox(item["normalized_bbox"]),
-                confidence=float(item["confidence"]),
-                label=str(item["label"]),
-                source=DrawingLayoutSource(
-                    str(item.get("source", "deterministic_fallback"))
-                ),
-                semantic_role=DrawingLayoutSemanticRole(
-                    str(item.get("semantic_role", "unknown"))
-                ),
-                initial_region_type=(
-                    DrawingRegionType(str(item["initial_region_type"]))
-                    if item.get("initial_region_type") is not None
-                    else None
-                ),
-                classification_source=DrawingRegionClassificationSource(
-                    str(item.get("classification_source", "initial_layout"))
-                ),
-                classification_evidence_refs=tuple(
-                    str(reference)
-                    for reference in item.get("classification_evidence_refs", ())
-                ),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
-            )
-            for item in value["regions"]
-        ),
+        regions=regions,
         whole_page_ref=str(
             value.get(
                 "whole_page_ref",
@@ -1195,8 +1235,29 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
         ),
         layout_attempt_count=int(value.get("layout_attempt_count", 0)),
         layout_coverage_ratio=float(value.get("layout_coverage_ratio", 0)),
+        layout_final_coverage_ratio=float(
+            value.get(
+                "layout_final_coverage_ratio",
+                value.get("layout_coverage_ratio", 0),
+            )
+        ),
+        layout_final_coverage_verified=bool(
+            value.get("layout_final_coverage_verified", False)
+        ),
         layout_unassigned_region_count=int(
             value.get("layout_unassigned_region_count", 0)
+        ),
+        layout_pending_region_count=int(
+            value.get(
+                "layout_pending_region_count",
+                legacy_pending_count,
+            )
+        ),
+        layout_document_control_region_count=int(
+            value.get(
+                "layout_document_control_region_count",
+                legacy_document_control_count,
+            )
         ),
         layout_failure_code=(
             str(value["layout_failure_code"])

@@ -309,6 +309,47 @@ class _PartialDynamicLayoutVision(_EmptyVision):
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
 
 
+class _LayoutStatisticsVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="主视图",
+                        normalized_bbox=(0.03, 0.03, 0.75, 0.72),
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.UNKNOWN,
+                        label="受控文件标记",
+                        normalized_bbox=(0.65, 0.75, 0.33, 0.22),
+                        confidence=0.94,
+                        semantic_role=DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
+                    ),
+                ),
+            )
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                omission_regions=(
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.82, 0.08, 0.13, 0.16),
+                        confidence=0.93,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                    ),
+                ),
+            )
+        if image.extraction_mode is DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION:
+            raise DrawingVisionProviderError("targeted omission failure")
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
 class _UnknownRegionReclassifiedVision(_EmptyVision):
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
@@ -1398,6 +1439,11 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertEqual(page_plan.layout_status.value, "processed")
         self.assertEqual(page_plan.layout_attempt_count, 1)
         self.assertGreater(page_plan.layout_coverage_ratio, 0.8)
+        self.assertEqual(
+            page_plan.layout_final_coverage_ratio,
+            page_plan.layout_coverage_ratio,
+        )
+        self.assertTrue(page_plan.layout_final_coverage_verified)
         self.assertEqual(page_plan.layout_unassigned_region_count, 0)
         self.assertEqual(
             {region.region_type for region in page_plan.regions},
@@ -1513,6 +1559,92 @@ class DrawingIrPipelineTests(unittest.TestCase):
                 and crop.processing_status.value == "empty"
                 for crop in page_plan.crops
             )
+        )
+
+    def test_shadow_page_reports_truthful_final_layout_statistics(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png_with_uncovered_block(),
+            width=1400,
+            height=900,
+        )
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_LayoutStatisticsVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-layout-statistics",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        page_plan = result.drawing_ir.pages[0]
+        self.assertEqual(page_plan.layout_document_control_region_count, 1)
+        self.assertGreater(
+            page_plan.layout_pending_region_count,
+            page_plan.layout_unassigned_region_count,
+        )
+        self.assertEqual(
+            page_plan.layout_pending_region_count,
+            sum(
+                region.region_type is DrawingRegionType.UNKNOWN
+                and region.semantic_role
+                is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
+                for region in page_plan.regions
+            ),
+        )
+        self.assertGreater(
+            page_plan.layout_final_coverage_ratio,
+            page_plan.layout_coverage_ratio,
+        )
+        self.assertTrue(page_plan.layout_final_coverage_verified)
+
+    def test_legacy_page_payload_derives_new_layout_counts(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png_with_uncovered_block(),
+            width=1400,
+            height=900,
+        )
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=_LayoutStatisticsVision(),
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-legacy-layout-statistics",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        payload = drawing_ir_payload(result.drawing_ir)
+        page_payload = payload["pages"][0]
+        page_payload.pop("layout_final_coverage_ratio")
+        page_payload.pop("layout_final_coverage_verified")
+        page_payload.pop("layout_pending_region_count")
+        page_payload.pop("layout_document_control_region_count")
+
+        restored = drawing_ir_from_payload(payload).pages[0]
+
+        self.assertEqual(
+            restored.layout_final_coverage_ratio,
+            restored.layout_coverage_ratio,
+        )
+        self.assertFalse(restored.layout_final_coverage_verified)
+        self.assertEqual(restored.layout_document_control_region_count, 1)
+        self.assertGreater(
+            restored.layout_pending_region_count,
+            restored.layout_unassigned_region_count,
         )
 
     def test_shadow_layout_failure_keeps_fixed_regions_as_an_explicit_fallback(

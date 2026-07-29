@@ -70,7 +70,11 @@ export interface DrawingPagePlan {
   layout_status: DrawingExtractionStatus;
   layout_attempt_count: number;
   layout_coverage_ratio: number;
+  layout_final_coverage_ratio: number;
+  layout_final_coverage_verified: boolean;
   layout_unassigned_region_count: number;
+  layout_pending_region_count: number;
+  layout_document_control_region_count: number;
   layout_failure_code: string | null;
   omission_audit_status: DrawingExtractionStatus;
   omission_audit_attempt_count: number;

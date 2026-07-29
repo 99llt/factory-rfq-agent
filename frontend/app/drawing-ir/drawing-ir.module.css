@@ -211,6 +211,10 @@
   color: #9c3d34;
 }
 
+.layoutSummary em[data-consistent="true"] {
+  color: #1e5948;
+}
+
 .regionChips {
   display: flex;
   flex-wrap: wrap;

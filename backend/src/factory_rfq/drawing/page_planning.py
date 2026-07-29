@@ -24,6 +24,7 @@ from .ir import (
     DrawingRegionClassificationSource,
     DrawingRegionType,
     NormalizedBbox,
+    drawing_layout_region_counts,
 )
 
 if TYPE_CHECKING:
@@ -163,6 +164,36 @@ def reclassify_unknown_region_from_local_evidence(
             0,
             plan.layout_unassigned_region_count - int(was_layout_unassigned),
         ),
+        layout_pending_region_count=max(
+            0,
+            plan.layout_pending_region_count - len(matched_regions),
+        ),
+    )
+
+
+def finalize_layout_statistics(
+    plan: DrawingPagePlan,
+    page: RenderedDrawingPage,
+) -> DrawingPagePlan:
+    """Refresh metrics from the complete M1 map after all regions are appended."""
+
+    if plan.layout_status is DrawingCropProcessingStatus.PLANNED:
+        return plan
+    pending_count, document_control_count = drawing_layout_region_counts(
+        plan.regions
+    )
+    return replace(
+        plan,
+        layout_final_coverage_ratio=round(
+            _ink_coverage_ratio(
+                page,
+                tuple(region.normalized_bbox for region in plan.regions),
+            ),
+            4,
+        ),
+        layout_final_coverage_verified=True,
+        layout_pending_region_count=pending_count,
+        layout_document_control_region_count=document_control_count,
     )
 
 
@@ -182,11 +213,11 @@ def apply_dynamic_layout(
             attempt_count=attempt_count,
             failure_code="drawing_layout_empty",
         )
-    coverage = _ink_coverage_ratio(
+    validation_coverage = _ink_coverage_ratio(
         page,
         tuple(item.normalized_bbox for item in accepted),
     )
-    if coverage < 0.35:
+    if validation_coverage < 0.35:
         return mark_layout_fallback(
             plan,
             attempt_count=attempt_count,
@@ -207,9 +238,11 @@ def apply_dynamic_layout(
         )
         for item in accepted
     ]
+    scout_bboxes = tuple(region.normalized_bbox for region in regions)
+    scout_coverage = _ink_coverage_ratio(page, scout_bboxes)
     unassigned_bboxes = _uncovered_ink_regions(
         page,
-        tuple(item.normalized_bbox for item in accepted),
+        scout_bboxes,
     )
     for index, bbox in enumerate(unassigned_bboxes, start=1):
         expanded = _expanded_bbox(bbox)
@@ -254,6 +287,9 @@ def apply_dynamic_layout(
             )
         )
     )
+    pending_count, document_control_count = drawing_layout_region_counts(
+        ordered
+    )
     return replace(
         plan,
         regions=ordered,
@@ -262,8 +298,12 @@ def apply_dynamic_layout(
         layout_source=DrawingLayoutSource.VISION,
         layout_status=DrawingCropProcessingStatus.PROCESSED,
         layout_attempt_count=attempt_count,
-        layout_coverage_ratio=round(coverage, 4),
+        layout_coverage_ratio=round(scout_coverage, 4),
+        layout_final_coverage_ratio=round(scout_coverage, 4),
+        layout_final_coverage_verified=False,
         layout_unassigned_region_count=len(unassigned_bboxes),
+        layout_pending_region_count=pending_count,
+        layout_document_control_region_count=document_control_count,
         layout_failure_code=None,
     )
 
@@ -283,7 +323,11 @@ def mark_layout_fallback(
         layout_status=DrawingCropProcessingStatus.FAILED,
         layout_attempt_count=attempt_count,
         layout_coverage_ratio=0,
+        layout_final_coverage_ratio=0,
+        layout_final_coverage_verified=False,
         layout_unassigned_region_count=0,
+        layout_pending_region_count=0,
+        layout_document_control_region_count=0,
         layout_failure_code=failure_code,
     )
 
@@ -295,7 +339,11 @@ def mark_layout_unreadable(plan: DrawingPagePlan) -> DrawingPagePlan:
         layout_status=DrawingCropProcessingStatus.UNREADABLE,
         layout_attempt_count=0,
         layout_coverage_ratio=0,
+        layout_final_coverage_ratio=0,
+        layout_final_coverage_verified=False,
         layout_unassigned_region_count=0,
+        layout_pending_region_count=0,
+        layout_document_control_region_count=0,
         layout_failure_code=None,
     )
 

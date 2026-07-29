@@ -2,6 +2,7 @@ import type {
   DrawingAnalysisReportResponse,
   DrawingIrExtractionRun,
   DrawingIrRow,
+  DrawingPagePlan,
 } from "./contracts";
 
 const QUOTE_RELEVANT_KINDS = new Set([
@@ -58,6 +59,42 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
 
 export function percent(value: number): string {
   return `${Math.round(value * 100)}%`;
+}
+
+export interface DrawingIrLayoutStatistics {
+  scoutCoverage: number;
+  finalCoverage: number;
+  finalCoverageVerified: boolean;
+  scoutPendingCount: number;
+  pendingCount: number;
+  documentControlCount: number;
+  consistent: boolean;
+}
+
+export function drawingIrLayoutStatistics(
+  page: DrawingPagePlan,
+): DrawingIrLayoutStatistics {
+  const actualPendingCount = page.regions.filter(
+    (region) => region.region_type === "unknown"
+      && region.semantic_role !== "document_control",
+  ).length;
+  const actualDocumentControlCount = page.regions.filter(
+    (region) => region.semantic_role === "document_control",
+  ).length;
+  return {
+    scoutCoverage: page.layout_coverage_ratio,
+    finalCoverage: page.layout_final_coverage_ratio,
+    finalCoverageVerified: page.layout_final_coverage_verified,
+    scoutPendingCount: page.layout_unassigned_region_count,
+    pendingCount: page.layout_pending_region_count,
+    documentControlCount: page.layout_document_control_region_count,
+    consistent: (
+      page.layout_final_coverage_verified
+      && page.layout_pending_region_count === actualPendingCount
+      && page.layout_document_control_region_count === actualDocumentControlCount
+      && page.layout_final_coverage_ratio >= page.layout_coverage_ratio
+    ),
+  };
 }
 
 export function drawingIrExtractionRuns(

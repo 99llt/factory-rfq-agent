@@ -11,6 +11,7 @@ import type {
 } from "./contracts";
 import {
   drawingIrExtractionRuns,
+  drawingIrLayoutStatistics,
   drawingIrRows,
   percent,
 } from "./drawing-ir-model";
@@ -314,6 +315,9 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
   const ir = report?.drawing_ir ?? null;
   const rows = report ? drawingIrRows(report) : [];
   const extractionRuns = report ? drawingIrExtractionRuns(report) : [];
+  const layoutStatistics = layoutPage
+    ? drawingIrLayoutStatistics(layoutPage)
+    : null;
   const visibleRows = showAll ? rows : rows.filter((row) => row.quoteRelevant);
   const boundCount = rows.filter((row) => row.bindingStatus === "bound").length;
   const extractionUncertainties = ir?.uncertainties.filter(
@@ -376,18 +380,32 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
           <small>橙色待定区域表示粗扫没有静默忽略，而是保留下来继续精读。</small>
         </header>
         <div className={styles.layoutCards}>
-          {ir.pages.map((page) => <article key={`layout:${page.attachment_id}:${page.page}`}>
+          {ir.pages.map((page) => {
+            const statistics = drawingIrLayoutStatistics(page);
+            return <article key={`layout:${page.attachment_id}:${page.page}`}>
               <div className={styles.layoutSummary}>
                 <span>第 {page.page} 页</span>
                 <strong>
                   {page.layout_source === "vision" ? "动态分区" : "固定分区降级"}
                 </strong>
                 <small>
-                  覆盖 {percent(page.layout_coverage_ratio)}
+                  粗扫覆盖 {percent(statistics.scoutCoverage)}
+                  {" · "}最终覆盖 {percent(statistics.finalCoverage)}
                   {" · "}区域 {page.regions.length}
-                  {" · "}待定 {page.layout_unassigned_region_count}
+                </small>
+                <small>
+                  当前待定 {statistics.pendingCount}
+                  {" · "}粗扫待定 {statistics.scoutPendingCount}
+                  {" · "}文控 {statistics.documentControlCount}
                   {" · "}粗扫 {page.layout_attempt_count} 次
                 </small>
+                <em data-consistent={statistics.consistent}>
+                  {!statistics.finalCoverageVerified
+                    ? "M1.1 统计未验证，本页不能通过"
+                    : statistics.consistent
+                    ? "M1.1 统计一致"
+                    : "M1.1 统计不一致，本页不能通过"}
+                </em>
                 {page.layout_failure_code
                   ? <em>降级原因：{page.layout_failure_code}</em>
                   : null}
@@ -414,7 +432,8 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
               >
                 在原图上核对这些区域
               </button>
-            </article>)}
+            </article>;
+          })}
         </div>
       </section>
 
@@ -507,7 +526,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       </div>
     </div> : null}
 
-    {layoutUrl && layoutPage ? <div className={styles.lightbox} role="dialog" aria-modal="true">
+    {layoutUrl && layoutPage && layoutStatistics ? <div className={styles.lightbox} role="dialog" aria-modal="true">
       <div>
         <header>
           <span>动态分区图 · 第 {layoutPage.page} 页</span>
@@ -545,8 +564,10 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
             {layoutPage.layout_source === "vision" ? "模型动态分区" : "固定分区降级"}
           </strong>
           <span>
-            墨迹覆盖 {percent(layoutPage.layout_coverage_ratio)}
-            {" · "}未覆盖候选 {layoutPage.layout_unassigned_region_count}
+            粗扫覆盖 {percent(layoutStatistics.scoutCoverage)}
+            {" · "}最终覆盖 {percent(layoutStatistics.finalCoverage)}
+            {" · "}当前待定 {layoutStatistics.pendingCount}
+            {" · "}文控 {layoutStatistics.documentControlCount}
           </span>
         </footer>
       </div>

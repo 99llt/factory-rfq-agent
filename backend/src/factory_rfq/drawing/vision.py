@@ -82,6 +82,7 @@ from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
 from .observations import region_type_accepts_fact
 from .page_planning import (
     apply_dynamic_layout,
+    finalize_layout_statistics,
     mark_layout_fallback,
     mark_layout_unreadable,
     plan_drawing_page,
@@ -3666,7 +3667,13 @@ def _process_shadow_page_extractions(
             candidate_count=0,
             failure_code=_vision_failure_code(audit_result.error),
         )
-        return facts, issues, agreed_fields, tuple(hints), plan
+        return (
+            facts,
+            issues,
+            agreed_fields,
+            tuple(hints),
+            finalize_layout_statistics(plan, page),
+        )
     assert audit_result.completion is not None
     audit_completion = _completion_on_full_page(
         audit_result.completion,
@@ -3682,7 +3689,13 @@ def _process_shadow_page_extractions(
             candidate_count=0,
             failure_code="visual_audit_contract_invalid",
         )
-        return facts, issues, agreed_fields, tuple(hints), plan
+        return (
+            facts,
+            issues,
+            agreed_fields,
+            tuple(hints),
+            finalize_layout_statistics(plan, page),
+        )
 
     uncovered_regions = _uncovered_omission_regions(
         audit_completion.omission_regions,
@@ -3823,7 +3836,13 @@ def _process_shadow_page_extractions(
             source_region=target.crop.normalized_bbox,
             candidates=manufacturing,
         )
-    return facts, issues, agreed_fields, tuple(hints), plan
+    return (
+        facts,
+        issues,
+        agreed_fields,
+        tuple(hints),
+        finalize_layout_statistics(plan, page),
+    )
 
 
 def _append_visible_visual_issue_codes(

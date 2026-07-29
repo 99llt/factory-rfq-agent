@@ -84,6 +84,55 @@ test("legacy reports are represented as unavailable instead of guessed", async (
   assert.deepEqual(drawingIrRows({ drawing_ir: null }), []);
 });
 
+test("M1 layout statistics distinguish scout gaps from all final pending regions", async () => {
+  const { drawingIrLayoutStatistics } = await loadModel();
+  const page = {
+    layout_coverage_ratio: 0.54,
+    layout_final_coverage_ratio: 0.71,
+    layout_final_coverage_verified: true,
+    layout_unassigned_region_count: 1,
+    layout_pending_region_count: 2,
+    layout_document_control_region_count: 1,
+    regions: [{
+      region_type: "unknown",
+      semantic_role: "manufacturing",
+    }, {
+      region_type: "unknown",
+      semantic_role: "unknown",
+    }, {
+      region_type: "unknown",
+      semantic_role: "document_control",
+    }, {
+      region_type: "drawing_view",
+      semantic_role: "manufacturing",
+    }],
+  };
+
+  assert.deepEqual(drawingIrLayoutStatistics(page), {
+    scoutCoverage: 0.54,
+    finalCoverage: 0.71,
+    finalCoverageVerified: true,
+    scoutPendingCount: 1,
+    pendingCount: 2,
+    documentControlCount: 1,
+    consistent: true,
+  });
+  assert.equal(
+    drawingIrLayoutStatistics({
+      ...page,
+      layout_pending_region_count: 1,
+    }).consistent,
+    false,
+  );
+  assert.equal(
+    drawingIrLayoutStatistics({
+      ...page,
+      layout_final_coverage_verified: false,
+    }).consistent,
+    false,
+  );
+});
+
 test("Drawing IR extraction runs expose every crop and the omission audit", async () => {
   const { drawingIrExtractionRuns } = await loadModel();
   const runs = drawingIrExtractionRuns({

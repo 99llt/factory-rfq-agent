@@ -523,12 +523,6 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
                     {region.classification_source === "local_reread"
                       ? `${regionClassificationTrace(region)} · ${region.classification_evidence_refs.length} 项证据`
                       : `${region.label} · ${percent(region.confidence)}`}
-                    {" · "}
-                    {region.semantic_role === "document_control"
-                      ? "文控跳过"
-                      : region.detail_scan_required === false
-                      ? "M1 已读完"
-                      : "转 M2 精扫"}
                   </small>
                 </span>)}
               </div>

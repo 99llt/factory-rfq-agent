@@ -5,6 +5,7 @@ import threading
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
+from hashlib import sha256
 from io import BytesIO
 from unittest.mock import patch
 
@@ -67,7 +68,6 @@ from factory_rfq.drawing.vision import (
     _analyze_extractions_parallel,
     _completion,
     _completion_on_full_page,
-    _m1_coarse_completion,
     _request_payload,
 )
 from factory_rfq.persistence.drawing_repository import _report, _report_payload
@@ -351,7 +351,6 @@ class _SelectiveM2Vision(_EmptyVision):
                         normalized_bbox=(0.02, 0.02, 0.73, 0.74),
                         confidence=0.95,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
-                        detail_scan_required=True,
                     ),
                     DrawingLayoutRegion(
                         region_type=DrawingRegionType.TITLE_BLOCK,
@@ -359,7 +358,6 @@ class _SelectiveM2Vision(_EmptyVision):
                         normalized_bbox=(0.65, 0.75, 0.35, 0.25),
                         confidence=0.97,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
-                        detail_scan_required=False,
                     ),
                 ),
             )
@@ -1955,7 +1953,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             DrawingLayoutSemanticRole.DOCUMENT_CONTROL,
         )
 
-    def test_layout_scout_parses_per_region_detail_scan_decision(self) -> None:
+    def test_layout_scout_does_not_delegate_m2_routing_to_the_provider(self) -> None:
         body = json.dumps(
             {
                 "model": "vision-v1",
@@ -2011,30 +2009,12 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
 
         self.assertEqual(len(completion.candidates), 1)
-        self.assertFalse(completion.layout_regions[0].detail_scan_required)
-        self.assertTrue(completion.layout_regions[1].detail_scan_required)
-
-    def test_m1_cannot_mark_a_manufacturing_region_complete_without_facts(
-        self,
-    ) -> None:
-        completion = DrawingVisionCompletion(
-            model_id="vision-v1",
-            candidates=(),
-            layout_regions=(
-                DrawingLayoutRegion(
-                    region_type=DrawingRegionType.TITLE_BLOCK,
-                    label="标题栏",
-                    normalized_bbox=(0.65, 0.75, 0.35, 0.25),
-                    confidence=0.97,
-                    semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
-                    detail_scan_required=False,
-                ),
-            ),
+        self.assertFalse(
+            hasattr(completion.layout_regions[0], "detail_scan_required")
         )
-
-        normalized = _m1_coarse_completion(completion)
-
-        self.assertTrue(normalized.layout_regions[0].detail_scan_required)
+        self.assertFalse(
+            hasattr(completion.layout_regions[1], "detail_scan_required")
+        )
 
     def test_m1_maps_and_m2_reads_each_manufacturing_region_without_whole_page_audit(
         self,
@@ -2093,7 +2073,6 @@ class DrawingIrPipelineTests(unittest.TestCase):
             for region in result.drawing_ir.pages[0].regions
             if region.region_type is DrawingRegionType.TITLE_BLOCK
         )
-        self.assertTrue(title_region.detail_scan_required)
         self.assertTrue(
             any(
                 crop.region_id == title_region.id
@@ -2278,8 +2257,6 @@ class DrawingIrPipelineTests(unittest.TestCase):
         page_payload.pop("layout_pending_region_count")
         page_payload.pop("layout_document_control_region_count")
         page_payload.pop("layout_evaluation")
-        for region_payload in page_payload["regions"]:
-            region_payload.pop("detail_scan_required")
         for crop_payload in page_payload["crops"]:
             crop_payload.pop("source_region_ids")
 
@@ -2296,9 +2273,6 @@ class DrawingIrPipelineTests(unittest.TestCase):
             "unverified",
         )
         self.assertEqual(restored.layout_document_control_region_count, 1)
-        self.assertTrue(
-            all(region.detail_scan_required for region in restored.regions)
-        )
         self.assertTrue(
             all(
                 crop.source_region_ids == (crop.region_id,)
@@ -4935,6 +4909,10 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIn("candidates=[]", prompt)
         self.assertIn("Do not read or transcribe dimensions", prompt)
         self.assertNotIn("normal fact contract", prompt)
+        self.assertEqual(
+            sha256(prompt.encode()).hexdigest(),
+            "ab6f9fb679cb21de0c08876235f8ced32d121339ea5748612998b5082eb7bd80",
+        )
 
     def test_shadow_ir_changes_the_image_before_retrying_a_provider_failure(
         self,

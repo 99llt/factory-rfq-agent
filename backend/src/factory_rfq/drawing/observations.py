@@ -349,7 +349,6 @@ def _region_outcomes(
             )
             status, issue_codes = _region_outcome_status(
                 region.semantic_role,
-                detail_scan_required=region.detail_scan_required,
                 crops=crops,
                 observations=region_observations,
             )
@@ -398,7 +397,6 @@ def _normalized_observation_value(
 def _region_outcome_status(
     semantic_role: DrawingLayoutSemanticRole,
     *,
-    detail_scan_required: bool,
     crops: tuple[DrawingCropPlan, ...],
     observations: tuple[DrawingObservation, ...],
 ) -> tuple[DrawingObservationRegionStatus, tuple[str, ...]]:
@@ -408,13 +406,6 @@ def _region_outcome_status(
             ("document_control_excluded_from_m2",),
         )
     if not crops:
-        if not detail_scan_required:
-            return (
-                DrawingObservationRegionStatus.EXTRACTED
-                if observations
-                else DrawingObservationRegionStatus.EMPTY,
-                (),
-            )
         return (
             DrawingObservationRegionStatus.NEEDS_REVIEW,
             ("region_not_scheduled_for_m2",),

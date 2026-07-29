@@ -1740,8 +1740,7 @@ def _layout_scout_request_payload(
         "transcribe dimensions, material, part numbers, tolerances or technical facts. "
         "Return one JSON object with candidates=[], omission_regions=[], "
         "instruction_regions=[] and layout_regions. Locate the actual layout on this "
-        "page; "
-        "never assume the title block is at the lower right. Return 2 to 16 "
+        "page; never assume the title block is at the lower right. Return 2 to 16 "
         "meaningful regions and separate individual main, section, top, side, detail "
         "or isometric views instead of one page-sized drawing-view box. Each layout "
         "region contains region_type, label, bbox, confidence and semantic_role. "
@@ -1757,8 +1756,7 @@ def _layout_scout_request_payload(
         "unknown when its purpose is unclear. bbox=[x,y,width,height] is normalized "
         "to the whole page. Use tight boxes with a small safety margin; do not cut "
         "visible text, arrows or view outlines. Avoid duplicate boxes for the same "
-        "content. M1 only maps the page; M2 will extract facts from the resulting "
-        "manufacturing regions. "
+        "content. "
         + repair_scope
         + "Output JSON only."
     )
@@ -2411,9 +2409,6 @@ def _layout_region(
             normalized_bbox=(bbox[0], bbox[1], bbox[2], bbox[3]),
             confidence=_number(value["confidence"]),
             semantic_role=role,
-            detail_scan_required=(
-                value.get("detail_scan_required", True) is not False
-            ),
         )
     except (KeyError, TypeError, ValueError) as error:
         raise DrawingVisionProviderError(
@@ -2647,7 +2642,6 @@ def _merge_completion(
     approved_fields: frozenset[DrawingFactKind] | None = None,
     preserve_recheck_failure: bool = False,
     reserve_completion_attempts_after_recheck: int = 0,
-    allow_rechecks: bool = True,
 ) -> None:
     _record_rejected_visual_items(completion=completion, page=page, issues=issues)
     for region in completion.instruction_regions:
@@ -2765,8 +2759,7 @@ def _merge_completion(
                         reserve_completion_attempts_after_recheck
                     ),
                 )
-                if allow_rechecks
-                and (candidate.kind in _CRITICAL_FACTS or optional_scan_recheck)
+                if candidate.kind in _CRITICAL_FACTS or optional_scan_recheck
                 else None
             )
         except DrawingVisionError as error:
@@ -3696,28 +3689,6 @@ def _analyze_extractions_parallel(
     return tuple(merged)
 
 
-def _m1_coarse_completion(
-    completion: DrawingVisionCompletion,
-) -> DrawingVisionCompletion:
-    """Keep M1 map-only; every non-administrative region is routed to M2."""
-
-    regions = tuple(
-        replace(
-            region,
-            detail_scan_required=(
-                region.semantic_role
-                is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
-            ),
-        )
-        for region in completion.layout_regions
-    )
-    return replace(
-        completion,
-        candidates=(),
-        layout_regions=regions,
-    )
-
-
 def _candidate_center_in_bbox(
     candidate: DrawingVisionCandidate,
     bbox: tuple[float, float, float, float],
@@ -3800,11 +3771,11 @@ def _process_shadow_page_extractions(
         )
     else:
         assert layout_result.completion is not None
-        raw_layout_completion = layout_result.completion
+        layout_completion = layout_result.completion
         if (
-            raw_layout_completion.candidates
-            or raw_layout_completion.omission_regions
-            or not raw_layout_completion.layout_regions
+            layout_completion.candidates
+            or layout_completion.omission_regions
+            or not layout_completion.layout_regions
         ):
             plan = mark_layout_fallback(
                 plan,
@@ -3812,7 +3783,6 @@ def _process_shadow_page_extractions(
                 failure_code="visual_layout_contract_invalid",
             )
         else:
-            layout_completion = _m1_coarse_completion(raw_layout_completion)
             plan = apply_dynamic_layout(
                 plan,
                 page,
@@ -3840,13 +3810,10 @@ def _process_shadow_page_extractions(
             and not repair_result.completion.omission_regions
             and repair_result.completion.layout_regions
         ):
-            repair_completion = _m1_coarse_completion(
-                repair_result.completion
-            )
             repaired_plan = apply_dynamic_layout(
                 layout_base_plan,
                 page,
-                repair_completion.layout_regions,
+                repair_result.completion.layout_regions,
                 attempt_count=total_layout_attempts,
                 repair_attempt_count=1,
             )

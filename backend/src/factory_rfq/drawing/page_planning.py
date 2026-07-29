@@ -388,7 +388,6 @@ def apply_dynamic_layout(
             label=item.label,
             source=DrawingLayoutSource.VISION,
             semantic_role=item.semantic_role,
-            detail_scan_required=item.detail_scan_required,
         )
         for item in accepted
     ]
@@ -411,7 +410,6 @@ def apply_dynamic_layout(
                 label=f"粗扫未覆盖区域 {index}",
                 source=DrawingLayoutSource.VISION,
                 semantic_role=DrawingLayoutSemanticRole.UNKNOWN,
-                detail_scan_required=True,
             )
         )
     ordered = tuple(
@@ -432,7 +430,6 @@ def apply_dynamic_layout(
         )
         for item in ordered
         if item.semantic_role is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
-        and item.detail_scan_required
     )
     issue_codes = tuple(
         dict.fromkeys(
@@ -520,19 +517,9 @@ def _accepted_layout_regions(
         key=lambda item: item.confidence,
         reverse=True,
     ):
-        normalized_role = _normalized_layout_semantic_role(proposal)
         proposal = replace(
             proposal,
-            semantic_role=normalized_role,
-            detail_scan_required=(
-                proposal.detail_scan_required
-                or (
-                    proposal.semantic_role
-                    is DrawingLayoutSemanticRole.DOCUMENT_CONTROL
-                    and normalized_role
-                    is not DrawingLayoutSemanticRole.DOCUMENT_CONTROL
-                )
-            ),
+            semantic_role=_normalized_layout_semantic_role(proposal),
         )
         if proposal.confidence < 0.35:
             continue
@@ -559,6 +546,8 @@ def layout_repair_reason_codes(
         return tuple(reasons)
     if plan.layout_coverage_ratio < _M1_LAYOUT_HARD_FAILURE_COVERAGE:
         reasons.append("layout_scout_coverage_critically_low")
+    if not plan.crops:
+        reasons.append("layout_has_no_extractable_regions")
     return tuple(reasons)
 
 
@@ -1219,9 +1208,6 @@ def _merged_extraction_region(
             else "overlapping mixed extraction region"
         ),
         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
-        detail_scan_required=(
-            left.detail_scan_required or right.detail_scan_required
-        ),
     )
 
 

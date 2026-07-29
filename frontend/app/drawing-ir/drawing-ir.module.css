@@ -308,7 +308,8 @@
   background: #fdeae5;
 }
 
-.extractionRuns article[data-status="planned"] {
+.extractionRuns article[data-status="planned"],
+.extractionRuns article[data-status="deferred"] {
   color: #8b5a00;
   background: #fff0d7;
 }

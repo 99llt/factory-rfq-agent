@@ -221,6 +221,7 @@ def _extraction_uncertainties(
                 continue
             code = {
                 DrawingCropProcessingStatus.PLANNED: "region_extraction_not_run",
+                DrawingCropProcessingStatus.DEFERRED: "region_extraction_deferred",
                 DrawingCropProcessingStatus.EMPTY: "region_extraction_empty",
                 DrawingCropProcessingStatus.UNREADABLE: "region_unreadable",
                 DrawingCropProcessingStatus.FAILED: "region_extraction_failed",

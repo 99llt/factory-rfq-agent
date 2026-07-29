@@ -52,6 +52,7 @@ const REGION_LABELS: Record<string, string> = {
 
 const EXTRACTION_STATUS_LABELS: Record<string, string> = {
   planned: "尚未执行",
+  deferred: "为复核与查漏预留预算，本区域已延后",
   processed: "已提取",
   empty: "已检查，无结果",
   unreadable: "区域不可读",

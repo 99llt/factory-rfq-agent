@@ -32,6 +32,7 @@ class DrawingPageQualityStatus(StrEnum):
 
 class DrawingCropProcessingStatus(StrEnum):
     PLANNED = "planned"
+    DEFERRED = "deferred"
     PROCESSED = "processed"
     EMPTY = "empty"
     UNREADABLE = "unreadable"
@@ -244,16 +245,22 @@ class DrawingCropPlan:
             )
         ):
             raise ValueError("Unprocessed drawing crops cannot have processing results.")
+        terminal_with_reason = {
+            DrawingCropProcessingStatus.DEFERRED,
+            DrawingCropProcessingStatus.FAILED,
+        }
         if (
-            self.processing_status is DrawingCropProcessingStatus.FAILED
+            self.processing_status in terminal_with_reason
             and not (self.failure_code or "").strip()
         ):
-            raise ValueError("Failed drawing crops require a failure code.")
+            raise ValueError("Deferred or failed drawing crops require a reason code.")
         if (
-            self.processing_status is not DrawingCropProcessingStatus.FAILED
+            self.processing_status not in terminal_with_reason
             and self.failure_code is not None
         ):
-            raise ValueError("Only failed drawing crops may have a failure code.")
+            raise ValueError(
+                "Only deferred or failed drawing crops may have a reason code."
+            )
         _validate_bbox(self.normalized_bbox)
 
 

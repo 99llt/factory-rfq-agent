@@ -47,6 +47,7 @@ from factory_rfq.drawing.vision import (
     DrawingOmissionRegion,
     DrawingVisionCandidate,
     DrawingVisionCompletion,
+    DrawingVisionConfig,
     DrawingVisionExtractionMode,
     DrawingVisionProviderError,
     DrawingVisionSemanticRole,
@@ -54,6 +55,7 @@ from factory_rfq.drawing.vision import (
     RenderedDrawingPage,
     _completion,
     _completion_on_full_page,
+    _request_payload,
 )
 from factory_rfq.persistence.drawing_repository import _report, _report_payload
 from factory_rfq.persistence.models import DrawingAnalysisReportRecord
@@ -96,6 +98,22 @@ def _dense_dimension_png() -> bytes:
             draw.text((x, y - 42), f"{10 + row}.{column}", fill="black")
     output = BytesIO()
     image.save(output, format="PNG")
+    return output.getvalue()
+
+
+def _dense_small_dimension_jpeg() -> bytes:
+    image = Image.new("RGB", (3408, 2512), "white")
+    draw = ImageDraw.Draw(image)
+    left, top, right, bottom = 170, 126, 1124, 830
+    draw.rectangle((left, top, right, bottom), outline="black", width=5)
+    for row in range(9):
+        y = top + 55 + row * 70
+        draw.line((left + 30, y, right - 30, y), fill="black", width=3)
+        for column in range(8):
+            x = left + 45 + column * 108
+            draw.text((x, y - 20), f"D{row}{column}", fill="black")
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=88, dpi=(300, 300))
     return output.getvalue()
 
 
@@ -739,9 +757,13 @@ class _ConcurrentRegionalVision(_EmptyVision):
 
 
 class _DenseDimensionLayoutVision(_EmptyVision):
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        bbox: tuple[float, float, float, float] = (0.04, 0.04, 0.92, 0.88),
+    ) -> None:
         super().__init__()
         self.dimension_images: list[RenderedDrawingPage] = []
+        self.bbox = bbox
 
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
@@ -753,7 +775,7 @@ class _DenseDimensionLayoutVision(_EmptyVision):
                     DrawingLayoutRegion(
                         region_type=DrawingRegionType.DIMENSION_CLUSTER,
                         label="主视图尺寸密集区",
-                        normalized_bbox=(0.04, 0.04, 0.92, 0.88),
+                        normalized_bbox=self.bbox,
                         confidence=0.97,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
                     ),
@@ -762,6 +784,153 @@ class _DenseDimensionLayoutVision(_EmptyVision):
         if image.planned_region is DrawingRegionType.DIMENSION_CLUSTER:
             self.dimension_images.append(image)
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _OverlappingViewAndDimensionLayoutVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            shared_bbox = (0.02, 0.02, 0.96, 0.92)
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="主视图",
+                        normalized_bbox=shared_bbox,
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DIMENSION_CLUSTER,
+                        label="主视图尺寸标注",
+                        normalized_bbox=shared_bbox,
+                        confidence=0.90,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _NestedDimensionLayoutVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DRAWING_VIEW,
+                        label="main-view",
+                        normalized_bbox=(0.02, 0.02, 0.94, 0.90),
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.DIMENSION_CLUSTER,
+                        label="local-dimensions",
+                        normalized_bbox=(0.20, 0.20, 0.25, 0.20),
+                        confidence=0.90,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _BudgetExhaustionDuringCriticalRecheckVision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TITLE_BLOCK,
+                        label="标题栏",
+                        normalized_bbox=(0.02, 0.02, 0.96, 0.92),
+                        confidence=0.96,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    ),
+                ),
+            )
+        if image.planned_region is DrawingRegionType.TITLE_BLOCK:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=tuple(
+                    DrawingVisionCandidate(
+                        kind=DrawingFactKind.MATERIAL,
+                        value=(
+                            "6061 Alloy"
+                            if index == 0
+                            else f"6061 Alloy candidate {index + 1}"
+                        ),
+                        visible_text=f"Material candidate {index + 1}",
+                        page=1,
+                        normalized_bbox=(0.05, 0.05 + index * 0.08, 0.5, 0.05),
+                        confidence=0.82,
+                        needs_recheck=True,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                    )
+                    for index in range(9)
+                ),
+            )
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _ManyRegionalLayoutVision(_EmptyVision):
+    def __init__(self) -> None:
+        super().__init__()
+        self.regional_calls = 0
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                layout_regions=tuple(
+                    DrawingLayoutRegion(
+                        region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
+                        label=f"region-{index}",
+                        normalized_bbox=(0.01, index / 12, 0.98, 0.08),
+                        confidence=0.95,
+                        semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+                    )
+                    for index in range(12)
+                ),
+            )
+        if image.planned_region is not None:
+            self.regional_calls += 1
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _RetryingManyRegionalLayoutVision(_ManyRegionalLayoutVision):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layout_attempts = 0
+        self.audit_calls = 0
+
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT:
+            self.images.append(image)
+            self.layout_attempts += 1
+            if self.layout_attempts < 3:
+                raise DrawingVisionProviderError("temporary layout failure")
+            return super().analyze(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            self.images.append(image)
+            self.audit_calls += 1
+            return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+        if image.planned_region is not None:
+            self.images.append(image)
+            self.regional_calls += 1
+            raise DrawingVisionProviderError("temporary regional failure")
+        return super().analyze(image)
 
 
 class _RetryWithChangedImageVision(_EmptyVision):
@@ -2276,7 +2445,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             renderer=_StaticRenderer(page),
             vision=vision,
             ir_mode=DrawingIrMode.SHADOW,
-            max_provider_calls_per_task=4,
+            max_provider_calls_per_task=5,
         ).process(
             _task(),
             report_id="report-deterministic-budget-order",
@@ -2290,22 +2459,23 @@ class DrawingIrPipelineTests(unittest.TestCase):
             for crop in result.drawing_ir.pages[0].crops
             if crop.purpose is DrawingRegionType.TITLE_BLOCK
         )
-        self.assertEqual(title_statuses, ["empty", "failed"])
+        self.assertEqual(title_statuses, ["deferred", "empty"])
         self.assertEqual(
             crops[DrawingRegionType.TECHNICAL_REQUIREMENTS].processing_status.value,
             "empty",
         )
         self.assertEqual(
             crops[DrawingRegionType.GENERAL_TOLERANCE].processing_status.value,
+            "deferred",
+        )
+        self.assertEqual(
+            result.drawing_ir.pages[0].omission_audit_status.value,
             "empty",
         )
-        self.assertTrue(
-            all(
-                crops[purpose].failure_code == "visual_analysis_budget_exceeded"
-                for purpose in (
-                    DrawingRegionType.DRAWING_VIEW,
-                    DrawingRegionType.DIMENSION_CLUSTER,
-                )
+        self.assertFalse(
+            any(
+                crop.failure_code == "visual_analysis_budget_exceeded"
+                for crop in result.drawing_ir.pages[0].crops
             )
         )
 
@@ -2466,6 +2636,13 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
 
         assert result.drawing_ir is not None
+        layout_image = next(
+            image
+            for image in vision.images
+            if image.extraction_mode is DrawingVisionExtractionMode.LAYOUT_SCOUT
+        )
+        self.assertLessEqual(layout_image.width, 1200)
+        self.assertLessEqual(layout_image.height, 900)
         crops = tuple(
             crop
             for crop in result.drawing_ir.pages[0].crops
@@ -2488,6 +2665,278 @@ class DrawingIrPipelineTests(unittest.TestCase):
         first_x, _, first_width, _ = ordered[0].normalized_bbox
         second_x, _, _, _ = ordered[1].normalized_bbox
         self.assertLess(second_x, first_x + first_width)
+
+    def test_shadow_ir_splits_annotation_dense_jpeg_region_below_pixel_threshold(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        bbox = (0.05, 0.05, 0.28, 0.28)
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_dense_small_dimension_jpeg(),
+            width=3408,
+            height=2512,
+        )
+        vision = _DenseDimensionLayoutVision(bbox)
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-dense-jpeg-region",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        crops = tuple(
+            crop
+            for crop in result.drawing_ir.pages[0].crops
+            if crop.purpose is DrawingRegionType.DIMENSION_CLUSTER
+        )
+        self.assertGreaterEqual(len(crops), 2)
+        self.assertTrue(
+            all(
+                crop.processing_method is DrawingCropProcessingMethod.VISION_TILED
+                for crop in crops
+            )
+        )
+
+    def test_shadow_ir_reads_one_physical_region_once_when_layout_assigns_two_semantics(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _OverlappingViewAndDimensionLayoutVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-overlapping-layout-semantics",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        regional_images = tuple(
+            image for image in vision.images if image.planned_region is not None
+        )
+        self.assertEqual(len(regional_images), 1)
+        self.assertEqual(
+            regional_images[0].planned_region,
+            DrawingRegionType.DRAWING_VIEW,
+        )
+        self.assertEqual(len(result.drawing_ir.pages[0].crops), 1)
+
+    def test_shadow_ir_keeps_a_nested_local_dimension_cluster_separate(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _NestedDimensionLayoutVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-nested-dimension-cluster",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertEqual(
+            {
+                image.planned_region
+                for image in vision.images
+                if image.planned_region is not None
+            },
+            {
+                DrawingRegionType.DRAWING_VIEW,
+                DrawingRegionType.DIMENSION_CLUSTER,
+            },
+        )
+        self.assertEqual(len(result.drawing_ir.pages[0].crops), 2)
+
+    def test_shadow_ir_keeps_partial_report_when_critical_recheck_budget_is_exhausted(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _BudgetExhaustionDuringCriticalRecheckVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-critical-recheck-budget",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertGreaterEqual(len(vision.images), 10)
+        materials = tuple(
+            observation
+            for observation in result.drawing_ir.observations
+            if observation.kind is DrawingFactKind.MATERIAL
+        )
+        self.assertTrue(materials)
+        self.assertTrue(
+            all(material.technical_status != "verified" for material in materials)
+        )
+        self.assertIn(
+            "visual_recheck_failed",
+            result.drawing_ir.pages[0].issue_codes,
+        )
+
+    def test_shadow_ir_reserves_tail_budget_instead_of_reading_every_layout_region(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _ManyRegionalLayoutVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-primary-region-call-cap",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertEqual(vision.regional_calls, 8)
+        deferred = tuple(
+            crop
+            for crop in result.drawing_ir.pages[0].crops
+            if crop.processing_status.value == "deferred"
+        )
+        self.assertEqual(len(deferred), 4)
+        self.assertTrue(
+            all(
+                crop.failure_code
+                == "visual_extraction_deferred_for_verification_budget"
+                for crop in deferred
+            )
+        )
+        self.assertIn(
+            "drawing_primary_extraction_budget_reserved",
+            result.drawing_ir.pages[0].issue_codes,
+        )
+        self.assertEqual(
+            result.drawing_ir.pages[0].omission_audit_status.value,
+            "empty",
+        )
+
+    def test_shadow_ir_preserves_audit_budget_after_layout_and_region_retries(
+        self,
+    ) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _RetryingManyRegionalLayoutVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.SHADOW,
+        ).process(
+            _task(),
+            report_id="report-tail-budget-after-retries",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertEqual(vision.layout_attempts, 3)
+        self.assertEqual(vision.regional_calls, 15)
+        self.assertEqual(vision.audit_calls, 1)
+        self.assertEqual(
+            result.drawing_ir.pages[0].omission_audit_status.value,
+            "empty",
+        )
+
+    def test_planned_title_crop_uses_only_its_field_scope_and_small_output_budget(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+            planned_region=DrawingRegionType.TITLE_BLOCK,
+        )
+
+        payload = _request_payload(
+            DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.example/v1",
+                model_id="vision-v1",
+            ),
+            page,
+        )
+
+        self.assertEqual(payload["max_completion_tokens"], 1_800)
+        messages = payload["messages"]
+        assert isinstance(messages, list)
+        prompt = messages[1]["content"][1]["text"]
+        self.assertIn(
+            "Allowed fields for this crop: declared_unit, drawing_number, material, "
+            "part_name, revision, weight.",
+            prompt,
+        )
+        self.assertIn("unknown_field is invalid", prompt)
 
     def test_shadow_ir_changes_the_image_before_retrying_a_provider_failure(
         self,

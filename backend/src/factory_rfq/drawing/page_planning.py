@@ -729,7 +729,81 @@ def _crops(
                 else 1.0
             ),
         )
-        for region in regions
+        for region in _deduplicated_extraction_regions(regions)
+    )
+
+
+def _deduplicated_extraction_regions(
+    regions: tuple[DrawingRegion, ...],
+) -> tuple[DrawingRegion, ...]:
+    """Read one physical view once even when layout gives it two semantics."""
+
+    mergeable = {
+        DrawingRegionType.DRAWING_VIEW,
+        DrawingRegionType.DIMENSION_CLUSTER,
+    }
+    selected: list[DrawingRegion] = []
+    for region in regions:
+        if region.region_type not in mergeable:
+            selected.append(region)
+            continue
+        matched_index = next(
+            (
+                index
+                for index, prior in enumerate(selected)
+                if region.source is DrawingLayoutSource.VISION
+                and prior.source is DrawingLayoutSource.VISION
+                and prior.region_type in mergeable
+                and _bbox_area_similarity(
+                    prior.normalized_bbox,
+                    region.normalized_bbox,
+                )
+                >= 0.75
+                and _bbox_overlap_ratio(
+                    prior.normalized_bbox,
+                    region.normalized_bbox,
+                )
+                >= 0.85
+            ),
+            None,
+        )
+        if matched_index is None:
+            selected.append(region)
+            continue
+        prior = selected[matched_index]
+        preferred = (
+            region
+            if region.region_type is DrawingRegionType.DRAWING_VIEW
+            else prior
+        )
+        selected[matched_index] = replace(
+            preferred,
+            normalized_bbox=_bbox_union(
+                prior.normalized_bbox,
+                region.normalized_bbox,
+            ),
+        )
+    return tuple(selected)
+
+
+def _bbox_area_similarity(left: NormalizedBbox, right: NormalizedBbox) -> float:
+    left_area = left[2] * left[3]
+    right_area = right[2] * right[3]
+    return min(left_area, right_area) / max(left_area, right_area, 1e-12)
+
+
+def _bbox_union(left: NormalizedBbox, right: NormalizedBbox) -> NormalizedBbox:
+    left_x, left_y, left_width, left_height = left
+    right_x, right_y, right_width, right_height = right
+    x = min(left_x, right_x)
+    y = min(left_y, right_y)
+    right_edge = max(left_x + left_width, right_x + right_width)
+    bottom_edge = max(left_y + left_height, right_y + right_height)
+    return (
+        round(x, 4),
+        round(y, 4),
+        round(right_edge - x, 4),
+        round(bottom_edge - y, 4),
     )
 
 

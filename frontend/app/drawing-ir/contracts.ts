@@ -5,6 +5,7 @@ export type DrawingCropRetryStrategy =
   | "repeat_after_empty_result";
 export type DrawingExtractionStatus =
   | "planned"
+  | "deferred"
   | "processed"
   | "empty"
   | "unreadable"

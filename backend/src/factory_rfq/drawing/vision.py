@@ -233,7 +233,6 @@ _M2_DENSE_AXIS_COMPLEXITY_RATIO = 0.08
 _MIN_LOCAL_REGION_RECLASSIFICATION_CONFIDENCE = 0.85
 _M2_DENSE_AXIS_MIN_INK_RUNS = 7
 _M2_MAX_TILES_PER_REGION = 4
-_M2_MAX_PRIMARY_EXTRACTIONS_PER_PAGE = 8
 _M2_TILE_OVERLAP_RATIO = 0.12
 _M2_RETRY_SCALE = 0.72
 _M2_LOCAL_TEXT_MIN_CONFIDENCE = 0.85
@@ -4310,12 +4309,13 @@ def _ir_extraction_pages(
     page: RenderedDrawingPage,
     plan: DrawingPagePlan,
     *,
-    max_extractions: int = _M2_MAX_PRIMARY_EXTRACTIONS_PER_PAGE,
+    max_extractions: int | None = None,
 ) -> tuple[tuple[RenderedDrawingPage, DrawingRegionType | None], ...]:
-    selected = _ordered_semantic_crops(
+    ordered = _ordered_semantic_crops(
         plan,
         include_dimension_cluster=True,
-    )[:max_extractions]
+    )
+    selected = ordered if max_extractions is None else ordered[:max_extractions]
     crops = tuple(
         (
             _crop(
@@ -4330,16 +4330,16 @@ def _ir_extraction_pages(
     return crops
 
 
-def _primary_extraction_limit(vision: DrawingVisionModel) -> int:
+def _primary_extraction_limit(vision: DrawingVisionModel) -> int | None:
     if not isinstance(vision, _BudgetedDrawingVisionModel):
-        return _M2_MAX_PRIMARY_EXTRACTIONS_PER_PAGE
+        return None
     # M2 has no whole-page audit. Reserve one tail call only for a critical
     # candidate recheck; M4 owns later omission discovery.
     available_primary_calls = max(
         0,
         vision.available_completion_attempts - 1,
     )
-    return min(_M2_MAX_PRIMARY_EXTRACTIONS_PER_PAGE, available_primary_calls)
+    return available_primary_calls
 
 
 def _mark_deferred_primary_crops(

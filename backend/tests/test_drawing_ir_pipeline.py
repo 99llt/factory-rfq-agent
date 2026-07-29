@@ -1389,11 +1389,11 @@ class _ManyRegionalLayoutVision(_EmptyVision):
                     DrawingLayoutRegion(
                         region_type=DrawingRegionType.TECHNICAL_REQUIREMENTS,
                         label=f"region-{index}",
-                        normalized_bbox=(0.01, index / 12, 0.98, 0.08),
+                        normalized_bbox=(0.01, index / 14, 0.98, 0.07),
                         confidence=0.95,
                         semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
                     )
-                    for index in range(12)
+                    for index in range(14)
                 ),
             )
         if image.planned_region is not None:
@@ -3031,6 +3031,88 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIn(
             "visual_extraction_deferred_for_verification_budget",
             outcome.issue_codes,
+        )
+
+    def test_m2_shared_crop_completes_every_source_region(self) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        planned = plan_drawing_page(page)
+        primary = replace(
+            planned.regions[0],
+            region_type=DrawingRegionType.DRAWING_VIEW,
+            semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            confidence=0.95,
+        )
+        alias = replace(
+            planned.regions[1],
+            id="region-shared-crop-alias",
+            region_type=DrawingRegionType.DRAWING_VIEW,
+            normalized_bbox=primary.normalized_bbox,
+            semantic_role=DrawingLayoutSemanticRole.MANUFACTURING,
+            confidence=0.85,
+        )
+        shared_crop = replace(
+            planned.crops[0],
+            region_id=primary.id,
+            normalized_bbox=primary.normalized_bbox,
+            purpose=DrawingRegionType.DRAWING_VIEW,
+            processing_method=DrawingCropProcessingMethod.VISION,
+            processing_status=DrawingCropProcessingStatus.PROCESSED,
+            attempt_count=1,
+            candidate_count=1,
+            elapsed_ms=25,
+            source_region_ids=(primary.id, alias.id),
+        )
+        completed = replace(
+            planned,
+            regions=(primary, alias),
+            crops=(shared_crop,),
+        )
+        report = replace(
+            _report_with_thread_facts(),
+            facts=(
+                PackageDrawingFact(
+                    kind=DrawingFactKind.THREAD,
+                    value="M11x1",
+                    confidence=0.95,
+                    technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    evidence=(
+                        _evidence(
+                            "M11x1",
+                            primary.normalized_bbox,
+                        ),
+                    ),
+                ),
+            ),
+        )
+
+        batch = DrawingObservationExtractor().extract(
+            report=report,
+            pages=(completed,),
+        )
+
+        self.assertEqual(len(batch.observations), 1)
+        outcomes = {
+            outcome.region_id: outcome
+            for outcome in batch.region_outcomes
+        }
+        self.assertIs(
+            outcomes[primary.id].status,
+            DrawingObservationRegionStatus.EXTRACTED,
+        )
+        self.assertIs(
+            outcomes[alias.id].status,
+            DrawingObservationRegionStatus.EXTRACTED,
+        )
+        self.assertEqual(
+            outcomes[alias.id].observation_ids,
+            outcomes[primary.id].observation_ids,
         )
 
     def test_binding_projection_keeps_m2_ids_when_legacy_hints_conflict(
@@ -4676,7 +4758,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             result.drawing_ir.pages[0].issue_codes,
         )
 
-    def test_shadow_ir_reserves_tail_budget_instead_of_reading_every_layout_region(
+    def test_m2_reads_every_m1_region_when_the_task_budget_is_sufficient(
         self,
     ) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
@@ -4702,21 +4784,14 @@ class DrawingIrPipelineTests(unittest.TestCase):
         )
 
         assert result.drawing_ir is not None
-        self.assertEqual(vision.regional_calls, 8)
+        self.assertEqual(vision.regional_calls, 14)
         deferred = tuple(
             crop
             for crop in result.drawing_ir.pages[0].crops
             if crop.processing_status.value == "deferred"
         )
-        self.assertEqual(len(deferred), 4)
-        self.assertTrue(
-            all(
-                crop.failure_code
-                == "visual_extraction_deferred_for_verification_budget"
-                for crop in deferred
-            )
-        )
-        self.assertIn(
+        self.assertEqual(deferred, ())
+        self.assertNotIn(
             "drawing_primary_extraction_budget_reserved",
             result.drawing_ir.pages[0].issue_codes,
         )

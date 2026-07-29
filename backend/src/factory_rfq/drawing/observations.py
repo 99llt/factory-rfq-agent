@@ -347,6 +347,29 @@ def _region_outcomes(
                 if crop.region_id == region.id
                 or region.id in crop.source_region_ids
             )
+            if not region_observations and crops:
+                shared_region_ids = {
+                    source_region_id
+                    for crop in crops
+                    for source_region_id in (
+                        crop.region_id,
+                        *crop.source_region_ids,
+                    )
+                }
+                shared_observations = {
+                    observation.id: observation
+                    for source_region_id in shared_region_ids
+                    for observation in observations_by_region.get(
+                        source_region_id,
+                        (),
+                    )
+                }
+                region_observations = tuple(
+                    sorted(
+                        shared_observations.values(),
+                        key=lambda item: item.id,
+                    )
+                )
             status, issue_codes = _region_outcome_status(
                 region.semantic_role,
                 crops=crops,

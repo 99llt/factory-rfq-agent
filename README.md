@@ -82,11 +82,11 @@ factory-rfq-knowledge-worker
 
 外部视觉成本采用双重硬限制：默认每个已接受图纸任务最多发送 12 个完整页面、4 次局部复查，供应商调用总数不超过 16；Demo 创建或显式重试任务时按 16 次最坏成本从独立每日视觉预算中预留。若 Worker 在调用后崩溃或租约失效，自动领取不会再次调用供应商，任务会失败并要求显式重试；重试会重新预留预算。默认每日池为 1000 次，可在 `.env.demo` 中下调；超过任一上限时停止继续调用并生成阻断问题，不会在后台无界追加费用。
 
-首次运行先复制演示配置。模板已预填 Kimi K2.6、Moonshot 地址和对应 API profile，只需在本机填写 `FACTORY_DRAWING_VISION_API_KEY`；Key 或模型缺失时启动会失败，不会静默退回本地解析：
+首次运行先复制演示配置。模板已预填 Kimi K2.6、Moonshot 地址和对应 API profile，用于 M1、M2 和 M3 的视觉查漏；M3 的结构化标注绑定使用 `FACTORY_DEEPSEEK_MODEL` 配置的 DeepSeek V4 Pro 文本模型。需在本机分别填写 `FACTORY_DRAWING_VISION_API_KEY` 和 `FACTORY_DEEPSEEK_API_KEY`；任一 Key 或模型缺失时启动会失败，不会静默退回其他模型：
 
 ```powershell
 Copy-Item .env.demo.example .env.demo
-# 编辑 .env.demo，只在本机填入 Kimi API Key
+# 编辑 .env.demo，只在本机填入 Kimi 和 DeepSeek API Key
 ```
 
 ```powershell

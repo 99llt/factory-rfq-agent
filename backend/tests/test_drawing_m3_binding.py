@@ -530,6 +530,67 @@ class DrawingM3BindingTests(unittest.TestCase):
         self.assertNotIn("image_url", json.dumps(request))
         self.assertEqual(request["max_completion_tokens"], 2_000)
 
+    def test_m3_deepseek_profile_uses_official_v4_json_request(self) -> None:
+        transport = _StaticTransport(
+            {
+                "bindings": [
+                    {
+                        "observation_id": "observation-bore",
+                        "status": "unbound",
+                        "confidence": 0.64,
+                    }
+                ],
+                "candidates": [],
+                "layout_regions": [],
+                "omission_regions": [],
+                "instruction_regions": [],
+            },
+            model_id="deepseek-v4-pro",
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.deepseek.com",
+                model_id="deepseek-v4-pro",
+                api_profile=DrawingVisionApiProfile.DEEPSEEK,
+            ),
+            transport=transport,
+        )
+        request_data = DrawingM3BindingRequest(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            observations=(
+                DrawingM3ObservationSummary(
+                    observation_id="observation-bore",
+                    kind=DrawingFactKind.DIMENSIONAL_TOLERANCE,
+                    value="Ø12.7 0/-0.1",
+                    bbox=(0.3, 0.4, 0.1, 0.04),
+                    region_id="region-dimensions",
+                    candidate_view_ids=("region-right-view",),
+                ),
+            ),
+            views=(
+                DrawingM3ViewSummary(
+                    region_id="region-right-view",
+                    label="右视图",
+                    bbox=(0.2, 0.2, 0.4, 0.5),
+                ),
+            ),
+        )
+
+        model.bind(request_data)
+
+        outbound = json.loads(transport.requests[0].body)
+        self.assertEqual(outbound["model"], "deepseek-v4-pro")
+        self.assertEqual(outbound["max_tokens"], 2_000)
+        self.assertEqual(outbound["response_format"], {"type": "json_object"})
+        self.assertEqual(outbound["thinking"], {"type": "enabled"})
+        self.assertEqual(outbound["reasoning_effort"], "high")
+        self.assertNotIn("max_completion_tokens", outbound)
+        self.assertNotIn("temperature", outbound)
+        self.assertNotIn("image_url", json.dumps(outbound))
+
     def test_m3_runner_sends_each_spatial_fact_once_and_returns_validated_hints(
         self,
     ) -> None:
@@ -1083,8 +1144,14 @@ class DrawingM3BindingTests(unittest.TestCase):
 
 
 class _StaticTransport:
-    def __init__(self, payload: dict[str, object]) -> None:
+    def __init__(
+        self,
+        payload: dict[str, object],
+        *,
+        model_id: str = "vision-v1",
+    ) -> None:
         self._payload = payload
+        self._model_id = model_id
         self.requests: list[VisionHttpRequest] = []
 
     def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
@@ -1094,7 +1161,7 @@ class _StaticTransport:
             body=json.dumps(
                 {
                     "id": "response-1",
-                    "model": "vision-v1",
+                    "model": self._model_id,
                     "choices": [
                         {
                             "finish_reason": "stop",

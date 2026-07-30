@@ -348,6 +348,7 @@ class DrawingVisionApiProfile(StrEnum):
 
     GENERIC = "generic"
     KIMI_K2 = "kimi_k2"
+    DEEPSEEK = "deepseek"
 
 
 class DrawingVisionExtractionMode(StrEnum):
@@ -2862,6 +2863,12 @@ def _feature_binding_request_payload(
         payload["thinking"] = {"type": "disabled"}
         payload["response_format"] = {"type": "json_object"}
         payload["prompt_cache_key"] = f"drawing-m3:{request.attachment_sha256}"
+    elif config.api_profile is DrawingVisionApiProfile.DEEPSEEK:
+        payload.pop("max_completion_tokens")
+        payload["max_tokens"] = min(config.max_output_tokens, 2_000)
+        payload["thinking"] = {"type": "enabled"}
+        payload["reasoning_effort"] = "high"
+        payload["response_format"] = {"type": "json_object"}
     else:
         payload["temperature"] = 0
     return payload

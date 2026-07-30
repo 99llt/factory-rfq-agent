@@ -390,11 +390,22 @@ class AppSettings:
             raise ConfigurationError("FACTORY_CORS_ORIGINS must list explicit origins.")
         if not self.deepseek_model.strip():
             raise ConfigurationError("FACTORY_DEEPSEEK_MODEL must not be empty.")
+        deepseek_url = urlparse(self.deepseek_base_url)
+        if deepseek_url.scheme not in {"https", "http"} or not deepseek_url.netloc:
+            raise ConfigurationError("FACTORY_DEEPSEEK_BASE_URL must be HTTP(S).")
         drawing_vision_url = urlparse(self.drawing_vision_base_url)
         if drawing_vision_url.scheme not in {"https", "http"} or not drawing_vision_url.netloc:
             raise ConfigurationError("FACTORY_DRAWING_VISION_BASE_URL must be HTTP(S).")
         if self.drawing_vision_api_key and not self.drawing_vision_model.strip():
             raise ConfigurationError("FACTORY_DRAWING_VISION_MODEL must not be empty.")
+        if self.drawing_vision_api_profile is DrawingVisionApiProfile.DEEPSEEK:
+            raise ConfigurationError(
+                "The DeepSeek profile is text-only and cannot be the drawing vision model."
+            )
+        if self.drawing_vision_api_key and not self.deepseek_api_key:
+            raise ConfigurationError(
+                "FACTORY_DEEPSEEK_API_KEY is required for Drawing M3 text review."
+            )
         if self.drawing_vision_max_pages_per_task < 1:
             raise ConfigurationError(
                 "FACTORY_DRAWING_VISION_MAX_PAGES_PER_TASK must be positive."
@@ -418,6 +429,10 @@ class AppSettings:
         if self.risk_policy not in {"manual-only", "conservative"}:
             raise ConfigurationError("FACTORY_RISK_POLICY must be 'manual-only' or 'conservative'.")
         if self.environment.lower() == "production":
+            if deepseek_url.scheme != "https":
+                raise ConfigurationError(
+                    "FACTORY_DEEPSEEK_BASE_URL must use HTTPS in production."
+                )
             if drawing_vision_url.scheme != "https":
                 raise ConfigurationError(
                     "FACTORY_DRAWING_VISION_BASE_URL must use HTTPS in production."
@@ -429,6 +444,7 @@ class AppSettings:
                     ("FACTORY_JWT_ISSUER", self.jwt_issuer),
                     ("FACTORY_JWT_AUDIENCE", self.jwt_audience),
                     ("FACTORY_S3_BUCKET", self.s3_bucket),
+                    ("FACTORY_DEEPSEEK_API_KEY", self.deepseek_api_key),
                     (
                         "FACTORY_DRAWING_VISION_API_KEY",
                         self.drawing_vision_api_key,
@@ -794,6 +810,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 f":profile:{resolved.drawing_vision_api_profile.value}"
                 f":promotion:{resolved.drawing_vision_promotion_result_sha256}"
                 f":mapping:{resolved.drawing_vision_mapping_sha256}"
+                f":m3:{resolved.deepseek_model}"
             )
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
@@ -806,12 +823,13 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
             f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
             f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
+            f"m3-text-{resolved.deepseek_model}:"
             f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
         )
     drawing_revision_versions = DrawingAnalysisRevisionVersions(
         analyzer="package-analysis-v2",
         model=drawing_model_version,
-        prompt="drawing-vision-v8",
+        prompt="drawing-vision-v9:m3-deepseek-v4",
         verifier="drawing-verifier-v4",
         policy=drawing_policy_version,
     )
@@ -841,11 +859,20 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 ),
                 usage_recorder=model_usage_store,
             )
+            drawing_m3_model = OpenAICompatibleDrawingVisionModel(
+                config=DrawingVisionConfig(
+                    api_key=resolved.deepseek_api_key,
+                    base_url=resolved.deepseek_base_url,
+                    model_id=resolved.deepseek_model,
+                    api_profile=DrawingVisionApiProfile.DEEPSEEK,
+                ),
+                usage_recorder=model_usage_store,
+            )
             drawing_processor = EvidenceVerifiedDrawingPackageProcessor(
                 deterministic=drawing_processor,
                 renderer=PdfiumDrawingPageRenderer(files=file_archive),
                 vision=drawing_model,
-                m3_model=drawing_model,
+                m3_model=drawing_m3_model,
                 approved_cohorts=approved_drawing_cohorts,
                 max_pages_per_task=resolved.drawing_vision_max_pages_per_task,
                 max_rechecks_per_task=resolved.drawing_vision_max_rechecks_per_task,

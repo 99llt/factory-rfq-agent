@@ -133,6 +133,26 @@ class BootstrapTests(unittest.TestCase):
                 {"FACTORY_DRAWING_VISION_API_PROFILE": "unknown-provider"}
             )
 
+    def test_drawing_vision_requires_a_deepseek_key_for_m3_text_review(self) -> None:
+        settings = AppSettings(
+            drawing_vision_api_key="vision-secret",
+            drawing_vision_model="kimi-k2.6",
+        )
+
+        with self.assertRaisesRegex(ConfigurationError, "Drawing M3 text review"):
+            settings.validate()
+
+    def test_deepseek_cannot_be_configured_as_the_image_model(self) -> None:
+        settings = AppSettings(
+            deepseek_api_key="deepseek-secret",
+            drawing_vision_api_key="deepseek-secret",
+            drawing_vision_model="deepseek-v4-pro",
+            drawing_vision_api_profile=DrawingVisionApiProfile.DEEPSEEK,
+        )
+
+        with self.assertRaisesRegex(ConfigurationError, "text-only"):
+            settings.validate()
+
     def test_runtime_composes_the_agent_from_separate_skill_and_tool_layers(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "agent-runtime.db"
@@ -247,6 +267,7 @@ class BootstrapTests(unittest.TestCase):
             jwt_issuer="https://identity.factory.example",
             jwt_audience="factory-rfq",
             s3_bucket="factory-rfq",
+            deepseek_api_key="deepseek-secret",
             drawing_vision_api_key="secret-key",
             drawing_vision_base_url="http://vision.example/v1",
             drawing_vision_model="fixed-model-snapshot",
@@ -318,6 +339,7 @@ class BootstrapTests(unittest.TestCase):
                 jwt_issuer="https://identity.factory.example",
                 jwt_audience="factory-rfq",
                 s3_bucket="factory-rfq",
+                deepseek_api_key="deepseek-secret",
                 drawing_vision_api_key="secret-key",
                 drawing_vision_base_url="https://vision.example/v1",
                 drawing_vision_model="qwen-fixed-snapshot",

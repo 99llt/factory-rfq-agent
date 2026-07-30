@@ -46,6 +46,7 @@ from factory_rfq.drawing.vision import (
     RenderedDrawingPage,
     VisionHttpRequest,
     VisionHttpResponse,
+    _m3_omission_target_contract_invalid,
     _process_m3_page_omission_audit,
     _require_m3_manufacturing_handoff,
     run_m3_feature_binding,
@@ -210,7 +211,7 @@ class DrawingM3BindingTests(unittest.TestCase):
             DrawingCropProcessingStatus.PROCESSED,
         )
 
-    def test_m3_final_omission_audit_blocks_when_reported_region_stays_empty(
+    def test_m3_final_omission_audit_closes_false_positive_after_empty_reread(
         self,
     ) -> None:
         page = RenderedDrawingPage(
@@ -236,13 +237,69 @@ class DrawingM3BindingTests(unittest.TestCase):
         self.assertEqual(hints, ())
         self.assertEqual(
             plan.omission_audit_status,
+            DrawingCropProcessingStatus.EMPTY,
+        )
+        self.assertIsNone(plan.omission_audit_failure_code)
+        self.assertEqual(plan.omission_audit_candidate_count, 1)
+        self.assertEqual(len(model.pages), 2)
+
+    def test_m3_final_omission_audit_blocks_invalid_local_response(self) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1200,
+            height=800,
+        )
+        model = _RejectedTargetOmissionAuditVision()
+
+        _, _, _, hints, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(hints, ())
+        self.assertEqual(
+            plan.omission_audit_status,
             DrawingCropProcessingStatus.FAILED,
         )
         self.assertEqual(
             plan.omission_audit_failure_code,
-            "m3_omission_target_empty_after_reread",
+            "m3_omission_target_contract_invalid",
         )
-        self.assertEqual(len(model.pages), 3)
+        self.assertEqual(len(model.pages), 2)
+
+    def test_m3_omission_target_contract_rejects_every_unexpected_output(self) -> None:
+        valid = DrawingVisionCompletion(model_id="vision-v1", candidates=())
+        invalid_completions = (
+            replace(valid, rejected_candidate_count=1),
+            replace(valid, rejected_instruction_region_count=1),
+            replace(valid, rejected_omission_region_count=1),
+            replace(valid, omission_regions_overflow=True),
+            replace(
+                valid,
+                omission_regions=(
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.1, 0.1, 0.2, 0.2),
+                        confidence=0.9,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                    ),
+                ),
+            ),
+        )
+
+        self.assertFalse(_m3_omission_target_contract_invalid(valid))
+        for completion in invalid_completions:
+            with self.subTest(completion=completion):
+                self.assertTrue(
+                    _m3_omission_target_contract_invalid(completion)
+                )
 
     def test_m3_final_omission_audit_rejects_more_than_four_suspicious_regions(
         self,
@@ -1428,6 +1485,19 @@ class _EmptyTargetOmissionAuditVision(_EmptyOmissionAuditVision):
         return DrawingVisionCompletion(
             model_id="vision-v1",
             candidates=(),
+        )
+
+
+class _RejectedTargetOmissionAuditVision(_EmptyTargetOmissionAuditVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            return super().analyze(image)
+        self.pages.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(),
+            rejected_candidate_count=1,
+            rejected_candidate_reasons=("technical_note:invalid_candidate_contract",),
         )
 
 

@@ -734,6 +734,8 @@ class DrawingVisionCompletion:
     instruction_regions: tuple[DrawingVisionInstructionRegion, ...] = ()
     rejected_candidate_count: int = 0
     rejected_candidate_reasons: tuple[str, ...] = ()
+    discarded_feature_metadata_count: int = 0
+    discarded_feature_metadata_reasons: tuple[str, ...] = ()
     rejected_instruction_region_count: int = 0
     token_usage: ProviderTokenUsage = ProviderTokenUsage()
     provider_request_id: str | None = None
@@ -741,11 +743,18 @@ class DrawingVisionCompletion:
     def __post_init__(self) -> None:
         if (
             self.rejected_candidate_count < 0
+            or self.discarded_feature_metadata_count < 0
             or self.rejected_omission_region_count < 0
             or self.rejected_instruction_region_count < 0
         ):
             raise ValueError("Rejected visual item counts cannot be negative.")
-        if any(not item.strip() for item in self.rejected_candidate_reasons):
+        if any(
+            not item.strip()
+            for item in (
+                *self.rejected_candidate_reasons,
+                *self.discarded_feature_metadata_reasons,
+            )
+        ):
             raise ValueError("Rejected visual candidate reasons cannot be empty.")
 
 
@@ -3299,15 +3308,21 @@ def _completion(
     candidates: list[DrawingVisionCandidate] = []
     rejected_candidate_count = 0
     rejected_candidate_reasons: list[str] = []
+    discarded_feature_metadata_count = 0
+    discarded_feature_metadata_reasons: list[str] = []
     for item in raw_candidates:
         try:
-            candidates.append(
-                _candidate_with_bbox_layout_fallback(
+            candidate, discarded_reason = (
+                _candidate_with_optional_feature_metadata_fallback(
                     item,
                     page=page,
                     bbox_layout=bbox_layout,
                 )
             )
+            candidates.append(candidate)
+            if discarded_reason is not None:
+                discarded_feature_metadata_count += 1
+                discarded_feature_metadata_reasons.append(discarded_reason)
         except DrawingVisionProviderError as error:
             rejected_candidate_count += 1
             rejected_candidate_reasons.append(_candidate_rejection_reason(item, error))
@@ -3372,6 +3387,10 @@ def _completion(
         instruction_regions=tuple(instruction_regions),
         rejected_candidate_count=rejected_candidate_count,
         rejected_candidate_reasons=tuple(rejected_candidate_reasons),
+        discarded_feature_metadata_count=discarded_feature_metadata_count,
+        discarded_feature_metadata_reasons=tuple(
+            discarded_feature_metadata_reasons
+        ),
         rejected_instruction_region_count=rejected_instruction_region_count,
         token_usage=openai_token_usage(envelope),
         provider_request_id=openai_response_request_id(envelope),
@@ -3793,6 +3812,55 @@ def _candidate_with_bbox_layout_fallback(
             except DrawingVisionProviderError:
                 continue
         raise first_error
+
+
+_OPTIONAL_FEATURE_METADATA_FIELDS = frozenset(
+    {
+        "feature_type",
+        "feature_label",
+        "feature_bbox",
+        "binding_confidence",
+        "binding_basis",
+        "binding_evidence_bbox",
+    }
+)
+
+
+def _candidate_with_optional_feature_metadata_fallback(
+    value: dict[str, Any],
+    *,
+    page: int,
+    bbox_layout: str,
+) -> tuple[DrawingVisionCandidate, str | None]:
+    core_fact = {
+        key: item
+        for key, item in value.items()
+        if key not in _OPTIONAL_FEATURE_METADATA_FIELDS
+    }
+    parsed_core = _candidate_with_bbox_layout_fallback(
+        core_fact,
+        page=page,
+        bbox_layout=bbox_layout,
+    )
+    if not any(
+        value.get(field) is not None
+        for field in _OPTIONAL_FEATURE_METADATA_FIELDS
+    ):
+        return parsed_core, None
+    try:
+        return (
+            _candidate_with_bbox_layout_fallback(
+                value,
+                page=page,
+                bbox_layout=bbox_layout,
+            ),
+            None,
+        )
+    except DrawingVisionProviderError:
+        return (
+            parsed_core,
+            f"{parsed_core.kind.value}:invalid_feature_metadata",
+        )
 
 
 def _candidate_rejection_reason(
@@ -4476,6 +4544,12 @@ def _record_rejected_visual_items(
             "invalid_visual_candidate_rejected",
             completion.rejected_candidate_count,
             completion.rejected_candidate_reasons or ("invalid_candidate_contract",),
+        ),
+        (
+            "invalid_visual_feature_metadata_discarded",
+            completion.discarded_feature_metadata_count,
+            completion.discarded_feature_metadata_reasons
+            or ("invalid_feature_metadata",),
         ),
         (
             "invalid_visual_instruction_region_rejected",
@@ -5605,6 +5679,18 @@ def _merge_m2_retry_completions(
                 )
             )
         ),
+        discarded_feature_metadata_count=(
+            first.discarded_feature_metadata_count
+            + retry.discarded_feature_metadata_count
+        ),
+        discarded_feature_metadata_reasons=tuple(
+            dict.fromkeys(
+                (
+                    *first.discarded_feature_metadata_reasons,
+                    *retry.discarded_feature_metadata_reasons,
+                )
+            )
+        ),
         rejected_instruction_region_count=(
             first.rejected_instruction_region_count + retry.rejected_instruction_region_count
         ),
@@ -6135,10 +6221,10 @@ def _process_m3_page_omission_audit(
             for target in targets
         ),
         heartbeat=heartbeat,
-        retry_empty=True,
+        retry_empty=False,
     )
     target_failed = False
-    target_empty = False
+    target_contract_invalid = False
     target_attempts = 0
     for target, result in zip(targets, target_results, strict=True):
         target_attempts += result.attempts
@@ -6173,13 +6259,34 @@ def _process_m3_page_omission_audit(
                 ),
             )
         )
+        if _m3_omission_target_contract_invalid(completion):
+            target_failed = True
+            target_contract_invalid = True
         manufacturing = completion.candidates
         if not manufacturing:
-            # The coverage audit already asserted that this local box contains
-            # a manufacturing annotation. Two empty reads therefore mean the
-            # audit is unresolved, not successfully complete.
-            target_failed = True
-            target_empty = True
+            if (
+                completion.rejected_candidate_count
+                or completion.discarded_feature_metadata_count
+                or completion.rejected_instruction_region_count
+                or completion.instruction_regions
+            ):
+                prior_issue_count = len(issues)
+                _merge_completion(
+                    completion=completion,
+                    page=page,
+                    vision=vision,
+                    facts=facts,
+                    issues=issues,
+                    agreed_fields=agreed_fields,
+                    heartbeat=heartbeat,
+                    preserve_recheck_failure=True,
+                )
+                plan = _append_visible_visual_issue_codes(
+                    plan,
+                    issues[prior_issue_count:],
+                )
+            # With no rejected candidate, the successful focused reread has
+            # disproved the coarse locator's suspicion.
             continue
         next_facts = list(facts)
         next_issues = list(issues)
@@ -6238,17 +6345,33 @@ def _process_m3_page_omission_audit(
                 DrawingCropProcessingStatus.FAILED
                 if target_failed
                 else DrawingCropProcessingStatus.PROCESSED
+                if hints
+                else DrawingCropProcessingStatus.EMPTY
             ),
             attempt_count=audit_result.attempts + target_attempts,
             candidate_count=len(uncovered_regions),
             failure_code=(
-                "m3_omission_target_empty_after_reread"
-                if target_empty
+                "m3_omission_target_contract_invalid"
+                if target_contract_invalid
                 else "m3_omission_target_failed"
                 if target_failed
                 else None
             ),
         ),
+    )
+
+
+def _m3_omission_target_contract_invalid(
+    completion: DrawingVisionCompletion,
+) -> bool:
+    return bool(
+        completion.rejected_candidate_count
+        or completion.rejected_instruction_region_count
+        or completion.rejected_omission_region_count
+        or completion.omission_regions_overflow
+        or completion.omission_regions
+        or completion.layout_regions
+        or completion.bindings
     )
 
 
@@ -6263,6 +6386,7 @@ def _append_visible_visual_issue_codes(
         in {
             "visual_recheck_failed",
             "invalid_visual_candidate_rejected",
+            "invalid_visual_feature_metadata_discarded",
             "invalid_visual_instruction_region_rejected",
         }
     )

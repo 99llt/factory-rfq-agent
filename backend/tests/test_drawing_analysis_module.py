@@ -1329,6 +1329,88 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertEqual(completion.rejected_candidate_count, 1)
         self.assertEqual(completion.rejected_instruction_region_count, 1)
 
+    def test_invalid_optional_feature_metadata_does_not_delete_m2_fact(self) -> None:
+        base_candidate = {
+            "field": "technical_note",
+            "visible_text": "去除毛刺，不割手",
+            "bbox": [0.10, 0.20, 0.30, 0.05],
+            "confidence": 0.96,
+            "needs_recheck": False,
+            "semantic_role": "manufacturing_fact",
+        }
+        transport = StaticVisionTransport(
+            {
+                "candidates": [
+                    {
+                        **base_candidate,
+                        "value": "事实 1",
+                        "feature_type": "not-a-real-feature",
+                    },
+                    {
+                        **base_candidate,
+                        "value": "事实 2",
+                        "feature_label": 42,
+                    },
+                    {
+                        **base_candidate,
+                        "value": "事实 3",
+                        "feature_bbox": [0.10, 0.20, 0.30],
+                    },
+                    {
+                        **base_candidate,
+                        "value": "事实 4",
+                        "binding_confidence": 2,
+                    },
+                    {
+                        **base_candidate,
+                        "value": "事实 5",
+                        "binding_basis": "guess",
+                    },
+                    {
+                        **base_candidate,
+                        "value": "事实 6",
+                        "binding_evidence_bbox": [0.10, 0.20, 0.30],
+                    },
+                ]
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="qwen-vision-test-snapshot",
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(
+            tuple(candidate.value for candidate in completion.candidates),
+            ("事实 1", "事实 2", "事实 3", "事实 4", "事实 5", "事实 6"),
+        )
+        self.assertEqual(completion.rejected_candidate_count, 0)
+        self.assertEqual(completion.discarded_feature_metadata_count, 6)
+        self.assertEqual(
+            completion.discarded_feature_metadata_reasons,
+            ("technical_note:invalid_feature_metadata",) * 6,
+        )
+        for candidate in completion.candidates:
+            self.assertIsNone(candidate.feature_type)
+            self.assertIsNone(candidate.feature_label)
+            self.assertIsNone(candidate.feature_bbox)
+            self.assertIsNone(candidate.binding_confidence)
+            self.assertIsNone(candidate.binding_basis)
+            self.assertIsNone(candidate.binding_evidence_bbox)
+
     def test_visual_rejection_audit_details_survive_persistence_round_trip(self) -> None:
         report = DrawingAnalysisReport(
             report_id="report-001",

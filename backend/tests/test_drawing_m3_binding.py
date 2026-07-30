@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import replace
 from io import BytesIO
 
 from PIL import Image, ImageDraw
@@ -530,7 +530,7 @@ class DrawingM3BindingTests(unittest.TestCase):
         self.assertNotIn("image_url", json.dumps(request))
         self.assertEqual(request["max_completion_tokens"], 2_000)
 
-    def test_m3_deepseek_profile_uses_official_v4_json_request(self) -> None:
+    def test_m3_deepseek_profile_uses_bounded_direct_json_request(self) -> None:
         transport = _StaticTransport(
             {
                 "bindings": [
@@ -585,11 +585,12 @@ class DrawingM3BindingTests(unittest.TestCase):
         self.assertEqual(outbound["model"], "deepseek-v4-pro")
         self.assertEqual(outbound["max_tokens"], 2_000)
         self.assertEqual(outbound["response_format"], {"type": "json_object"})
-        self.assertEqual(outbound["thinking"], {"type": "enabled"})
-        self.assertEqual(outbound["reasoning_effort"], "high")
+        self.assertEqual(outbound["thinking"], {"type": "disabled"})
         self.assertNotIn("max_completion_tokens", outbound)
+        self.assertNotIn("reasoning_effort", outbound)
         self.assertNotIn("temperature", outbound)
         self.assertNotIn("image_url", json.dumps(outbound))
+        self.assertEqual(transport.requests[0].timeout_seconds, 25.0)
 
     def test_m3_runner_sends_each_spatial_fact_once_and_returns_validated_hints(
         self,
@@ -812,7 +813,7 @@ class DrawingM3BindingTests(unittest.TestCase):
 
         self.assertEqual(len(graph.features), 2)
 
-    def test_m3_sends_every_spatial_fact_to_text_model_without_page_images(
+    def test_m3_caps_ambiguous_text_binding_at_six_calls_per_page(
         self,
     ) -> None:
         observations = tuple(
@@ -820,7 +821,7 @@ class DrawingM3BindingTests(unittest.TestCase):
                 observation_id=f"observation-{index:03d}",
                 value=f"Ø{index}",
             )
-            for index in range(81)
+            for index in range(121)
         )
         page = RenderedDrawingPage(
             attachment_id="attachment-1",
@@ -833,7 +834,7 @@ class DrawingM3BindingTests(unittest.TestCase):
         model = _BindingTextModel()
 
         run = run_m3_feature_binding(
-            plans=(plan_drawing_page(page),),
+            plans=(_ambiguous_view_plan(page),),
             observations=observations,
             model=model,
         )
@@ -843,13 +844,17 @@ class DrawingM3BindingTests(unittest.TestCase):
             for request in model.requests
             for item in request.observations
         ]
-        self.assertEqual(len(model.requests), 7)
-        self.assertEqual(len(submitted), 81)
-        self.assertEqual(len(set(submitted)), 81)
+        self.assertEqual(len(model.requests), 6)
+        self.assertEqual(len(submitted), 120)
+        self.assertEqual(len(set(submitted)), 120)
         self.assertFalse(any(hasattr(request, "png_bytes") for request in model.requests))
-        self.assertEqual(len(run.hints), 81)
+        self.assertEqual(len(run.hints), 121)
+        self.assertIn("m3_text_call_budget_exhausted", run.issue_codes)
+        self.assertEqual(run.attempt_count, 6)
+        self.assertEqual(run.failure_count, 0)
+        self.assertEqual(run.deferred_observation_count, 1)
 
-    def test_m3_does_not_short_circuit_on_legacy_m2_binding_hints(
+    def test_m3_marks_single_view_without_geometry_ambiguous_without_provider(
         self,
     ) -> None:
         page = RenderedDrawingPage(
@@ -876,14 +881,103 @@ class DrawingM3BindingTests(unittest.TestCase):
             model=model,
         )
 
-        self.assertEqual(len(model.requests), 1)
-        submitted_json = json.dumps(asdict(model.requests[0].observations[0]))
-        self.assertNotIn("feature_type", submitted_json)
-        self.assertNotIn("binding_basis", submitted_json)
+        self.assertEqual(model.requests, [])
         self.assertEqual(run.hints[0].status, DrawingBindingStatus.AMBIGUOUS)
         self.assertIsNone(run.hints[0].feature_type)
         self.assertIsNone(run.hints[0].feature_label)
         self.assertIsNone(run.hints[0].binding_basis)
+
+    def test_m3_binds_clear_geometry_sidecar_without_provider_call(self) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observation = _observation()
+        model = _BindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(plan_drawing_page(page),),
+            observations=(observation,),
+            model=model,
+            extraction_hints=(_geometry_hint(observation),),
+        )
+
+        self.assertEqual(model.requests, [])
+        self.assertEqual(run.hints[0].status, DrawingBindingStatus.BOUND)
+        self.assertEqual(run.hints[0].feature_type, DrawingFeatureType.BORE)
+        self.assertIsNotNone(run.hints[0].feature_ref)
+
+    def test_m3_does_not_call_provider_for_single_view_geometry_mismatch(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        plan = plan_drawing_page(page)
+        view = next(
+            region
+            for region in plan.regions
+            if region.region_type is DrawingRegionType.DRAWING_VIEW
+        )
+        observation_bbox = (
+            view.normalized_bbox[0] + view.normalized_bbox[2] * 0.45,
+            view.normalized_bbox[1] + view.normalized_bbox[3] * 0.45,
+            min(0.02, view.normalized_bbox[2] * 0.1),
+            min(0.02, view.normalized_bbox[3] * 0.1),
+        )
+        observation = replace(
+            _observation(),
+            normalized_bbox=observation_bbox,
+        )
+        feature_bbox = (0.96, 0.96, 0.02, 0.02)
+        evidence_bbox = (
+            min(observation_bbox[0], feature_bbox[0]),
+            min(observation_bbox[1], feature_bbox[1]),
+            max(
+                observation_bbox[0] + observation_bbox[2],
+                feature_bbox[0] + feature_bbox[2],
+            )
+            - min(observation_bbox[0], feature_bbox[0]),
+            max(
+                observation_bbox[1] + observation_bbox[3],
+                feature_bbox[1] + feature_bbox[3],
+            )
+            - min(observation_bbox[1], feature_bbox[1]),
+        )
+        hint = DrawingExtractionHint(
+            attachment_id=observation.attachment_id,
+            page=observation.page,
+            kind=observation.kind,
+            value=observation.value,
+            normalized_bbox=observation_bbox,
+            feature_type=DrawingFeatureType.BORE,
+            feature_label="mismatched bore",
+            feature_bbox=feature_bbox,
+            binding_confidence=0.93,
+            binding_basis="extension_lines",
+            binding_evidence_bbox=evidence_bbox,
+        )
+        model = _BindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(plan,),
+            observations=(observation,),
+            model=model,
+            extraction_hints=(hint,),
+        )
+
+        self.assertEqual(model.requests, [])
+        self.assertEqual(run.hints[0].status, DrawingBindingStatus.AMBIGUOUS)
+        self.assertEqual(run.hints[0].view_region_id, view.id)
 
     def test_m3_rejects_model_fabricated_geometry_without_m2_sidecar(self) -> None:
         page = RenderedDrawingPage(
@@ -904,6 +998,38 @@ class DrawingM3BindingTests(unittest.TestCase):
 
         self.assertNotEqual(run.hints[0].status, DrawingBindingStatus.BOUND)
         self.assertIn("m3_binding_evidence_mismatch", run.issue_codes)
+
+    def test_m3_schema_failures_open_the_same_circuit_as_provider_failures(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observations = tuple(
+            _observation(
+                observation_id=f"observation-schema-{index:03d}",
+                value=f"dimension-{index}",
+            )
+            for index in range(60)
+        )
+        model = _FabricatingBindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=observations,
+            model=model,
+        )
+
+        self.assertEqual(len(model.requests), 2)
+        self.assertEqual(run.attempt_count, 2)
+        self.assertEqual(run.failure_count, 2)
+        self.assertEqual(run.deferred_observation_count, 20)
+        self.assertIn("m3_text_circuit_open", run.issue_codes)
 
     def test_m3_ambiguous_result_cannot_replace_observation_evidence_bbox(
         self,
@@ -1081,7 +1207,7 @@ class DrawingM3BindingTests(unittest.TestCase):
         self.assertEqual(set(submitted), {high_confidence.id, low_confidence.id})
         self.assertEqual(len(run.hints), 2)
 
-    def test_m3_splits_an_output_truncated_batch_instead_of_repeating_it(
+    def test_m3_opens_circuit_after_two_consecutive_provider_failures(
         self,
     ) -> None:
         page = RenderedDrawingPage(
@@ -1097,9 +1223,9 @@ class DrawingM3BindingTests(unittest.TestCase):
                 observation_id=f"observation-{index}",
                 value=f"脴{index}",
             )
-            for index in range(6)
+            for index in range(60)
         )
-        model = _SplitOnThreeBindingTextModel()
+        model = _AlwaysFailBindingTextModel()
 
         run = run_m3_feature_binding(
             plans=(_ambiguous_view_plan(page),),
@@ -1107,11 +1233,14 @@ class DrawingM3BindingTests(unittest.TestCase):
             model=model,
         )
 
-        self.assertEqual(model.batch_sizes, [6, 3, 3])
-        self.assertEqual(len(run.hints), 6)
-        self.assertNotIn("m3_m3_text_output_truncated", run.issue_codes)
+        self.assertEqual(len(model.requests), 2)
+        self.assertEqual(len(run.hints), 60)
+        self.assertIn("m3_text_circuit_open", run.issue_codes)
+        self.assertEqual(run.attempt_count, 2)
+        self.assertEqual(run.failure_count, 2)
+        self.assertEqual(run.deferred_observation_count, 20)
 
-    def test_m3_recursively_splits_truncated_batches_down_to_single_facts(
+    def test_m3_latches_circuit_across_concurrent_wave_boundary(
         self,
     ) -> None:
         page = RenderedDrawingPage(
@@ -1124,12 +1253,17 @@ class DrawingM3BindingTests(unittest.TestCase):
         )
         observations = tuple(
             _observation(
-                observation_id=f"observation-recursive-{index}",
+                observation_id=f"observation-sequence-{index:03d}",
                 value=f"dimension-{index}",
             )
-            for index in range(5)
+            for index in range(100)
         )
-        model = _SplitOnOneBindingTextModel()
+        model = _SequencedBindingTextModel(
+            failing_first_ids={
+                "observation-sequence-020",
+                "observation-sequence-040",
+            }
+        )
 
         run = run_m3_feature_binding(
             plans=(_ambiguous_view_plan(page),),
@@ -1137,10 +1271,61 @@ class DrawingM3BindingTests(unittest.TestCase):
             model=model,
         )
 
-        self.assertEqual(len(run.hints), 5)
-        self.assertEqual(model.batch_sizes[0], 5)
-        self.assertEqual(model.batch_sizes.count(1), 5)
-        self.assertNotIn("m3_m3_text_output_truncated", run.issue_codes)
+        submitted_first_ids = {
+            request.observations[0].observation_id
+            for request in model.requests
+        }
+        self.assertEqual(
+            submitted_first_ids,
+            {
+                "observation-sequence-000",
+                "observation-sequence-020",
+                "observation-sequence-040",
+                "observation-sequence-060",
+            },
+        )
+        self.assertEqual(run.attempt_count, 4)
+        self.assertEqual(run.failure_count, 2)
+        self.assertEqual(run.deferred_observation_count, 20)
+        self.assertIn("m3_text_circuit_open", run.issue_codes)
+
+    def test_m3_deadline_marks_pending_facts_unbound_without_calling_provider(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observations = tuple(
+            _observation(
+                observation_id=f"observation-deadline-{index}",
+                value=f"dimension-{index}",
+            )
+            for index in range(30)
+        )
+        model = _BindingTextModel()
+        times = iter((0.0, 60.0, 60.0))
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=observations,
+            model=model,
+            monotonic_clock=lambda: next(times),
+        )
+
+        self.assertEqual(model.requests, [])
+        self.assertEqual(len(run.hints), 30)
+        self.assertTrue(
+            all(item.status is DrawingBindingStatus.UNBOUND for item in run.hints)
+        )
+        self.assertIn("m3_text_deadline_exceeded", run.issue_codes)
+        self.assertEqual(run.attempt_count, 0)
+        self.assertEqual(run.deferred_observation_count, 30)
+        self.assertEqual(run.elapsed_ms, 60_000)
 
 
 class _StaticTransport:
@@ -1378,30 +1563,29 @@ class _FabricatingAmbiguousBindingTextModel(_BindingTextModel):
         )
 
 
-class _SplitOnThreeBindingTextModel(_BindingTextModel):
-    def __init__(self) -> None:
+class _AlwaysFailBindingTextModel(_BindingTextModel):
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        self.requests.append(request)
+        raise DrawingVisionProviderError(
+            "The M3 provider failed.",
+            failure_code="m3_text_provider_failed",
+        )
+
+
+class _SequencedBindingTextModel(_BindingTextModel):
+    def __init__(self, *, failing_first_ids: set[str]) -> None:
         super().__init__()
-        self.batch_sizes: list[int] = []
+        self._failing_first_ids = failing_first_ids
 
     def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
-        self.batch_sizes.append(len(request.observations))
-        if len(request.observations) > 3:
+        first_id = request.observations[0].observation_id
+        if first_id in self._failing_first_ids:
+            self.requests.append(request)
             raise DrawingVisionProviderError(
-                "The M3 response reached its output limit.",
-                failure_code="m3_text_output_truncated",
+                "The M3 provider failed.",
+                failure_code="m3_text_provider_failed",
             )
         return super().bind(request)
-
-
-class _SplitOnOneBindingTextModel(_SplitOnThreeBindingTextModel):
-    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
-        self.batch_sizes.append(len(request.observations))
-        if len(request.observations) > 1:
-            raise DrawingVisionProviderError(
-                "The M3 response reached its output limit.",
-                failure_code="m3_text_output_truncated",
-            )
-        return _BindingTextModel.bind(self, request)
 
 
 if __name__ == "__main__":

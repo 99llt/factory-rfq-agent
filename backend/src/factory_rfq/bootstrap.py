@@ -823,13 +823,13 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
             f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
             f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
-            f"m3-text-{resolved.deepseek_model}:"
+            f"m3-text-{resolved.deepseek_model}-direct-v2:"
             f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
         )
     drawing_revision_versions = DrawingAnalysisRevisionVersions(
         analyzer="package-analysis-v2",
         model=drawing_model_version,
-        prompt="drawing-vision-v9:m3-deepseek-v4",
+        prompt="drawing-vision-v10:m3-deepseek-direct-v2",
         verifier="drawing-verifier-v4",
         policy=drawing_policy_version,
     )

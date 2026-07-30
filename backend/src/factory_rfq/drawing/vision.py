@@ -753,11 +753,31 @@ class DrawingVisionCompletion:
 class DrawingM3BindingRun:
     hints: tuple[DrawingFeatureBindingHint, ...]
     issue_codes: tuple[str, ...] = ()
+    attempt_count: int = 0
+    failure_count: int = 0
+    deferred_observation_count: int = 0
+    elapsed_ms: int = 0
+
+    def __post_init__(self) -> None:
+        if min(
+            self.attempt_count,
+            self.failure_count,
+            self.deferred_observation_count,
+            self.elapsed_ms,
+        ) < 0:
+            raise ValueError("M3 run metrics cannot be negative.")
+        if self.failure_count > self.attempt_count:
+            raise ValueError("M3 failure count cannot exceed its attempt count.")
 
 
-_M3_OBSERVATIONS_PER_REQUEST = 12
-_M3_MAX_TEXT_COMPLETION_ATTEMPTS = 64
+_M3_OBSERVATIONS_PER_REQUEST = 20
+_M3_MAX_TEXT_CALLS_PER_PAGE = 6
+_M3_MAX_CONCURRENT_TEXT_CALLS = 2
+_M3_MAX_CONSECUTIVE_FAILURES = 2
+_M3_TEXT_DEADLINE_SECONDS = 90.0
 _M3_MAX_OMISSION_REGIONS_PER_PAGE = 4
+_M3_TEXT_CALL_TIMEOUT_SECONDS = 25.0
+_M3_TEXT_SCHEDULING_MARGIN_SECONDS = 5.0
 
 
 class DrawingVisionRecheckOutcome(StrEnum):
@@ -794,9 +814,11 @@ def run_m3_feature_binding(
     region_outcomes: tuple[DrawingObservationRegionOutcome, ...] = (),
     unassigned_observation_ids: tuple[str, ...] = (),
     heartbeat: Callable[[], None] | None = None,
+    monotonic_clock: Callable[[], float] = time.monotonic,
 ) -> DrawingM3BindingRun:
     """Run the final text-only M3 audit against frozen M1/M2 structures."""
 
+    started_at = monotonic_clock()
     plans_by_page = {
         (plan.attachment_id, plan.page): plan
         for plan in plans
@@ -806,6 +828,9 @@ def run_m3_feature_binding(
         list[DrawingObservation],
     ] = {}
     hints: list[DrawingFeatureBindingHint] = []
+    attempt_count = 0
+    failure_count = 0
+    deferred_observation_count = 0
     issues = list(
         _m3_final_audit_issue_codes(
             plans=plans,
@@ -855,43 +880,139 @@ def run_m3_feature_binding(
             )
             for view in views
         )
-        ordered = tuple(sorted(grouped, key=lambda item: item.id))
-        for offset in range(0, len(ordered), _M3_OBSERVATIONS_PER_REQUEST):
-            batch = ordered[offset : offset + _M3_OBSERVATIONS_PER_REQUEST]
-            request = DrawingM3BindingRequest(
-                attachment_id=plan.attachment_id,
-                attachment_sha256=plan.attachment_sha256,
-                page=plan.page,
-                observations=tuple(
-                    _m3_observation_summary(
-                        observation,
-                        views=views,
-                        extraction_hints=extraction_hints,
-                    )
-                    for observation in batch
-                    if observation.normalized_bbox is not None
+        summaries = tuple(
+            (
+                observation,
+                _m3_observation_summary(
+                    observation,
+                    views=views,
+                    extraction_hints=extraction_hints,
                 ),
+            )
+            for observation in sorted(grouped, key=lambda item: item.id)
+            if observation.normalized_bbox is not None
+        )
+        groups: dict[
+            tuple[str, ...],
+            list[tuple[DrawingObservation, DrawingM3ObservationSummary]],
+        ] = {}
+        for observation, summary in summaries:
+            deterministic_hint = _m3_deterministic_binding_hint(
+                observation,
+                summary=summary,
                 views=view_summaries,
             )
-            jobs.append((batch, request))
+            if deterministic_hint is not None:
+                hints.append(deterministic_hint)
+                continue
+            groups.setdefault(summary.candidate_view_ids, []).append(
+                (observation, summary)
+            )
+        page_jobs: list[
+            tuple[
+                tuple[DrawingObservation, ...],
+                DrawingM3BindingRequest,
+            ]
+        ] = []
+        for candidate_view_ids, items in sorted(groups.items()):
+            request_views = tuple(
+                item
+                for item in view_summaries
+                if not candidate_view_ids or item.region_id in candidate_view_ids
+            )
+            for offset in range(0, len(items), _M3_OBSERVATIONS_PER_REQUEST):
+                batch_items = items[offset : offset + _M3_OBSERVATIONS_PER_REQUEST]
+                batch = tuple(item[0] for item in batch_items)
+                request = DrawingM3BindingRequest(
+                    attachment_id=plan.attachment_id,
+                    attachment_sha256=plan.attachment_sha256,
+                    page=plan.page,
+                    observations=tuple(item[1] for item in batch_items),
+                    views=request_views,
+                )
+                page_jobs.append((batch, request))
+        jobs.extend(page_jobs[:_M3_MAX_TEXT_CALLS_PER_PAGE])
+        deferred_jobs = page_jobs[_M3_MAX_TEXT_CALLS_PER_PAGE:]
+        if deferred_jobs:
+            issues.append("m3_text_call_budget_exhausted")
+            deferred_observation_count += sum(
+                len(batch) for batch, _request in deferred_jobs
+            )
+            hints.extend(
+                _m3_unbound_hint(observation)
+                for batch, _request in deferred_jobs
+                for observation in batch
+            )
 
     if heartbeat is not None:
         heartbeat()
-    with ThreadPoolExecutor(
-        max_workers=min(3, max(1, len(jobs))),
-        thread_name_prefix="drawing-m3-text",
-    ) as executor:
-        futures = tuple(
-            executor.submit(_run_m3_binding_batch, model, batch, request)
-            for batch, request in jobs
+    job_offset = 0
+    consecutive_failures = 0
+    while job_offset < len(jobs):
+        remaining_seconds = (
+            _M3_TEXT_DEADLINE_SECONDS - (monotonic_clock() - started_at)
         )
-        results = tuple(future.result() for future in futures)
-    for batch_hints, batch_issues in results:
-        hints.extend(batch_hints)
-        issues.extend(batch_issues)
+        if remaining_seconds <= (
+            _M3_TEXT_CALL_TIMEOUT_SECONDS
+            + _M3_TEXT_SCHEDULING_MARGIN_SECONDS
+        ):
+            issues.append("m3_text_deadline_exceeded")
+            deferred_observation_count += sum(
+                len(batch) for batch, _request in jobs[job_offset:]
+            )
+            hints.extend(
+                _m3_unbound_hint(observation)
+                for batch, _request in jobs[job_offset:]
+                for observation in batch
+            )
+            break
+        wave = jobs[
+            job_offset : job_offset + _M3_MAX_CONCURRENT_TEXT_CALLS
+        ]
+        if heartbeat is not None:
+            heartbeat()
+        with ThreadPoolExecutor(
+            max_workers=len(wave),
+            thread_name_prefix="drawing-m3-text",
+        ) as executor:
+            futures = tuple(
+                executor.submit(_run_m3_binding_batch, model, batch, request)
+                for batch, request in wave
+            )
+            results = tuple(future.result() for future in futures)
+        job_offset += len(wave)
+        attempt_count += len(wave)
+        circuit_open = False
+        for batch_hints, batch_issues, failed in results:
+            hints.extend(batch_hints)
+            issues.extend(batch_issues)
+            failure_count += int(failed)
+            consecutive_failures = consecutive_failures + 1 if failed else 0
+            circuit_open = (
+                circuit_open
+                or consecutive_failures >= _M3_MAX_CONSECUTIVE_FAILURES
+            )
+        if circuit_open:
+            issues.append("m3_text_circuit_open")
+            deferred_observation_count += sum(
+                len(batch) for batch, _request in jobs[job_offset:]
+            )
+            hints.extend(
+                _m3_unbound_hint(observation)
+                for batch, _request in jobs[job_offset:]
+                for observation in batch
+            )
+            break
     return DrawingM3BindingRun(
         hints=tuple(hints),
         issue_codes=tuple(dict.fromkeys(issues)),
+        attempt_count=attempt_count,
+        failure_count=failure_count,
+        deferred_observation_count=deferred_observation_count,
+        elapsed_ms=max(
+            0,
+            round((monotonic_clock() - started_at) * 1_000),
+        ),
     )
 
 
@@ -899,25 +1020,20 @@ def _run_m3_binding_batch(
     model: DrawingM3BindingModel,
     observations: tuple[DrawingObservation, ...],
     request: DrawingM3BindingRequest,
-) -> tuple[tuple[DrawingFeatureBindingHint, ...], tuple[str, ...]]:
+) -> tuple[tuple[DrawingFeatureBindingHint, ...], tuple[str, ...], bool]:
     try:
         completion = model.bind(request)
     except DrawingVisionProviderError as error:
-        if _is_m3_output_truncated(error) and len(observations) > 1:
-            midpoint = len(observations) // 2
-            left = _m3_split_binding_request(observations[:midpoint], request)
-            right = _m3_split_binding_request(observations[midpoint:], request)
-            left_hints, left_issues = _run_m3_binding_batch(model, *left)
-            right_hints, right_issues = _run_m3_binding_batch(model, *right)
-            return left_hints + right_hints, left_issues + right_issues
         return (
             tuple(_m3_unbound_hint(item) for item in observations),
             (f"m3_{_vision_failure_code(error)}",),
+            True,
         )
     except DrawingVisionError as error:
         return (
             tuple(_m3_unbound_hint(item) for item in observations),
             (f"m3_{_vision_failure_code(error)}",),
+            True,
         )
 
     expected = {item.id: item for item in observations}
@@ -946,7 +1062,11 @@ def _run_m3_binding_batch(
         for observation in observations
         if observation.id not in returned
     )
-    return tuple(hints), tuple(dict.fromkeys(issues))
+    return (
+        tuple(hints),
+        tuple(dict.fromkeys(issues)),
+        bool(issues),
+    )
 
 
 def _validated_m3_binding_hint(
@@ -1193,6 +1313,69 @@ def _m3_observation_summary(
     )
 
 
+def _m3_deterministic_binding_hint(
+    observation: DrawingObservation,
+    *,
+    summary: DrawingM3ObservationSummary,
+    views: tuple[DrawingM3ViewSummary, ...],
+) -> DrawingFeatureBindingHint | None:
+    if not summary.geometry_evidence:
+        if not summary.candidate_view_ids:
+            return _m3_unbound_hint(observation)
+        if len(summary.candidate_view_ids) == 1:
+            return _m3_ambiguous_or_unbound_hint(
+                observation,
+                summary=summary,
+                confidence=min(observation.source_confidence, 0.8),
+                preferred_view_id=summary.candidate_view_ids[0],
+            )
+        return None
+    evidence = summary.geometry_evidence[0]
+    candidate_view_ids = frozenset(summary.candidate_view_ids)
+    matching_views = tuple(
+        view
+        for view in views
+        if (
+            view.region_id in candidate_view_ids
+            and _bbox_coverage(evidence.feature_bbox, view.bbox) >= 0.5
+            and _bbox_coverage(summary.bbox, evidence.evidence_bbox) >= 0.5
+            and _bbox_coverage(evidence.feature_bbox, evidence.evidence_bbox) >= 0.5
+        )
+    )
+    if len(matching_views) != 1:
+        if not summary.candidate_view_ids:
+            return _m3_unbound_hint(observation)
+        if len(summary.candidate_view_ids) == 1:
+            return _m3_ambiguous_or_unbound_hint(
+                observation,
+                summary=summary,
+                confidence=min(
+                    observation.source_confidence,
+                    evidence.confidence,
+                    0.8,
+                ),
+                preferred_view_id=summary.candidate_view_ids[0],
+            )
+        return None
+    view = matching_views[0]
+    return DrawingFeatureBindingHint(
+        observation_id=observation.id,
+        status=DrawingBindingStatus.BOUND,
+        confidence=evidence.confidence,
+        feature_type=evidence.feature_type,
+        feature_label=evidence.feature_label,
+        feature_ref=_m3_server_feature_ref(
+            view_region_id=view.region_id,
+            feature_type=evidence.feature_type,
+            feature_bbox=evidence.feature_bbox,
+        ),
+        feature_bbox=evidence.feature_bbox,
+        view_region_id=view.region_id,
+        binding_basis=evidence.binding_basis,
+        evidence_bbox=evidence.evidence_bbox,
+    )
+
+
 def _m3_geometry_evidence(
     observation: DrawingObservation,
     extraction_hints: tuple[DrawingExtractionHint, ...],
@@ -1246,24 +1429,6 @@ def _m3_text_key(value: str) -> str:
     return " ".join(value.casefold().replace("×", "x").split())
 
 
-def _m3_split_binding_request(
-    observations: tuple[DrawingObservation, ...],
-    request: DrawingM3BindingRequest,
-) -> tuple[tuple[DrawingObservation, ...], DrawingM3BindingRequest]:
-    observation_ids = {item.id for item in observations}
-    return (
-        observations,
-        replace(
-            request,
-            observations=tuple(
-                item
-                for item in request.observations
-                if item.observation_id in observation_ids
-            ),
-        ),
-    )
-
-
 def _m3_unbound_hint(
     observation: DrawingObservation,
     *,
@@ -1273,13 +1438,6 @@ def _m3_unbound_hint(
         observation_id=observation.id,
         status=DrawingBindingStatus.UNBOUND,
         confidence=confidence,
-    )
-
-
-def _is_m3_output_truncated(error: DrawingVisionError | None) -> bool:
-    return (
-        isinstance(error, DrawingVisionProviderError)
-        and error.failure_code == "m3_text_output_truncated"
     )
 
 
@@ -1503,7 +1661,11 @@ class OpenAICompatibleDrawingVisionModel:
                 ("Content-Type", "application/json"),
             ),
             body=json.dumps(payload, ensure_ascii=False),
-            timeout_seconds=self._config.timeout_seconds,
+            timeout_seconds=(
+                min(self._config.timeout_seconds, _M3_TEXT_CALL_TIMEOUT_SECONDS)
+                if self._config.api_profile is DrawingVisionApiProfile.DEEPSEEK
+                else self._config.timeout_seconds
+            ),
         )
         try:
             response = self._transport.post(outbound)
@@ -2123,8 +2285,8 @@ class EvidenceVerifiedDrawingPackageProcessor:
                 m3_model = _BudgetedDrawingM3BindingModel(
                     delegate=self._m3_model,
                     max_completion_attempts=min(
-                        _M3_MAX_TEXT_COMPLETION_ATTEMPTS,
-                        max(1, m3_spatial_count * 2),
+                        max(1, len(rendered_pages) * _M3_MAX_TEXT_CALLS_PER_PAGE),
+                        max(1, m3_spatial_count),
                     ),
                 )
                 m3_run = run_m3_feature_binding(
@@ -2135,6 +2297,16 @@ class EvidenceVerifiedDrawingPackageProcessor:
                     region_outcomes=m2_batch.region_outcomes,
                     unassigned_observation_ids=m2_batch.unassigned_observation_ids,
                     heartbeat=heartbeat,
+                )
+                LOGGER.info(
+                    "Drawing M3 text binding finished: report=%s attempts=%s "
+                    "failures=%s deferred_observations=%s elapsed_ms=%s issues=%s.",
+                    final_report.report_id,
+                    m3_run.attempt_count,
+                    m3_run.failure_count,
+                    m3_run.deferred_observation_count,
+                    m3_run.elapsed_ms,
+                    ",".join(m3_run.issue_codes) or "none",
                 )
             drawing_ir = self._ir_pipeline.build(
                 report=ir_report,
@@ -2866,8 +3038,7 @@ def _feature_binding_request_payload(
     elif config.api_profile is DrawingVisionApiProfile.DEEPSEEK:
         payload.pop("max_completion_tokens")
         payload["max_tokens"] = min(config.max_output_tokens, 2_000)
-        payload["thinking"] = {"type": "enabled"}
-        payload["reasoning_effort"] = "high"
+        payload["thinking"] = {"type": "disabled"}
         payload["response_format"] = {"type": "json_object"}
     else:
         payload["temperature"] = 0

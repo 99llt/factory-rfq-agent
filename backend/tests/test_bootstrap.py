@@ -15,6 +15,7 @@ from factory_rfq.agent.contracts import AgentAction, AgentTrigger, AgentTriggerK
 from factory_rfq.bootstrap import AppSettings, ConfigurationError, build_runtime
 from factory_rfq.domain.commands import AssessRisk, ConfirmRequirements, ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, RequirementSet
+from factory_rfq.drawing.ir import DrawingIrMode
 from factory_rfq.drawing.vision import DrawingVisionApiProfile
 from factory_rfq.manufacturing import KimiManufacturingAnalysisModule
 from factory_rfq.orchestration import (
@@ -134,14 +135,28 @@ class BootstrapTests(unittest.TestCase):
                 {"FACTORY_DRAWING_VISION_API_PROFILE": "unknown-provider"}
             )
 
-    def test_drawing_vision_requires_a_deepseek_key_for_m3_text_review(self) -> None:
+    def test_drawing_ir_defaults_to_active_m2_and_loads_from_environment(self) -> None:
+        self.assertIs(
+            AppSettings.from_mapping({}).drawing_ir_mode,
+            DrawingIrMode.ACTIVE,
+        )
+        self.assertIs(
+            AppSettings.from_mapping(
+                {"FACTORY_DRAWING_IR_MODE": "shadow"}
+            ).drawing_ir_mode,
+            DrawingIrMode.SHADOW,
+        )
+
+        with self.assertRaisesRegex(ConfigurationError, "FACTORY_DRAWING_IR_MODE"):
+            AppSettings.from_mapping({"FACTORY_DRAWING_IR_MODE": "unknown"})
+
+    def test_drawing_vision_does_not_require_a_separate_m3_model(self) -> None:
         settings = AppSettings(
             drawing_vision_api_key="vision-secret",
             drawing_vision_model="kimi-k2.6",
         )
 
-        with self.assertRaisesRegex(ConfigurationError, "Drawing M3 text review"):
-            settings.validate()
+        settings.validate()
 
     def test_direct_kimi_facts_do_not_require_the_paused_m3_model(self) -> None:
         settings = AppSettings(

@@ -1,9 +1,8 @@
 """Versioned, evidence-first intermediate representation for drawing understanding.
 
 The IR is intentionally independent from quoting decisions.  It records what was
-observed, where it was observed, and how confidently that observation was bound to
-one physical feature.  Downstream modules may consume it, but M0-M4 only produce it
-in shadow mode.
+observed, where it was observed, and the evidence-backed feature association produced
+from the M1 page map and M2 observations.  Downstream modules may consume it directly.
 """
 
 from __future__ import annotations

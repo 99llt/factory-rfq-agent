@@ -6,7 +6,6 @@ import base64
 import json
 import logging
 import math
-import os
 import re
 import socket
 import time
@@ -83,12 +82,10 @@ from .ir import (
     DrawingPageQualityStatus,
     DrawingRegion,
     DrawingRegionType,
-    DrawingRequirementKind,
 )
 from .ir_pipeline import DrawingIrPipeline
 from .model import DrawingEvidence, DrawingEvidenceKind, DrawingFactKind
 from .observations import (
-    DrawingObservationExtractor,
     fact_matches_m2_type,
     general_tolerance_row_is_incomplete,
     region_type_accepts_fact,
@@ -1529,30 +1526,6 @@ class _BudgetedDrawingVisionModel:
                 self._page_keys.add(page_key)
 
 
-class _BudgetedDrawingM3BindingModel:
-    """Bound text-only M3 completion attempts without image/page accounting."""
-
-    def __init__(
-        self,
-        *,
-        delegate: DrawingM3BindingModel,
-        max_completion_attempts: int,
-    ) -> None:
-        self._delegate = delegate
-        self._max_completion_attempts = max_completion_attempts
-        self._completion_attempts = 0
-        self._lock = Lock()
-
-    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
-        with self._lock:
-            if self._completion_attempts >= self._max_completion_attempts:
-                raise DrawingVisionBudgetExceeded(
-                    "Drawing M3 text completion-attempt budget was exhausted."
-                )
-            self._completion_attempts += 1
-        return self._delegate.bind(request)
-
-
 class OpenAICompatibleDrawingVisionModel:
     """One Qwen/Kimi-compatible image call with strict local response validation."""
 
@@ -1953,12 +1926,10 @@ class EvidenceVerifiedDrawingPackageProcessor:
         deterministic: DrawingPackageProcessor,
         renderer: DrawingPageRenderer,
         vision: DrawingVisionModel,
-        m3_model: DrawingM3BindingModel | None = None,
         approved_cohorts: frozenset[tuple[DrawingFactKind, str]] | None = None,
         max_pages_per_task: int = DEFAULT_DRAWING_VISION_MAX_PAGES_PER_TASK,
         max_rechecks_per_task: int = DEFAULT_DRAWING_VISION_MAX_RECHECKS_PER_TASK,
         max_provider_calls_per_task: int = (DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK),
-        enable_m3: bool = False,
         direct_fact_extraction: bool = False,
         ir_mode: DrawingIrMode | None = None,
         ir_pipeline: DrawingIrPipeline | None = None,
@@ -1969,23 +1940,17 @@ class EvidenceVerifiedDrawingPackageProcessor:
             raise ValueError("Drawing vision task recheck budget cannot be negative.")
         if max_provider_calls_per_task < 1:
             raise ValueError("Drawing vision task completion-attempt budget must be positive.")
-        if enable_m3 and m3_model is None:
-            raise ValueError("Enabled M3 requires an explicit text binding model.")
         self._deterministic = deterministic
         self._renderer = renderer
         self._vision = vision
-        self._m3_model = m3_model
         self._approved_cohorts = approved_cohorts
         self._max_pages_per_task = max_pages_per_task
         self._max_rechecks_per_task = max_rechecks_per_task
         self._max_provider_calls_per_task = max_provider_calls_per_task
-        self._enable_m3 = enable_m3
-        self._ir_mode = ir_mode or _drawing_ir_mode_from_environment()
+        self._ir_mode = ir_mode or DrawingIrMode.LEGACY
         self._direct_fact_extraction = direct_fact_extraction
         if self._direct_fact_extraction and self._ir_mode is not DrawingIrMode.LEGACY:
             raise ValueError("Direct fact extraction requires the legacy IR lane.")
-        if self._direct_fact_extraction and self._enable_m3:
-            raise ValueError("Direct fact extraction cannot enable M3.")
         self._ir_pipeline = ir_pipeline or DrawingIrPipeline()
 
     def process(
@@ -2108,8 +2073,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
                         DrawingIrMode.ACTIVE,
                     }:
                         # Shadow and active modes share the same M1/M2 regional
-                        # lane. Active differs only after the completed M3 gate,
-                        # where the verified IR is projected for downstream use.
+                        # lane. Active publishes the completed M2 IR downstream.
                         continue
                     extraction_pages = _extraction_pages(
                         provider_page,
@@ -2209,7 +2173,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
             DrawingIrMode.ACTIVE,
         }:
             # Build the same inspectable M1/M2 structures in both modes. Shadow
-            # keeps them isolated; active may project them only after M3 passes.
+            # keeps them isolated; active publishes them as the final IR.
             ir_base_report = (
                 report
                 if self._ir_mode is DrawingIrMode.SHADOW
@@ -2252,104 +2216,12 @@ class EvidenceVerifiedDrawingPackageProcessor:
                 facts=tuple(ir_facts),
                 issues=tuple(ir_issues),
             )
-        if self._enable_m3:
-            # M3 has an independent, bounded visual budget. M2 may legitimately
-            # consume its own budget, but that must not silently disable the
-            # final low-resolution coverage audit and targeted local rereads.
-            m3_audit_vision = _BudgetedDrawingVisionModel(
-                delegate=self._vision,
-                max_pages=max(1, len(rendered_pages)),
-                max_rechecks=min(4, self._max_rechecks_per_task),
-                max_completion_attempts=max(
-                    1,
-                    len(rendered_pages)
-                    * (3 + 2 * _M3_MAX_OMISSION_REGIONS_PER_PAGE)
-                    + min(4, self._max_rechecks_per_task),
-                ),
-            )
-            m3_facts = list(ir_report.facts)
-            m3_issues = list(ir_report.issues)
-            m3_agreed_fields = (
-                set(ir_agreed_fields)
-                if self._ir_mode
-                in {
-                    DrawingIrMode.SHADOW,
-                    DrawingIrMode.ACTIVE,
-                }
-                else set(agreed_fields)
-            )
-            for page_index, rendered_page in enumerate(rendered_pages):
-                (
-                    m3_facts,
-                    m3_issues,
-                    m3_agreed_fields,
-                    audit_hints,
-                    page_plans[page_index],
-                ) = _process_m3_page_omission_audit(
-                    page=rendered_page,
-                    plan=page_plans[page_index],
-                    vision=m3_audit_vision,
-                    facts=m3_facts,
-                    issues=m3_issues,
-                    agreed_fields=m3_agreed_fields,
-                    heartbeat=heartbeat,
-                )
-                ir_extraction_hints.extend(audit_hints)
-            _coordinate_final_fact_set(m3_facts, m3_issues)
-            ir_report = replace(
-                ir_report,
-                facts=tuple(m3_facts),
-                issues=tuple(m3_issues),
-            )
         try:
-            m3_run: DrawingM3BindingRun | None = None
-            if self._enable_m3:
-                m2_batch = DrawingObservationExtractor().extract(
-                    report=ir_report,
-                    pages=tuple(page_plans),
-                    extraction_hints=tuple(ir_extraction_hints),
-                )
-                m3_spatial_count = sum(
-                    observation.kind not in M3_PART_LEVEL_FACTS
-                    and observation.normalized_bbox is not None
-                    for observation in m2_batch.observations
-                )
-                assert self._m3_model is not None
-                m3_model = _BudgetedDrawingM3BindingModel(
-                    delegate=self._m3_model,
-                    max_completion_attempts=min(
-                        max(1, len(rendered_pages) * _M3_MAX_TEXT_CALLS_PER_PAGE),
-                        max(1, m3_spatial_count),
-                    ),
-                )
-                m3_run = run_m3_feature_binding(
-                    plans=tuple(page_plans),
-                    observations=m2_batch.observations,
-                    model=m3_model,
-                    extraction_hints=tuple(ir_extraction_hints),
-                    region_outcomes=m2_batch.region_outcomes,
-                    unassigned_observation_ids=m2_batch.unassigned_observation_ids,
-                    heartbeat=heartbeat,
-                )
-                LOGGER.info(
-                    "Drawing M3 text binding finished: report=%s attempts=%s "
-                    "failures=%s deferred_observations=%s elapsed_ms=%s issues=%s.",
-                    final_report.report_id,
-                    m3_run.attempt_count,
-                    m3_run.failure_count,
-                    m3_run.deferred_observation_count,
-                    m3_run.elapsed_ms,
-                    ",".join(m3_run.issue_codes) or "none",
-                )
             drawing_ir = self._ir_pipeline.build(
                 report=ir_report,
                 pages=tuple(rendered_pages),
                 mode=self._ir_mode,
                 extraction_hints=tuple(ir_extraction_hints),
-                binding_hints=(m3_run.hints if m3_run is not None else None),
-                binding_issue_codes=(
-                    m3_run.issue_codes if m3_run is not None else ()
-                ),
                 page_plans=tuple(page_plans),
             )
         except Exception:
@@ -2362,34 +2234,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
             return final_report
         if self._ir_mode is not DrawingIrMode.ACTIVE:
             return replace(final_report, drawing_ir=drawing_ir)
-        try:
-            _require_m3_manufacturing_handoff(drawing_ir)
-        except DrawingVisionError:
-            blocked_issues = [
-                *ir_report.issues,
-                DrawingAnalysisIssue(
-                    code="drawing_m3_handoff_blocked",
-                    technical_status=DrawingTechnicalStatus.UNSUPPORTED,
-                    severity=DrawingIssueSeverity.BLOCKER,
-                    reason_codes=(
-                        drawing_ir.binding_evaluation.issue_codes
-                        if drawing_ir.binding_evaluation is not None
-                        else ("m3_final_audit_not_run",)
-                    ),
-                ),
-            ]
-            return replace(
-                final_report,
-                drawing_ir=drawing_ir,
-                facts=(),
-                issues=tuple(blocked_issues),
-                technical_status=drawing_report_status(
-                    (),
-                    tuple(blocked_issues),
-                    final_report.attachments,
-                ),
-            )
-        active_facts = _active_facts_from_ir(ir_report.facts, drawing_ir)
+        active_facts = ir_report.facts
         active_issues = list(ir_report.issues)
         active_attachments = list(final_report.attachments)
         _refresh_attachment_coordination(
@@ -2412,7 +2257,7 @@ class EvidenceVerifiedDrawingPackageProcessor:
 
 
 def _require_m3_manufacturing_handoff(drawing_ir: DrawingIR) -> None:
-    """Fail closed unless the final M3 audit has completed without gate issues."""
+    """Validate archived M3 output; the production processor no longer calls M3."""
 
     evaluation = drawing_ir.binding_evaluation
     if (
@@ -2422,50 +2267,6 @@ def _require_m3_manufacturing_handoff(drawing_ir: DrawingIR) -> None:
         raise DrawingVisionError(
             "Drawing M3 final audit is incomplete; manufacturing handoff is blocked."
         )
-
-
-def _drawing_ir_mode_from_environment() -> DrawingIrMode:
-    value = os.environ.get("FACTORY_DRAWING_IR_MODE", DrawingIrMode.SHADOW.value)
-    try:
-        return DrawingIrMode(value.strip().casefold())
-    except ValueError as error:
-        raise ValueError("FACTORY_DRAWING_IR_MODE must be legacy, shadow or active.") from error
-
-
-def _active_facts_from_ir(
-    legacy_facts: tuple[PackageDrawingFact, ...],
-    drawing_ir: DrawingIR,
-) -> tuple[PackageDrawingFact, ...]:
-    """Project only evidence-backed, feature-resolved IR facts in active mode."""
-
-    observations = {item.id: item for item in drawing_ir.observations}
-    evidence_by_ref = {
-        evidence.ref: evidence for fact in legacy_facts for evidence in fact.evidence
-    }
-    projected: list[PackageDrawingFact] = []
-    for requirement in drawing_ir.requirements:
-        if requirement.kind is not DrawingRequirementKind.FACT:
-            continue
-        observation = observations[requirement.observation_ids[0]]
-        evidence = tuple(
-            evidence_by_ref[reference]
-            for reference in requirement.evidence_refs
-            if reference in evidence_by_ref
-        )
-        if not evidence:
-            continue
-        projected.append(
-            PackageDrawingFact(
-                kind=observation.kind,
-                value=observation.value,
-                confidence=observation.source_confidence,
-                technical_status=DrawingTechnicalStatus(observation.technical_status),
-                evidence=evidence,
-                subject_ref=observation.subject_ref,
-                subject_hint=observation.subject_hint,
-            )
-        )
-    return tuple(projected)
 
 
 _RELATION_ISSUE_CODES = frozenset({"drawing_fact_conflict", "drawing_fact_scope_uncertain"})
@@ -6282,8 +6083,8 @@ def _process_shadow_page_extractions(
     # correct its provisional labels. Freeze the final M1.5 verdict only after
     # those corrections and before omission-audit regions are appended.
     plan = evaluate_layout_acceptance(plan, page)
-    # Whole-page omission discovery belongs to M4. M2 consumes only the
-    # incomplete-region queue produced by M1 and must never rescan the page.
+    # The final M2 lane consumes only the incomplete-region queue produced by M1
+    # and must never rescan the whole page for a local extraction problem.
     plan = replace(
         plan,
         omission_audit_status=DrawingCropProcessingStatus.DEFERRED,
@@ -6294,7 +6095,7 @@ def _process_shadow_page_extractions(
             dict.fromkeys(
                 (
                     *plan.issue_codes,
-                    "drawing_m4_omission_audit_pending",
+                    "drawing_whole_page_rescan_disabled",
                 )
             )
         ),
@@ -6332,7 +6133,11 @@ def _process_m3_page_omission_audit(
         issue_codes=tuple(
             code
             for code in plan.issue_codes
-            if code != "drawing_m4_omission_audit_pending"
+            if code
+            not in {
+                "drawing_m4_omission_audit_pending",
+                "drawing_whole_page_rescan_disabled",
+            }
         ),
     )
     if (

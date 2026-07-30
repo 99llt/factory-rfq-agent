@@ -220,6 +220,7 @@ class AppSettings:
         DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK
     )
     drawing_direct_kimi: bool = False
+    drawing_ir_mode: DrawingIrMode = DrawingIrMode.ACTIVE
     drawing_vision_candidate_label: str = ""
     drawing_vision_promotion_result_path: str = ""
     drawing_vision_promotion_result_sha256: str = ""
@@ -316,6 +317,9 @@ class AppSettings:
             drawing_direct_kimi=_parse_bool(
                 values.get("FACTORY_DRAWING_DIRECT_KIMI", "false")
             ),
+            drawing_ir_mode=_parse_drawing_ir_mode(
+                values.get("FACTORY_DRAWING_IR_MODE", DrawingIrMode.ACTIVE.value)
+            ),
             drawing_vision_candidate_label=values.get(
                 "FACTORY_DRAWING_VISION_CANDIDATE_LABEL",
                 "",
@@ -411,14 +415,6 @@ class AppSettings:
         if self.drawing_vision_api_profile is DrawingVisionApiProfile.DEEPSEEK:
             raise ConfigurationError(
                 "The DeepSeek profile is text-only and cannot be the drawing vision model."
-            )
-        if (
-            self.drawing_vision_api_key
-            and not self.drawing_direct_kimi
-            and not self.deepseek_api_key
-        ):
-            raise ConfigurationError(
-                "FACTORY_DEEPSEEK_API_KEY is required for Drawing M3 text review."
             )
         if (
             self.drawing_vision_api_key
@@ -837,16 +833,21 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 + (
                     ":direct-fact-extraction"
                     if resolved.drawing_direct_kimi
-                    else f":m3:{resolved.deepseek_model}"
+                    else ":m1-m2-final"
                 )
             )
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
         )
+    drawing_runtime_ir_mode = (
+        DrawingIrMode.LEGACY
+        if resolved.drawing_direct_kimi
+        else resolved.drawing_ir_mode
+    )
     drawing_policy_prefix = (
         "drawing-review-policy-v6:kimi-single-pass:vision-budget-"
         if resolved.drawing_direct_kimi
-        else "drawing-review-policy-v5:scan-fallback:vision-budget-"
+        else "drawing-review-policy-v7:m1-m2-final:vision-budget-"
     )
     drawing_recheck_budget = (
         0
@@ -861,7 +862,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
     drawing_analysis_lane = (
         "m1-m3-paused:"
         if resolved.drawing_direct_kimi
-        else f"m3-text-{resolved.deepseek_model}-direct-v2:"
+        else "m1-layout-m2-final-ir:"
     )
     drawing_policy_version = (
         f"{drawing_policy_prefix}"
@@ -871,6 +872,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
         f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
         f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
+        f"ir-{drawing_runtime_ir_mode.value}:"
         f"{drawing_analysis_lane}"
         f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
     )
@@ -880,12 +882,12 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         prompt=(
             "drawing-kimi-direct-facts-v1"
             if resolved.drawing_direct_kimi
-            else "drawing-vision-v10:m3-deepseek-direct-v2"
+            else "drawing-vision-v11:m1-layout-m2-final-ir"
         ),
         verifier=(
             "drawing-direct-merge-v1"
             if resolved.drawing_direct_kimi
-            else "drawing-verifier-v4"
+            else "drawing-m2-ir-v1"
         ),
         policy=drawing_policy_version,
     )
@@ -915,24 +917,10 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 ),
                 usage_recorder=model_usage_store,
             )
-            drawing_m3_model = (
-                None
-                if resolved.drawing_direct_kimi
-                else OpenAICompatibleDrawingVisionModel(
-                    config=DrawingVisionConfig(
-                        api_key=resolved.deepseek_api_key,
-                        base_url=resolved.deepseek_base_url,
-                        model_id=resolved.deepseek_model,
-                        api_profile=DrawingVisionApiProfile.DEEPSEEK,
-                    ),
-                    usage_recorder=model_usage_store,
-                )
-            )
             drawing_processor = EvidenceVerifiedDrawingPackageProcessor(
                 deterministic=drawing_processor,
                 renderer=PdfiumDrawingPageRenderer(files=file_archive),
                 vision=drawing_model,
-                m3_model=drawing_m3_model,
                 approved_cohorts=approved_drawing_cohorts,
                 max_pages_per_task=resolved.drawing_vision_max_pages_per_task,
                 max_rechecks_per_task=(
@@ -945,13 +933,8 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                     if resolved.drawing_direct_kimi
                     else resolved.drawing_vision_max_provider_calls_per_task
                 ),
-                enable_m3=not resolved.drawing_direct_kimi,
                 direct_fact_extraction=resolved.drawing_direct_kimi,
-                ir_mode=(
-                    DrawingIrMode.LEGACY
-                    if resolved.drawing_direct_kimi
-                    else None
-                ),
+                ir_mode=drawing_runtime_ir_mode,
             )
         drawing_worker = DrawingAnalysisWorker(
             repository=drawing_repository,
@@ -1227,6 +1210,16 @@ def _parse_drawing_vision_api_profile(value: str) -> DrawingVisionApiProfile:
         supported = ", ".join(profile.value for profile in DrawingVisionApiProfile)
         raise ConfigurationError(
             "FACTORY_DRAWING_VISION_API_PROFILE must be one of: " + supported
+        ) from error
+
+
+def _parse_drawing_ir_mode(value: str) -> DrawingIrMode:
+    try:
+        return DrawingIrMode(value.strip().casefold())
+    except ValueError as error:
+        supported = ", ".join(mode.value for mode in DrawingIrMode)
+        raise ConfigurationError(
+            "FACTORY_DRAWING_IR_MODE must be one of: " + supported
         ) from error
 
 

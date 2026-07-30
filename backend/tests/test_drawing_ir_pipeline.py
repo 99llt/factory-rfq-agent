@@ -55,8 +55,6 @@ from factory_rfq.drawing.observations import (
 )
 from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.vision import (
-    DrawingM3BindingCompletion,
-    DrawingM3BindingRequest,
     DrawingOmissionRegion,
     DrawingVisionApiProfile,
     DrawingVisionCandidate,
@@ -279,25 +277,6 @@ class _EmptyVision:
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
-
-
-class _ActiveM3Vision(_EmptyVision):
-    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
-        self.images.append(image)
-        if image.extraction_mode in {
-            DrawingVisionExtractionMode.LAYOUT_SCOUT,
-            DrawingVisionExtractionMode.LAYOUT_REPAIR,
-        }:
-            return _valid_m1_layout_completion()
-        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
-
-
-class _NoopM3TextModel:
-    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
-        return DrawingM3BindingCompletion(
-            model_id="text-v1",
-            bindings=(),
-        )
 
 
 def _valid_m1_layout_completion() -> DrawingVisionCompletion:
@@ -2073,6 +2052,50 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertIs(
             title_outcome.status,
             DrawingObservationRegionStatus.EXTRACTED,
+        )
+
+    def test_active_m1_m2_pipeline_publishes_m2_as_final_ir_without_m3(self) -> None:
+        baseline = replace(_report_with_thread_facts(), facts=(), issues=())
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _SelectiveM2Vision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            ir_mode=DrawingIrMode.ACTIVE,
+        ).process(
+            _task(),
+            report_id="report-active-m2-final",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        self.assertIs(result.drawing_ir.mode, DrawingIrMode.ACTIVE)
+        self.assertIsNone(result.drawing_ir.binding_evaluation)
+        self.assertFalse(
+            any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
+        )
+        self.assertEqual(
+            {(fact.kind, fact.value) for fact in result.facts},
+            {
+                (DrawingFactKind.DRAWING_NUMBER, "LJ0124"),
+                (DrawingFactKind.THREAD, "M11×1"),
+            },
+        )
+        modes = {image.extraction_mode for image in vision.images}
+        self.assertIn(DrawingVisionExtractionMode.LAYOUT_SCOUT, modes)
+        self.assertNotIn(DrawingVisionExtractionMode.FACT_OMISSION_AUDIT, modes)
+        self.assertNotIn(
+            DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION,
+            modes,
         )
 
     def test_dynamic_layout_preserves_uncovered_ink_as_an_unknown_region(
@@ -4770,7 +4793,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         page_plan = result.drawing_ir.pages[0]
         self.assertEqual(page_plan.omission_audit_status.value, "deferred")
         self.assertIsNone(page_plan.omission_audit_failure_code)
-        self.assertIn("drawing_m4_omission_audit_pending", page_plan.issue_codes)
+        self.assertIn("drawing_whole_page_rescan_disabled", page_plan.issue_codes)
 
     def test_m2_leaves_uncovered_mark_discovery_for_m4(
         self,
@@ -7243,7 +7266,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             DrawingCropProcessingMethod.VISION,
         )
 
-    def test_shadow_ir_exposes_a_persistently_failed_crop_and_continues(
+    def test_active_m2_keeps_partial_facts_when_one_crop_persistently_fails(
         self,
     ) -> None:
         baseline = replace(_report_with_thread_facts(), facts=(), issues=())
@@ -7260,7 +7283,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
             deterministic=_StaticProcessor(baseline),
             renderer=_StaticRenderer(page),
             vision=vision,
-            ir_mode=DrawingIrMode.SHADOW,
+            ir_mode=DrawingIrMode.ACTIVE,
         ).process(
             _task(),
             report_id="report-region-failed",
@@ -7283,6 +7306,10 @@ class DrawingIrPipelineTests(unittest.TestCase):
                 for item in result.drawing_ir.observations
             )
         )
+        self.assertTrue(
+            any(fact.kind is DrawingFactKind.PART_NAME for fact in result.facts)
+        )
+        self.assertEqual(vision.audit_known_facts, ())
         region_uncertainty = next(
             item
             for item in result.drawing_ir.uncertainties
@@ -7292,7 +7319,7 @@ class DrawingIrPipelineTests(unittest.TestCase):
         self.assertTrue(region_uncertainty.evidence_refs)
         self.assertTrue(region_uncertainty.retryable)
 
-    def test_unreadable_page_is_blocked_before_the_vision_provider(self) -> None:
+    def test_unreadable_page_preserves_partial_facts_without_calling_vision(self) -> None:
         baseline = _report_with_thread_facts()
         page = RenderedDrawingPage(
             attachment_id="attachment-1",
@@ -7316,101 +7343,21 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         self.assertEqual(vision.calls, 0)
         self.assertTrue(any(issue.code == "drawing_page_unreadable" for issue in result.issues))
-        self.assertTrue(
-            any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
-        )
-        self.assertEqual(result.facts, ())
-        self.assertIsNotNone(result.drawing_ir)
-
-    def test_active_mode_projects_only_after_complete_m3_regional_gate(self) -> None:
-        baseline = replace(
-            _report_with_thread_facts(),
-            facts=(),
-            technical_status=DrawingTechnicalStatus.UNCERTAIN,
-        )
-        page = RenderedDrawingPage(
-            attachment_id="attachment-1",
-            attachment_sha256="a" * 64,
-            page=1,
-            png_bytes=_png(),
-            width=1400,
-            height=900,
-        )
-        vision = _ActiveM3Vision()
-
-        result = EvidenceVerifiedDrawingPackageProcessor(
-            deterministic=_StaticProcessor(baseline),
-            renderer=_StaticRenderer(page),
-            vision=vision,
-            m3_model=_NoopM3TextModel(),
-            enable_m3=True,
-            ir_mode=DrawingIrMode.ACTIVE,
-        ).process(
-            _task(),
-            report_id="report-active-m3-complete",
-            completed_at=NOW,
-        )
-
-        assert result.drawing_ir is not None
-        assert result.drawing_ir.binding_evaluation is not None
-        self.assertEqual(
-            result.drawing_ir.binding_evaluation.status,
-            DrawingBindingEvaluationStatus.COMPLETED,
-        )
         self.assertFalse(
             any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
         )
+        self.assertEqual(
+            {(fact.kind, fact.value) for fact in result.facts},
+            {(fact.kind, fact.value) for fact in baseline.facts},
+        )
         self.assertTrue(
             all(
-                crop.processing_status
-                is not DrawingCropProcessingStatus.PLANNED
-                for crop in result.drawing_ir.pages[0].crops
+                fact.technical_status is DrawingTechnicalStatus.UNCERTAIN
+                for fact in result.facts
             )
         )
-
-    def test_active_m3_blocks_low_resolution_page_without_model_calls(self) -> None:
-        image = Image.new("RGB", (400, 300), "white")
-        draw = ImageDraw.Draw(image)
-        for x in range(20, 380, 30):
-            draw.line((x, 10, x, 290), fill="black", width=2)
-        for y in range(20, 280, 25):
-            draw.line((10, y, 390, y), fill="black", width=2)
-        output = BytesIO()
-        image.save(output, format="PNG")
-        page = RenderedDrawingPage(
-            attachment_id="attachment-1",
-            attachment_sha256="a" * 64,
-            page=1,
-            png_bytes=output.getvalue(),
-            width=400,
-            height=300,
-        )
-        vision = _StaticVision()
-
-        result = EvidenceVerifiedDrawingPackageProcessor(
-            deterministic=_StaticProcessor(_report_with_thread_facts()),
-            renderer=_StaticRenderer(page),
-            vision=vision,
-            m3_model=_NoopM3TextModel(),
-            enable_m3=True,
-            ir_mode=DrawingIrMode.ACTIVE,
-        ).process(
-            _task(),
-            report_id="report-active-m3-low-resolution",
-            completed_at=NOW,
-        )
-
-        self.assertEqual(vision.calls, 0)
-        self.assertEqual(result.facts, ())
-        self.assertTrue(
-            any(
-                issue.code == "drawing_page_quality_insufficient"
-                for issue in result.issues
-            )
-        )
-        self.assertTrue(
-            any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
-        )
+        self.assertIs(result.technical_status, DrawingTechnicalStatus.UNCERTAIN)
+        self.assertIsNotNone(result.drawing_ir)
 
     def test_shadow_mode_records_unreadable_quality_without_changing_legacy_flow(
         self,

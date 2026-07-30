@@ -1,4 +1,4 @@
-"""Deep-module entry point for the M0-M4 Drawing IR shadow pipeline."""
+"""Deep-module entry point for the M1-M2 Drawing IR pipeline."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
 
 class DrawingIrPipeline:
-    """Build a complete inspectable IR without changing quote-facing facts."""
+    """Build the final inspectable Drawing IR from M1 maps and M2 observations."""
 
     def build(
         self,

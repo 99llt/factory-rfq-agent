@@ -346,7 +346,13 @@ def _merge_evidence_candidates(
         )
         if equivalent_index is None:
             candidates.append(evidence)
-        elif candidates[equivalent_index].evidence_ref is None:
+        elif (
+            candidates[equivalent_index].evidence_ref is None
+            and not _is_more_specific_surface_value(
+                candidates[equivalent_index],
+                evidence,
+            )
+        ):
             candidates[equivalent_index] = evidence
     values_by_field: dict[RequirementField, list[str]] = {}
     for candidate in candidates:
@@ -404,9 +410,30 @@ def _requirement_values_equivalent(
     first: str,
     second: str,
 ) -> bool:
+    if field is RequirementField.SURFACE_TREATMENT:
+        first_surface = _compact_requirement_value(first)
+        second_surface = _compact_requirement_value(second)
+        return (
+            first_surface == second_surface
+            or first_surface.startswith(second_surface)
+            or second_surface.startswith(first_surface)
+        )
     return _normalized_requirement_value(field, first) == _normalized_requirement_value(
         field,
         second,
+    )
+
+
+def _is_more_specific_surface_value(
+    current: CandidateRequirement,
+    evidence: CandidateRequirement,
+) -> bool:
+    if current.field is not RequirementField.SURFACE_TREATMENT:
+        return False
+    current_value = _compact_requirement_value(current.value)
+    evidence_value = _compact_requirement_value(evidence.value)
+    return current_value.startswith(evidence_value) and len(current_value) > len(
+        evidence_value
     )
 
 

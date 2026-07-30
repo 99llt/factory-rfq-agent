@@ -52,6 +52,7 @@ const REVIEW_REASON_LABELS: Record<string, string> = {
   subjects_clearly_differ: "这些值来自不同特征",
   document_single_value_differs: "图纸中应唯一的信息出现不同值",
   same_subject_values_are_incompatible: "同一特征出现不能同时成立的值",
+  local_manufacturing_annotation_unreadable: "该处制造标注无法可靠识别",
 };
 
 const REVIEW_CODE_LABELS: Record<string, string> = {
@@ -68,6 +69,7 @@ const REVIEW_CODE_LABELS: Record<string, string> = {
   no_machining_facts_detected: "未从图纸识别到加工信息",
   drawing_instruction_text_detected: "图纸含可疑指令文字（已拦截）",
   drawing_analysis_failed: "图纸解析失败",
+  direct_visual_annotation_requires_owner_review: "局部标注未识别，需要人工复核",
   drawing_analysis_pending: "图纸正在解析",
 };
 

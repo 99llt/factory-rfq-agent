@@ -129,6 +129,21 @@ class FailSecondManufacturingAnalysis(ManufacturingAnalysisModule):
         return super().analyze(case)
 
 
+class RecordingFinalManufacturingAnalysis(ManufacturingAnalysisModule):
+    def __init__(self, *, clock) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(clock=clock)
+        self.calls = []
+
+    def analyze(self, case):  # type: ignore[no-untyped-def]
+        self.calls.append(case)
+        result = super().analyze(case)
+        return replace(
+            result,
+            id=f"final-manufacturing:{case.input_fingerprint}",
+            module_version="final-kimi-manufacturing-v1",
+        )
+
+
 class ScriptedConversationAgent:
     def __init__(self, outcomes: list[dict[str, object]]) -> None:
         self._outcomes = outcomes
@@ -450,6 +465,261 @@ class TrialFlowTests(unittest.TestCase):
         self.assertEqual(run.total_output_tokens, 30)
         self.assertNotIn("13800138000", repr(agent.turns[0]))
         self.assertIn("[PHONE]", agent.turns[0].message_text)
+
+    def test_customer_questions_do_not_trigger_final_manufacturing_analysis(
+        self,
+    ) -> None:
+        receipt = self.receive("source-final-analysis-blocked", "请按图报价。")
+        final_analysis = RecordingFinalManufacturingAnalysis(clock=self.clock)
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=ScriptedConversationAgent(
+                [
+                    {
+                        "action": ConversationAction.ASK_INFORMATION,
+                        "questions": ("请确认硬质阳极膜厚要求。",),
+                        "draft": "请确认硬质阳极膜厚要求。",
+                    }
+                ]
+            ),
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-final-analysis-blocked",
+            manufacturing_analysis=ManufacturingAnalysisModule(clock=self.clock),
+            completed_manufacturing_analysis=final_analysis,
+        )
+
+        completed = worker.run_once()
+
+        assert completed is not None
+        self.assertEqual(final_analysis.calls, [])
+        pending_refreshes = tuple(
+            work
+            for work in self.workspace.work_items_for_message(receipt.message_id)
+            if work.status is WorkStatus.PENDING
+            and work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+        )
+        self.assertEqual(len(pending_refreshes), 1)
+
+        refreshed = worker.run_once()
+
+        assert refreshed is not None
+        self.assertIsNone(refreshed.response_id)
+        self.assertEqual(final_analysis.calls, [])
+        latest = self.workspace.latest_manufacturing_analysis(
+            receipt.conversation_id
+        )
+        assert latest is not None
+        self.assertNotEqual(
+            latest.module_version,
+            "final-kimi-manufacturing-v1",
+        )
+
+    def test_model_ready_decision_triggers_one_final_manufacturing_analysis(
+        self,
+    ) -> None:
+        receipt = self.receive(
+            "source-final-analysis-ready",
+            "定位块，6061-T6，100件，公差按图，黑色阳极，15天。",
+        )
+        final_analysis = RecordingFinalManufacturingAnalysis(clock=self.clock)
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "candidates": (
+                        ("part_name_or_use", "定位块"),
+                        ("material", "6061-T6"),
+                        ("quantity", "100"),
+                        ("tolerance", "按图"),
+                        ("surface_treatment", "黑色阳极"),
+                        ("requested_delivery_date", "15天"),
+                    ),
+                    "questions": (),
+                    "draft": "资料已齐，我们开始做工艺分析。",
+                }
+            ]
+        )
+        preliminary_analysis = ManufacturingAnalysisModule(clock=self.clock)
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-final-analysis-ready",
+            manufacturing_analysis=preliminary_analysis,
+            completed_manufacturing_analysis=final_analysis,
+            primary_execution=LangGraphPrimaryExecution(
+                checkpointer=InMemorySaver(),
+                manufacturing=preliminary_analysis,
+                agent=agent,
+            ),
+        )
+
+        completed = worker.run_once()
+
+        assert completed is not None
+        self.assertEqual(final_analysis.calls, [])
+        refreshes = tuple(
+            work
+            for work in self.workspace.work_items_for_message(receipt.message_id)
+            if work.status is WorkStatus.PENDING
+            and work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED
+        )
+        self.assertEqual(len(refreshes), 1)
+
+        refreshed = worker.run_once()
+
+        assert refreshed is not None
+        self.assertIsNone(refreshed.response_id)
+        self.assertEqual(len(final_analysis.calls), 1)
+        latest = self.workspace.latest_manufacturing_analysis(
+            receipt.conversation_id
+        )
+        assert latest is not None
+        self.assertEqual(latest.module_version, "final-kimi-manufacturing-v1")
+        self.assertEqual(
+            len(self.workspace.view_conversation(receipt.conversation_id).responses),
+            1,
+        )
+        owner_payload = TrialPresenter(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+        ).snapshot(conversation_id=receipt.conversation_id)
+        owner_inquiry = owner_payload["inquiry"]
+        assert isinstance(owner_inquiry, dict)
+        presented_analysis = owner_inquiry["manufacturing_analysis"]
+        assert isinstance(presented_analysis, dict)
+        self.assertEqual(
+            presented_analysis["module_version"],
+            "final-kimi-manufacturing-v1",
+        )
+
+    def test_final_analysis_repeats_only_when_customer_changes_requirements(
+        self,
+    ) -> None:
+        first = self.receive(
+            "source-final-analysis-ready-once",
+            "fixture block, 6061-T6, 100 pieces, tolerance per drawing, "
+            "black anodized, delivery in 15 days",
+        )
+        final_analysis = RecordingFinalManufacturingAnalysis(clock=self.clock)
+        agent = ScriptedConversationAgent(
+            [
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "candidates": (
+                        ("part_name_or_use", "fixture block"),
+                        ("material", "6061-T6"),
+                        ("quantity", "100"),
+                        ("tolerance", "per drawing"),
+                        ("surface_treatment", "black anodized"),
+                        ("requested_delivery_date", "15 days"),
+                    ),
+                    "questions": (),
+                    "draft": "The information is complete.",
+                },
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "intent": CustomerIntent.UNRELATED,
+                    "questions": (),
+                    "draft": "Thank you.",
+                },
+                {
+                    "action": ConversationAction.NO_REPLY,
+                    "intent": CustomerIntent.INQUIRY_INFORMATION,
+                    "candidates": (("quantity", "200"),),
+                    "customer_confirmed_fields": ("quantity",),
+                    "questions": (),
+                    "draft": "The quantity has been updated.",
+                },
+            ]
+        )
+        preliminary_analysis = ManufacturingAnalysisModule(clock=self.clock)
+        operations = TrialOwnerOperations(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            clock=self.clock,
+            owner_actor_id="owner-001",
+            quote_delivery_actor_id="trial-quote-delivery",
+        )
+        worker = TrialWorker(
+            workspace=self.workspace,
+            inquiries=self.inquiries,
+            agent=agent,
+            clock=self.clock,
+            versions=self.versions,
+            worker_id="worker-final-analysis-ready-once",
+            manufacturing_analysis=preliminary_analysis,
+            completed_manufacturing_analysis=final_analysis,
+            routine_auto_confirmer=operations.auto_confirm_ready_candidates,
+            primary_execution=LangGraphPrimaryExecution(
+                checkpointer=InMemorySaver(),
+                manufacturing=preliminary_analysis,
+                agent=agent,
+            ),
+        )
+
+        worker.run_once()
+        worker.run_once()
+        self.assertEqual(len(final_analysis.calls), 1)
+
+        second = self.receive(
+            "source-final-analysis-unrelated",
+            "老板你好帅",
+        )
+        worker.run_once()
+        second_response = next(
+            response
+            for response in self.workspace.view_conversation(
+                second.conversation_id
+            ).responses
+            if response.message_id == second.message_id
+        )
+        self.assertIsNot(
+            second_response.action,
+            TrialAgentAction.READY_FOR_MANUAL_QUOTE,
+        )
+        worker.run_once()
+
+        self.assertEqual(first.conversation_id, second.conversation_id)
+        self.assertEqual(len(final_analysis.calls), 1)
+
+        changed = self.receive(
+            "source-final-analysis-requirement-change",
+            "数量改成200件",
+        )
+        worker.run_once()
+        changed_response = next(
+            response
+            for response in self.workspace.view_conversation(
+                changed.conversation_id
+            ).responses
+            if response.message_id == changed.message_id
+        )
+        self.assertIs(
+            changed_response.action,
+            TrialAgentAction.READY_FOR_MANUAL_QUOTE,
+        )
+        worker.run_once()
+
+        self.assertEqual(len(final_analysis.calls), 2)
+        self.assertEqual(
+            next(
+                field.value
+                for field in final_analysis.calls[-1].fields
+                if field.field == "quantity"
+            ),
+            "200",
+        )
+        conversation = self.workspace.view_conversation(changed.conversation_id)
+        assert conversation.inquiry_id is not None
+        inquiry = self.inquiries.get(conversation.inquiry_id)
+        assert inquiry.requirements is not None
+        self.assertEqual(inquiry.requirements.quantity, 200)
 
     def test_manufacturing_refresh_work_updates_state_without_customer_reply(self) -> None:
         receipt = self.receive("source-refresh", "Need 100 pieces in 6061-T6.")

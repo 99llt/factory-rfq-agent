@@ -16,6 +16,7 @@ from factory_rfq.bootstrap import AppSettings, ConfigurationError, build_runtime
 from factory_rfq.domain.commands import AssessRisk, ConfirmRequirements, ReceiveInquiry
 from factory_rfq.domain.model import Actor, ActorRole, Applied, InquiryStatus, RequirementSet
 from factory_rfq.drawing.vision import DrawingVisionApiProfile
+from factory_rfq.manufacturing import KimiManufacturingAnalysisModule
 from factory_rfq.orchestration import (
     CurrentOrchestratorAdapter,
     LangGraphPrimaryOrchestratorAdapter,
@@ -141,6 +142,58 @@ class BootstrapTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ConfigurationError, "Drawing M3 text review"):
             settings.validate()
+
+    def test_direct_kimi_facts_do_not_require_the_paused_m3_model(self) -> None:
+        settings = AppSettings(
+            drawing_vision_api_key="vision-secret",
+            drawing_vision_model="kimi-k2.6",
+            drawing_vision_api_profile=DrawingVisionApiProfile.KIMI_K2,
+            drawing_direct_kimi=True,
+        )
+
+        settings.validate()
+
+    def test_direct_kimi_facts_require_the_kimi_profile(self) -> None:
+        settings = AppSettings(
+            drawing_vision_api_key="vision-secret",
+            drawing_vision_model="generic-vision",
+            drawing_vision_api_profile=DrawingVisionApiProfile.GENERIC,
+            drawing_direct_kimi=True,
+        )
+
+        with self.assertRaisesRegex(ConfigurationError, "FACTORY_DRAWING_DIRECT_KIMI"):
+            settings.validate()
+
+    def test_direct_kimi_runtime_uses_a_separate_final_manufacturing_call(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "direct-kimi-manufacturing.db"
+            settings = AppSettings(
+                environment="test",
+                database_url=f"sqlite+pysqlite:///{database.as_posix()}",
+                owner_actor_id="owner-001",
+                local_archive_path=str(Path(directory) / "attachments"),
+                drawing_vision_api_key="vision-secret",
+                drawing_vision_base_url="https://api.moonshot.cn/v1",
+                drawing_vision_model="kimi-k2.6",
+                drawing_vision_api_profile=DrawingVisionApiProfile.KIMI_K2,
+                drawing_direct_kimi=True,
+            )
+
+            runtime = build_runtime(settings)
+            try:
+                self.assertIsInstance(
+                    runtime.trial_worker._completed_manufacturing_analysis,
+                    KimiManufacturingAnalysisModule,
+                )
+                self.assertIsNot(
+                    runtime.trial_worker._completed_manufacturing_analysis,
+                    runtime.trial_worker._manufacturing_analysis,
+                )
+                self.assertIsNotNone(runtime.trial_worker._routine_auto_confirmer)
+            finally:
+                runtime.close()
 
     def test_deepseek_cannot_be_configured_as_the_image_model(self) -> None:
         settings = AppSettings(

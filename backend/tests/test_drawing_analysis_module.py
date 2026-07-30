@@ -55,6 +55,7 @@ from factory_rfq.drawing.vision import (
     DrawingVisionProviderError,
     DrawingVisionProviderHttpError,
     DrawingVisionProviderTimeout,
+    DrawingVisionSemanticRole,
     EvidenceVerifiedDrawingPackageProcessor,
     OpenAICompatibleDrawingVisionModel,
     PdfiumDrawingPageRenderer,
@@ -128,8 +129,18 @@ class StaticVisionTransport:
 
 
 class KimiVisionTransport:
-    def __init__(self, *, estimated_input_tokens: int = 4_500) -> None:
+    def __init__(
+        self,
+        *,
+        estimated_input_tokens: int = 4_500,
+        content: dict[str, object] | None = None,
+    ) -> None:
         self.estimated_input_tokens = estimated_input_tokens
+        self.content = content or {
+            "candidates": [],
+            "instruction_regions": [],
+            "omission_regions_overflow": False,
+        }
         self.requests: list[VisionHttpRequest] = []
 
     def post(self, request: VisionHttpRequest) -> VisionHttpResponse:
@@ -148,12 +159,7 @@ class KimiVisionTransport:
                         {
                             "finish_reason": "stop",
                             "message": {
-                                "content": json.dumps(
-                                    {
-                                        "candidates": [],
-                                        "instruction_regions": [],
-                                    }
-                                )
+                                "content": json.dumps(self.content)
                             },
                         }
                     ],
@@ -1602,6 +1608,214 @@ class DrawingAnalysisModuleTests(unittest.TestCase):
         self.assertNotIn("binding_confidence", prompt)
         self.assertIn("Do not identify the owning hole", prompt)
         self.assertEqual(transport.requests[1].timeout_seconds, 120.0)
+
+    def test_kimi_direct_fact_extraction_is_one_structured_model_call(self) -> None:
+        transport = KimiVisionTransport(
+            content={
+                "candidates": [
+                    {
+                        "field": "material",
+                        "value": "HPb59-1",
+                        "visible_text": "HPb59-1",
+                        "bbox": [0.62, 0.86, 0.12, 0.03],
+                        "confidence": 0.98,
+                        "needs_recheck": False,
+                        "semantic_role": "manufacturing_fact",
+                    }
+                ],
+                "instruction_regions": [],
+            }
+        )
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+                api_profile=DrawingVisionApiProfile.KIMI_K2,
+            ),
+            transport=transport,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=100,
+            height=100,
+            extraction_mode=DrawingVisionExtractionMode.DIRECT_FACT_EXTRACTION,
+        )
+
+        completion = model.analyze(page)
+
+        self.assertEqual(len(transport.requests), 2)
+        outbound = json.loads(transport.requests[1].body)
+        self.assertEqual(outbound["thinking"], {"type": "enabled"})
+        self.assertEqual(outbound["tool_choice"], "none")
+        self.assertEqual(outbound["response_format"], {"type": "json_object"})
+        self.assertEqual(
+            outbound["messages"][0]["content"],
+            "你是专业的机加工图纸信息提取员，只记录图纸事实。",
+        )
+        prompt = outbound["messages"][1]["content"][1]["text"]
+        self.assertIn("只提取图纸明确写出的事实", prompt)
+        self.assertIn("不要做工艺分析", prompt)
+        self.assertIn("不能省略", prompt)
+        self.assertIn("人工复核", prompt)
+        self.assertNotIn("manufacturing_analysis", prompt)
+        self.assertEqual(completion.candidates[0].value, "HPb59-1")
+
+    def test_direct_processor_calls_kimi_once_and_skips_drawing_ir(self) -> None:
+        vision = ScriptedVisionModel(
+            (
+                DrawingVisionCompletion(
+                    model_id="kimi-k2.6",
+                    candidates=(
+                        DrawingVisionCandidate(
+                            kind=DrawingFactKind.MATERIAL,
+                            value="HPb59-1",
+                            visible_text="HPb59-1",
+                            page=1,
+                            normalized_bbox=(0.6, 0.8, 0.15, 0.04),
+                            confidence=0.98,
+                            semantic_role=(
+                                DrawingVisionSemanticRole.MANUFACTURING_FACT
+                            ),
+                        ),
+                        DrawingVisionCandidate(
+                            kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                            value="局部尺寸标注无法可靠识别，需要人工复核",
+                            visible_text="Ø? +0.0?",
+                            page=1,
+                            normalized_bbox=(0.31, 0.42, 0.08, 0.03),
+                            confidence=0.42,
+                            needs_recheck=True,
+                            semantic_role=(
+                                DrawingVisionSemanticRole.MANUFACTURING_FACT
+                            ),
+                        ),
+                        DrawingVisionCandidate(
+                            kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+                            value="受控文件章",
+                            visible_text="受控文件",
+                            page=1,
+                            normalized_bbox=(0.7, 0.55, 0.15, 0.08),
+                            confidence=0.99,
+                            semantic_role=DrawingVisionSemanticRole.DOCUMENT_CONTROL,
+                        ),
+                        DrawingVisionCandidate(
+                            kind=DrawingFactKind.PART_NAME,
+                            value="UNKNOWN-STAMP",
+                            visible_text="UNKNOWN-STAMP",
+                            page=1,
+                            normalized_bbox=(0.72, 0.67, 0.14, 0.05),
+                            confidence=0.99,
+                            semantic_role=DrawingVisionSemanticRole.UNKNOWN,
+                        ),
+                    ),
+                ),
+            )
+        )
+        processor = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=LegacyDrawingPackageProcessor(
+                FixedLegacyAnalyzer(
+                    DrawingAnalysisResult(
+                        attachment_id="attachment-direct",
+                        attachment_sha256="a" * 64,
+                        disposition=DrawingDisposition.REVIEW_REQUIRED,
+                        facts=(),
+                        blocker_codes=("no_machining_facts_detected",),
+                        warnings=(),
+                        parser_version="local-parser",
+                        pages_processed=1,
+                    )
+                )
+            ),
+            renderer=ValidSinglePageRenderer(),
+            vision=vision,
+            max_pages_per_task=1,
+            max_rechecks_per_task=0,
+            max_provider_calls_per_task=1,
+            direct_fact_extraction=True,
+            ir_mode=DrawingIrMode.LEGACY,
+        )
+        package = DrawingPackage(
+            package_id="package-direct",
+            package_version=1,
+            customer_ref="customer-direct",
+            inquiry_id="inquiry-direct",
+            inquiry_version=1,
+            attachments=(
+                DrawingPackageAttachment(
+                    attachment_id="attachment-direct",
+                    role=DrawingAttachmentRole.PRIMARY_DRAWING,
+                    filename="drawing.png",
+                    media_type="image/png",
+                    size_bytes=100,
+                    sha256="a" * 64,
+                    storage_key="accepted/drawing-direct",
+                ),
+            ),
+        )
+        task = DrawingAnalysisTask(
+            task_id="task-direct",
+            package=package,
+            fingerprint="b" * 64,
+            versions=DrawingAnalysisVersions(
+                analyzer="analyzer",
+                model="kimi-k2.6",
+                prompt="direct-v1",
+                verifier="direct-v1",
+                policy="direct-v1",
+            ),
+            status=DrawingTaskStatus.RUNNING,
+            created_at=NOW,
+            attempt_count=1,
+        )
+
+        report = processor.process(
+            task,
+            report_id="report-direct",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(len(vision.images), 1)
+        self.assertIs(
+            vision.images[0].extraction_mode,
+            DrawingVisionExtractionMode.DIRECT_FACT_EXTRACTION,
+        )
+        self.assertIsNone(report.drawing_ir)
+        material = next(
+            fact for fact in report.facts if fact.kind is DrawingFactKind.MATERIAL
+        )
+        self.assertIs(material.technical_status, DrawingTechnicalStatus.VERIFIED)
+        unresolved = tuple(
+            fact
+            for fact in report.facts
+            if fact.kind is DrawingFactKind.UNRESOLVED_ANNOTATION
+        )
+        self.assertEqual(len(unresolved), 1)
+        self.assertEqual(
+            unresolved[0].value,
+            "局部尺寸标注无法可靠识别，需要人工复核",
+        )
+        self.assertIs(
+            unresolved[0].technical_status,
+            DrawingTechnicalStatus.UNCERTAIN,
+        )
+        self.assertNotIn("UNKNOWN-STAMP", {fact.value for fact in report.facts})
+        self.assertNotIn(
+            "no_machining_facts_detected",
+            {issue.code for issue in report.issues},
+        )
+        local_review = next(
+            issue
+            for issue in report.issues
+            if issue.code == "direct_visual_annotation_requires_owner_review"
+        )
+        self.assertEqual(
+            local_review.evidence_refs,
+            (unresolved[0].evidence[0].ref,),
+        )
 
     def test_omission_audit_uses_a_small_locator_response_and_short_timeout(
         self,

@@ -274,6 +274,7 @@ class ConversationAgent:
         planning_loop: AgentPlanningLoop | None = None,
         clock: Callable[[], datetime] | None = None,
         drawing_handoff_response: DrawingHandoffResponseComposer | None = None,
+        allow_manufacturing_questions: bool = True,
     ) -> None:
         if (
             planning_loop is not None
@@ -290,6 +291,7 @@ class ConversationAgent:
         self._execution_plan_compiler = execution_plan_compiler
         self._planning_loop = planning_loop
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._allow_manufacturing_questions = allow_manufacturing_questions
         self._drawing_handoff_response = (
             drawing_handoff_response or _plain_drawing_handoff_response
         )
@@ -630,7 +632,11 @@ class ConversationAgent:
                 )
             )
         if drawing_review_required:
-            manufacturing = turn.manufacturing_analysis
+            manufacturing = (
+                turn.manufacturing_analysis
+                if self._allow_manufacturing_questions
+                else None
+            )
             manufacturing_reply = (
                 _manufacturing_reply_for(
                     manufacturing,
@@ -681,9 +687,11 @@ class ConversationAgent:
                 ),
             )
         elif (
-            not turn.drawing_processing
+            self._allow_manufacturing_questions
+            and not turn.drawing_processing
             and turn.manufacturing_analysis is not None
             and turn.manufacturing_analysis.customer_questions
+            and not any(analysis.facts for analysis in turn.drawing_analyses)
         ):
             manufacturing_reply = _manufacturing_reply_for(
                 turn.manufacturing_analysis,

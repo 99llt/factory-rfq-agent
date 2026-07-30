@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import json
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime
 
+from factory_rfq.drawing.vision import VisionHttpResponse
 from factory_rfq.manufacturing import (
+    KimiManufacturingAnalysisError,
+    KimiManufacturingAnalysisModule,
+    KimiManufacturingConfig,
+    KimiManufacturingModel,
     ManualWorkType,
     ManufacturingAnalysisModule,
     QuoteAnalysisStatus,
@@ -54,6 +60,396 @@ def _field(
 
 
 class ManufacturingAnalysisModuleTests(unittest.TestCase):
+    def test_kimi_manufacturing_prompt_is_text_only_and_not_the_drawing_prompt(
+        self,
+    ) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-kimi-prompt",
+            inquiry_id="inquiry-kimi-prompt",
+            latest_message_id="message-kimi-prompt",
+            latest_message_text="100件，15天交货。",
+            fields=(
+                _field(
+                    "material",
+                    "6061-T6",
+                    kind="material",
+                    evidence="drawing:material",
+                ),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:quantity",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-drawing",
+            analysis_revision_id="drawing-revision",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="7" * 64,
+            captured_at=NOW,
+        )
+
+        class Transport:
+            def __init__(self) -> None:
+                self.requests = []
+
+            def post(self, request):  # type: ignore[no-untyped-def]
+                self.requests.append(request)
+                content = {
+                    "core_conclusions": ["可按数控加工方案核价。"],
+                    "process_route": [
+                        {"label": "数控加工", "basis": "按图纸事实"}
+                    ],
+                    "cost_drivers": [
+                        {
+                            "label": "材料",
+                            "reason": "6061-T6",
+                            "impact": "材料成本",
+                        },
+                        {
+                            "label": "加工",
+                            "reason": "尺寸要求",
+                            "impact": "机时成本",
+                        },
+                        {
+                            "label": "检验",
+                            "reason": "图纸公差",
+                            "impact": "检验成本",
+                        },
+                    ],
+                    "risks": [],
+                    "internal_reviews": [],
+                    "quote_status": "formal_ready",
+                }
+                return VisionHttpResponse(
+                    status_code=200,
+                    body=json.dumps(
+                        {
+                            "id": "chatcmpl-kimi-manufacturing",
+                            "choices": [
+                                {
+                                    "message": {
+                                        "content": json.dumps(
+                                            content,
+                                            ensure_ascii=False,
+                                        )
+                                    }
+                                }
+                            ],
+                            "usage": {
+                                "prompt_tokens": 1200,
+                                "completion_tokens": 500,
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+
+        transport = Transport()
+        model = KimiManufacturingModel(
+            config=KimiManufacturingConfig(
+                api_key="secret",
+                base_url="https://api.moonshot.cn/v1",
+                model_id="kimi-k2.6",
+            ),
+            transport=transport,
+        )
+
+        model.analyze(case)
+
+        self.assertEqual(len(transport.requests), 1)
+        payload = json.loads(transport.requests[0].body)
+        self.assertEqual(payload["model"], "kimi-k2.6")
+        self.assertEqual(payload["response_format"], {"type": "json_object"})
+        self.assertNotIn("image_url", transport.requests[0].body)
+        system_prompt = payload["messages"][0]["content"]
+        self.assertIn("只做独立的制造工艺分析", system_prompt)
+        self.assertIn("不得重新向客户提问", system_prompt)
+        user_payload = json.loads(payload["messages"][1]["content"])
+        self.assertEqual(
+            user_payload["drawing_information"][0]["value"],
+            "6061-T6",
+        )
+        self.assertEqual(
+            user_payload["customer_information"][0]["value"],
+            "100",
+        )
+
+    def test_kimi_analysis_consumes_the_completed_case_as_a_separate_stage(
+        self,
+    ) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-kimi",
+            inquiry_id="inquiry-kimi",
+            latest_message_id="message-kimi",
+            latest_message_text="数量100件，交期15天，膜厚按50±10μm。",
+            fields=(
+                _field(
+                    "material",
+                    "6061-T6",
+                    kind="material",
+                    evidence="drawing:material",
+                ),
+                _field(
+                    "surface_treatment",
+                    "黑色硬质阳极氧化，膜厚50±10μm",
+                    kind="surface_treatment",
+                    evidence="message:coating",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "quantity",
+                    "100",
+                    evidence="message:quantity",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+                _field(
+                    "requested_delivery_date",
+                    "15天",
+                    evidence="message:delivery",
+                    source=InquiryFieldSource.CUSTOMER,
+                    confidence=None,
+                ),
+            ),
+            drawing_message_id="message-drawing",
+            analysis_revision_id="drawing-revision-kimi",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="9" * 64,
+            captured_at=NOW,
+            inquiry_version=8,
+            inquiry_input_fingerprint="8" * 64,
+        )
+
+        class StubKimiModel:
+            model_id = "kimi-k2.6"
+
+            def __init__(self) -> None:
+                self.calls: list[InquiryCaseSnapshot] = []
+
+            def analyze(self, received: InquiryCaseSnapshot) -> dict[str, object]:
+                self.calls.append(received)
+                return {
+                    "core_conclusions": [
+                        "该零件适合数控加工，阳极前需预留膜厚余量。"
+                    ],
+                    "process_route": [
+                        {"label": "备料", "basis": "材料为6061-T6"},
+                        {"label": "数控加工", "basis": "按图纸尺寸和公差加工"},
+                        {
+                            "label": "硬质阳极氧化",
+                            "basis": "客户确认膜厚50±10μm",
+                        },
+                    ],
+                    "cost_drivers": [
+                        {
+                            "label": "材料",
+                            "reason": "6061-T6",
+                            "impact": "影响材料单价和利用率",
+                        },
+                        {
+                            "label": "机加工",
+                            "reason": "尺寸与公差要求",
+                            "impact": "影响机时与检验工时",
+                        },
+                        {
+                            "label": "表面处理",
+                            "reason": "硬质阳极膜厚50±10μm",
+                            "impact": "影响外协成本和加工余量",
+                        },
+                    ],
+                    "risks": [
+                        {
+                            "title": "螺纹与膜厚配合",
+                            "why_important": "膜层会改变成品尺寸",
+                            "impact": "可能影响装配",
+                            "handling": "阳极前预留余量并遮蔽关键螺纹",
+                            "severity": "medium",
+                        }
+                    ],
+                    "internal_reviews": ["核对阳极供应商可实现的膜厚范围"],
+                    "quote_status": "formal_ready",
+                }
+
+        model = StubKimiModel()
+
+        result = KimiManufacturingAnalysisModule(
+            clock=lambda: NOW,
+            model=model,
+        ).analyze(case)
+
+        self.assertEqual(model.calls, [case])
+        self.assertEqual(result.module_version, "kimi-manufacturing-kimi-k2.6-v1")
+        self.assertEqual(result.quote_status, QuoteAnalysisStatus.FORMAL_READY)
+        self.assertEqual(result.missing_inputs, ())
+        self.assertEqual(result.customer_questions, ())
+        self.assertEqual(
+            result.recommended_reply,
+            "工艺分析已完成，已进入报价准备。",
+        )
+        self.assertEqual(len(result.process_route), 3)
+        self.assertEqual(len(result.cost_drivers), 3)
+        self.assertIn("50±10μm", result.cost_drivers[2].reason)
+        self.assertEqual(
+            result.evidence_refs,
+            (
+                "drawing:material",
+                "message:coating",
+                "message:quantity",
+                "message:delivery",
+            ),
+        )
+        self.assertTrue(
+            all(
+                item.evidence_refs == result.evidence_refs
+                for item in (
+                    *result.process_route,
+                    *result.cost_drivers,
+                    *result.risks,
+                )
+            )
+        )
+
+    def test_kimi_analysis_rejects_customer_questions_and_invented_amounts(
+        self,
+    ) -> None:
+        case = InquiryCaseSnapshot(
+            conversation_id="conversation-kimi-output-guard",
+            inquiry_id="inquiry-kimi-output-guard",
+            latest_message_id="message-kimi-output-guard",
+            latest_message_text="The inquiry information is complete.",
+            fields=(
+                _field(
+                    "material",
+                    "6061-T6",
+                    kind="material",
+                    evidence="drawing:material",
+                ),
+            ),
+            drawing_message_id="message-drawing",
+            analysis_revision_id="drawing-revision",
+            drawing_analyses=(),
+            decision_ids=(),
+            knowledge_version="knowledge-v1",
+            rule_version="rules-v1",
+            model_version="kimi-k2.6",
+            input_fingerprint="6" * 64,
+            captured_at=NOW,
+        )
+
+        safe_result: dict[str, object] = {
+            "core_conclusions": ["Use CNC machining."],
+            "process_route": [{"label": "Machining", "basis": "Drawing facts"}],
+            "cost_drivers": [
+                {"label": "Material", "reason": "6061-T6", "impact": "Material use"},
+                {"label": "Machining", "reason": "Geometry", "impact": "Machine time"},
+                {"label": "Inspection", "reason": "Tolerance", "impact": "Inspection time"},
+            ],
+            "risks": [],
+            "internal_reviews": [],
+            "quote_status": "formal_ready",
+        }
+
+        class StubKimiModel:
+            model_id = "kimi-k2.6"
+
+            def __init__(self, result: dict[str, object]) -> None:
+                self.result = result
+
+            def analyze(self, received: InquiryCaseSnapshot) -> dict[str, object]:
+                return self.result
+
+        unsafe_results = (
+            {
+                **safe_result,
+                "recommended_reply": "Manufacturing analysis is complete.",
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["请客户确认是否接受这个工艺？"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["建议报价 12.5 元/件。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["请补充 STEP 文件。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["Please provide the STEP file."],
+            },
+            {
+                **safe_result,
+                "internal_reviews": ["客户需补充 STEP 文件。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["Kindly upload the STEP file."],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["Please share the STEP file."],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["Could the customer provide the STEP file?"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["请把 STEP 文件发来。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["建议报价一百元/件。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["建议报价十二块钱/件。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["建议单价 12.5。"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["Estimated unit cost: 12.5"],
+            },
+            {
+                **safe_result,
+                "core_conclusions": ["建议每件 12.5"],
+            },
+        )
+        for unsafe_result in unsafe_results:
+            with (
+                self.subTest(result=unsafe_result),
+                self.assertRaises(KimiManufacturingAnalysisError),
+            ):
+                KimiManufacturingAnalysisModule(
+                    clock=lambda: NOW,
+                    model=StubKimiModel(unsafe_result),
+                ).analyze(case)
+
+        internal_question = {
+            **safe_result,
+            "internal_reviews": ["是否需要专用夹具？请内部工程确认。"],
+        }
+        KimiManufacturingAnalysisModule(
+            clock=lambda: NOW,
+            model=StubKimiModel(internal_question),
+        ).analyze(case)
+
     def test_manual_work_taxonomy_is_closed_to_the_six_owner_routes(self) -> None:
         self.assertEqual(
             {item.value for item in ManualWorkType},

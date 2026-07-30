@@ -100,6 +100,69 @@ def report(attachment_id: str, *, confidence: float = 0.98) -> DrawingAnalysisRe
 
 
 class DrawingSnapshotRebindingTests(unittest.TestCase):
+    def test_local_unreadable_annotation_keeps_readable_facts_and_opens_owner_review(
+        self,
+    ) -> None:
+        source = report("attachment-current")
+        unreadable_evidence = replace(
+            source.facts[0].evidence[0],
+            text="Ø? +0.0?",
+            line=None,
+            normalized_bbox=(0.31, 0.42, 0.08, 0.03),
+        )
+        unreadable = PackageDrawingFact(
+            kind=DrawingFactKind.UNRESOLVED_ANNOTATION,
+            value="局部尺寸标注无法可靠识别，需要人工复核",
+            confidence=0.42,
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            evidence=(unreadable_evidence,),
+        )
+        issue = DrawingAnalysisIssue(
+            code="direct_visual_annotation_requires_owner_review",
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+            severity=DrawingIssueSeverity.BLOCKER,
+            affected_field=DrawingFactKind.UNRESOLVED_ANNOTATION,
+            attachment_id="attachment-current",
+            candidate_values=(unreadable.value,),
+            evidence_refs=(unreadable_evidence.ref,),
+            reason_codes=("local_manufacturing_annotation_unreadable",),
+        )
+
+        snapshots = drawing_analysis_snapshots(
+            replace(
+                source,
+                technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                facts=(source.facts[0], unreadable),
+                issues=(issue,),
+                attachments=(
+                    replace(
+                        source.attachments[0],
+                        technical_status=DrawingTechnicalStatus.UNCERTAIN,
+                    ),
+                ),
+            ),
+            (attachment("attachment-current"),),
+        )
+
+        self.assertEqual(
+            tuple((fact.kind, fact.value) for fact in snapshots[0].facts),
+            ((DrawingFactKind.MATERIAL.value, "6061 Alloy"),),
+        )
+        local_review = next(
+            item
+            for item in snapshots[0].review_items
+            if item.code == "direct_visual_annotation_requires_owner_review"
+        )
+        self.assertEqual(local_review.candidates[0].value, unreadable.value)
+        self.assertEqual(
+            local_review.candidates[0].evidence[0].normalized_bbox,
+            unreadable_evidence.normalized_bbox,
+        )
+        self.assertIn(
+            "direct_visual_annotation_requires_owner_review",
+            snapshots[0].blocker_codes,
+        )
+
     def test_verified_facts_keep_confirmed_subjects_without_promoting_hints(
         self,
     ) -> None:

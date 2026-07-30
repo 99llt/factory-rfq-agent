@@ -4694,7 +4694,17 @@ class TrialWorkspace:
                 None,
             )
         if selected is None:
-            distinct = {entry.value for entry in entries}
+            distinct: list[str] = []
+            for entry in entries:
+                if not any(
+                    _candidate_values_equivalent(
+                        field_name,
+                        existing,
+                        entry.value,
+                    )
+                    for existing in distinct
+                ):
+                    distinct.append(entry.value)
             return CandidateRequirement(
                 field=field_name,
                 current_value=entries[-1].value if len(distinct) == 1 else None,
@@ -4703,7 +4713,12 @@ class TrialWorkspace:
                 history=entries,
             )
         contradictory_later = any(
-            record.ordinal > confirmation_ordinal and record.entry.value != selected.entry.value
+            record.ordinal > confirmation_ordinal
+            and not _candidate_values_equivalent(
+                field_name,
+                record.entry.value,
+                selected.entry.value,
+            )
             for record in records
         )
         return CandidateRequirement(
@@ -4726,6 +4741,30 @@ class TrialWorkspace:
             total_output_tokens=sum(item.output_tokens for item in nodes),
             estimated_cost_micros=sum(item.estimated_cost_micros for item in nodes),
         )
+
+
+def _candidate_values_equivalent(
+    field_name: str,
+    left: str,
+    right: str,
+) -> bool:
+    if left == right:
+        return True
+    if field_name != "surface_treatment":
+        return False
+    canonical_left = canonical_fact_value(
+        DrawingFactKind.SURFACE_TREATMENT,
+        left,
+    )
+    canonical_right = canonical_fact_value(
+        DrawingFactKind.SURFACE_TREATMENT,
+        right,
+    )
+    return (
+        canonical_left == canonical_right
+        or canonical_left.startswith(canonical_right)
+        or canonical_right.startswith(canonical_left)
+    )
 
 
 def _owner_task_kind(

@@ -37,6 +37,9 @@ from factory_rfq.agent.contracts import (
     RequirementField,
     SendPolicyDisposition,
 )
+from factory_rfq.agent.contracts import (
+    CustomerIntent as AgentCustomerIntent,
+)
 from factory_rfq.domain.commands import (
     AppendInquiryAttachments,
     AssessRisk,
@@ -81,7 +84,6 @@ from factory_rfq.drawing.analysis_module import (
 )
 from factory_rfq.manufacturing import (
     ManualWorkType,
-    ManufacturingAnalysisModule,
     ManufacturingAnalysisSnapshot,
 )
 from factory_rfq.orchestration.contracts import (
@@ -330,6 +332,13 @@ class ProtocolClock(Protocol):
     def __call__(self) -> datetime: ...
 
 
+class ManufacturingAnalysisApplication(Protocol):
+    def analyze(
+        self,
+        case: InquiryCaseSnapshot,
+    ) -> ManufacturingAnalysisSnapshot: ...
+
+
 class TrialWorker:
     """Claims one queued customer turn and runs it outside the HTTP process."""
 
@@ -347,7 +356,10 @@ class TrialWorker:
         drawing_analysis: DrawingAnalysisModule | None = None,
         drawing_inline_versions: DrawingAnalysisRevisionVersions | None = None,
         routine_auto_confirmer: Callable[..., int] | None = None,
-        manufacturing_analysis: ManufacturingAnalysisModule | None = None,
+        manufacturing_analysis: ManufacturingAnalysisApplication | None = None,
+        completed_manufacturing_analysis: (
+            ManufacturingAnalysisApplication | None
+        ) = None,
         primary_execution: InquiryPrimaryExecution | None = None,
         shadow_execution: InquiryShadowExecution | None = None,
     ) -> None:
@@ -375,6 +387,9 @@ class TrialWorker:
         self._settle_failures: dict[str, int] = {}
         self._drawing_analysis = drawing_analysis
         self._manufacturing_analysis = manufacturing_analysis
+        self._completed_manufacturing_analysis = (
+            completed_manufacturing_analysis or manufacturing_analysis
+        )
         self._primary_execution = primary_execution
         self._shadow_execution = shadow_execution
         self._last_heartbeat_at: datetime | None = None
@@ -430,12 +445,30 @@ class TrialWorker:
                 evidence_refs=(f"inquiry:{inquiry.id}",),
             )
             if work.trigger is WorkTrigger.MANUFACTURING_INPUT_CHANGED:
-                if self._manufacturing_analysis is None:
+                conversation = self._workspace.view_conversation(
+                    work.conversation_id
+                )
+                response = next(
+                    (
+                        item
+                        for item in reversed(conversation.responses)
+                        if item.message_id == work.message_id
+                    ),
+                    None,
+                )
+                use_completed_analysis = (
+                    response is not None
+                    and response.action is TrialAgentAction.READY_FOR_MANUAL_QUOTE
+                )
+                analysis_application = (
+                    self._completed_manufacturing_analysis
+                    if use_completed_analysis
+                    else self._manufacturing_analysis
+                )
+                if analysis_application is None:
                     raise TrialFlowError("manufacturing analysis is not configured")
                 refresh_case = build_inquiry_case_snapshot(
-                    conversation=self._workspace.view_conversation(
-                        work.conversation_id
-                    ),
+                    conversation=conversation,
                     drawing_package=self._workspace.active_drawing_package_snapshot(
                         work.conversation_id,
                         include_history=True,
@@ -465,7 +498,7 @@ class TrialWorker:
                     ),
                     evidence_refs=(f"message:{refresh_case.latest_message_id}",),
                 )
-                refreshed = self._manufacturing_analysis.analyze(refresh_case)
+                refreshed = analysis_application.analyze(refresh_case)
                 self._workspace.record_manufacturing_analysis(refreshed)
                 self._record_worker_node(
                     run.id,
@@ -783,7 +816,7 @@ class TrialWorker:
                 completed_at=self._clock(),
                 existing=self._workspace.context_for_agent(work.conversation_id).requirements,
             )
-            if self._manufacturing_analysis is not None:
+            if self._completed_manufacturing_analysis is not None:
                 completion = replace(
                     completion,
                     manufacturing_refresh_command_id=(
@@ -1104,7 +1137,7 @@ class TrialWorker:
                 request.conversation_id
             ).requirements,
         )
-        if self._manufacturing_analysis is not None:
+        if self._completed_manufacturing_analysis is not None:
             completion = replace(
                 completion,
                 manufacturing_refresh_command_id=(
@@ -1128,6 +1161,9 @@ class TrialWorker:
             self._routine_auto_confirmer(
                 conversation_id=conversation_id,
                 command_id_prefix=f"auto-confirm:{run_id}",
+                queue_manufacturing_refresh=(
+                    self._completed_manufacturing_analysis is None
+                ),
             )
         except Exception:
             LOGGER.exception(
@@ -2003,6 +2039,7 @@ class TrialOwnerOperations:
         *,
         conversation_id: str,
         command_id_prefix: str,
+        queue_manufacturing_refresh: bool = True,
     ) -> int:
         """Confirm every conflict-free current candidate without owner clicks.
 
@@ -2032,7 +2069,39 @@ class TrialOwnerOperations:
                 command_id=f"{command_id_prefix}:{requirement.field}",
             )
             confirmed += 1
-        if confirmed:
+        conversation = self._workspace.view_conversation(conversation_id)
+        inquiry = self._linked_inquiry(conversation_id)
+        requirements, missing_fields = _confirmed_requirement_set(conversation)
+        if (
+            inquiry.requirements != requirements
+            or inquiry.missing_fields != missing_fields
+        ):
+            already_confirmed = next(
+                (
+                    requirement
+                    for requirement in conversation.requirements
+                    if requirement.current_value is not None
+                    and requirement.current_value_confirmed
+                ),
+                None,
+            )
+            confirmed_value = (
+                already_confirmed.current_value
+                if already_confirmed is not None
+                else None
+            )
+            if already_confirmed is not None and confirmed_value is not None:
+                self.confirm_candidate(
+                    conversation_id=conversation_id,
+                    field=already_confirmed.field,
+                    value=confirmed_value,
+                    expected_version=inquiry.version,
+                    command_id=(
+                        f"{command_id_prefix}:authoritative-customer-update"
+                    ),
+                )
+                confirmed += 1
+        if confirmed and queue_manufacturing_refresh:
             self._workspace.queue_manufacturing_analysis_refresh(
                 conversation_id=conversation_id,
                 command_id=f"{command_id_prefix}:manufacturing-refresh",
@@ -2988,7 +3057,13 @@ def _completion_from_outcome(
         trial_action = TrialAgentAction.REQUEST_INFORMATION
     elif action is ConversationAction.HANDOFF:
         trial_action = TrialAgentAction.HANDOFF_TO_OWNER
-    elif action is ConversationAction.NO_REPLY and not missing and not conflict_fields:
+    elif (
+        action is ConversationAction.NO_REPLY
+        and outcome.customer_intent is AgentCustomerIntent.INQUIRY_INFORMATION
+        and not outcome.questions
+        and not conflict_fields
+        and not drawing_processing
+    ):
         trial_action = TrialAgentAction.READY_FOR_MANUAL_QUOTE
     else:
         trial_action = TrialAgentAction.REPLY

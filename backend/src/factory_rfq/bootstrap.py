@@ -64,6 +64,7 @@ from factory_rfq.drawing.analysis_module import (
 )
 from factory_rfq.drawing.cad import CadEnrichedDrawingPackageProcessor, OcpStepAdapter
 from factory_rfq.drawing.fact_coordination import FACT_COORDINATION_POLICY_VERSION
+from factory_rfq.drawing.ir import DrawingIrMode
 from factory_rfq.drawing.promotion import DrawingPromotionGate
 from factory_rfq.drawing.vision import (
     DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS,
@@ -99,7 +100,12 @@ from factory_rfq.knowledge import (
     ReferenceDataModule,
     UniversalDocumentParser,
 )
-from factory_rfq.manufacturing import ManufacturingAnalysisModule
+from factory_rfq.manufacturing import (
+    KimiManufacturingAnalysisModule,
+    KimiManufacturingConfig,
+    KimiManufacturingModel,
+    ManufacturingAnalysisModule,
+)
 from factory_rfq.orchestration import (
     CurrentOrchestratorAdapter,
     InquiryOrchestrator,
@@ -213,6 +219,7 @@ class AppSettings:
     drawing_vision_max_provider_calls_per_task: int = (
         DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK
     )
+    drawing_direct_kimi: bool = False
     drawing_vision_candidate_label: str = ""
     drawing_vision_promotion_result_path: str = ""
     drawing_vision_promotion_result_sha256: str = ""
@@ -305,6 +312,9 @@ class AppSettings:
                     "FACTORY_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK",
                     str(DEFAULT_DRAWING_VISION_MAX_PROVIDER_CALLS_PER_TASK),
                 )
+            ),
+            drawing_direct_kimi=_parse_bool(
+                values.get("FACTORY_DRAWING_DIRECT_KIMI", "false")
             ),
             drawing_vision_candidate_label=values.get(
                 "FACTORY_DRAWING_VISION_CANDIDATE_LABEL",
@@ -402,9 +412,22 @@ class AppSettings:
             raise ConfigurationError(
                 "The DeepSeek profile is text-only and cannot be the drawing vision model."
             )
-        if self.drawing_vision_api_key and not self.deepseek_api_key:
+        if (
+            self.drawing_vision_api_key
+            and not self.drawing_direct_kimi
+            and not self.deepseek_api_key
+        ):
             raise ConfigurationError(
                 "FACTORY_DEEPSEEK_API_KEY is required for Drawing M3 text review."
+            )
+        if (
+            self.drawing_vision_api_key
+            and self.drawing_direct_kimi
+            and self.drawing_vision_api_profile
+            is not DrawingVisionApiProfile.KIMI_K2
+        ):
+            raise ConfigurationError(
+                "FACTORY_DRAWING_DIRECT_KIMI requires the kimi_k2 API profile."
             )
         if self.drawing_vision_max_pages_per_task < 1:
             raise ConfigurationError(
@@ -791,6 +814,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         planning_loop=planning_loop,
         clock=clock,
         drawing_handoff_response=drawing_handoff_response,
+        allow_manufacturing_questions=not resolved.drawing_direct_kimi,
     )
     file_archive = _build_file_archive(resolved)
     drawing_understanding = (
@@ -810,27 +834,59 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 f":profile:{resolved.drawing_vision_api_profile.value}"
                 f":promotion:{resolved.drawing_vision_promotion_result_sha256}"
                 f":mapping:{resolved.drawing_vision_mapping_sha256}"
-                f":m3:{resolved.deepseek_model}"
+                + (
+                    ":direct-fact-extraction"
+                    if resolved.drawing_direct_kimi
+                    else f":m3:{resolved.deepseek_model}"
+                )
             )
             if resolved.drawing_vision_api_key
             else "external-vision-not-configured"
         )
+    drawing_policy_prefix = (
+        "drawing-review-policy-v6:kimi-single-pass:vision-budget-"
+        if resolved.drawing_direct_kimi
+        else "drawing-review-policy-v5:scan-fallback:vision-budget-"
+    )
+    drawing_recheck_budget = (
+        0
+        if resolved.drawing_direct_kimi
+        else resolved.drawing_vision_max_rechecks_per_task
+    )
+    drawing_call_budget = (
+        resolved.drawing_vision_max_pages_per_task
+        if resolved.drawing_direct_kimi
+        else resolved.drawing_vision_max_provider_calls_per_task
+    )
+    drawing_analysis_lane = (
+        "m1-m3-paused:"
+        if resolved.drawing_direct_kimi
+        else f"m3-text-{resolved.deepseek_model}-direct-v2:"
+    )
     drawing_policy_version = (
-            "drawing-review-policy-v5:scan-fallback:vision-budget-"
-            f"{resolved.drawing_vision_max_pages_per_task}-"
-            f"{resolved.drawing_vision_max_rechecks_per_task}-"
-            f"{resolved.drawing_vision_max_provider_calls_per_task}:"
-            f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
-            f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
-            f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
-            f"m3-text-{resolved.deepseek_model}-direct-v2:"
-            f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
-        )
+        f"{drawing_policy_prefix}"
+        f"{resolved.drawing_vision_max_pages_per_task}-"
+        f"{drawing_recheck_budget}-"
+        f"{drawing_call_budget}:"
+        f"input-{DEFAULT_DRAWING_VISION_MAX_INPUT_TOKENS}:"
+        f"output-{DEFAULT_DRAWING_VISION_MAX_OUTPUT_TOKENS}:"
+        f"kimi-pixels-{DEFAULT_DRAWING_VISION_MAX_IMAGE_PIXELS}:"
+        f"{drawing_analysis_lane}"
+        f"coordination-{FACT_COORDINATION_POLICY_VERSION}"
+    )
     drawing_revision_versions = DrawingAnalysisRevisionVersions(
         analyzer="package-analysis-v2",
         model=drawing_model_version,
-        prompt="drawing-vision-v10:m3-deepseek-direct-v2",
-        verifier="drawing-verifier-v4",
+        prompt=(
+            "drawing-kimi-direct-facts-v1"
+            if resolved.drawing_direct_kimi
+            else "drawing-vision-v10:m3-deepseek-direct-v2"
+        ),
+        verifier=(
+            "drawing-direct-merge-v1"
+            if resolved.drawing_direct_kimi
+            else "drawing-verifier-v4"
+        ),
         policy=drawing_policy_version,
     )
     drawing_analysis = DrawingAnalysisModule(
@@ -859,14 +915,18 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 ),
                 usage_recorder=model_usage_store,
             )
-            drawing_m3_model = OpenAICompatibleDrawingVisionModel(
-                config=DrawingVisionConfig(
-                    api_key=resolved.deepseek_api_key,
-                    base_url=resolved.deepseek_base_url,
-                    model_id=resolved.deepseek_model,
-                    api_profile=DrawingVisionApiProfile.DEEPSEEK,
-                ),
-                usage_recorder=model_usage_store,
+            drawing_m3_model = (
+                None
+                if resolved.drawing_direct_kimi
+                else OpenAICompatibleDrawingVisionModel(
+                    config=DrawingVisionConfig(
+                        api_key=resolved.deepseek_api_key,
+                        base_url=resolved.deepseek_base_url,
+                        model_id=resolved.deepseek_model,
+                        api_profile=DrawingVisionApiProfile.DEEPSEEK,
+                    ),
+                    usage_recorder=model_usage_store,
+                )
             )
             drawing_processor = EvidenceVerifiedDrawingPackageProcessor(
                 deterministic=drawing_processor,
@@ -875,11 +935,23 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 m3_model=drawing_m3_model,
                 approved_cohorts=approved_drawing_cohorts,
                 max_pages_per_task=resolved.drawing_vision_max_pages_per_task,
-                max_rechecks_per_task=resolved.drawing_vision_max_rechecks_per_task,
-                max_provider_calls_per_task=(
-                    resolved.drawing_vision_max_provider_calls_per_task
+                max_rechecks_per_task=(
+                    0
+                    if resolved.drawing_direct_kimi
+                    else resolved.drawing_vision_max_rechecks_per_task
                 ),
-                enable_m3=True,
+                max_provider_calls_per_task=(
+                    resolved.drawing_vision_max_pages_per_task
+                    if resolved.drawing_direct_kimi
+                    else resolved.drawing_vision_max_provider_calls_per_task
+                ),
+                enable_m3=not resolved.drawing_direct_kimi,
+                direct_fact_extraction=resolved.drawing_direct_kimi,
+                ir_mode=(
+                    DrawingIrMode.LEGACY
+                    if resolved.drawing_direct_kimi
+                    else None
+                ),
             )
         drawing_worker = DrawingAnalysisWorker(
             repository=drawing_repository,
@@ -904,6 +976,21 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         quote_delivery_actor_id=resolved.effective_quote_delivery_actor_id,
     )
     manufacturing_analysis = ManufacturingAnalysisModule(clock=clock)
+    completed_manufacturing_analysis = (
+        KimiManufacturingAnalysisModule(
+            clock=clock,
+            model=KimiManufacturingModel(
+                config=KimiManufacturingConfig(
+                    api_key=resolved.drawing_vision_api_key,
+                    base_url=resolved.drawing_vision_base_url,
+                    model_id=resolved.drawing_vision_model,
+                ),
+                usage_recorder=model_usage_store,
+            ),
+        )
+        if resolved.drawing_direct_kimi
+        else manufacturing_analysis
+    )
     langgraph_checkpoints: CheckpointerHandle | None = None
     shadow_execution: LangGraphShadowExecution | None = None
     primary_execution: LangGraphPrimaryExecution | None = None
@@ -962,10 +1049,11 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
         drawing_analysis=drawing_analysis,
         routine_auto_confirmer=(
             trial_owner_operations.auto_confirm_ready_candidates
-            if resolved.trial_auto_confirm_requirements
+            if resolved.trial_auto_confirm_requirements or resolved.drawing_direct_kimi
             else None
         ),
         manufacturing_analysis=manufacturing_analysis,
+        completed_manufacturing_analysis=completed_manufacturing_analysis,
         primary_execution=primary_execution,
         shadow_execution=shadow_execution,
     )

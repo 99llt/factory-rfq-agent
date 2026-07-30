@@ -13,6 +13,13 @@ from .contracts import (
     ManufacturingRisk,
     QuoteAnalysisStatus,
 )
+from .kimi import (
+    KimiManufacturingAnalysisError,
+    KimiManufacturingAnalysisModule,
+    KimiManufacturingConfig,
+    KimiManufacturingModel,
+    ManufacturingReasoningModel,
+)
 
 __all__ = [
     "ManufacturingAnalysisModule",
@@ -26,4 +33,9 @@ __all__ = [
     "ManufacturingProcessStep",
     "ManufacturingRisk",
     "QuoteAnalysisStatus",
+    "KimiManufacturingAnalysisError",
+    "KimiManufacturingAnalysisModule",
+    "KimiManufacturingConfig",
+    "KimiManufacturingModel",
+    "ManufacturingReasoningModel",
 ]

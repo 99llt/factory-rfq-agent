@@ -434,6 +434,153 @@ class ConversationAgentTests(unittest.TestCase):
             {(item.field, item.value) for item in outcome.candidate_requirements},
         )
 
+    def test_model_gap_question_wins_when_verified_drawing_facts_are_available(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["方便确认一下硬质阳极的膜厚要求吗？"],
+                    "draft_response": "图纸和数量已核对，方便确认硬质阳极的膜厚要求吗？",
+                    "reason_codes": ["professional_gap:coating_thickness"]
+                }"""
+            )
+        )
+        legacy_question = "请补充 STEP 模型。"
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-model-gap",
+                inquiry_id="inquiry-model-gap",
+                message_id="message-model-gap",
+                message_text="100件，15天交货，请按图报价。",
+                candidates=(
+                    CandidateRequirement(
+                        field=RequirementField.QUANTITY,
+                        value="100",
+                        source_message_id="message-model-gap",
+                    ),
+                    CandidateRequirement(
+                        field=RequirementField.REQUESTED_DELIVERY_DATE,
+                        value="15天",
+                        source_message_id="message-model-gap",
+                    ),
+                ),
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-model-gap",
+                        attachment_sha256="c" * 64,
+                        disposition="analyzed",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="surface_treatment",
+                                value="黑色硬质阳极氧化",
+                                requirement_field=RequirementField.SURFACE_TREATMENT,
+                                confidence=0.98,
+                                evidence_ref=f"drawing:{'c' * 64}:page:1:line:12",
+                                requires_owner_confirmation=False,
+                            ),
+                        ),
+                        blocker_codes=(),
+                        parser_version="kimi-k2.6-direct-facts",
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="legacy-analysis",
+                    quote_status="formal_blocked",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("STEP模型",),
+                    customer_questions=(legacy_question,),
+                    internal_reviews=(),
+                    recommended_reply=legacy_question,
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertIn("膜厚", outcome.draft_response or "")
+        self.assertNotIn("STEP", outcome.draft_response or "")
+        self.assertEqual(
+            model.requests[0].drawing_facts[0].value,
+            "黑色硬质阳极氧化",
+        )
+
+    def test_customer_surface_detail_enriches_the_drawing_fact_without_conflict(
+        self,
+    ) -> None:
+        resolved_completion = completion(
+            """{
+                "action": "no_reply",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {
+                        "field": "surface_treatment",
+                        "value": "黑色硬质阳极氧化，膜厚50±10μm"
+                    }
+                ],
+                "questions": [],
+                "draft_response": "收到，膜厚按50±10μm记录，我们开始做工艺分析。",
+                "reason_codes": ["professional_gap_resolved:coating_thickness"]
+            }"""
+        )
+        model = StubConversationModel(
+            resolved_completion,
+            resolved_completion,
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-surface-detail",
+                inquiry_id="inquiry-surface-detail",
+                message_id="message-surface-detail",
+                message_text="硬质阳极膜厚按50±10μm做。",
+                candidates=(
+                    CandidateRequirement(
+                        field=RequirementField.SURFACE_TREATMENT,
+                        value="黑色硬质阳极氧化",
+                        source_message_id="message-drawing",
+                        evidence_ref="drawing:surface",
+                    ),
+                ),
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-surface-detail",
+                        attachment_sha256="d" * 64,
+                        disposition="analyzed",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="surface_treatment",
+                                value="黑色硬质阳极氧化",
+                                requirement_field=RequirementField.SURFACE_TREATMENT,
+                                confidence=0.98,
+                                evidence_ref="drawing:surface",
+                                requires_owner_confirmation=False,
+                            ),
+                        ),
+                        blocker_codes=(),
+                        parser_version="kimi-k2.6-direct-facts",
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.conflicts, ())
+        self.assertEqual(outcome.questions, ())
+        self.assertEqual(
+            tuple(
+                item.value
+                for item in outcome.candidate_requirements
+                if item.field is RequirementField.SURFACE_TREATMENT
+            ),
+            ("黑色硬质阳极氧化，膜厚50±10μm",),
+        )
+
     def test_quote_critical_drawing_facts_survive_bounded_model_context(self) -> None:
         model = StubConversationModel(
             completion(
@@ -2524,6 +2671,53 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertNotIn("B.", outcome.draft_response)
         self.assertIn("manufacturing_customer_question", outcome.reason_codes)
 
+    def test_model_completeness_is_authoritative_when_legacy_questions_are_disabled(
+        self,
+    ) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "no_reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "The information is complete.",
+                    "reason_codes": ["model_decision"]
+                }"""
+            )
+        )
+        agent = ConversationAgent(
+            model=model,
+            skill=ConversationIntakeSkill(),
+            drawing_handoff_response=drawing_handoff_response,
+            allow_manufacturing_questions=False,
+        )
+
+        outcome = agent.handle(
+            ConversationTurn(
+                run_id="run-model-authoritative",
+                inquiry_id="inquiry-model-authoritative",
+                message_id="message-model-authoritative",
+                message_text="Please quote according to the drawing.",
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="legacy-preliminary-analysis",
+                    quote_status="formal_blocked",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("legacy missing field",),
+                    customer_questions=("Please provide a legacy field.",),
+                    internal_reviews=(),
+                    recommended_reply="Please provide a legacy field.",
+                ),
+            )
+        )
+
+        self.assertIs(outcome.action, ConversationAction.NO_REPLY)
+        self.assertEqual(outcome.questions, ())
+        self.assertNotIn("manufacturing_customer_question", outcome.reason_codes)
+
     def test_manufacturing_questions_are_sent_once_by_stable_server_key(self) -> None:
         model = StubConversationModel(
             completion(
@@ -3155,6 +3349,9 @@ class ConversationAgentTests(unittest.TestCase):
         )
         self.assertIn("value 必须是字符串", system_prompt)
         self.assertIn("drawing_requirements", system_prompt)
+        self.assertIn("missing_fields 只是基础提示", system_prompt)
+        self.assertIn("不要在这一阶段生成工艺路线", system_prompt)
+        self.assertIn("客服上一轮已明确提出对应问题", system_prompt)
         self.assertNotIn("不是图纸事实全集", system_prompt)
         self.assertIn("这是结构修复重试", system_prompt)
         user_payload = json.loads(payload["messages"][1]["content"])
@@ -3177,7 +3374,7 @@ class ConversationAgentTests(unittest.TestCase):
             user_payload["manufacturing_analysis"]["customer_questions"],
             ["请提供STEP模型。"],
         )
-        self.assertIn("不要重复询问已经自动处理的信息", system_prompt)
+        self.assertIn("不能直接照搬其中的问题", system_prompt)
 
     def test_deepseek_adapter_marks_bounded_drawing_context_as_non_exhaustive(
         self,

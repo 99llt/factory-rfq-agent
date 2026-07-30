@@ -336,6 +336,108 @@ class TrialWorkspaceTests(unittest.TestCase):
         self.assertEqual(quantity.current_value, None)
         self.assertEqual(view.responses[0].id, response_one.id)
 
+    def test_surface_treatment_detail_refines_the_existing_value_without_conflict(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        first = self.receive(
+            workspace,
+            source_message_id="source-surface-drawing",
+            text="图纸上传完成。",
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-surface-drawing",
+            candidates=(
+                CandidateRequirementInput(
+                    field="surface_treatment",
+                    value="黑色硬质阳极氧化",
+                    source_message_id=first.message_id,
+                ),
+            ),
+        )
+        second = self.receive(
+            workspace,
+            source_message_id="source-surface-detail",
+            text="膜厚按50±10μm。",
+            at=NOW + timedelta(minutes=1),
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-surface-detail",
+            candidates=(
+                CandidateRequirementInput(
+                    field="surface_treatment",
+                    value="黑色硬质阳极氧化，膜厚50±10μm",
+                    source_message_id=second.message_id,
+                ),
+            ),
+        )
+
+        view = workspace.view_conversation(first.conversation_id)
+        surface = next(
+            item
+            for item in view.requirements
+            if item.field == "surface_treatment"
+        )
+
+        self.assertFalse(surface.has_conflict)
+        self.assertEqual(
+            surface.current_value,
+            "黑色硬质阳极氧化，膜厚50±10μm",
+        )
+        self.assertEqual(
+            [item.value for item in surface.history],
+            ["黑色硬质阳极氧化", "黑色硬质阳极氧化，膜厚50±10μm"],
+        )
+
+    def test_hard_anodize_is_not_treated_as_a_detail_of_regular_anodize(
+        self,
+    ) -> None:
+        workspace = self.make_workspace()
+        first = self.receive(
+            workspace,
+            source_message_id="source-regular-anodize",
+            text="黑色阳极氧化。",
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-regular-anodize",
+            candidates=(
+                CandidateRequirementInput(
+                    field="surface_treatment",
+                    value="黑色阳极氧化",
+                    source_message_id=first.message_id,
+                ),
+            ),
+        )
+        second = self.receive(
+            workspace,
+            source_message_id="source-hard-anodize",
+            text="改成黑色硬质阳极氧化。",
+            at=NOW + timedelta(minutes=1),
+        )
+        self._complete_next(
+            workspace,
+            source_message_id="source-hard-anodize",
+            candidates=(
+                CandidateRequirementInput(
+                    field="surface_treatment",
+                    value="黑色硬质阳极氧化",
+                    source_message_id=second.message_id,
+                ),
+            ),
+        )
+
+        surface = next(
+            item
+            for item in workspace.view_conversation(first.conversation_id).requirements
+            if item.field == "surface_treatment"
+        )
+
+        self.assertTrue(surface.has_conflict)
+        self.assertIsNone(surface.current_value)
+
     def test_response_limits_questions_and_disallows_repeated_guidance_for_one_field(self) -> None:
         workspace = self.make_workspace()
         self.receive(workspace, source_message_id="source-1", text="材料我不知道")

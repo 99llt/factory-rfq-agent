@@ -81,6 +81,97 @@ test("Drawing IR rows keep OCR confidence and feature-binding confidence separat
   assert.equal(rows[0].bindingStatus, "bound");
 });
 
+test("M3 summary and rows expose persisted binding terminal state and evidence", async () => {
+  const { drawingIrM3Summary, drawingIrRows } = await loadModel();
+  const sha256 = "b".repeat(64);
+  const report = {
+    drawing_ir: {
+      pages: [{
+        attachment_id: "attachment-1",
+        attachment_sha256: sha256,
+        regions: [],
+      }],
+      observations: [{
+        id: "observation-1",
+        kind: "dimensional_tolerance",
+        value: "Ø12.7 0/-0.1",
+        normalized_value: "Ø12.7 0/-0.1",
+        attachment_id: "attachment-1",
+        page: 1,
+        evidence_ref: `drawing:${sha256}:page:1:region:0.3,0.4,0.1,0.04`,
+        evidence_text: "Ø12.7 0/-0.1",
+        normalized_bbox: [0.3, 0.4, 0.1, 0.04],
+        source: "vision",
+        source_confidence: 0.97,
+        technical_status: "verified",
+        region_id: "region-dimensions",
+        region_type: "dimension_cluster",
+        subject_ref: null,
+        subject_hint: null,
+        feature_type_hint: null,
+        feature_label_hint: null,
+        binding_confidence_hint: null,
+        evidence_refs: [],
+        sources: ["vision"],
+        extractor_version: "m2",
+        binding_basis_hint: null,
+        binding_evidence_bbox: null,
+      }],
+      features: [{
+        id: "feature-1",
+        feature_type: "bore",
+        label: "中心孔",
+        attachment_id: "attachment-1",
+        page: 1,
+        observation_ids: ["observation-1"],
+      }],
+      bindings: [{
+        observation_id: "observation-1",
+        feature_id: "feature-1",
+        confidence: 0.91,
+        status: "bound",
+        reason_codes: ["m3_visual_binding"],
+        view_region_id: "region-right-view",
+        binding_evidence_bbox: [0.27, 0.31, 0.24, 0.18],
+      }],
+      views: [{
+        id: "view-1",
+        attachment_id: "attachment-1",
+        page: 1,
+        view_type: "drawing_view_candidate",
+        label: "右视图",
+        normalized_bbox: [0.2, 0.2, 0.4, 0.5],
+        confidence: 0.94,
+        region_id: "region-right-view",
+      }],
+      binding_evaluation: {
+        status: "completed",
+        observation_count: 1,
+        bound_count: 1,
+        ambiguous_count: 0,
+        unbound_count: 0,
+        issue_codes: [],
+        fingerprint: "c".repeat(64),
+        eligible_observation_ids: ["observation-1"],
+      },
+    },
+  };
+
+  const rows = drawingIrRows(report);
+  const summary = drawingIrM3Summary(report);
+
+  assert.equal(rows[0].viewLabel, "右视图");
+  assert.equal(rows[0].m3Evaluated, true);
+  assert.equal(
+    rows[0].bindingEvidenceReference,
+    `drawing:${sha256}:page:1:region:0.27,0.31,0.24,0.18`,
+  );
+  assert.equal(summary.available, true);
+  assert.equal(summary.completed, true);
+  assert.equal(summary.boundCount, 1);
+  assert.equal(summary.unboundCount, 0);
+});
+
 test("M2 region results expose one persisted terminal outcome per M1 region", async () => {
   const { drawingIrM2RegionResults } = await loadModel();
   const results = drawingIrM2RegionResults({

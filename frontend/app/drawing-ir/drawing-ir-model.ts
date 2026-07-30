@@ -2,6 +2,7 @@ import type {
   DrawingAnalysisReportResponse,
   DrawingIrExtractionRun,
   DrawingIrM2RegionResult,
+  DrawingIrM3Summary,
   DrawingIrRow,
   DrawingPagePlan,
 } from "./contracts";
@@ -30,9 +31,32 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
   if (!ir) return [];
   const bindings = new Map(ir.bindings.map((item) => [item.observation_id, item]));
   const features = new Map(ir.features.map((item) => [item.id, item]));
+  const viewsByRegion = new Map((ir.views ?? []).map((item) => [item.region_id, item]));
+  const attachmentHashes = new Map(
+    (ir.pages ?? []).map((page) => [page.attachment_id, page.attachment_sha256]),
+  );
+  const m3EligibleIds = new Set(
+    ir.binding_evaluation?.eligible_observation_ids
+      ?? (ir.binding_evaluation
+        ? ir.bindings.map((item) => item.observation_id)
+        : []),
+  );
   return ir.observations.map((observation) => {
     const binding = bindings.get(observation.id);
     const feature = binding?.feature_id ? features.get(binding.feature_id) : undefined;
+    const view = binding?.view_region_id
+      ? viewsByRegion.get(binding.view_region_id)
+      : undefined;
+    const bindingEvidenceReference = (
+      binding?.binding_evidence_bbox
+      && attachmentHashes.get(observation.attachment_id)
+    )
+      ? drawingRegionReference(
+        attachmentHashes.get(observation.attachment_id) as string,
+        observation.page,
+        binding.binding_evidence_bbox,
+      )
+      : null;
     return {
       id: observation.id,
       kind: observation.kind,
@@ -51,15 +75,49 @@ export function drawingIrRows(report: DrawingAnalysisReportResponse): DrawingIrR
       bindingConfidence: binding?.confidence ?? 0,
       bindingStatus: binding?.status ?? "unbound",
       bindingReasons: binding?.reason_codes ?? ["missing_binding"],
+      m3Evaluated: m3EligibleIds.has(observation.id),
       featureType: feature?.feature_type ?? observation.feature_type_hint ?? "unknown",
       featureLabel: feature?.label
         ?? observation.feature_label_hint
         ?? observation.subject_hint
         ?? "未绑定特征",
+      viewRegionId: binding?.view_region_id ?? null,
+      viewLabel: view?.label ?? null,
+      bindingEvidenceReference,
       subjectHint: observation.subject_hint,
       quoteRelevant: QUOTE_RELEVANT_KINDS.has(observation.kind),
     };
   });
+}
+
+export function drawingIrM3Summary(
+  report: DrawingAnalysisReportResponse,
+): DrawingIrM3Summary {
+  const evaluation = report.drawing_ir?.binding_evaluation;
+  if (!evaluation) {
+    return {
+      available: false,
+      completed: false,
+      status: "not_run",
+      observationCount: 0,
+      boundCount: 0,
+      ambiguousCount: 0,
+      unboundCount: 0,
+      issueCodes: [],
+      fingerprint: "",
+    };
+  }
+  return {
+    available: true,
+    completed: evaluation.status === "completed",
+    status: evaluation.status,
+    observationCount: evaluation.observation_count,
+    boundCount: evaluation.bound_count,
+    ambiguousCount: evaluation.ambiguous_count,
+    unboundCount: evaluation.unbound_count,
+    issueCodes: evaluation.issue_codes,
+    fingerprint: evaluation.fingerprint,
+  };
 }
 
 export function drawingIrM2RegionResults(

@@ -78,3 +78,19 @@ test("the single M2 completion verdict is visible without M1-owned routing", asy
   assert.match(source, /M2 已完成，等待人工验收/);
   assert.match(source, /M2 未完成：还有/);
 });
+
+test("M3 has one truthful completion verdict and per-fact binding evidence", async () => {
+  const componentUrl = new URL(
+    "../app/drawing-ir/drawing-ir-validation.tsx",
+    import.meta.url,
+  );
+  const source = await readFile(componentUrl, "utf8");
+
+  assert.match(source, /M3 已执行，等待人工验收/);
+  assert.match(source, /M3 未完成/);
+  assert.match(source, /旧报告没有 M3 运行结果/);
+  assert.match(source, /已绑定到/);
+  assert.match(source, /未绑定/);
+  assert.match(source, /查看绑定证据/);
+  assert.match(source, /drawingIrM3Summary/);
+});

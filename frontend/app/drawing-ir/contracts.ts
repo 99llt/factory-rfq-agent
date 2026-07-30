@@ -157,6 +157,8 @@ export interface DrawingIrBinding {
   confidence: number;
   status: DrawingBindingStatus;
   reason_codes: string[];
+  view_region_id?: string | null;
+  binding_evidence_bbox?: [number, number, number, number] | null;
 }
 
 export interface DrawingIr {
@@ -170,6 +172,16 @@ export interface DrawingIr {
   observation_fingerprint?: string;
   features: DrawingIrFeature[];
   bindings: DrawingIrBinding[];
+  binding_evaluation?: {
+    status: "not_run" | "completed" | "failed";
+    observation_count: number;
+    bound_count: number;
+    ambiguous_count: number;
+    unbound_count: number;
+    issue_codes: string[];
+    fingerprint: string;
+    eligible_observation_ids?: string[];
+  } | null;
   views: Array<{
     id: string;
     attachment_id: string;
@@ -238,10 +250,26 @@ export interface DrawingIrRow {
   bindingConfidence: number;
   bindingStatus: DrawingBindingStatus;
   bindingReasons: string[];
+  m3Evaluated: boolean;
   featureType: string;
   featureLabel: string;
+  viewRegionId: string | null;
+  viewLabel: string | null;
+  bindingEvidenceReference: string | null;
   subjectHint: string | null;
   quoteRelevant: boolean;
+}
+
+export interface DrawingIrM3Summary {
+  available: boolean;
+  completed: boolean;
+  status: "not_run" | "completed" | "failed";
+  observationCount: number;
+  boundCount: number;
+  ambiguousCount: number;
+  unboundCount: number;
+  issueCodes: string[];
+  fingerprint: string;
 }
 
 export interface DrawingIrM2RegionResult {

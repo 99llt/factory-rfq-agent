@@ -1,4 +1,4 @@
-"""Evidence-linked M4 semantic relations built from observations and bindings."""
+"""Evidence-linked semantic relations, with an M3-only boundary."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ def build_semantic_graph(
     pages: tuple[DrawingPagePlan, ...],
     observations: tuple[DrawingObservation, ...],
     feature_graph: DrawingFeatureGraph,
+    m3_only: bool = False,
 ) -> tuple[
     tuple[DrawingView, ...],
     tuple[DrawingRelation, ...],
@@ -49,20 +50,56 @@ def build_semantic_graph(
     }
 
     for observation in observations:
-        view = _containing_view(observation, views)
+        binding = bindings_by_observation[observation.id]
+        model_bound_view = next(
+            (
+                view
+                for view in views
+                if binding.view_region_id is not None
+                and view.region_id == binding.view_region_id
+            ),
+            None,
+        )
+        has_m3_terminal = any(
+            reason.startswith("m3_")
+            for reason in binding.reason_codes
+        )
+        view = (
+            model_bound_view
+            if model_bound_view is not None
+            else None
+            if has_m3_terminal
+            else _containing_view(observation, views)
+        )
         if view is not None:
             relation = _relation(
                 relation_type=DrawingRelationType.SHOWN_IN_VIEW,
                 observation=observation,
                 target_id=view.id,
-                confidence=min(observation.source_confidence, view.confidence),
-                status=DrawingBindingStatus.BOUND,
-                reasons=("spatially_inside_view_region",),
+                confidence=(
+                    min(binding.confidence, view.confidence)
+                    if model_bound_view is not None
+                    else min(observation.source_confidence, view.confidence)
+                ),
+                status=(
+                    binding.status
+                    if model_bound_view is not None
+                    else DrawingBindingStatus.BOUND
+                ),
+                reasons=(
+                    ("m3_visual_view_binding",)
+                    if model_bound_view is not None
+                    else ("spatially_inside_view_region",)
+                ),
+                binding_evidence_bbox=(
+                    binding.binding_evidence_bbox
+                    if model_bound_view is not None
+                    else None
+                ),
             )
             relations.append(relation)
             relation_ids_by_observation[observation.id].append(relation.id)
 
-        binding = bindings_by_observation[observation.id]
         relation_type = _scope_relation_type(observation.kind)
         if binding.feature_id is not None and relation_type is not None:
             relation = _relation(
@@ -72,10 +109,21 @@ def build_semantic_graph(
                 confidence=binding.confidence,
                 status=binding.status,
                 reasons=binding.reason_codes,
-                binding_evidence_bbox=observation.binding_evidence_bbox,
+                binding_evidence_bbox=(
+                    binding.binding_evidence_bbox
+                    or observation.binding_evidence_bbox
+                ),
             )
             relations.append(relation)
             relation_ids_by_observation[observation.id].append(relation.id)
+
+    if m3_only:
+        return (
+            views,
+            tuple(sorted(relations, key=lambda item: item.id)),
+            (),
+            (),
+        )
 
     observations_by_subject: dict[str, list[DrawingObservation]] = {}
     for observation in observations:
@@ -148,7 +196,10 @@ def build_semantic_graph(
                 )
             ),
             reason_codes=("explicit_tolerance_overrides_general_candidate",),
-            binding_evidence_bbox=observation.binding_evidence_bbox,
+            binding_evidence_bbox=(
+                binding.binding_evidence_bbox
+                or observation.binding_evidence_bbox
+            ),
         )
         relations.append(relation)
         relation_ids_by_observation[observation.id].append(relation.id)

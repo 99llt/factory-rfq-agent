@@ -850,6 +850,7 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
                 max_provider_calls_per_task=(
                     resolved.drawing_vision_max_provider_calls_per_task
                 ),
+                enable_m3=True,
             )
         drawing_worker = DrawingAnalysisWorker(
             repository=drawing_repository,

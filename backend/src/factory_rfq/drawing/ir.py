@@ -8,8 +8,10 @@ in shadow mode.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from enum import StrEnum
+from hashlib import sha256
 from typing import Any, cast
 
 from .model import DrawingFactKind
@@ -51,6 +53,7 @@ class DrawingCropRetryStrategy(StrEnum):
     DOWNSCALED_AFTER_PROVIDER_FAILURE = "downscaled_after_provider_failure"
     RATE_LIMIT_BACKOFF = "rate_limit_backoff"
     REPEAT_AFTER_EMPTY_RESULT = "repeat_after_empty_result"
+    REREAD_AFTER_INCOMPLETE_RESULT = "reread_after_incomplete_result"
 
 
 class DrawingRegionType(StrEnum):
@@ -122,6 +125,12 @@ class DrawingBindingStatus(StrEnum):
     BOUND = "bound"
     AMBIGUOUS = "ambiguous"
     UNBOUND = "unbound"
+
+
+class DrawingBindingEvaluationStatus(StrEnum):
+    NOT_RUN = "not_run"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 class DrawingRelationType(StrEnum):
@@ -212,10 +221,7 @@ class DrawingRegion:
             raise ValueError("Drawing region page or confidence is invalid.")
         if self.classification_source is DrawingRegionClassificationSource.LOCAL_REREAD:
             if (
-                (
-                    self.initial_region_type is None
-                    or self.initial_region_type is self.region_type
-                )
+                (self.initial_region_type is None or self.initial_region_type is self.region_type)
                 and (
                     self.initial_semantic_role is None
                     or self.initial_semantic_role is self.semantic_role
@@ -231,9 +237,7 @@ class DrawingRegion:
             or self.initial_semantic_role is not None
             or self.classification_evidence_refs
         ):
-            raise ValueError(
-                "Initial-layout regions cannot carry reclassification history."
-            )
+            raise ValueError("Initial-layout regions cannot carry reclassification history.")
         if any(not item.strip() for item in self.classification_evidence_refs):
             raise ValueError("Drawing region classification evidence cannot be empty.")
         _validate_bbox(self.normalized_bbox)
@@ -250,17 +254,14 @@ def drawing_layout_region_counts(
         for region in regions
     )
     document_control_region_count = sum(
-        region.semantic_role is DrawingLayoutSemanticRole.DOCUMENT_CONTROL
-        for region in regions
+        region.semantic_role is DrawingLayoutSemanticRole.DOCUMENT_CONTROL for region in regions
     )
     return pending_region_count, document_control_region_count
 
 
 @dataclass(frozen=True, slots=True)
 class DrawingLayoutEvaluation:
-    status: DrawingLayoutAcceptanceStatus = (
-        DrawingLayoutAcceptanceStatus.UNVERIFIED
-    )
+    status: DrawingLayoutAcceptanceStatus = DrawingLayoutAcceptanceStatus.UNVERIFIED
     reason_codes: tuple[str, ...] = ()
     fingerprint: str = ""
     coverage_ratio: float = 0
@@ -290,23 +291,21 @@ class DrawingLayoutEvaluation:
             raise ValueError("Drawing layout evaluation reasons must be unique.")
         if self.status is DrawingLayoutAcceptanceStatus.UNVERIFIED:
             if self.fingerprint:
-                raise ValueError(
-                    "Unverified drawing layouts cannot claim a fingerprint."
-                )
-        elif (
-            len(self.fingerprint) != 64
-            or any(char not in "0123456789abcdef" for char in self.fingerprint)
+                raise ValueError("Unverified drawing layouts cannot claim a fingerprint.")
+        elif len(self.fingerprint) != 64 or any(
+            char not in "0123456789abcdef" for char in self.fingerprint
         ):
             raise ValueError("Verified drawing layout fingerprints must be sha256.")
-        if (
-            self.status is DrawingLayoutAcceptanceStatus.PASSED
-            and self.reason_codes
-        ):
+        if self.status is DrawingLayoutAcceptanceStatus.PASSED and self.reason_codes:
             raise ValueError("Passed drawing layouts cannot carry failure reasons.")
-        if self.status in {
-            DrawingLayoutAcceptanceStatus.NEEDS_REVIEW,
-            DrawingLayoutAcceptanceStatus.FAILED,
-        } and not self.reason_codes:
+        if (
+            self.status
+            in {
+                DrawingLayoutAcceptanceStatus.NEEDS_REVIEW,
+                DrawingLayoutAcceptanceStatus.FAILED,
+            }
+            and not self.reason_codes
+        ):
             raise ValueError("Unaccepted drawing layouts require reason codes.")
 
 
@@ -319,12 +318,8 @@ class DrawingCropPlan:
     normalized_bbox: NormalizedBbox
     purpose: DrawingRegionType
     minimum_scale: float
-    processing_method: DrawingCropProcessingMethod = (
-        DrawingCropProcessingMethod.UNASSIGNED
-    )
-    processing_status: DrawingCropProcessingStatus = (
-        DrawingCropProcessingStatus.PLANNED
-    )
+    processing_method: DrawingCropProcessingMethod = DrawingCropProcessingMethod.UNASSIGNED
+    processing_status: DrawingCropProcessingStatus = DrawingCropProcessingStatus.PLANNED
     attempt_count: int = 0
     candidate_count: int = 0
     failure_code: str | None = None
@@ -337,10 +332,7 @@ class DrawingCropPlan:
 
     def __post_init__(self) -> None:
         _validate_schema_version(self.schema_version)
-        if any(
-            not value.strip()
-            for value in (self.id, self.attachment_id, self.region_id)
-        ):
+        if any(not value.strip() for value in (self.id, self.attachment_id, self.region_id)):
             raise ValueError("Drawing crop plans require stable identities.")
         if self.page < 1 or self.minimum_scale < 1:
             raise ValueError("Drawing crop plan page and scale must be positive.")
@@ -355,14 +347,9 @@ class DrawingCropPlan:
         if (
             len(set(self.source_region_ids)) != len(self.source_region_ids)
             or any(not item.strip() for item in self.source_region_ids)
-            or (
-                self.source_region_ids
-                and self.region_id not in self.source_region_ids
-            )
+            or (self.source_region_ids and self.region_id not in self.source_region_ids)
         ):
-            raise ValueError(
-                "Drawing crop source regions must be unique and include its primary."
-            )
+            raise ValueError("Drawing crop source regions must be unique and include its primary.")
         if self.tile_count > 1 and (
             self.processing_method is not DrawingCropProcessingMethod.VISION_TILED
         ):
@@ -372,33 +359,22 @@ class DrawingCropPlan:
             DrawingCropRetryStrategy,
         ):
             raise ValueError("Drawing crop retry strategy is unsupported.")
-        if (
-            self.processing_status is DrawingCropProcessingStatus.PLANNED
-            and (
-                self.attempt_count
-                or self.candidate_count
-                or self.failure_code
-                or self.elapsed_ms is not None
-                or self.retry_strategy is not None
-            )
+        if self.processing_status is DrawingCropProcessingStatus.PLANNED and (
+            self.attempt_count
+            or self.candidate_count
+            or self.failure_code
+            or self.elapsed_ms is not None
+            or self.retry_strategy is not None
         ):
             raise ValueError("Unprocessed drawing crops cannot have processing results.")
         terminal_with_reason = {
             DrawingCropProcessingStatus.DEFERRED,
             DrawingCropProcessingStatus.FAILED,
         }
-        if (
-            self.processing_status in terminal_with_reason
-            and not (self.failure_code or "").strip()
-        ):
+        if self.processing_status in terminal_with_reason and not (self.failure_code or "").strip():
             raise ValueError("Deferred or failed drawing crops require a reason code.")
-        if (
-            self.processing_status not in terminal_with_reason
-            and self.failure_code is not None
-        ):
-            raise ValueError(
-                "Only deferred or failed drawing crops may have a reason code."
-            )
+        if self.processing_status not in terminal_with_reason and self.failure_code is not None:
+            raise ValueError("Only deferred or failed drawing crops may have a reason code.")
         _validate_bbox(self.normalized_bbox)
 
 
@@ -424,12 +400,8 @@ class DrawingPagePlan:
     layout_pending_region_count: int = 0
     layout_document_control_region_count: int = 0
     layout_failure_code: str | None = None
-    layout_evaluation: DrawingLayoutEvaluation = field(
-        default_factory=DrawingLayoutEvaluation
-    )
-    omission_audit_status: DrawingCropProcessingStatus = (
-        DrawingCropProcessingStatus.PLANNED
-    )
+    layout_evaluation: DrawingLayoutEvaluation = field(default_factory=DrawingLayoutEvaluation)
+    omission_audit_status: DrawingCropProcessingStatus = DrawingCropProcessingStatus.PLANNED
     omission_audit_attempt_count: int = 0
     omission_audit_candidate_count: int = 0
     omission_audit_failure_code: str | None = None
@@ -457,19 +429,16 @@ class DrawingPagePlan:
             or not 0 <= self.layout_final_coverage_ratio <= 1
         ):
             raise ValueError("Drawing layout planning metrics are invalid.")
-        if (
-            self.layout_status is DrawingCropProcessingStatus.PLANNED
-            and (
-                self.layout_attempt_count
-                or self.layout_repair_attempt_count
-                or self.layout_coverage_ratio
-                or self.layout_final_coverage_ratio
-                or self.layout_final_coverage_verified
-                or self.layout_unassigned_region_count
-                or self.layout_pending_region_count
-                or self.layout_document_control_region_count
-                or self.layout_failure_code
-            )
+        if self.layout_status is DrawingCropProcessingStatus.PLANNED and (
+            self.layout_attempt_count
+            or self.layout_repair_attempt_count
+            or self.layout_coverage_ratio
+            or self.layout_final_coverage_ratio
+            or self.layout_final_coverage_verified
+            or self.layout_unassigned_region_count
+            or self.layout_pending_region_count
+            or self.layout_document_control_region_count
+            or self.layout_failure_code
         ):
             raise ValueError("Unprocessed drawing layouts cannot have results.")
         if (
@@ -482,22 +451,14 @@ class DrawingPagePlan:
             and self.layout_failure_code is not None
         ):
             raise ValueError("Only failed drawing layouts may have a failure code.")
-        if (
-            self.omission_audit_attempt_count < 0
-            or self.omission_audit_candidate_count < 0
-        ):
+        if self.omission_audit_attempt_count < 0 or self.omission_audit_candidate_count < 0:
             raise ValueError("Drawing omission-audit counts cannot be negative.")
-        if (
-            self.omission_audit_status is DrawingCropProcessingStatus.PLANNED
-            and (
-                self.omission_audit_attempt_count
-                or self.omission_audit_candidate_count
-                or self.omission_audit_failure_code
-            )
+        if self.omission_audit_status is DrawingCropProcessingStatus.PLANNED and (
+            self.omission_audit_attempt_count
+            or self.omission_audit_candidate_count
+            or self.omission_audit_failure_code
         ):
-            raise ValueError(
-                "Unprocessed drawing omission audits cannot have results."
-            )
+            raise ValueError("Unprocessed drawing omission audits cannot have results.")
         if (
             self.omission_audit_status is DrawingCropProcessingStatus.FAILED
             and not (self.omission_audit_failure_code or "").strip()
@@ -507,9 +468,7 @@ class DrawingPagePlan:
             self.omission_audit_status is not DrawingCropProcessingStatus.FAILED
             and self.omission_audit_failure_code is not None
         ):
-            raise ValueError(
-                "Only failed drawing omission audits may have a failure code."
-            )
+            raise ValueError("Only failed drawing omission audits may have a failure code.")
         if any(
             item.attachment_id != self.attachment_id or item.page != self.page
             for item in self.regions
@@ -521,8 +480,7 @@ class DrawingPagePlan:
             or crop.page != self.page
             or crop.region_id not in region_ids
             or any(
-                source_region_id not in region_ids
-                for source_region_id in crop.source_region_ids
+                source_region_id not in region_ids for source_region_id in crop.source_region_ids
             )
             for crop in self.crops
         ):
@@ -663,15 +621,9 @@ class DrawingObservationRegionOutcome:
             not item.strip() for item in self.issue_codes
         ):
             raise ValueError("Drawing observation outcome issue codes must be unique.")
-        if (
-            self.status is DrawingObservationRegionStatus.EXTRACTED
-            and not self.observation_ids
-        ):
+        if self.status is DrawingObservationRegionStatus.EXTRACTED and not self.observation_ids:
             raise ValueError("Extracted drawing regions require observations.")
-        if (
-            self.status is DrawingObservationRegionStatus.EMPTY
-            and self.observation_ids
-        ):
+        if self.status is DrawingObservationRegionStatus.EMPTY and self.observation_ids:
             raise ValueError("Empty drawing regions cannot reference observations.")
 
 
@@ -698,12 +650,60 @@ class DrawingFeature:
 
 
 @dataclass(frozen=True, slots=True)
+class DrawingFeatureBindingHint:
+    """One M3-only proposal that refers to an existing M2 observation."""
+
+    observation_id: str
+    status: DrawingBindingStatus
+    confidence: float
+    feature_type: DrawingFeatureType | None = None
+    feature_label: str | None = None
+    feature_ref: str | None = None
+    feature_bbox: NormalizedBbox | None = None
+    view_region_id: str | None = None
+    binding_basis: str | None = None
+    evidence_bbox: NormalizedBbox | None = None
+
+    def __post_init__(self) -> None:
+        if not self.observation_id.strip() or not 0 <= self.confidence <= 1:
+            raise ValueError("Drawing feature-binding hints require identity and confidence.")
+        if self.feature_label is not None and not self.feature_label.strip():
+            raise ValueError("Drawing feature-binding hint labels cannot be empty.")
+        if self.feature_ref is not None and (
+            not self.feature_ref.strip()
+            or len(self.feature_ref) > 80
+            or not all(
+                character.isascii()
+                and (character.isalnum() or character in {"-", "_", "."})
+                for character in self.feature_ref
+            )
+        ):
+            raise ValueError("Drawing feature-binding refs must be short stable identifiers.")
+        if self.view_region_id is not None and not self.view_region_id.strip():
+            raise ValueError("Drawing feature-binding view ids cannot be empty.")
+        if self.feature_bbox is not None:
+            _validate_bbox(self.feature_bbox)
+        if self.binding_basis is not None and self.binding_basis not in {
+            "leader",
+            "arrow",
+            "extension_lines",
+            "view_geometry",
+            "explicit_callout",
+        }:
+            raise ValueError("Drawing feature-binding hint basis is unsupported.")
+        if self.evidence_bbox is not None:
+            _validate_bbox(self.evidence_bbox)
+
+
+@dataclass(frozen=True, slots=True)
 class DrawingFeatureBinding:
     observation_id: str
     feature_id: str | None
     confidence: float
     status: DrawingBindingStatus
     reason_codes: tuple[str, ...]
+    view_region_id: str | None = None
+    binding_evidence_bbox: NormalizedBbox | None = None
     schema_version: str = DRAWING_IR_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -716,6 +716,10 @@ class DrawingFeatureBinding:
             raise ValueError("Bound drawing observations require a feature.")
         if not self.reason_codes or any(not item.strip() for item in self.reason_codes):
             raise ValueError("Drawing feature bindings require reason codes.")
+        if self.view_region_id is not None and not self.view_region_id.strip():
+            raise ValueError("Drawing feature-binding view ids cannot be empty.")
+        if self.binding_evidence_bbox is not None:
+            _validate_bbox(self.binding_evidence_bbox)
 
 
 @dataclass(frozen=True, slots=True)
@@ -734,6 +738,77 @@ class DrawingFeatureGraph:
             for item in self.bindings
         ):
             raise ValueError("Drawing feature bindings must reference known features.")
+
+
+@dataclass(frozen=True, slots=True)
+class DrawingBindingEvaluation:
+    status: DrawingBindingEvaluationStatus
+    observation_count: int
+    bound_count: int
+    ambiguous_count: int
+    unbound_count: int
+    issue_codes: tuple[str, ...]
+    fingerprint: str
+    eligible_observation_ids: tuple[str, ...] = ()
+    schema_version: str = DRAWING_IR_SCHEMA_VERSION
+
+    def __post_init__(self) -> None:
+        _validate_schema_version(self.schema_version)
+        counts = (
+            self.observation_count,
+            self.bound_count,
+            self.ambiguous_count,
+            self.unbound_count,
+        )
+        if any(item < 0 for item in counts):
+            raise ValueError("Drawing binding evaluation counts cannot be negative.")
+        if sum(counts[1:]) != self.observation_count:
+            raise ValueError("Drawing binding evaluation counts must cover every fact.")
+        if len(set(self.issue_codes)) != len(self.issue_codes) or any(
+            not item.strip() for item in self.issue_codes
+        ):
+            raise ValueError("Drawing binding evaluation issue codes must be unique.")
+        if len(set(self.eligible_observation_ids)) != len(
+            self.eligible_observation_ids
+        ) or any(not item.strip() for item in self.eligible_observation_ids):
+            raise ValueError("Drawing M3 eligible observation ids must be unique.")
+        if (
+            len(self.fingerprint) != 64
+            or any(char not in "0123456789abcdef" for char in self.fingerprint)
+        ):
+            raise ValueError("Drawing binding evaluation fingerprint must be sha256.")
+
+
+def drawing_binding_evaluation_fingerprint(
+    *,
+    status: DrawingBindingEvaluationStatus,
+    issue_codes: tuple[str, ...],
+    bindings: tuple[DrawingFeatureBinding, ...],
+) -> str:
+    canonical = {
+        "status": status.value,
+        "issues": issue_codes,
+        "bindings": [
+            {
+                "observation_id": item.observation_id,
+                "feature_id": item.feature_id,
+                "view_region_id": item.view_region_id,
+                "status": item.status.value,
+                "confidence": item.confidence,
+                "reason_codes": item.reason_codes,
+                "evidence_bbox": item.binding_evidence_bbox,
+            }
+            for item in bindings
+        ],
+    }
+    return sha256(
+        json.dumps(
+            canonical,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -847,6 +922,7 @@ class DrawingIR:
     observations: tuple[DrawingObservation, ...]
     features: tuple[DrawingFeature, ...]
     bindings: tuple[DrawingFeatureBinding, ...]
+    binding_evaluation: DrawingBindingEvaluation | None = None
     observation_outcomes: tuple[DrawingObservationRegionOutcome, ...] = ()
     unassigned_observation_ids: tuple[str, ...] = ()
     observation_fingerprint: str = ""
@@ -867,54 +943,80 @@ class DrawingIR:
         ):
             raise ValueError("Drawing IR comparison fingerprint must be sha256.")
         observation_ids = {item.id for item in self.observations}
-        region_ids = {
-            region.id
-            for page in self.pages
-            for region in page.regions
-        }
+        region_ids = {region.id for page in self.pages for region in page.regions}
         if len(observation_ids) != len(self.observations):
             raise ValueError("Drawing IR observation ids must be unique.")
         if self.observation_fingerprint and (
             len(self.observation_fingerprint) != 64
-            or any(
-                char not in "0123456789abcdef"
-                for char in self.observation_fingerprint
-            )
+            or any(char not in "0123456789abcdef" for char in self.observation_fingerprint)
         ):
             raise ValueError("Drawing IR observation fingerprint must be sha256.")
-        outcome_region_ids = tuple(
-            item.region_id for item in self.observation_outcomes
-        )
+        outcome_region_ids = tuple(item.region_id for item in self.observation_outcomes)
         if len(set(outcome_region_ids)) != len(outcome_region_ids):
             raise ValueError("Drawing IR requires one M2 outcome per region.")
-        if (
-            self.observation_outcomes or self.observation_fingerprint
-        ) and set(outcome_region_ids) != region_ids:
-            raise ValueError(
-                "Current Drawing IR M2 output must cover every M1 region."
-            )
+        if (self.observation_outcomes or self.observation_fingerprint) and set(
+            outcome_region_ids
+        ) != region_ids:
+            raise ValueError("Current Drawing IR M2 output must cover every M1 region.")
         if any(
             outcome.region_id not in region_ids
             or any(
-                observation_id not in observation_ids
-                for observation_id in outcome.observation_ids
+                observation_id not in observation_ids for observation_id in outcome.observation_ids
             )
             for outcome in self.observation_outcomes
         ):
             raise ValueError("Drawing M2 outcomes must reference known IR nodes.")
-        if (
-            len(set(self.unassigned_observation_ids))
-            != len(self.unassigned_observation_ids)
-            or any(
-                observation_id not in observation_ids
-                for observation_id in self.unassigned_observation_ids
-            )
+        if len(set(self.unassigned_observation_ids)) != len(self.unassigned_observation_ids) or any(
+            observation_id not in observation_ids
+            for observation_id in self.unassigned_observation_ids
         ):
-            raise ValueError(
-                "Drawing M2 unassigned observations must reference known facts."
-            )
+            raise ValueError("Drawing M2 unassigned observations must reference known facts.")
         if {item.observation_id for item in self.bindings} != observation_ids:
             raise ValueError("Drawing IR requires exactly one binding per observation.")
+        if any(
+            item.view_region_id is not None
+            and item.view_region_id not in region_ids
+            for item in self.bindings
+        ):
+            raise ValueError("Drawing M3 bindings must reference known M1 view regions.")
+        if (
+            self.binding_evaluation is not None
+            and any(
+                observation_id not in observation_ids
+                for observation_id in self.binding_evaluation.eligible_observation_ids
+            )
+        ):
+            raise ValueError("Drawing M3 evaluation must reference known observations.")
+        if self.binding_evaluation is not None:
+            eligible_ids = set(self.binding_evaluation.eligible_observation_ids)
+            evaluated_bindings = tuple(
+                item
+                for item in self.bindings
+                if item.observation_id in eligible_ids
+            )
+            status_counts = {
+                status: sum(
+                    1 for item in evaluated_bindings if item.status is status
+                )
+                for status in DrawingBindingStatus
+            }
+            evaluation = self.binding_evaluation
+            if (
+                evaluation.observation_count != len(evaluated_bindings)
+                or evaluation.bound_count
+                != status_counts[DrawingBindingStatus.BOUND]
+                or evaluation.ambiguous_count
+                != status_counts[DrawingBindingStatus.AMBIGUOUS]
+                or evaluation.unbound_count
+                != status_counts[DrawingBindingStatus.UNBOUND]
+            ):
+                raise ValueError("Drawing M3 evaluation counts do not match bindings.")
+            if evaluation.fingerprint != drawing_binding_evaluation_fingerprint(
+                status=evaluation.status,
+                issue_codes=evaluation.issue_codes,
+                bindings=evaluated_bindings,
+            ):
+                raise ValueError("Drawing M3 evaluation fingerprint does not match bindings.")
         graph = DrawingFeatureGraph(self.features, self.bindings)
         feature_ids = {item.id for item in graph.features}
         if any(
@@ -950,18 +1052,22 @@ class DrawingIR:
             for relation_id in requirement.relation_ids
         ):
             raise ValueError("Drawing requirements must reference known dependencies.")
-        if any(
-            observation_id not in observation_ids
-            for uncertainty in self.uncertainties
-            for observation_id in uncertainty.observation_ids
-        ) or any(
-            relation_id not in relation_ids
-            for uncertainty in self.uncertainties
-            for relation_id in uncertainty.relation_ids
-        ) or any(
-            region_id not in region_ids
-            for uncertainty in self.uncertainties
-            for region_id in uncertainty.region_ids
+        if (
+            any(
+                observation_id not in observation_ids
+                for uncertainty in self.uncertainties
+                for observation_id in uncertainty.observation_ids
+            )
+            or any(
+                relation_id not in relation_ids
+                for uncertainty in self.uncertainties
+                for relation_id in uncertainty.relation_ids
+            )
+            or any(
+                region_id not in region_ids
+                for uncertainty in self.uncertainties
+                for region_id in uncertainty.region_ids
+            )
         ):
             raise ValueError("Drawing uncertainties must reference known dependencies.")
 
@@ -1009,9 +1115,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                             else None
                         ),
                         "classification_source": region.classification_source.value,
-                        "classification_evidence_refs": list(
-                            region.classification_evidence_refs
-                        ),
+                        "classification_evidence_refs": list(region.classification_evidence_refs),
                         "schema_version": region.schema_version,
                     }
                     for region in page.regions
@@ -1035,9 +1139,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                         "tile_index": crop.tile_index,
                         "tile_count": crop.tile_count,
                         "retry_strategy": (
-                            crop.retry_strategy.value
-                            if crop.retry_strategy is not None
-                            else None
+                            crop.retry_strategy.value if crop.retry_strategy is not None else None
                         ),
                         "source_region_ids": list(crop.source_region_ids),
                         "schema_version": crop.schema_version,
@@ -1052,45 +1154,29 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "layout_repair_attempt_count": page.layout_repair_attempt_count,
                 "layout_coverage_ratio": page.layout_coverage_ratio,
                 "layout_final_coverage_ratio": page.layout_final_coverage_ratio,
-                "layout_final_coverage_verified": (
-                    page.layout_final_coverage_verified
-                ),
-                "layout_unassigned_region_count": (
-                    page.layout_unassigned_region_count
-                ),
+                "layout_final_coverage_verified": (page.layout_final_coverage_verified),
+                "layout_unassigned_region_count": (page.layout_unassigned_region_count),
                 "layout_pending_region_count": page.layout_pending_region_count,
-                "layout_document_control_region_count": (
-                    page.layout_document_control_region_count
-                ),
+                "layout_document_control_region_count": (page.layout_document_control_region_count),
                 "layout_failure_code": page.layout_failure_code,
                 "layout_evaluation": {
                     "status": page.layout_evaluation.status.value,
-                    "reason_codes": list(
-                        page.layout_evaluation.reason_codes
-                    ),
+                    "reason_codes": list(page.layout_evaluation.reason_codes),
                     "fingerprint": page.layout_evaluation.fingerprint,
                     "coverage_ratio": page.layout_evaluation.coverage_ratio,
-                    "pending_region_count": (
-                        page.layout_evaluation.pending_region_count
-                    ),
+                    "pending_region_count": (page.layout_evaluation.pending_region_count),
                     "semantic_role_conflict_count": (
                         page.layout_evaluation.semantic_role_conflict_count
                     ),
-                    "read_task_count": (
-                        page.layout_evaluation.read_task_count
-                    ),
+                    "read_task_count": (page.layout_evaluation.read_task_count),
                     "suppressed_duplicate_count": (
                         page.layout_evaluation.suppressed_duplicate_count
                     ),
                     "schema_version": page.layout_evaluation.schema_version,
                 },
                 "omission_audit_status": page.omission_audit_status.value,
-                "omission_audit_attempt_count": (
-                    page.omission_audit_attempt_count
-                ),
-                "omission_audit_candidate_count": (
-                    page.omission_audit_candidate_count
-                ),
+                "omission_audit_attempt_count": (page.omission_audit_attempt_count),
+                "omission_audit_candidate_count": (page.omission_audit_candidate_count),
                 "omission_audit_failure_code": page.omission_audit_failure_code,
             }
             for page in value.pages
@@ -1105,9 +1191,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "evidence_ref": item.evidence_ref,
                 "evidence_text": item.evidence_text,
                 "normalized_bbox": (
-                    list(item.normalized_bbox)
-                    if item.normalized_bbox is not None
-                    else None
+                    list(item.normalized_bbox) if item.normalized_bbox is not None else None
                 ),
                 "source": item.source.value,
                 "source_confidence": item.source_confidence,
@@ -1117,9 +1201,7 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "subject_ref": item.subject_ref,
                 "subject_hint": item.subject_hint,
                 "feature_type_hint": (
-                    item.feature_type_hint.value
-                    if item.feature_type_hint is not None
-                    else None
+                    item.feature_type_hint.value if item.feature_type_hint is not None else None
                 ),
                 "feature_label_hint": item.feature_label_hint,
                 "binding_confidence_hint": item.binding_confidence_hint,
@@ -1172,10 +1254,33 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
                 "confidence": item.confidence,
                 "status": item.status.value,
                 "reason_codes": list(item.reason_codes),
+                "view_region_id": item.view_region_id,
+                "binding_evidence_bbox": (
+                    list(item.binding_evidence_bbox)
+                    if item.binding_evidence_bbox is not None
+                    else None
+                ),
                 "schema_version": item.schema_version,
             }
             for item in value.bindings
         ],
+        "binding_evaluation": (
+            {
+                "status": value.binding_evaluation.status.value,
+                "observation_count": value.binding_evaluation.observation_count,
+                "bound_count": value.binding_evaluation.bound_count,
+                "ambiguous_count": value.binding_evaluation.ambiguous_count,
+                "unbound_count": value.binding_evaluation.unbound_count,
+                "issue_codes": list(value.binding_evaluation.issue_codes),
+                "fingerprint": value.binding_evaluation.fingerprint,
+                "eligible_observation_ids": list(
+                    value.binding_evaluation.eligible_observation_ids
+                ),
+                "schema_version": value.binding_evaluation.schema_version,
+            }
+            if value.binding_evaluation is not None
+            else None
+        ),
         "views": [
             {
                 "id": item.id,
@@ -1243,14 +1348,14 @@ def drawing_ir_payload(value: DrawingIR) -> dict[str, Any]:
 
 
 def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
+    binding_evaluation = value.get("binding_evaluation")
     return DrawingIR(
         schema_version=str(value["schema_version"]),
         mode=DrawingIrMode(str(value["mode"])),
         report_id=str(value["report_id"]),
         pages=tuple(_page_from_payload(cast(dict[str, Any], item)) for item in value["pages"]),
         observations=tuple(
-            _observation_from_payload(cast(dict[str, Any], item))
-            for item in value["observations"]
+            _observation_from_payload(cast(dict[str, Any], item)) for item in value["observations"]
         ),
         observation_outcomes=tuple(
             DrawingObservationRegionOutcome(
@@ -1258,22 +1363,15 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 attachment_id=str(item["attachment_id"]),
                 page=int(item["page"]),
                 status=DrawingObservationRegionStatus(str(item["status"])),
-                observation_ids=tuple(
-                    str(entry) for entry in item.get("observation_ids", ())
-                ),
+                observation_ids=tuple(str(entry) for entry in item.get("observation_ids", ())),
                 crop_ids=tuple(str(entry) for entry in item.get("crop_ids", ())),
-                issue_codes=tuple(
-                    str(entry) for entry in item.get("issue_codes", ())
-                ),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                issue_codes=tuple(str(entry) for entry in item.get("issue_codes", ())),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value.get("observation_outcomes", ())
         ),
         unassigned_observation_ids=tuple(
-            str(item)
-            for item in value.get("unassigned_observation_ids", ())
+            str(item) for item in value.get("unassigned_observation_ids", ())
         ),
         observation_fingerprint=str(value.get("observation_fingerprint", "")),
         features=tuple(
@@ -1284,9 +1382,7 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 attachment_id=str(item["attachment_id"]),
                 page=int(item["page"]) if item.get("page") is not None else None,
                 observation_ids=tuple(str(entry) for entry in item["observation_ids"]),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value["features"]
         ),
@@ -1294,18 +1390,57 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
             DrawingFeatureBinding(
                 observation_id=str(item["observation_id"]),
                 feature_id=(
-                    str(item["feature_id"])
-                    if item.get("feature_id") is not None
-                    else None
+                    str(item["feature_id"]) if item.get("feature_id") is not None else None
                 ),
                 confidence=float(item["confidence"]),
                 status=DrawingBindingStatus(str(item["status"])),
                 reason_codes=tuple(str(entry) for entry in item["reason_codes"]),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
+                view_region_id=(
+                    str(item["view_region_id"])
+                    if item.get("view_region_id") is not None
+                    else None
                 ),
+                binding_evidence_bbox=(
+                    _bbox(item["binding_evidence_bbox"])
+                    if item.get("binding_evidence_bbox") is not None
+                    else None
+                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value["bindings"]
+        ),
+        binding_evaluation=(
+            DrawingBindingEvaluation(
+                status=DrawingBindingEvaluationStatus(
+                    str(binding_evaluation["status"])
+                ),
+                observation_count=int(binding_evaluation["observation_count"]),
+                bound_count=int(binding_evaluation["bound_count"]),
+                ambiguous_count=int(binding_evaluation["ambiguous_count"]),
+                unbound_count=int(binding_evaluation["unbound_count"]),
+                issue_codes=tuple(
+                    str(item) for item in binding_evaluation.get("issue_codes", ())
+                ),
+                fingerprint=str(binding_evaluation["fingerprint"]),
+                eligible_observation_ids=tuple(
+                    str(item)
+                    for item in binding_evaluation.get(
+                        "eligible_observation_ids",
+                        tuple(
+                            str(binding["observation_id"])
+                            for binding in value["bindings"]
+                        ),
+                    )
+                ),
+                schema_version=str(
+                    binding_evaluation.get(
+                        "schema_version",
+                        DRAWING_IR_SCHEMA_VERSION,
+                    )
+                ),
+            )
+            if isinstance(binding_evaluation, dict)
+            else None
         ),
         views=tuple(
             DrawingView(
@@ -1317,9 +1452,7 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 normalized_bbox=_bbox(item["normalized_bbox"]),
                 confidence=float(item["confidence"]),
                 region_id=str(item["region_id"]),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value.get("views", ())
         ),
@@ -1338,9 +1471,7 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                     if item.get("binding_evidence_bbox") is not None
                     else None
                 ),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value.get("relations", ())
         ),
@@ -1353,9 +1484,7 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 observation_ids=tuple(str(entry) for entry in item["observation_ids"]),
                 relation_ids=tuple(str(entry) for entry in item["relation_ids"]),
                 evidence_refs=tuple(str(entry) for entry in item["evidence_refs"]),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value.get("requirements", ())
         ),
@@ -1369,17 +1498,11 @@ def drawing_ir_from_payload(value: dict[str, Any]) -> DrawingIR:
                 evidence_refs=tuple(str(entry) for entry in item["evidence_refs"]),
                 impacts_quote=bool(item["impacts_quote"]),
                 retryable=bool(item["retryable"]),
-                region_ids=tuple(
-                    str(entry) for entry in item.get("region_ids", ())
-                ),
+                region_ids=tuple(str(entry) for entry in item.get("region_ids", ())),
                 required_input=(
-                    str(item["required_input"])
-                    if item.get("required_input") is not None
-                    else None
+                    str(item["required_input"]) if item.get("required_input") is not None else None
                 ),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value.get("uncertainties", ())
         ),
@@ -1402,12 +1525,8 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             normalized_bbox=_bbox(item["normalized_bbox"]),
             confidence=float(item["confidence"]),
             label=str(item["label"]),
-            source=DrawingLayoutSource(
-                str(item.get("source", "deterministic_fallback"))
-            ),
-            semantic_role=DrawingLayoutSemanticRole(
-                str(item.get("semantic_role", "unknown"))
-            ),
+            source=DrawingLayoutSource(str(item.get("source", "deterministic_fallback"))),
+            semantic_role=DrawingLayoutSemanticRole(str(item.get("semantic_role", "unknown"))),
             initial_region_type=(
                 DrawingRegionType(str(item["initial_region_type"]))
                 if item.get("initial_region_type") is not None
@@ -1422,18 +1541,13 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 str(item.get("classification_source", "initial_layout"))
             ),
             classification_evidence_refs=tuple(
-                str(reference)
-                for reference in item.get("classification_evidence_refs", ())
+                str(reference) for reference in item.get("classification_evidence_refs", ())
             ),
-            schema_version=str(
-                item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-            ),
+            schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
         )
         for item in value["regions"]
     )
-    legacy_pending_count, legacy_document_control_count = (
-        drawing_layout_region_counts(regions)
-    )
+    legacy_pending_count, legacy_document_control_count = drawing_layout_region_counts(regions)
     return DrawingPagePlan(
         attachment_id=str(value["attachment_id"]),
         attachment_sha256=str(value["attachment_sha256"]),
@@ -1446,9 +1560,7 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             score=float(quality["score"]),
             status=DrawingPageQualityStatus(str(quality["status"])),
             reason_codes=tuple(str(item) for item in quality["reason_codes"]),
-            schema_version=str(
-                quality.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-            ),
+            schema_version=str(quality.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
         ),
         regions=regions,
         whole_page_ref=str(
@@ -1475,14 +1587,10 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 attempt_count=int(item.get("attempt_count", 0)),
                 candidate_count=int(item.get("candidate_count", 0)),
                 failure_code=(
-                    str(item["failure_code"])
-                    if item.get("failure_code") is not None
-                    else None
+                    str(item["failure_code"]) if item.get("failure_code") is not None else None
                 ),
                 elapsed_ms=(
-                    int(item["elapsed_ms"])
-                    if item.get("elapsed_ms") is not None
-                    else None
+                    int(item["elapsed_ms"]) if item.get("elapsed_ms") is not None else None
                 ),
                 tile_index=int(item.get("tile_index", 1)),
                 tile_count=int(item.get("tile_count", 1)),
@@ -1498,9 +1606,7 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                         (str(item["region_id"]),),
                     )
                 ),
-                schema_version=str(
-                    item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-                ),
+                schema_version=str(item.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
             )
             for item in value.get("crops", ())
         ),
@@ -1509,13 +1615,9 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
         layout_source=DrawingLayoutSource(
             str(value.get("layout_source", "deterministic_fallback"))
         ),
-        layout_status=DrawingCropProcessingStatus(
-            str(value.get("layout_status", "planned"))
-        ),
+        layout_status=DrawingCropProcessingStatus(str(value.get("layout_status", "planned"))),
         layout_attempt_count=int(value.get("layout_attempt_count", 0)),
-        layout_repair_attempt_count=int(
-            value.get("layout_repair_attempt_count", 0)
-        ),
+        layout_repair_attempt_count=int(value.get("layout_repair_attempt_count", 0)),
         layout_coverage_ratio=float(value.get("layout_coverage_ratio", 0)),
         layout_final_coverage_ratio=float(
             value.get(
@@ -1523,12 +1625,8 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
                 value.get("layout_coverage_ratio", 0),
             )
         ),
-        layout_final_coverage_verified=bool(
-            value.get("layout_final_coverage_verified", False)
-        ),
-        layout_unassigned_region_count=int(
-            value.get("layout_unassigned_region_count", 0)
-        ),
+        layout_final_coverage_verified=bool(value.get("layout_final_coverage_verified", False)),
+        layout_unassigned_region_count=int(value.get("layout_unassigned_region_count", 0)),
         layout_pending_region_count=int(
             value.get(
                 "layout_pending_region_count",
@@ -1550,29 +1648,18 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
             status=DrawingLayoutAcceptanceStatus(
                 str(layout_evaluation.get("status", "unverified"))
             ),
-            reason_codes=tuple(
-                str(item)
-                for item in layout_evaluation.get("reason_codes", ())
-            ),
+            reason_codes=tuple(str(item) for item in layout_evaluation.get("reason_codes", ())),
             fingerprint=str(layout_evaluation.get("fingerprint", "")),
-            coverage_ratio=float(
-                layout_evaluation.get("coverage_ratio", 0)
-            ),
-            pending_region_count=int(
-                layout_evaluation.get("pending_region_count", 0)
-            ),
+            coverage_ratio=float(layout_evaluation.get("coverage_ratio", 0)),
+            pending_region_count=int(layout_evaluation.get("pending_region_count", 0)),
             semantic_role_conflict_count=int(
                 layout_evaluation.get(
                     "semantic_role_conflict_count",
                     0,
                 )
             ),
-            read_task_count=int(
-                layout_evaluation.get("read_task_count", 0)
-            ),
-            suppressed_duplicate_count=int(
-                layout_evaluation.get("suppressed_duplicate_count", 0)
-            ),
+            read_task_count=int(layout_evaluation.get("read_task_count", 0)),
+            suppressed_duplicate_count=int(layout_evaluation.get("suppressed_duplicate_count", 0)),
             schema_version=str(
                 layout_evaluation.get(
                     "schema_version",
@@ -1583,20 +1670,14 @@ def _page_from_payload(value: dict[str, Any]) -> DrawingPagePlan:
         omission_audit_status=DrawingCropProcessingStatus(
             str(value.get("omission_audit_status", "planned"))
         ),
-        omission_audit_attempt_count=int(
-            value.get("omission_audit_attempt_count", 0)
-        ),
-        omission_audit_candidate_count=int(
-            value.get("omission_audit_candidate_count", 0)
-        ),
+        omission_audit_attempt_count=int(value.get("omission_audit_attempt_count", 0)),
+        omission_audit_candidate_count=int(value.get("omission_audit_candidate_count", 0)),
         omission_audit_failure_code=(
             str(value["omission_audit_failure_code"])
             if value.get("omission_audit_failure_code") is not None
             else None
         ),
-        schema_version=str(
-            value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-        ),
+        schema_version=str(value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
     )
 
 
@@ -1616,9 +1697,7 @@ def _observation_from_payload(value: dict[str, Any]) -> DrawingObservation:
         technical_status=str(value["technical_status"]),
         region_id=str(value["region_id"]) if value.get("region_id") is not None else None,
         region_type=DrawingRegionType(str(value["region_type"])),
-        subject_ref=(
-            str(value["subject_ref"]) if value.get("subject_ref") is not None else None
-        ),
+        subject_ref=(str(value["subject_ref"]) if value.get("subject_ref") is not None else None),
         subject_hint=(
             str(value["subject_hint"]) if value.get("subject_hint") is not None else None
         ),
@@ -1638,13 +1717,9 @@ def _observation_from_payload(value: dict[str, Any]) -> DrawingObservation:
             else None
         ),
         evidence_refs=tuple(
-            str(item)
-            for item in value.get("evidence_refs", (str(value["evidence_ref"]),))
+            str(item) for item in value.get("evidence_refs", (str(value["evidence_ref"]),))
         ),
-        sources=tuple(
-            str(item)
-            for item in value.get("sources", (str(value["source"]),))
-        ),
+        sources=tuple(str(item) for item in value.get("sources", (str(value["source"]),))),
         extractor_version=str(value.get("extractor_version", "legacy")),
         binding_basis_hint=(
             str(value["binding_basis_hint"])
@@ -1657,12 +1732,8 @@ def _observation_from_payload(value: dict[str, Any]) -> DrawingObservation:
             else None
         ),
         normalized_value=str(value.get("normalized_value", value["value"])),
-        normalization_version=str(
-            value.get("normalization_version", "drawing-observation.v1")
-        ),
-        schema_version=str(
-            value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)
-        ),
+        normalization_version=str(value.get("normalization_version", "drawing-observation.v1")),
+        schema_version=str(value.get("schema_version", DRAWING_IR_SCHEMA_VERSION)),
     )
 
 

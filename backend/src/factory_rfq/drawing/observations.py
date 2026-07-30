@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
@@ -61,12 +62,37 @@ _VIEW_FACTS = frozenset(
 _REGION_FACT_KINDS = {
     DrawingRegionType.TITLE_BLOCK: _TITLE_FACTS,
     DrawingRegionType.TECHNICAL_REQUIREMENTS: _TECHNICAL_FACTS,
-    DrawingRegionType.GENERAL_TOLERANCE: frozenset(
-        {DrawingFactKind.GENERAL_TOLERANCE}
-    ),
+    DrawingRegionType.GENERAL_TOLERANCE: frozenset({DrawingFactKind.GENERAL_TOLERANCE}),
     DrawingRegionType.DRAWING_VIEW: _VIEW_FACTS,
     DrawingRegionType.DIMENSION_CLUSTER: _VIEW_FACTS,
 }
+_TEXTUAL_SUBSUMPTION_FACTS = frozenset(
+    {
+        DrawingFactKind.SURFACE_TREATMENT,
+        DrawingFactKind.HEAT_TREATMENT,
+        DrawingFactKind.INSPECTION_REQUIREMENT,
+        DrawingFactKind.TECHNICAL_NOTE,
+    }
+)
+_NON_FACT_SECTION_LABELS = frozenset(
+    {
+        "绘图视角",
+        "基本尺寸",
+        "重要尺寸标示",
+        "视图",
+        "尺寸",
+        "技术要求",
+        "标题栏",
+        "drawingview",
+        "basicdimension",
+        "importantdimension",
+        "importantdimensions",
+        "technicalrequirements",
+        "titleblock",
+        "其他",
+        "other",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,13 +123,9 @@ class DrawingObservationExtractor:
         )
         outcomes = _region_outcomes(pages, observations)
         assigned_ids = {
-            observation_id
-            for outcome in outcomes
-            for observation_id in outcome.observation_ids
+            observation_id for outcome in outcomes for observation_id in outcome.observation_ids
         }
-        unassigned = tuple(
-            item.id for item in observations if item.id not in assigned_ids
-        )
+        unassigned = tuple(item.id for item in observations if item.id not in assigned_ids)
         return DrawingObservationBatch(
             observations=observations,
             region_outcomes=outcomes,
@@ -169,9 +191,7 @@ def project_binding_observations(
             for candidate in candidates
             if candidate.kind is observation.kind
             and _normalized(candidate.value) == _normalized(observation.value)
-            and not set(candidate.evidence_refs).isdisjoint(
-                observation.evidence_refs
-            )
+            and not set(candidate.evidence_refs).isdisjoint(observation.evidence_refs)
         )
         signatures = {
             (
@@ -234,6 +254,12 @@ def _build_drawing_observations(
     for fact in report.facts:
         for evidence_group in _evidence_clusters(fact.evidence):
             primary = _primary_evidence(evidence_group)
+            if not fact_matches_m2_type(
+                fact.kind,
+                fact.value,
+                evidence_text=primary.text,
+            ):
+                continue
             hint = _matching_hint(
                 fact.kind,
                 fact.value,
@@ -246,22 +272,24 @@ def _build_drawing_observations(
                 if hint is not None and hint.region_type is not None
                 else _region_type(fact.kind, primary)
             )
-            region = next(
-                (
-                    item
-                    for item in plan.regions
-                    if hint is not None
-                    and hint.region_id is not None
-                    and item.id == hint.region_id
-                ),
-                None,
-            ) if plan is not None else None
+            region = (
+                next(
+                    (
+                        item
+                        for item in plan.regions
+                        if hint is not None
+                        and hint.region_id is not None
+                        and item.id == hint.region_id
+                    ),
+                    None,
+                )
+                if plan is not None
+                else None
+            )
             if region is None:
                 region = _best_region(plan, region_type, primary)
             evidence_refs = tuple(sorted({item.ref for item in evidence_group}))
-            sources = tuple(
-                sorted({_source(item.kind).value for item in evidence_group})
-            )
+            sources = tuple(sorted({_source(item.kind).value for item in evidence_group}))
             observation = DrawingObservation(
                 id=_observation_id(fact.kind, fact.value, evidence_refs),
                 kind=fact.kind,
@@ -279,27 +307,19 @@ def _build_drawing_observations(
                 subject_ref=fact.subject_ref if include_binding_hints else None,
                 subject_hint=fact.subject_hint if include_binding_hints else None,
                 feature_type_hint=(
-                    hint.feature_type
-                    if include_binding_hints and hint is not None
-                    else None
+                    hint.feature_type if include_binding_hints and hint is not None else None
                 ),
                 feature_label_hint=(
-                    hint.feature_label
-                    if include_binding_hints and hint is not None
-                    else None
+                    hint.feature_label if include_binding_hints and hint is not None else None
                 ),
                 binding_confidence_hint=(
-                    hint.binding_confidence
-                    if include_binding_hints and hint is not None
-                    else None
+                    hint.binding_confidence if include_binding_hints and hint is not None else None
                 ),
                 evidence_refs=evidence_refs,
                 sources=sources,
                 extractor_version=extractor_version,
                 binding_basis_hint=(
-                    hint.binding_basis
-                    if include_binding_hints and hint is not None
-                    else None
+                    hint.binding_basis if include_binding_hints and hint is not None else None
                 ),
                 binding_evidence_bbox=(
                     hint.binding_evidence_bbox
@@ -309,6 +329,7 @@ def _build_drawing_observations(
                 normalized_value=_normalized_observation_value(
                     fact.kind,
                     fact.value,
+                    evidence_text=primary.text,
                 ),
             )
             existing = observations.get(observation.id)
@@ -316,8 +337,12 @@ def _build_drawing_observations(
                 existing
             ):
                 observations[observation.id] = observation
-    return _coalesce_cross_source_aliases(
-        tuple(sorted(observations.values(), key=lambda item: item.id))
+    return _assemble_split_dimension_callouts(
+        _coalesce_subsumed_observations(
+            _coalesce_cross_source_aliases(
+                tuple(sorted(observations.values(), key=lambda item: item.id))
+            )
+        )
     )
 
 
@@ -328,9 +353,7 @@ def _region_outcomes(
     observations_by_region: dict[str, list[DrawingObservation]] = {}
     for observation in observations:
         if observation.region_id is not None:
-            observations_by_region.setdefault(observation.region_id, []).append(
-                observation
-            )
+            observations_by_region.setdefault(observation.region_id, []).append(observation)
 
     outcomes: list[DrawingObservationRegionOutcome] = []
     for page in pages:
@@ -344,8 +367,7 @@ def _region_outcomes(
             crops = tuple(
                 crop
                 for crop in page.crops
-                if crop.region_id == region.id
-                or region.id in crop.source_region_ids
+                if crop.region_id == region.id or region.id in crop.source_region_ids
             )
             if not region_observations and crops:
                 shared_region_ids = {
@@ -370,8 +392,29 @@ def _region_outcomes(
                         key=lambda item: item.id,
                     )
                 )
+            if (
+                not region_observations
+                and any(crop.candidate_count > 0 for crop in crops)
+            ):
+                coalesced_observations = {
+                    observation.id: observation
+                    for observation in observations
+                    if observation.attachment_id == page.attachment_id
+                    and observation.page == page.page
+                    and _bbox_containment_match(
+                        observation.normalized_bbox,
+                        region.normalized_bbox,
+                    )
+                }
+                region_observations = tuple(
+                    sorted(
+                        coalesced_observations.values(),
+                        key=lambda item: item.id,
+                    )
+                )
             status, issue_codes = _region_outcome_status(
                 region.semantic_role,
+                region_type=region.region_type,
                 crops=crops,
                 observations=region_observations,
             )
@@ -381,9 +424,7 @@ def _region_outcomes(
                     attachment_id=page.attachment_id,
                     page=page.page,
                     status=status,
-                    observation_ids=tuple(
-                        item.id for item in region_observations
-                    ),
+                    observation_ids=tuple(item.id for item in region_observations),
                     crop_ids=tuple(sorted(crop.id for crop in crops)),
                     issue_codes=issue_codes,
                 )
@@ -399,6 +440,8 @@ def _region_outcomes(
 def _normalized_observation_value(
     kind: DrawingFactKind,
     value: str,
+    *,
+    evidence_text: str,
 ) -> str:
     """Normalize visible notation without adding facts or mechanical meaning."""
 
@@ -414,12 +457,69 @@ def _normalized_observation_value(
             "inches": "in",
             "英寸": "in",
         }.get(stripped.casefold().rstrip("."), stripped)
+    if (
+        kind is DrawingFactKind.DIMENSIONAL_TOLERANCE
+        and re.search(r"[φ⌀Ø]\s*\d", evidence_text, re.IGNORECASE)
+        and re.search(r"[φ⌀Ø]\s*\d", stripped, re.IGNORECASE) is None
+    ):
+        return f"φ{_canonical_dimension_text(stripped)}"
     return stripped
+
+
+def fact_matches_m2_type(
+    kind: DrawingFactKind,
+    value: str,
+    *,
+    evidence_text: str,
+) -> bool:
+    """Reject values whose visible evidence cannot satisfy the declared M2 fact type."""
+
+    visible = evidence_text.strip().casefold().rstrip(".")
+    if visible in {
+        "none",
+        "n/a",
+        "na",
+        "null",
+        "unknown",
+        "not visible",
+        "not specified",
+        "unspecified",
+        "blank",
+        "absent",
+    }:
+        return False
+    if kind is DrawingFactKind.GENERAL_TOLERANCE:
+        combined = f"{value} {evidence_text}"
+        if general_tolerance_row_is_incomplete(value):
+            return False
+        return bool(
+            re.search(r"\d", combined)
+            and (
+                any(token in combined for token in ("<", "≤", "＜", "~", "～", "±", "+/-"))
+                or re.search(r"\b(?:ISO|DIN|GB/?T|IT)\b", combined, re.IGNORECASE) is not None
+            )
+        )
+    if kind in {
+        DrawingFactKind.DIMENSIONAL_TOLERANCE,
+    }:
+        return bool(re.search(r"\d", value) and re.search(r"\d", evidence_text))
+    if kind is DrawingFactKind.SURFACE_ROUGHNESS:
+        return bool(re.search(r"\d", value) and re.search(r"\d", evidence_text))
+    if (
+        kind is DrawingFactKind.PART_NAME
+        and _compact_annotation_text(value) in {"其他", "other"}
+    ):
+        return False
+    return not (
+        kind is DrawingFactKind.TECHNICAL_NOTE
+        and _compact_annotation_text(value) in _NON_FACT_SECTION_LABELS
+    )
 
 
 def _region_outcome_status(
     semantic_role: DrawingLayoutSemanticRole,
     *,
+    region_type: DrawingRegionType,
     crops: tuple[DrawingCropPlan, ...],
     observations: tuple[DrawingObservation, ...],
 ) -> tuple[DrawingObservationRegionStatus, tuple[str, ...]]:
@@ -446,24 +546,27 @@ def _region_outcome_status(
     issues: list[str] = []
     if incomplete:
         issues.extend(
-            f"crop_{status.value}"
-            for status in sorted(incomplete, key=lambda item: item.value)
+            f"crop_{status.value}" for status in sorted(incomplete, key=lambda item: item.value)
         )
         issues.extend(
             sorted(
                 {
                     crop.failure_code
                     for crop in crops
-                    if crop.processing_status in incomplete
-                    and crop.failure_code is not None
+                    if crop.processing_status in incomplete and crop.failure_code is not None
                 }
             )
         )
-    if any(
-        item.normalized_bbox is None or not item.evidence_ref.strip()
-        for item in observations
-    ):
+    if any(item.normalized_bbox is None or not item.evidence_ref.strip() for item in observations):
         issues.append("observation_image_evidence_missing")
+    issues.extend(
+        issue
+        for issue in _region_completeness_issues(
+            region_type,
+            observations,
+        )
+        if issue not in issues
+    )
 
     if observations:
         if issues:
@@ -480,6 +583,48 @@ def _region_outcome_status(
             ("crop_candidates_missing_from_observation_batch",),
         )
     return DrawingObservationRegionStatus.EMPTY, ()
+
+
+def _region_completeness_issues(
+    region_type: DrawingRegionType,
+    observations: tuple[DrawingObservation, ...],
+) -> tuple[str, ...]:
+    if region_type is DrawingRegionType.GENERAL_TOLERANCE and any(
+        observation.kind is DrawingFactKind.GENERAL_TOLERANCE
+        and general_tolerance_row_is_incomplete(observation.value)
+        for observation in observations
+    ):
+        return ("general_tolerance_row_incomplete",)
+    if region_type is DrawingRegionType.TECHNICAL_REQUIREMENTS:
+        line_numbers = {
+            int(match.group(1))
+            for observation in observations
+            if (
+                match := re.match(
+                    r"\s*(\d{1,2})\s*[.、)]",
+                    observation.evidence_text,
+                )
+            )
+        }
+        if (
+            len(line_numbers) >= 2
+            and set(range(min(line_numbers), max(line_numbers) + 1)) != line_numbers
+        ):
+            return ("technical_requirement_numbering_gap",)
+    return ()
+
+
+def general_tolerance_row_is_incomplete(value: str) -> bool:
+    """Return whether a visible tolerance-table row lost its tolerance cell."""
+
+    if not any(token in value for token in ("<", "≤", "＜", "~", "～")):
+        return False
+    if "±" in value or "+/-" in value:
+        return False
+    if "|" in value:
+        _, tolerance = value.rsplit("|", 1)
+        return re.search(r"[+-]?\s*\d", tolerance) is None
+    return re.search(r"\+\s*\d+(?:[.,]\d+)?\s*/\s*-\s*\d", value) is None
 
 
 def _observation_fingerprint(
@@ -666,17 +811,329 @@ def _coalesce_cross_source_aliases(
     return tuple(sorted(merged, key=lambda item: item.id))
 
 
-def _same_observation_alias(
+def _coalesce_subsumed_observations(
+    observations: tuple[DrawingObservation, ...],
+) -> tuple[DrawingObservation, ...]:
+    """Collapse OCR spacing aliases and fragments of the same textual annotation."""
+
+    clusters: list[list[DrawingObservation]] = []
+    for observation in sorted(
+        observations,
+        key=lambda item: (-len(_compact_annotation_text(item.value)), item.id),
+    ):
+        cluster = next(
+            (
+                candidate_cluster
+                for candidate_cluster in clusters
+                if any(
+                    _same_subsumed_annotation(candidate, observation)
+                    for candidate in candidate_cluster
+                )
+            ),
+            None,
+        )
+        if cluster is None:
+            clusters.append([observation])
+        else:
+            cluster.append(observation)
+    merged = tuple(_merge_subsumed_cluster(cluster) for cluster in clusters)
+    return tuple(sorted(merged, key=lambda item: item.id))
+
+
+def _merge_subsumed_cluster(
+    observations: list[DrawingObservation],
+) -> DrawingObservation:
+    merged = observations[0]
+    for observation in observations[1:]:
+        merged = _merge_subsumed_observations(
+            merged,
+            observation,
+        )
+    return merged
+
+
+def _same_subsumed_annotation(
     left: DrawingObservation,
     right: DrawingObservation,
 ) -> bool:
     if (
         left.kind is not right.kind
-        or _normalized(left.value) != _normalized(right.value)
+        or left.kind not in _TEXTUAL_SUBSUMPTION_FACTS
         or left.attachment_id != right.attachment_id
         or left.page != right.page
-        or not set(left.sources).isdisjoint(right.sources)
-        or not _bbox_alias_match(left.normalized_bbox, right.normalized_bbox)
+        or not _bbox_text_annotation_match(
+            left.normalized_bbox,
+            right.normalized_bbox,
+        )
+    ):
+        return False
+    left_text = _compact_annotation_text(left.value)
+    right_text = _compact_annotation_text(right.value)
+    shorter, longer = sorted((left_text, right_text), key=len)
+    return len(shorter) >= 4 and shorter in longer
+
+
+def _merge_subsumed_observations(
+    left: DrawingObservation,
+    right: DrawingObservation,
+) -> DrawingObservation:
+    primary = max(
+        (left, right),
+        key=lambda item: (
+            len(_compact_annotation_text(item.value)),
+            _observation_priority(item),
+        ),
+    )
+    evidence_refs = tuple(sorted({*left.evidence_refs, *right.evidence_refs}))
+    return replace(
+        primary,
+        id=_observation_id(primary.kind, primary.value, evidence_refs),
+        source_confidence=primary.source_confidence,
+        evidence_refs=evidence_refs,
+        sources=tuple(sorted({*left.sources, *right.sources})),
+    )
+
+
+def _compact_annotation_text(value: str) -> str:
+    return re.sub(r"[\s,，。.;；:：、]+", "", value.casefold())
+
+
+def _assemble_split_dimension_callouts(
+    observations: tuple[DrawingObservation, ...],
+) -> tuple[DrawingObservation, ...]:
+    """Rejoin a nominal and its stacked deviations into one physical annotation."""
+
+    consumed: set[str] = set()
+    assembled: list[DrawingObservation] = []
+    for nominal in (
+        observation for observation in observations if _is_dimension_nominal(observation)
+    ):
+        if nominal.id in consumed:
+            continue
+        deviations = tuple(
+            sorted(
+                (
+                    candidate
+                    for candidate in observations
+                    if candidate.id not in consumed
+                    and candidate.id != nominal.id
+                    and _is_nearby_deviation(nominal, candidate)
+                ),
+                key=lambda item: (
+                    item.normalized_bbox[1] if item.normalized_bbox is not None else 0,
+                    item.id,
+                ),
+            )
+        )
+        selected_deviations: tuple[DrawingObservation, ...]
+        if len(deviations) == 1 and _is_symmetric_deviation(deviations[0].value):
+            selected_deviations = deviations
+            suffix = deviations[0].value.strip()
+        elif len(deviations) == 2 and _is_valid_stacked_deviation_pair(
+            deviations[0].value,
+            deviations[1].value,
+        ):
+            selected_deviations = deviations
+            suffix = f"{deviations[0].value.strip()}/{deviations[1].value.strip()}"
+        else:
+            continue
+        value = f"{_canonical_nominal_text(nominal)} {suffix}"
+        evidence_refs = tuple(
+            sorted(
+                {
+                    *nominal.evidence_refs,
+                    *(
+                        evidence_ref
+                        for deviation in selected_deviations
+                        for evidence_ref in deviation.evidence_refs
+                    ),
+                }
+            )
+        )
+        annotation_bbox = _union_observation_bboxes((nominal, *selected_deviations))
+        annotation_evidence_ref = _region_evidence_ref(
+            nominal.evidence_ref,
+            annotation_bbox,
+        )
+        evidence_refs = tuple(sorted({annotation_evidence_ref, *evidence_refs}))
+        assembled.append(
+            replace(
+                nominal,
+                id=_observation_id(nominal.kind, value, evidence_refs),
+                value=value,
+                evidence_ref=annotation_evidence_ref,
+                evidence_text=" | ".join(
+                    (
+                        nominal.evidence_text.strip(),
+                        *(deviation.evidence_text.strip() for deviation in selected_deviations),
+                    )
+                ),
+                normalized_bbox=annotation_bbox,
+                source_confidence=min(
+                    (
+                        nominal.source_confidence,
+                        *(deviation.source_confidence for deviation in selected_deviations),
+                    )
+                ),
+                evidence_refs=evidence_refs,
+                sources=tuple(
+                    sorted(
+                        {
+                            *nominal.sources,
+                            *(
+                                source
+                                for deviation in selected_deviations
+                                for source in deviation.sources
+                            ),
+                        }
+                    )
+                ),
+                normalized_value=value,
+            )
+        )
+        consumed.update(
+            {
+                nominal.id,
+                *(deviation.id for deviation in selected_deviations),
+            }
+        )
+    assembled.extend(observation for observation in observations if observation.id not in consumed)
+    return tuple(sorted(assembled, key=lambda item: item.id))
+
+
+def _is_dimension_nominal(observation: DrawingObservation) -> bool:
+    value = observation.value.strip()
+    return (
+        observation.kind is DrawingFactKind.DIMENSIONAL_TOLERANCE
+        and observation.region_id is not None
+        and observation.normalized_bbox is not None
+        and bool(
+            re.fullmatch(
+                r"(?:[φ⌀ØRr]\s*)?(?!0(?:[.,]0+)?$)\d+(?:[.,]\d+)?",
+                value,
+            )
+        )
+    )
+
+
+def _is_nearby_deviation(
+    nominal: DrawingObservation,
+    candidate: DrawingObservation,
+) -> bool:
+    if (
+        nominal.region_id is None
+        or candidate.kind is not DrawingFactKind.DIMENSIONAL_TOLERANCE
+        or candidate.attachment_id != nominal.attachment_id
+        or candidate.page != nominal.page
+        or candidate.region_id != nominal.region_id
+        or candidate.normalized_bbox is None
+        or nominal.normalized_bbox is None
+        or re.fullmatch(
+            r"(?:±|[+-])?(?:\d+(?:[.,]\d+)?|[.,]\d+)",
+            candidate.value.strip(),
+        )
+        is None
+    ):
+        return False
+    nominal_right = nominal.normalized_bbox[0] + nominal.normalized_bbox[2]
+    candidate_center_y = candidate.normalized_bbox[1] + candidate.normalized_bbox[3] / 2
+    nominal_center_y = nominal.normalized_bbox[1] + nominal.normalized_bbox[3] / 2
+    horizontal_gap = candidate.normalized_bbox[0] - nominal_right
+    return -0.01 <= horizontal_gap <= 0.04 and abs(candidate_center_y - nominal_center_y) <= max(
+        0.035, nominal.normalized_bbox[3] * 1.25
+    )
+
+
+def _union_observation_bboxes(
+    observations: tuple[DrawingObservation, ...],
+) -> tuple[float, float, float, float]:
+    boxes = tuple(item.normalized_bbox for item in observations if item.normalized_bbox is not None)
+    if not boxes:
+        raise ValueError("Dimension assembly requires bounded visual evidence.")
+    left = min(box[0] for box in boxes)
+    top = min(box[1] for box in boxes)
+    right = max(box[0] + box[2] for box in boxes)
+    bottom = max(box[1] + box[3] for box in boxes)
+    return left, top, right - left, bottom - top
+
+
+def _region_evidence_ref(
+    evidence_ref: str,
+    bbox: tuple[float, float, float, float],
+) -> str:
+    match = re.fullmatch(
+        r"(drawing:[0-9a-f]{64}:page:\d+):(?:region:[^:]+|line:\d+)",
+        evidence_ref,
+    )
+    if match is None:
+        return evidence_ref
+    locator = ",".join(f"{value:.6f}".rstrip("0").rstrip(".") for value in bbox)
+    return f"{match.group(1)}:region:{locator}"
+
+
+def _is_symmetric_deviation(value: str) -> bool:
+    return (
+        re.fullmatch(
+            r"±(?:\d+(?:[.,]\d+)?|[.,]\d+)",
+            value.strip(),
+        )
+        is not None
+    )
+
+
+def _is_valid_stacked_deviation_pair(
+    upper: str,
+    lower: str,
+) -> bool:
+    try:
+        upper_value = float(upper.strip().replace(",", "."))
+        lower_value = float(lower.strip().replace(",", "."))
+    except ValueError:
+        return False
+    return upper_value >= 0 and lower_value <= 0
+
+
+def _canonical_nominal_text(observation: DrawingObservation) -> str:
+    value = _canonical_dimension_text(observation.value)
+    if re.search(r"[φ⌀Ø]", observation.evidence_text, re.IGNORECASE):
+        return value if re.match(r"φ", value, re.IGNORECASE) else f"φ{value}"
+    if re.search(r"(?<![A-Za-z])R\s*\d", observation.evidence_text):
+        return value if re.match(r"R", value, re.IGNORECASE) else f"R{value}"
+    return value
+
+
+def _canonical_dimension_text(value: str) -> str:
+    return re.sub(r"[⌀Ø]", "φ", value.strip())
+
+
+def _same_observation_alias(
+    left: DrawingObservation,
+    right: DrawingObservation,
+) -> bool:
+    same_sources = not set(left.sources).isdisjoint(right.sources)
+    if (
+        left.kind is not right.kind
+        or _normalized(left.normalized_value or left.value)
+        != _normalized(right.normalized_value or right.value)
+        or left.attachment_id != right.attachment_id
+        or left.page != right.page
+        or (
+            not (
+                _bbox_strict_alias_match(
+                    left.normalized_bbox,
+                    right.normalized_bbox,
+                )
+                or _bbox_containment_match(
+                    left.normalized_bbox,
+                    right.normalized_bbox,
+                )
+            )
+            if same_sources
+            else not _bbox_alias_match(
+                left.normalized_bbox,
+                right.normalized_bbox,
+            )
+        )
     ):
         return False
     if (
@@ -687,11 +1144,7 @@ def _same_observation_alias(
         return False
     left_binding = _binding_hint_signature(left)
     right_binding = _binding_hint_signature(right)
-    return not (
-        any(left_binding)
-        and any(right_binding)
-        and left_binding != right_binding
-    )
+    return not (any(left_binding) and any(right_binding) and left_binding != right_binding)
 
 
 def _binding_hint_signature(
@@ -753,11 +1206,7 @@ def _primary_evidence(
 
 def _normalized(value: str) -> str:
     normalized = (
-        value.casefold()
-        .replace("×", "x")
-        .replace("，", ",")
-        .replace("–", "-")
-        .replace("−", "-")
+        value.casefold().replace("×", "x").replace("，", ",").replace("–", "-").replace("−", "-")
     )
     return " ".join(normalized.split())
 
@@ -766,8 +1215,10 @@ def _bbox_close(
     left: tuple[float, float, float, float] | None,
     right: tuple[float, float, float, float] | None,
 ) -> bool:
-    return left is not None and right is not None and all(
-        abs(a - b) <= 0.015 for a, b in zip(left, right, strict=True)
+    return (
+        left is not None
+        and right is not None
+        and all(abs(a - b) <= 0.015 for a, b in zip(left, right, strict=True))
     )
 
 
@@ -775,8 +1226,22 @@ def _bbox_alias_match(
     left: tuple[float, float, float, float] | None,
     right: tuple[float, float, float, float] | None,
 ) -> bool:
+    return _bbox_iou(left, right) >= 0.6
+
+
+def _bbox_strict_alias_match(
+    left: tuple[float, float, float, float] | None,
+    right: tuple[float, float, float, float] | None,
+) -> bool:
+    return _bbox_iou(left, right) >= 0.8
+
+
+def _bbox_iou(
+    left: tuple[float, float, float, float] | None,
+    right: tuple[float, float, float, float] | None,
+) -> float:
     if left is None or right is None:
-        return False
+        return 0
     left_right = left[0] + left[2]
     left_bottom = left[1] + left[3]
     right_right = right[0] + right[2]
@@ -791,7 +1256,48 @@ def _bbox_alias_match(
     )
     intersection = intersection_width * intersection_height
     union = left[2] * left[3] + right[2] * right[3] - intersection
-    return union > 0 and intersection / union >= 0.6
+    return intersection / union if union > 0 else 0
+
+
+def _bbox_containment_match(
+    left: tuple[float, float, float, float] | None,
+    right: tuple[float, float, float, float] | None,
+) -> bool:
+    if left is None or right is None:
+        return False
+    left_right = left[0] + left[2]
+    left_bottom = left[1] + left[3]
+    right_right = right[0] + right[2]
+    right_bottom = right[1] + right[3]
+    intersection = max(
+        0.0,
+        min(left_right, right_right) - max(left[0], right[0]),
+    ) * max(
+        0.0,
+        min(left_bottom, right_bottom) - max(left[1], right[1]),
+    )
+    smaller = min(left[2] * left[3], right[2] * right[3])
+    return smaller > 0 and intersection / smaller >= 0.70
+
+
+def _bbox_text_annotation_match(
+    left: tuple[float, float, float, float] | None,
+    right: tuple[float, float, float, float] | None,
+) -> bool:
+    if _bbox_containment_match(left, right):
+        return True
+    if left is None or right is None:
+        return False
+    left_center_y = left[1] + left[3] / 2
+    right_center_y = right[1] + right[3] / 2
+    horizontal_overlap = max(
+        0.0,
+        min(left[0] + left[2], right[0] + right[2]) - max(left[0], right[0]),
+    )
+    return (
+        abs(left_center_y - right_center_y) <= max(left[3], right[3]) * 0.8
+        and horizontal_overlap / min(left[2], right[2]) >= 0.5
+    )
 
 
 def _contains(

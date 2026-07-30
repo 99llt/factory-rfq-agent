@@ -14,6 +14,7 @@ import {
   drawingIrExtractionRuns,
   drawingIrLayoutStatistics,
   drawingIrM2RegionResults,
+  drawingIrM3Summary,
   drawingIrRows,
   percent,
 } from "./drawing-ir-model";
@@ -171,9 +172,11 @@ function Confidence({
 function ObservationCard({
   row,
   onEvidence,
+  onBindingEvidence,
 }: {
   row: DrawingIrRow;
   onEvidence: (row: DrawingIrRow) => void;
+  onBindingEvidence: (row: DrawingIrRow) => void;
 }) {
   return <article className={styles.observation}>
     <header>
@@ -183,6 +186,9 @@ function ObservationCard({
       </div>
       <div className={styles.confidences}>
         <Confidence label="文字识别" value={row.sourceConfidence} tone="source" />
+        {row.m3Evaluated && row.bindingStatus === "bound"
+          ? <Confidence label="绑定置信" value={row.bindingConfidence} tone="binding" />
+          : null}
       </div>
     </header>
     <div className={styles.bindingLine}>
@@ -190,6 +196,23 @@ function ObservationCard({
       <strong>规范值：{row.normalizedValue}</strong>
       <small>{REGION_LABELS[row.regionType] ?? row.regionType} · 第 {row.page} 页 · {row.source}</small>
     </div>
+    {row.m3Evaluated
+      ? <div className={styles.bindingLine} data-binding={row.bindingStatus}>
+          <span className={`${styles.status} ${styles[row.bindingStatus]}`}>
+            {row.bindingStatus === "bound" ? "已绑定" : "未绑定"}
+          </span>
+          <strong>
+            {row.bindingStatus === "bound"
+              ? `已绑定到：${row.viewLabel ? `${row.viewLabel} · ` : ""}${row.featureLabel}`
+              : "未绑定：当前图纸证据不足以确定唯一所属特征"}
+          </strong>
+          {row.bindingEvidenceReference
+            ? <button type="button" onClick={() => onBindingEvidence(row)}>
+                查看绑定证据
+              </button>
+            : null}
+        </div>
+      : null}
     <p className={styles.evidenceText}>图纸原文：{row.evidenceText}</p>
     <footer>
       <span>提取器：{row.extractorVersion} · 规范化：{row.normalizationVersion}</span>
@@ -292,7 +315,11 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
     }
   };
 
-  const showEvidence = async (row: DrawingIrRow) => {
+  const showEvidenceReference = async (
+    row: DrawingIrRow,
+    evidenceReference: string,
+    failureMessage: string,
+  ) => {
     if (!token || !revision) return;
     setBusy(true);
     setError("");
@@ -300,18 +327,34 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       const blob = await gateway.fetchDrawingEvidenceImage(token, {
         messageId: revision.messageId,
         analysisRevisionId: revision.id,
-        evidenceReference: row.evidenceReference,
+        evidenceReference,
         mode: "crop",
       });
       if (evidenceUrl) URL.revokeObjectURL(evidenceUrl);
       setEvidenceUrl(URL.createObjectURL(blob));
       setEvidenceRow(row);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "图片证据加载失败。");
+      setError(cause instanceof Error ? cause.message : failureMessage);
     } finally {
       setBusy(false);
     }
   };
+
+  const showEvidence = (row: DrawingIrRow) => showEvidenceReference(
+    row,
+    row.evidenceReference,
+    "图片证据加载失败。",
+  );
+
+  const showBindingEvidence = (row: DrawingIrRow) => (
+    row.bindingEvidenceReference
+      ? showEvidenceReference(
+        row,
+        row.bindingEvidenceReference,
+        "绑定证据加载失败。",
+      )
+      : Promise.resolve()
+  );
 
   const showLayout = async (page: DrawingPagePlan) => {
     if (!token || !revision) return;
@@ -377,6 +420,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
   const ir = report?.drawing_ir ?? null;
   const rows = report ? drawingIrRows(report) : [];
   const m2RegionResults = report ? drawingIrM2RegionResults(report) : [];
+  const m3Summary = report ? drawingIrM3Summary(report) : null;
   const extractionRuns = report ? drawingIrExtractionRuns(report) : [];
   const layoutStatistics = layoutPage
     ? drawingIrLayoutStatistics(layoutPage)
@@ -586,6 +630,41 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
       <section className={styles.extractionRuns}>
         <header>
           <div>
+            <span>M3 标注—特征绑定</span>
+            <h2>已有图纸事实分别属于哪个视图和物理特征</h2>
+          </div>
+          <small>
+            稳定指纹 {m3Summary?.fingerprint.slice(0, 12) || "未运行"}
+          </small>
+        </header>
+        <aside
+          data-verdict={
+            m3Summary?.completed
+              ? "passed"
+              : "blocked"
+          }
+        >
+          <strong>
+            {!m3Summary?.available
+              ? "旧报告没有 M3 运行结果。"
+              : m3Summary.completed
+              ? "M3 已执行，等待人工验收。"
+              : `M3 未完成：${m3Summary.issueCodes.join("、") || "绑定链路执行失败"}。`}
+          </strong>
+          {m3Summary?.available
+            ? <p>
+                共 {m3Summary.observationCount} 条事实：
+                已绑定 {m3Summary.boundCount} 条，
+                未绑定 {m3Summary.unboundCount + m3Summary.ambiguousCount} 条。
+                未绑定是允许的明确结论，不会被系统猜成某个特征。
+              </p>
+            : null}
+        </aside>
+      </section>
+
+      <section className={styles.extractionRuns}>
+        <header>
+          <div>
             <span>M2 区域识别路由</span>
             <h2>每个区域用了什么方法、花了多久</h2>
           </div>
@@ -642,6 +721,7 @@ export function DrawingIrValidation({ apiBaseUrl }: { apiBaseUrl: string }) {
           key={row.id}
           row={row}
           onEvidence={(item) => void showEvidence(item)}
+          onBindingEvidence={(item) => void showBindingEvidence(item)}
         />)}
       </section>
     </> : null}

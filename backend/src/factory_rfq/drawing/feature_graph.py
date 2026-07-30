@@ -204,6 +204,23 @@ def _m3_binding_decision(
             None,
         )
     hint = hints[0]
+    if hint.status is DrawingBindingStatus.AMBIGUOUS:
+        view_region = (
+            valid_view_regions.get(hint.view_region_id)
+            if hint.view_region_id is not None
+            else None
+        )
+        return (
+            None,
+            "未绑定特征",
+            observation.page,
+            DrawingFeatureType.UNKNOWN_FEATURE,
+            DrawingBindingStatus.AMBIGUOUS,
+            round(min(hint.confidence, 0.81), 4),
+            ("m3_spatial_view_binding", "feature_identity_unconfirmed"),
+            hint.view_region_id if view_region is not None else None,
+            hint.evidence_bbox,
+        )
     if hint.status is not DrawingBindingStatus.BOUND:
         return (
             None,

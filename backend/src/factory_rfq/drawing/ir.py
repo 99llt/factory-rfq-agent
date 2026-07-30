@@ -508,6 +508,7 @@ class DrawingExtractionHint:
     feature_label: str | None = None
     binding_confidence: float | None = None
     binding_basis: str | None = None
+    feature_bbox: NormalizedBbox | None = None
     binding_evidence_bbox: NormalizedBbox | None = None
 
     def __post_init__(self) -> None:
@@ -522,6 +523,8 @@ class DrawingExtractionHint:
             raise ValueError("Drawing extraction binding confidence must be normalized.")
         if self.binding_basis is not None and not self.binding_basis.strip():
             raise ValueError("Drawing extraction binding basis cannot be empty.")
+        if self.feature_bbox is not None:
+            _validate_bbox(self.feature_bbox)
         if self.binding_evidence_bbox is not None:
             _validate_bbox(self.binding_evidence_bbox)
 

@@ -55,6 +55,8 @@ from factory_rfq.drawing.observations import (
 )
 from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.vision import (
+    DrawingM3BindingCompletion,
+    DrawingM3BindingRequest,
     DrawingOmissionRegion,
     DrawingVisionApiProfile,
     DrawingVisionCandidate,
@@ -277,6 +279,25 @@ class _EmptyVision:
     def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
         self.images.append(image)
         return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _ActiveM3Vision(_EmptyVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.images.append(image)
+        if image.extraction_mode in {
+            DrawingVisionExtractionMode.LAYOUT_SCOUT,
+            DrawingVisionExtractionMode.LAYOUT_REPAIR,
+        }:
+            return _valid_m1_layout_completion()
+        return DrawingVisionCompletion(model_id="vision-v1", candidates=())
+
+
+class _NoopM3TextModel:
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        return DrawingM3BindingCompletion(
+            model_id="text-v1",
+            bindings=(),
+        )
 
 
 def _valid_m1_layout_completion() -> DrawingVisionCompletion:
@@ -7295,7 +7316,101 @@ class DrawingIrPipelineTests(unittest.TestCase):
 
         self.assertEqual(vision.calls, 0)
         self.assertTrue(any(issue.code == "drawing_page_unreadable" for issue in result.issues))
+        self.assertTrue(
+            any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
+        )
+        self.assertEqual(result.facts, ())
         self.assertIsNotNone(result.drawing_ir)
+
+    def test_active_mode_projects_only_after_complete_m3_regional_gate(self) -> None:
+        baseline = replace(
+            _report_with_thread_facts(),
+            facts=(),
+            technical_status=DrawingTechnicalStatus.UNCERTAIN,
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1400,
+            height=900,
+        )
+        vision = _ActiveM3Vision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(baseline),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            m3_model=_NoopM3TextModel(),
+            enable_m3=True,
+            ir_mode=DrawingIrMode.ACTIVE,
+        ).process(
+            _task(),
+            report_id="report-active-m3-complete",
+            completed_at=NOW,
+        )
+
+        assert result.drawing_ir is not None
+        assert result.drawing_ir.binding_evaluation is not None
+        self.assertEqual(
+            result.drawing_ir.binding_evaluation.status,
+            DrawingBindingEvaluationStatus.COMPLETED,
+        )
+        self.assertFalse(
+            any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
+        )
+        self.assertTrue(
+            all(
+                crop.processing_status
+                is not DrawingCropProcessingStatus.PLANNED
+                for crop in result.drawing_ir.pages[0].crops
+            )
+        )
+
+    def test_active_m3_blocks_low_resolution_page_without_model_calls(self) -> None:
+        image = Image.new("RGB", (400, 300), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(20, 380, 30):
+            draw.line((x, 10, x, 290), fill="black", width=2)
+        for y in range(20, 280, 25):
+            draw.line((10, y, 390, y), fill="black", width=2)
+        output = BytesIO()
+        image.save(output, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=output.getvalue(),
+            width=400,
+            height=300,
+        )
+        vision = _StaticVision()
+
+        result = EvidenceVerifiedDrawingPackageProcessor(
+            deterministic=_StaticProcessor(_report_with_thread_facts()),
+            renderer=_StaticRenderer(page),
+            vision=vision,
+            m3_model=_NoopM3TextModel(),
+            enable_m3=True,
+            ir_mode=DrawingIrMode.ACTIVE,
+        ).process(
+            _task(),
+            report_id="report-active-m3-low-resolution",
+            completed_at=NOW,
+        )
+
+        self.assertEqual(vision.calls, 0)
+        self.assertEqual(result.facts, ())
+        self.assertTrue(
+            any(
+                issue.code == "drawing_page_quality_insufficient"
+                for issue in result.issues
+            )
+        )
+        self.assertTrue(
+            any(issue.code == "drawing_m3_handoff_blocked" for issue in result.issues)
+        )
 
     def test_shadow_mode_records_unreadable_quality_without_changing_legacy_flow(
         self,

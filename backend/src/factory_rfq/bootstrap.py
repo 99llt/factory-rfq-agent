@@ -832,18 +832,20 @@ def build_runtime(settings: AppSettings | None = None) -> Runtime:
             cad=OcpStepAdapter(files=file_archive),
         )
         if resolved.drawing_vision_api_key:
+            drawing_model = OpenAICompatibleDrawingVisionModel(
+                config=DrawingVisionConfig(
+                    api_key=resolved.drawing_vision_api_key,
+                    base_url=resolved.drawing_vision_base_url,
+                    model_id=resolved.drawing_vision_model,
+                    api_profile=resolved.drawing_vision_api_profile,
+                ),
+                usage_recorder=model_usage_store,
+            )
             drawing_processor = EvidenceVerifiedDrawingPackageProcessor(
                 deterministic=drawing_processor,
                 renderer=PdfiumDrawingPageRenderer(files=file_archive),
-                vision=OpenAICompatibleDrawingVisionModel(
-                    config=DrawingVisionConfig(
-                        api_key=resolved.drawing_vision_api_key,
-                        base_url=resolved.drawing_vision_base_url,
-                        model_id=resolved.drawing_vision_model,
-                        api_profile=resolved.drawing_vision_api_profile,
-                    ),
-                    usage_recorder=model_usage_store,
-                ),
+                vision=drawing_model,
+                m3_model=drawing_model,
                 approved_cohorts=approved_drawing_cohorts,
                 max_pages_per_task=resolved.drawing_vision_max_pages_per_task,
                 max_rechecks_per_task=resolved.drawing_vision_max_rechecks_per_task,

@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
+from io import BytesIO
+
+from PIL import Image, ImageDraw
 
 from factory_rfq.drawing.feature_graph import (
     build_feature_graph,
@@ -11,9 +14,13 @@ from factory_rfq.drawing.feature_graph import (
 from factory_rfq.drawing.ir import (
     DrawingBindingEvaluationStatus,
     DrawingBindingStatus,
+    DrawingCropProcessingStatus,
+    DrawingExtractionHint,
     DrawingFeatureBindingHint,
     DrawingFeatureType,
     DrawingObservation,
+    DrawingObservationRegionOutcome,
+    DrawingObservationRegionStatus,
     DrawingObservationSource,
     DrawingRegionType,
     DrawingRelationType,
@@ -22,19 +29,40 @@ from factory_rfq.drawing.model import DrawingFactKind
 from factory_rfq.drawing.page_planning import plan_drawing_page
 from factory_rfq.drawing.semantic_graph import build_semantic_graph
 from factory_rfq.drawing.vision import (
+    DrawingM3BindingCompletion,
+    DrawingM3BindingRequest,
     DrawingM3ObservationSummary,
     DrawingM3ViewSummary,
+    DrawingOmissionRegion,
     DrawingVisionApiProfile,
+    DrawingVisionCandidate,
     DrawingVisionCompletion,
     DrawingVisionConfig,
     DrawingVisionExtractionMode,
     DrawingVisionFeatureBinding,
+    DrawingVisionProviderError,
+    DrawingVisionSemanticRole,
     OpenAICompatibleDrawingVisionModel,
     RenderedDrawingPage,
     VisionHttpRequest,
     VisionHttpResponse,
+    _process_m3_page_omission_audit,
+    _require_m3_manufacturing_handoff,
     run_m3_feature_binding,
 )
+
+
+def _png() -> bytes:
+    output = BytesIO()
+    image = Image.new("RGB", (1200, 800), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((40, 40, 1160, 760), outline="black", width=3)
+    for x in range(120, 1120, 160):
+        draw.line((x, 80, x, 720), fill="black", width=2)
+    for y in range(120, 700, 120):
+        draw.line((80, y, 1120, y), fill="black", width=2)
+    image.save(output, format="PNG")
+    return output.getvalue()
 
 
 def _observation(
@@ -59,7 +87,295 @@ def _observation(
     )
 
 
+def _ambiguous_view_plan(page: RenderedDrawingPage):
+    plan = plan_drawing_page(page)
+    first_view = next(
+        region
+        for region in plan.regions
+        if region.region_type is DrawingRegionType.DRAWING_VIEW
+    )
+    second_view = replace(
+        first_view,
+        id="region-overlapping-view",
+        label="重叠视图",
+        normalized_bbox=(0.1, 0.1, 0.7, 0.7),
+    )
+    return replace(plan, regions=(*plan.regions, second_view))
+
+
+def _geometry_hint(observation: DrawingObservation) -> DrawingExtractionHint:
+    assert observation.normalized_bbox is not None
+    return DrawingExtractionHint(
+        attachment_id=observation.attachment_id,
+        page=observation.page,
+        kind=observation.kind,
+        value=observation.value,
+        normalized_bbox=observation.normalized_bbox,
+        region_id=observation.region_id,
+        region_type=observation.region_type,
+        feature_type=DrawingFeatureType.BORE,
+        feature_label="中心孔",
+        feature_bbox=observation.normalized_bbox,
+        binding_confidence=0.93,
+        binding_basis="extension_lines",
+        binding_evidence_bbox=observation.normalized_bbox,
+    )
+
+
 class DrawingM3BindingTests(unittest.TestCase):
+    def test_m3_final_omission_audit_uses_low_resolution_page_and_finishes(
+        self,
+    ) -> None:
+        image = Image.new("RGB", (2400, 1600), "white")
+        draw = ImageDraw.Draw(image)
+        for x in range(120, 2280, 180):
+            draw.line((x, 100, x, 1500), fill="black", width=3)
+        for y in range(120, 1480, 140):
+            draw.line((80, y, 2320, y), fill="black", width=3)
+        output = BytesIO()
+        image.save(output, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=output.getvalue(),
+            width=2400,
+            height=1600,
+        )
+        model = _EmptyOmissionAuditVision()
+
+        _, _, _, hints, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(hints, ())
+        self.assertEqual(
+            plan.omission_audit_status,
+            DrawingCropProcessingStatus.EMPTY,
+        )
+        self.assertEqual(len(model.pages), 1)
+        self.assertEqual(
+            model.pages[0].extraction_mode,
+            DrawingVisionExtractionMode.FACT_OMISSION_AUDIT,
+        )
+        self.assertLessEqual(model.pages[0].width, 1200)
+        self.assertLessEqual(model.pages[0].height, 900)
+
+    def test_m3_final_omission_audit_rereads_only_reported_local_region(
+        self,
+    ) -> None:
+        image = Image.new("RGB", (2400, 1600), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((100, 100, 2300, 1500), outline="black", width=4)
+        draw.text((1000, 760), "C0.5", fill="black")
+        output = BytesIO()
+        image.save(output, format="PNG")
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=output.getvalue(),
+            width=2400,
+            height=1600,
+        )
+        model = _OneOmissionAuditVision()
+
+        facts, _, _, hints, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(
+            [item.extraction_mode for item in model.pages],
+            [
+                DrawingVisionExtractionMode.FACT_OMISSION_AUDIT,
+                DrawingVisionExtractionMode.OMISSION_REGION_EXTRACTION,
+            ],
+        )
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(len(hints), 1)
+        self.assertEqual(
+            plan.omission_audit_status,
+            DrawingCropProcessingStatus.PROCESSED,
+        )
+
+    def test_m3_final_omission_audit_blocks_when_reported_region_stays_empty(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1200,
+            height=800,
+        )
+        model = _EmptyTargetOmissionAuditVision()
+
+        _, _, _, hints, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(hints, ())
+        self.assertEqual(
+            plan.omission_audit_status,
+            DrawingCropProcessingStatus.FAILED,
+        )
+        self.assertEqual(
+            plan.omission_audit_failure_code,
+            "m3_omission_target_empty_after_reread",
+        )
+        self.assertEqual(len(model.pages), 3)
+
+    def test_m3_final_omission_audit_rejects_more_than_four_suspicious_regions(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1200,
+            height=800,
+        )
+        model = _TooManyOmissionRegionsVision()
+
+        _, _, _, hints, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(hints, ())
+        self.assertEqual(
+            plan.omission_audit_status,
+            DrawingCropProcessingStatus.FAILED,
+        )
+        self.assertEqual(
+            plan.omission_audit_failure_code,
+            "m3_omission_audit_contract_invalid",
+        )
+        self.assertEqual(len(model.pages), 1)
+
+    def test_m3_final_omission_audit_blocks_when_provider_reports_overflow(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1200,
+            height=800,
+        )
+        model = _OverflowOmissionRegionsVision()
+
+        _, _, _, _, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(
+            plan.omission_audit_status,
+            DrawingCropProcessingStatus.FAILED,
+        )
+        self.assertEqual(
+            plan.omission_audit_failure_code,
+            "m3_omission_audit_contract_invalid",
+        )
+
+    def test_m3_final_omission_audit_blocks_rejected_region_contract(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1200,
+            height=800,
+        )
+        model = _RejectedOmissionRegionVision()
+
+        _, _, _, _, plan = _process_m3_page_omission_audit(
+            page=page,
+            plan=plan_drawing_page(page),
+            vision=model,
+            facts=[],
+            issues=[],
+            agreed_fields=set(),
+            heartbeat=None,
+        )
+
+        self.assertEqual(
+            plan.omission_audit_status,
+            DrawingCropProcessingStatus.FAILED,
+        )
+        self.assertEqual(
+            plan.omission_audit_failure_code,
+            "m3_omission_audit_contract_invalid",
+        )
+
+    def test_provider_requires_explicit_overflow_flag_for_omission_audit(
+        self,
+    ) -> None:
+        model = OpenAICompatibleDrawingVisionModel(
+            config=DrawingVisionConfig(
+                api_key="test-key",
+                base_url="https://vision.invalid/v1",
+                model_id="vision-v1",
+                api_profile=DrawingVisionApiProfile.GENERIC,
+            ),
+            transport=_StaticTransport(
+                {
+                    "candidates": [],
+                    "omission_regions": [],
+                    "instruction_regions": [],
+                }
+            ),
+        )
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=_png(),
+            width=1200,
+            height=800,
+            extraction_mode=DrawingVisionExtractionMode.FACT_OMISSION_AUDIT,
+        )
+
+        with self.assertRaisesRegex(
+            DrawingVisionProviderError,
+            "omitted its overflow flag",
+        ):
+            model.analyze(page)
+
     def test_evidence_backed_hint_binds_existing_fact_without_mutating_m2(self) -> None:
         observation = _observation()
         hint = DrawingFeatureBindingHint(
@@ -140,7 +456,7 @@ class DrawingM3BindingTests(unittest.TestCase):
         self.assertEqual(len(completed.fingerprint), 64)
         self.assertEqual(failed.status, DrawingBindingEvaluationStatus.FAILED)
 
-    def test_visual_adapter_requests_only_binding_for_existing_observation_ids(
+    def test_m3_adapter_sends_structured_text_without_drawing_image(
         self,
     ) -> None:
         response_payload = {
@@ -173,24 +489,21 @@ class DrawingM3BindingTests(unittest.TestCase):
             ),
             transport=transport,
         )
-        page = RenderedDrawingPage(
+        request_data = DrawingM3BindingRequest(
             attachment_id="attachment-1",
             attachment_sha256="a" * 64,
             page=1,
-            png_bytes=b"synthetic-png",
-            width=1200,
-            height=800,
-            extraction_mode=DrawingVisionExtractionMode.FEATURE_BINDING,
-            m3_observation_summaries=(
+            observations=(
                 DrawingM3ObservationSummary(
                     observation_id="observation-bore",
                     kind=DrawingFactKind.DIMENSIONAL_TOLERANCE,
                     value="Ø12.7 0/-0.1",
                     bbox=(0.3, 0.4, 0.1, 0.04),
                     region_id="region-dimensions",
+                    candidate_view_ids=("region-right-view",),
                 ),
             ),
-            m3_view_summaries=(
+            views=(
                 DrawingM3ViewSummary(
                     region_id="region-right-view",
                     label="右视图",
@@ -199,21 +512,23 @@ class DrawingM3BindingTests(unittest.TestCase):
             ),
         )
 
-        completion = model.analyze(page)
+        completion = model.bind(request_data)
 
-        self.assertEqual(completion.candidates, ())
         self.assertEqual(len(completion.bindings), 1)
         self.assertEqual(
             completion.bindings[0].observation_id,
             "observation-bore",
         )
         request = json.loads(transport.requests[0].body)
-        prompt = request["messages"][1]["content"][1]["text"]
+        prompt = request["messages"][1]["content"]
+        self.assertIsInstance(prompt, str)
         self.assertIn("observation-bore", prompt)
         self.assertIn("region-right-view", prompt)
         self.assertIn("must not add, delete or rewrite drawing facts", prompt)
         self.assertIn('"observation_id":"observation-bore"', prompt)
         self.assertNotIn('"{\\"observation_id\\"', prompt)
+        self.assertNotIn("image_url", json.dumps(request))
+        self.assertEqual(request["max_completion_tokens"], 2_000)
 
     def test_m3_runner_sends_each_spatial_fact_once_and_returns_validated_hints(
         self,
@@ -227,27 +542,28 @@ class DrawingM3BindingTests(unittest.TestCase):
             width=1200,
             height=800,
         )
-        plan = plan_drawing_page(page)
-        vision = _BindingVision()
+        plan = _ambiguous_view_plan(page)
+        model = _BindingTextModel()
 
         run = run_m3_feature_binding(
-            pages=(page,),
             plans=(plan,),
             observations=(observation,),
-            vision=vision,
+            model=model,
+            extraction_hints=(_geometry_hint(observation),),
         )
 
         self.assertEqual(run.issue_codes, ())
         self.assertEqual(len(run.hints), 1)
         self.assertEqual(run.hints[0].observation_id, observation.id)
         self.assertEqual(run.hints[0].status, DrawingBindingStatus.BOUND)
-        self.assertEqual(len(vision.pages), 1)
-        self.assertEqual(
-            vision.pages[0].extraction_mode,
-            DrawingVisionExtractionMode.FEATURE_BINDING,
+        self.assertNotEqual(
+            run.hints[0].feature_ref,
+            "model-ref-is-not-authoritative",
         )
+        self.assertEqual(len(run.hints[0].feature_ref or ""), 20)
+        self.assertEqual(len(model.requests), 1)
         self.assertEqual(
-            vision.pages[0].m3_observation_summaries[0].observation_id,
+            model.requests[0].observations[0].observation_id,
             observation.id,
         )
 
@@ -435,7 +751,9 @@ class DrawingM3BindingTests(unittest.TestCase):
 
         self.assertEqual(len(graph.features), 2)
 
-    def test_m3_batches_dense_pages_without_repeating_observation_ids(self) -> None:
+    def test_m3_sends_every_spatial_fact_to_text_model_without_page_images(
+        self,
+    ) -> None:
         observations = tuple(
             _observation(
                 observation_id=f"observation-{index:03d}",
@@ -451,24 +769,317 @@ class DrawingM3BindingTests(unittest.TestCase):
             width=1200,
             height=800,
         )
-        vision = _BindingVision()
+        model = _BindingTextModel()
 
         run = run_m3_feature_binding(
-            pages=(page,),
             plans=(plan_drawing_page(page),),
             observations=observations,
-            vision=vision,
+            model=model,
+        )
+
+        submitted = [
+            item.observation_id
+            for request in model.requests
+            for item in request.observations
+        ]
+        self.assertEqual(len(model.requests), 7)
+        self.assertEqual(len(submitted), 81)
+        self.assertEqual(len(set(submitted)), 81)
+        self.assertFalse(any(hasattr(request, "png_bytes") for request in model.requests))
+        self.assertEqual(len(run.hints), 81)
+
+    def test_m3_does_not_short_circuit_on_legacy_m2_binding_hints(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observation = replace(
+            _observation(),
+            feature_type_hint=DrawingFeatureType.BORE,
+            feature_label_hint="中心孔",
+            binding_confidence_hint=0.93,
+            binding_basis_hint="extension_lines",
+            binding_evidence_bbox=(0.2, 0.2, 0.4, 0.5),
+        )
+        model = _BindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(plan_drawing_page(page),),
+            observations=(observation,),
+            model=model,
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        submitted_json = json.dumps(asdict(model.requests[0].observations[0]))
+        self.assertNotIn("feature_type", submitted_json)
+        self.assertNotIn("binding_basis", submitted_json)
+        self.assertEqual(run.hints[0].status, DrawingBindingStatus.AMBIGUOUS)
+        self.assertIsNone(run.hints[0].feature_type)
+        self.assertIsNone(run.hints[0].feature_label)
+        self.assertIsNone(run.hints[0].binding_basis)
+
+    def test_m3_rejects_model_fabricated_geometry_without_m2_sidecar(self) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observation = _observation()
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=(observation,),
+            model=_FabricatingBindingTextModel(),
+        )
+
+        self.assertNotEqual(run.hints[0].status, DrawingBindingStatus.BOUND)
+        self.assertIn("m3_binding_evidence_mismatch", run.issue_codes)
+
+    def test_m3_ambiguous_result_cannot_replace_observation_evidence_bbox(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observation = _observation()
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=(observation,),
+            model=_FabricatingAmbiguousBindingTextModel(),
+        )
+
+        self.assertEqual(run.hints[0].status, DrawingBindingStatus.AMBIGUOUS)
+        self.assertEqual(
+            run.hints[0].evidence_bbox,
+            observation.normalized_bbox,
+        )
+
+    def test_manufacturing_handoff_requires_completed_m3_evaluation(self) -> None:
+        incomplete = type(
+            "IncompleteDrawingIr",
+            (),
+            {
+                "binding_evaluation": type(
+                    "IncompleteEvaluation",
+                    (),
+                    {"status": DrawingBindingEvaluationStatus.FAILED},
+                )()
+            },
+        )()
+
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "manufacturing handoff is blocked",
+        ):
+            _require_m3_manufacturing_handoff(incomplete)  # type: ignore[arg-type]
+
+    def test_geometry_sidecar_can_locate_view_when_annotation_is_outside_view(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        plan = plan_drawing_page(page)
+        view = next(
+            region
+            for region in plan.regions
+            if region.region_type is DrawingRegionType.DRAWING_VIEW
+        )
+        observation = replace(
+            _observation(),
+            normalized_bbox=(0.95, 0.95, 0.03, 0.02),
+            region_id=None,
+        )
+        feature_bbox = view.normalized_bbox
+        evidence_bbox = (
+            min(feature_bbox[0], observation.normalized_bbox[0]),
+            min(feature_bbox[1], observation.normalized_bbox[1]),
+            max(
+                feature_bbox[0] + feature_bbox[2],
+                observation.normalized_bbox[0] + observation.normalized_bbox[2],
+            )
+            - min(feature_bbox[0], observation.normalized_bbox[0]),
+            max(
+                feature_bbox[1] + feature_bbox[3],
+                observation.normalized_bbox[1] + observation.normalized_bbox[3],
+            )
+            - min(feature_bbox[1], observation.normalized_bbox[1]),
+        )
+        hint = DrawingExtractionHint(
+            attachment_id=observation.attachment_id,
+            page=observation.page,
+            kind=observation.kind,
+            value=observation.value,
+            normalized_bbox=observation.normalized_bbox,
+            feature_type=DrawingFeatureType.BORE,
+            feature_label="中心孔",
+            feature_bbox=feature_bbox,
+            binding_confidence=0.93,
+            binding_basis="leader",
+            binding_evidence_bbox=evidence_bbox,
+        )
+
+        run = run_m3_feature_binding(
+            plans=(plan,),
+            observations=(observation,),
+            model=_BindingTextModel(),
+            extraction_hints=(hint,),
+        )
+
+        self.assertEqual(run.hints[0].status, DrawingBindingStatus.BOUND)
+        self.assertEqual(run.hints[0].view_region_id, view.id)
+
+    def test_m3_final_gate_fails_when_fact_or_omission_audit_is_incomplete(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        plan = replace(
+            plan_drawing_page(page),
+            omission_audit_status=DrawingCropProcessingStatus.FAILED,
+            omission_audit_failure_code="provider_failed",
+        )
+        region = plan.regions[0]
+        outcome = DrawingObservationRegionOutcome(
+            region_id=region.id,
+            attachment_id=region.attachment_id,
+            page=region.page,
+            status=DrawingObservationRegionStatus.NEEDS_REVIEW,
+            issue_codes=("crop_failed",),
+        )
+        observation = _observation()
+
+        run = run_m3_feature_binding(
+            plans=(plan,),
+            observations=(observation,),
+            model=_BindingTextModel(),
+            region_outcomes=(outcome,),
+            unassigned_observation_ids=(observation.id,),
+        )
+
+        self.assertIn("m3_omission_audit_incomplete", run.issue_codes)
+        self.assertIn("m3_region_fact_audit_incomplete", run.issue_codes)
+        self.assertIn("m3_unassigned_observations", run.issue_codes)
+
+    def test_m3_does_not_drop_low_confidence_m2_facts_from_binding_pass(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        high_confidence = _observation(observation_id="observation-high")
+        low_confidence = replace(
+            _observation(observation_id="observation-low"),
+            source_confidence=0.55,
+            technical_status="uncertain",
+        )
+        model = _BindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=(high_confidence, low_confidence),
+            model=model,
         )
 
         submitted = [
             summary.observation_id
-            for submitted_page in vision.pages
-            for summary in submitted_page.m3_observation_summaries
+            for request in model.requests
+            for summary in request.observations
         ]
-        self.assertEqual(len(vision.pages), 3)
-        self.assertEqual(len(submitted), 81)
-        self.assertEqual(len(set(submitted)), 81)
-        self.assertEqual(len(run.hints), 81)
+        self.assertEqual(set(submitted), {high_confidence.id, low_confidence.id})
+        self.assertEqual(len(run.hints), 2)
+
+    def test_m3_splits_an_output_truncated_batch_instead_of_repeating_it(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observations = tuple(
+            _observation(
+                observation_id=f"observation-{index}",
+                value=f"脴{index}",
+            )
+            for index in range(6)
+        )
+        model = _SplitOnThreeBindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=observations,
+            model=model,
+        )
+
+        self.assertEqual(model.batch_sizes, [6, 3, 3])
+        self.assertEqual(len(run.hints), 6)
+        self.assertNotIn("m3_m3_text_output_truncated", run.issue_codes)
+
+    def test_m3_recursively_splits_truncated_batches_down_to_single_facts(
+        self,
+    ) -> None:
+        page = RenderedDrawingPage(
+            attachment_id="attachment-1",
+            attachment_sha256="a" * 64,
+            page=1,
+            png_bytes=b"synthetic-png",
+            width=1200,
+            height=800,
+        )
+        observations = tuple(
+            _observation(
+                observation_id=f"observation-recursive-{index}",
+                value=f"dimension-{index}",
+            )
+            for index in range(5)
+        )
+        model = _SplitOnOneBindingTextModel()
+
+        run = run_m3_feature_binding(
+            plans=(_ambiguous_view_plan(page),),
+            observations=observations,
+            model=model,
+        )
+
+        self.assertEqual(len(run.hints), 5)
+        self.assertEqual(model.batch_sizes[0], 5)
+        self.assertEqual(model.batch_sizes.count(1), 5)
+        self.assertNotIn("m3_m3_text_output_truncated", run.issue_codes)
 
 
 class _StaticTransport:
@@ -502,31 +1113,228 @@ class _StaticTransport:
         )
 
 
-class _BindingVision:
+class _EmptyOmissionAuditVision:
     def __init__(self) -> None:
         self.pages: list[RenderedDrawingPage] = []
 
-    def analyze(self, page: RenderedDrawingPage) -> DrawingVisionCompletion:
-        self.pages.append(page)
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.pages.append(image)
         return DrawingVisionCompletion(
             model_id="vision-v1",
             candidates=(),
+            omission_regions=(),
+        )
+
+
+class _OneOmissionAuditVision(_EmptyOmissionAuditVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.pages.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                omission_regions=(
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.4, 0.4, 0.2, 0.2),
+                        confidence=0.95,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(
+                DrawingVisionCandidate(
+                    kind=DrawingFactKind.TECHNICAL_NOTE,
+                    value="未注倒角 C0.5",
+                    visible_text="C0.5",
+                    page=1,
+                    normalized_bbox=(0.2, 0.2, 0.5, 0.3),
+                    confidence=0.97,
+                    region_type=DrawingRegionType.UNKNOWN,
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                ),
+            ),
+        )
+
+
+class _EmptyTargetOmissionAuditVision(_EmptyOmissionAuditVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.pages.append(image)
+        if image.extraction_mode is DrawingVisionExtractionMode.FACT_OMISSION_AUDIT:
+            return DrawingVisionCompletion(
+                model_id="vision-v1",
+                candidates=(),
+                omission_regions=(
+                    DrawingOmissionRegion(
+                        normalized_bbox=(0.4, 0.4, 0.2, 0.2),
+                        confidence=0.95,
+                        semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                    ),
+                ),
+            )
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(),
+        )
+
+
+class _TooManyOmissionRegionsVision(_EmptyOmissionAuditVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.pages.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(),
+            omission_regions=tuple(
+                DrawingOmissionRegion(
+                    normalized_bbox=(0.05 + index * 0.18, 0.4, 0.08, 0.08),
+                    confidence=0.95,
+                    semantic_role=DrawingVisionSemanticRole.MANUFACTURING_FACT,
+                )
+                for index in range(5)
+            ),
+        )
+
+
+class _OverflowOmissionRegionsVision(_EmptyOmissionAuditVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.pages.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(),
+            omission_regions_overflow=True,
+        )
+
+
+class _RejectedOmissionRegionVision(_EmptyOmissionAuditVision):
+    def analyze(self, image: RenderedDrawingPage) -> DrawingVisionCompletion:
+        self.pages.append(image)
+        return DrawingVisionCompletion(
+            model_id="vision-v1",
+            candidates=(),
+            rejected_omission_region_count=1,
+        )
+
+
+class _BindingTextModel:
+    def __init__(self) -> None:
+        self.requests: list[DrawingM3BindingRequest] = []
+
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        self.requests.append(request)
+        def binding_for(
+            observation: DrawingM3ObservationSummary,
+        ) -> DrawingVisionFeatureBinding:
+            view_region_id = (
+                observation.candidate_view_ids[0]
+                if observation.candidate_view_ids
+                else None
+            )
+            if observation.geometry_evidence and view_region_id is not None:
+                evidence = observation.geometry_evidence[0]
+                return DrawingVisionFeatureBinding(
+                    observation_id=observation.observation_id,
+                    status=DrawingBindingStatus.BOUND,
+                    confidence=0.91,
+                    feature_type=evidence.feature_type,
+                    feature_label=evidence.feature_label,
+                    feature_ref="model-ref-is-not-authoritative",
+                    feature_bbox=evidence.feature_bbox,
+                    view_region_id=view_region_id,
+                    binding_basis=evidence.binding_basis,
+                    evidence_bbox=evidence.evidence_bbox,
+                )
+            return DrawingVisionFeatureBinding(
+                observation_id=observation.observation_id,
+                status=(
+                    DrawingBindingStatus.AMBIGUOUS
+                    if view_region_id is not None
+                    else DrawingBindingStatus.UNBOUND
+                ),
+                confidence=0.72,
+                view_region_id=view_region_id,
+                evidence_bbox=observation.bbox,
+            )
+
+        return DrawingM3BindingCompletion(
+            model_id="vision-v1",
+            bindings=tuple(binding_for(observation) for observation in request.observations),
+        )
+
+
+class _FabricatingBindingTextModel(_BindingTextModel):
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        self.requests.append(request)
+        return DrawingM3BindingCompletion(
+            model_id="vision-v1",
             bindings=tuple(
                 DrawingVisionFeatureBinding(
                     observation_id=observation.observation_id,
                     status=DrawingBindingStatus.BOUND,
-                    confidence=0.91,
+                    confidence=0.99,
                     feature_type=DrawingFeatureType.BORE,
-                    feature_label="中心孔",
-                    feature_ref="feature-1",
+                    feature_label="模型猜测的孔",
+                    feature_ref="fabricated-hole",
                     feature_bbox=(0.2, 0.2, 0.4, 0.5),
-                    view_region_id=page.m3_view_summaries[0].region_id,
+                    view_region_id=(
+                        observation.candidate_view_ids[0]
+                        if observation.candidate_view_ids
+                        else None
+                    ),
                     binding_basis="extension_lines",
                     evidence_bbox=(0.2, 0.2, 0.4, 0.5),
                 )
-                for observation in page.m3_observation_summaries
+                for observation in request.observations
             ),
         )
+
+
+class _FabricatingAmbiguousBindingTextModel(_BindingTextModel):
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        self.requests.append(request)
+        return DrawingM3BindingCompletion(
+            model_id="vision-v1",
+            bindings=tuple(
+                DrawingVisionFeatureBinding(
+                    observation_id=observation.observation_id,
+                    status=DrawingBindingStatus.AMBIGUOUS,
+                    confidence=0.88,
+                    view_region_id=(
+                        observation.candidate_view_ids[0]
+                        if observation.candidate_view_ids
+                        else None
+                    ),
+                    evidence_bbox=(0.0, 0.0, 1.0, 1.0),
+                )
+                for observation in request.observations
+            ),
+        )
+
+
+class _SplitOnThreeBindingTextModel(_BindingTextModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.batch_sizes: list[int] = []
+
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        self.batch_sizes.append(len(request.observations))
+        if len(request.observations) > 3:
+            raise DrawingVisionProviderError(
+                "The M3 response reached its output limit.",
+                failure_code="m3_text_output_truncated",
+            )
+        return super().bind(request)
+
+
+class _SplitOnOneBindingTextModel(_SplitOnThreeBindingTextModel):
+    def bind(self, request: DrawingM3BindingRequest) -> DrawingM3BindingCompletion:
+        self.batch_sizes.append(len(request.observations))
+        if len(request.observations) > 1:
+            raise DrawingVisionProviderError(
+                "The M3 response reached its output limit.",
+                failure_code="m3_text_output_truncated",
+            )
+        return _BindingTextModel.bind(self, request)
 
 
 if __name__ == "__main__":

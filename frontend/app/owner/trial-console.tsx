@@ -1187,7 +1187,11 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
     setPinnedId(null);
     pinnedRef.current = null;
   };
-  const sendRecommendedReply = (workspace: OwnerQuoteWorkspace, body: string) => {
+  const sendRecommendedReply = (
+    workspace: OwnerQuoteWorkspace,
+    body: string,
+    manufacturingQuestionKeys: string[],
+  ) => {
     const inquiry = requireInquiry();
     return exec(() => gateway.sendOwnerReply(session.accessToken, {
       commandId: id(),
@@ -1196,7 +1200,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
       expectedCaseFingerprint: workspace.caseFingerprint,
       body,
       ownerConfirmed: true,
-      manufacturingQuestionKeys: workspace.recommendedReplyQuestionKeys,
+      manufacturingQuestionKeys,
     }), "推荐回复已发送给客户");
   };
   const resolveManufacturingWork = (
@@ -1217,7 +1221,7 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
     const workspace = current?.ownerQuoteWorkspace ?? null;
     return workspace && current
       ? <QuoteAssistantWorkspace
-          key={`${workspace.analysisId}:${workspace.caseFingerprint}:${workspace.recommendedReply}`}
+          key={current.conversationId}
           inquiry={current}
           workspace={workspace}
           busy={busy}
@@ -1231,7 +1235,9 @@ export function TrialConsole({ gateway, usageGateway, initialView = "inquiry", i
           openQuote={() => { setView("quote"); }}
           logout={logout}
           flowBar={<InquiryFlowBar inquiry={current} ownerTasks={data.ownerTasks} view={view} onNavigate={setView} />}
-          sendReply={(body) => sendRecommendedReply(workspace, body)}
+          sendReply={(body, manufacturingQuestionKeys) => (
+            sendRecommendedReply(workspace, body, manufacturingQuestionKeys)
+          )}
           resolveInternalWork={(workItemKeys, note) => (
             resolveManufacturingWork(workspace, workItemKeys, note)
           )}

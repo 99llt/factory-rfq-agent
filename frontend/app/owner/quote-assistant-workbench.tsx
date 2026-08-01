@@ -16,6 +16,7 @@ import type {
   StoredDrawingReviewCandidate,
   StoredDrawingReviewEvidence,
   StoredDrawingReviewItem,
+  TrialMessage,
   TrialInquiry,
 } from "./trial-contracts";
 
@@ -142,13 +143,196 @@ function partSummaryFor(inquiry: TrialInquiry, workspace: OwnerQuoteWorkspace): 
 }
 
 function sectionLines(section: PartSummarySection) {
-  const lines = uniqueLines(section.lines);
-  return lines.length > 0 ? lines : section.suggested ? ["待人工评估"] : [];
+  return uniqueLines(section.lines);
+}
+
+const IMPACT_RANK: Record<string, number> = {
+  critical: 4,
+  blocker: 4,
+  high: 3,
+  medium: 2,
+  warning: 2,
+  low: 1,
+};
+
+function firstSummaryLine(summary: PartSummary | null, key: string) {
+  const section = summary?.sections.find((item) => item.key === key);
+  return section ? sectionLines(section)[0] ?? null : null;
+}
+
+function QuoteManufacturingBrief({
+  workspace,
+  summary,
+}: {
+  workspace: OwnerQuoteWorkspace;
+  summary: PartSummary | null;
+}) {
+  const drivers = [...workspace.costDrivers]
+    .sort((left, right) => (
+      (IMPACT_RANK[right.impact.toLowerCase()] ?? 0)
+      - (IMPACT_RANK[left.impact.toLowerCase()] ?? 0)
+    ))
+    .slice(0, 5);
+  const risks = [...workspace.risks]
+    .sort((left, right) => (
+      (IMPACT_RANK[right.severity.toLowerCase()] ?? 0)
+      - (IMPACT_RANK[left.severity.toLowerCase()] ?? 0)
+    ))
+    .slice(0, 3);
+  const conclusions = uniqueLines(workspace.coreConclusions).slice(0, 3);
+  const material = firstSummaryLine(summary, "material") ?? "材料待确认";
+  const envelope = firstSummaryLine(summary, "overall_size") ?? "成品包络待确认";
+  const weight = firstSummaryLine(summary, "weight");
+  const impactLabel = (impact: string) => (
+    impact.toLowerCase() === "high" || impact.toLowerCase() === "critical"
+      ? "高影响"
+      : impact.toLowerCase() === "medium" || impact.toLowerCase() === "warning"
+        ? "中影响"
+        : "低影响"
+  );
+
+  return <section className="qa-card qa-manufacturing">
+    <div className="qa-sec-title">制造核价摘要 <span className="qa-note">已将图纸尺寸归并为报价依据；原始识别明细默认折叠</span></div>
+    <div className="qa-route"><span>建议工艺路线</span><b>{workspace.processSummary || "等待制造分析"}</b></div>
+    <div className="qa-manufacturing-grid">
+      <div className="qa-analysis-panel">
+        <h3>核价基准</h3>
+        <dl>
+          <div><dt>材料 / 毛坯</dt><dd>{material}</dd></div>
+          <div><dt>成品包络</dt><dd>{envelope}</dd></div>
+          {weight && <div><dt>参考重量</dt><dd>{weight}</dd></div>}
+          <div><dt>数量 / 交期</dt><dd>{workspace.quantity ?? "待确认"} 件 · {workspace.requestedDelivery ?? "交期待确认"}</dd></div>
+        </dl>
+      </div>
+      <div className="qa-analysis-panel">
+        <h3>主要成本驱动</h3>
+        {drivers.length === 0
+          ? <p className="qa-empty-analysis">等待材料、工艺和质量数据</p>
+          : <ul>{drivers.map((driver) => <li key={driver.issueKey}>
+            <span className={`qa-impact-tag qa-impact-${driver.impact.toLowerCase()}`}>{impactLabel(driver.impact)}</span>
+            <b>{driver.label}</b>
+            <small>{driver.reason}</small>
+          </li>)}</ul>}
+      </div>
+      <div className="qa-analysis-panel">
+        <h3>制造风险</h3>
+        {risks.length === 0
+          ? <p className="qa-empty-analysis">当前没有单独升级的制造风险</p>
+          : <ul>{risks.map((risk) => <li key={risk.issueKey}>
+            <span className={`qa-impact-tag qa-impact-${risk.severity.toLowerCase()}`}>{impactLabel(risk.severity)}</span>
+            <b>{risk.title}</b>
+            <small>{risk.handling}</small>
+          </li>)}</ul>}
+      </div>
+    </div>
+    <div className="qa-analysis-foot">
+      <div><span>交期影响</span><b>{workspace.deliveryImpact}</b></div>
+      {conclusions.length > 0 && <div><span>核价判断</span><b>{conclusions.join("；")}</b></div>}
+    </div>
+  </section>;
 }
 
 function formatMoney(value: number | null, currency: string) {
   if (value === null) return "待核价";
   return new Intl.NumberFormat("zh-CN", { style: "currency", currency, maximumFractionDigits: 2 }).format(value);
+}
+
+const CONVERSATION_ROLE: Record<TrialMessage["sender"], string> = {
+  customer: "客户",
+  agent: "AI 客服",
+  owner: "老板",
+  system: "系统",
+};
+
+type OwnerReplyDraftMode = "recommended" | "manual";
+
+type OwnerReplyDraft = {
+  conversationId: string;
+  analysisId: string;
+  caseFingerprint: string;
+  recommendedReply: string;
+  body: string;
+  mode: OwnerReplyDraftMode;
+  selectedQuestionKeys: string[];
+  dirty: boolean;
+  sent: boolean;
+};
+
+function freshOwnerReplyDraft(
+  inquiry: TrialInquiry,
+  workspace: OwnerQuoteWorkspace,
+): OwnerReplyDraft {
+  return {
+    conversationId: inquiry.conversationId,
+    analysisId: workspace.analysisId,
+    caseFingerprint: workspace.caseFingerprint,
+    recommendedReply: workspace.recommendedReply,
+    body: workspace.recommendedReply,
+    mode: "recommended",
+    selectedQuestionKeys: workspace.recommendedReplyQuestionKeys ?? [],
+    dirty: false,
+    sent: false,
+  };
+}
+
+function ownerReplyDraftFor(
+  draft: OwnerReplyDraft,
+  inquiry: TrialInquiry,
+  workspace: OwnerQuoteWorkspace,
+) {
+  const switchedConversation = draft.conversationId !== inquiry.conversationId;
+  const analysisChanged = (
+    draft.analysisId !== workspace.analysisId
+    || draft.caseFingerprint !== workspace.caseFingerprint
+    || draft.recommendedReply !== workspace.recommendedReply
+  );
+  if (switchedConversation || (analysisChanged && !draft.dirty)) {
+    return freshOwnerReplyDraft(inquiry, workspace);
+  }
+  if (!analysisChanged) return draft;
+  return {
+    ...draft,
+    analysisId: workspace.analysisId,
+    caseFingerprint: workspace.caseFingerprint,
+    recommendedReply: workspace.recommendedReply,
+    mode: "manual" as const,
+    selectedQuestionKeys: [],
+    sent: false,
+  };
+}
+
+function conversationTime(value: string) {
+  const instant = new Date(value);
+  if (Number.isNaN(instant.getTime())) return value;
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai",
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+  }).format(instant);
+}
+
+function recommendedQuestionLabels(
+  customerQuestions: OwnerQuoteIssue[],
+  recommendedQuestionKeys: string[],
+) {
+  const recommendedKeys = recommendedQuestionKeys ?? [];
+  const labels = new Map<string, string>();
+  for (const issue of customerQuestions) {
+    const sourceKeys = issue.sourceKeys ?? [issue.sourceKey];
+    const details = issue.detail.split("；").map((detail) => detail.trim());
+    if (sourceKeys.length === details.length) {
+      sourceKeys.forEach((key, index) => labels.set(key, details[index]));
+    } else if (sourceKeys.length === 1) {
+      labels.set(sourceKeys[0], issue.detail);
+    }
+  }
+  return recommendedKeys.map((key, index) => ({
+    key,
+    label: labels.get(key) ?? `待确认项 ${index + 1}`,
+  }));
 }
 
 function InquirySwitcher({ inquiries, inquiry, selectedConversationId, busy, selectInquiry }: {
@@ -171,26 +355,35 @@ function InquirySwitcher({ inquiries, inquiry, selectedConversationId, busy, sel
 
 function QuoteFacts({ summary, openReview }: { summary: PartSummary; openReview: () => void }) {
   const sections = new Map(summary.sections.map((section) => [section.key, section]));
-  return <section className="qa-card qa-facts">
-    <div className="qa-sec-title">零件事实卡 <span className="qa-note">✓ 已确认 · ⚠ 待确认（点击进入集中复核）</span></div>
-    {FACT_GROUPS.map((group) => {
-      const groupSections = group.keys.map((key) => sections.get(key)).filter((section): section is PartSummarySection => Boolean(section));
-      const values = groupSections.flatMap((section) => sectionLines(section).map((line) => ({ section, line })));
-      if (values.length === 0) return null;
-      return <div className="qa-fact-group" key={group.label}>
-        <div className="qa-g-name">{group.label}</div>
-        <div className="qa-fact-rows">{values.map(({ section, line }, index) => {
-          const kind = PART_VALUE_KIND[section.key];
-          const value = kind ? readableDrawingValue(kind, line) : line;
-          const pending = section.suggested;
-          return <button type="button" className={`qa-fact${pending ? " qa-pending qa-clickable" : ""}`} onClick={pending ? openReview : undefined} key={`${section.key}:${index}`}>
-            <i className={pending ? "qa-warn" : "qa-ok"}>{pending ? "⚠" : "✓"}</i>
-            {section.title} {value}
-          </button>;
-        })}</div>
-      </div>;
-    })}
-  </section>;
+  const factCount = FACT_GROUPS.reduce((total, group) => (
+    total + group.keys.reduce((groupTotal, key) => {
+      const section = sections.get(key);
+      return groupTotal + (section ? sectionLines(section).length : 0);
+    }, 0)
+  ), 0);
+  return <details className="qa-card qa-facts qa-facts-collapsed">
+    <summary>图纸识别明细（{factCount} 项）<span>报价依据已在制造核价摘要中归并 · 展开核对原始尺寸</span></summary>
+    <div className="qa-facts-body">
+      <div className="qa-sec-title">零件事实卡 <span className="qa-note">✓ 已确认 · ⚠ 待确认（点击进入集中复核）</span></div>
+      {FACT_GROUPS.map((group) => {
+        const groupSections = group.keys.map((key) => sections.get(key)).filter((section): section is PartSummarySection => Boolean(section));
+        const values = groupSections.flatMap((section) => sectionLines(section).map((line) => ({ section, line })));
+        if (values.length === 0) return null;
+        return <div className="qa-fact-group" key={group.label}>
+          <div className="qa-g-name">{group.label}</div>
+          <div className="qa-fact-rows">{values.map(({ section, line }, index) => {
+            const kind = PART_VALUE_KIND[section.key];
+            const value = kind ? readableDrawingValue(kind, line) : line;
+            const pending = section.suggested;
+            return <button type="button" className={`qa-fact${pending ? " qa-pending qa-clickable" : ""}`} onClick={pending ? openReview : undefined} key={`${section.key}:${index}`}>
+              <i className={pending ? "qa-warn" : "qa-ok"}>{pending ? "⚠" : "✓"}</i>
+              {section.title} {value}
+            </button>;
+          })}</div>
+        </div>;
+      })}
+    </div>
+  </details>;
 }
 
 export function QuoteAssistantWorkspace({
@@ -223,16 +416,22 @@ export function QuoteAssistantWorkspace({
   openQuote: () => void;
   logout: () => void;
   flowBar?: ReactNode;
-  sendReply: (body: string) => Promise<boolean>;
+  sendReply: (body: string, manufacturingQuestionKeys: string[]) => Promise<boolean>;
   resolveInternalWork: (workItemKeys: string[], note: string) => Promise<boolean>;
 }) {
   const summary = partSummaryFor(inquiry, workspace);
   const material = summary?.sections.find((section) => section.key === "material")?.lines[0] ?? "待确认";
   const todos = quoteTodos(workspace);
-  const [reply, setReply] = useState(workspace.recommendedReply);
-  const [sent, setSent] = useState(false);
+  const [storedReplyDraft, setStoredReplyDraft] = useState<OwnerReplyDraft>(() => (
+    freshOwnerReplyDraft(inquiry, workspace)
+  ));
+  const replyDraft = ownerReplyDraftFor(storedReplyDraft, inquiry, workspace);
+  const reply = replyDraft.body;
+  const replyMode = replyDraft.mode;
+  const selectedQuestionKeys = replyDraft.selectedQuestionKeys;
   const todoRef = useRef<HTMLElement | null>(null);
-  const replyRef = useRef<HTMLElement | null>(null);
+  const conversationRef = useRef<HTMLDetailsElement | null>(null);
+  const conversationScrollRef = useRef<HTMLDivElement | null>(null);
   const autoQuoteReady = workspace.canGenerateQuote && workspace.freshness === "fresh";
   const canOpenManualQuote = workspace.freshness === "fresh" && !busy;
   const quantityComplete = workspace.quantity !== null && workspace.requestedDelivery !== null;
@@ -252,12 +451,45 @@ export function QuoteAssistantWorkspace({
   const total = workspace.suggestedTotalPrice;
   const expectedMargin = workspace.expectedMarginRate === null ? "—" : `${Math.round(workspace.expectedMarginRate * 1000) / 10}%`;
   const marginDetail = workspace.targetMarginRate === null ? "有可靠成本后计算" : `目标毛利 ${Math.round(workspace.targetMarginRate * 1000) / 10}%`;
-  const canSend = workspace.canSendRecommendedReply && workspace.freshness === "fresh" && reply.trim().length > 0 && !busy;
+  const canSend = workspace.freshness === "fresh" && reply.trim().length > 0 && !busy;
+  const recommendedQuestions = useMemo(
+    () => recommendedQuestionLabels(
+      workspace.customerQuestions,
+      workspace.recommendedReplyQuestionKeys,
+    ),
+    [workspace.customerQuestions, workspace.recommendedReplyQuestionKeys],
+  );
   const goToTodo = () => todoRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-  const goToReply = () => replyRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  const goToReply = () => {
+    if (conversationRef.current) conversationRef.current.open = true;
+    conversationRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  };
+  const showLatestMessage = () => {
+    if (!conversationRef.current?.open) return;
+    globalThis.requestAnimationFrame?.(() => {
+      const timeline = conversationScrollRef.current;
+      if (timeline) timeline.scrollTop = timeline.scrollHeight;
+    });
+  };
   const confirmAndSend = () => {
     if (!canSend || !globalThis.confirm("确认发送给客户？发送后将记录操作人与时间。")) return;
-    void sendReply(reply.trim()).then((ok) => setSent(ok));
+    const body = reply.trim();
+    void sendReply(
+      body,
+      replyMode === "recommended" ? selectedQuestionKeys : [],
+    ).then((ok) => {
+      setStoredReplyDraft((current) => {
+        const active = ownerReplyDraftFor(current, inquiry, workspace);
+        return ok ? {
+          ...active,
+          body: "",
+          mode: "manual",
+          selectedQuestionKeys: [],
+          dirty: true,
+          sent: true,
+        } : { ...active, sent: false };
+      });
+    });
   };
   const copyReply = () => {
     void globalThis.navigator?.clipboard?.writeText(reply);
@@ -324,6 +556,8 @@ export function QuoteAssistantWorkspace({
         <div className="qa-quote-actions"><button className="qa-btn qa-primary" type="button" disabled={!canOpenManualQuote} onClick={openQuote}>填写价格并发送</button><button className="qa-btn" type="button" onClick={goToTodo}>查看待办 ↓</button><span className="qa-hint">{canOpenManualQuote ? "老板录入价格后，询单 Agent 自动发给客户" : "等待最新询盘数据同步后即可手工报价"}</span></div>
       </section>
 
+      <QuoteManufacturingBrief workspace={workspace} summary={summary} />
+
       <section className="qa-card qa-todo" ref={todoRef}>
         <div className="qa-sec-title">待办清单 <span className={`qa-count${todos.length === 0 && quantityComplete ? " qa-done" : ""}`}>{todos.length + (quantityComplete ? 0 : 1)}</span><span className="qa-note">按对报价的影响排序，处理完一条少一条 · <button type="button" className="qa-link" onClick={openReview}>集中复核工作台 →</button></span></div>
         <div className={`qa-todo-item${quantityComplete ? " qa-done" : ""}`}>
@@ -342,15 +576,33 @@ export function QuoteAssistantWorkspace({
 
       {summary && <QuoteFacts summary={summary} openReview={openReview} />}
 
-      <section className="qa-card qa-reply" ref={replyRef}>
-        <div className="qa-sec-title">推荐客户回复 <span className="qa-note">可编辑 · 发送需二次确认并记录日志</span></div>
-        <textarea value={reply} onChange={(event) => { setReply(event.target.value); setSent(false); }} />
-        <div className="qa-ops"><button className="qa-btn" type="button" onClick={copyReply}>复制</button><button className="qa-btn qa-primary" type="button" disabled={!canSend} onClick={confirmAndSend}>发送</button></div>
-      </section>
+      <details className="qa-card qa-conversation" ref={conversationRef} onToggle={showLatestMessage}>
+        <summary>
+          <span className="qa-conversation-summary"><i />客户会话 <small>{inquiry.messages.length} 条消息 · 完整交流记录与人工介入</small></span>
+          <span className="qa-conversation-action">展开会话</span>
+        </summary>
+        <div className="qa-conversation-body">
+          <div className="qa-conversation-head"><div><b>完整交流记录</b><small>客户、AI 客服与老板的消息按时间保留</small></div><span>仅老板可见</span></div>
+          <div className="qa-mini-chat" aria-label="客户与 AI 的完整会话记录" ref={conversationScrollRef}>
+            {inquiry.messages.length === 0
+              ? <p className="qa-conversation-empty">还没有会话消息</p>
+              : inquiry.messages.map((message) => <article className={`qa-mini-message qa-mini-${message.sender}`} key={message.id}>
+                <header><b>{CONVERSATION_ROLE[message.sender]}</b><time dateTime={message.sentAt}>{conversationTime(message.sentAt)}</time></header>
+                <p>{message.body}</p>
+              </article>)}
+          </div>
+          <div className="qa-manual-compose">
+            <label htmlFor="qa-owner-reply"><span>老板人工回复</span><small>{replyMode === "recommended" ? "推荐客户回复由 AI 填入，可直接修改" : "正在另写人工消息，不会误标为 AI 已追问"}；发送前会再次确认</small></label>
+            <textarea id="qa-owner-reply" aria-label="老板人工回复" value={reply} placeholder="以老板身份回复客户…" onChange={(event) => { setStoredReplyDraft({ ...replyDraft, body: event.target.value, dirty: true, sent: false }); }} />
+            {replyMode === "recommended" && recommendedQuestions.length > 0 && <fieldset className="qa-question-links"><legend>发送后同步为“已询问”</legend>{recommendedQuestions.map((question) => <label key={question.key}><input type="checkbox" checked={selectedQuestionKeys.includes(question.key)} onChange={(event) => { setStoredReplyDraft({ ...replyDraft, selectedQuestionKeys: event.target.checked ? [...selectedQuestionKeys, question.key] : selectedQuestionKeys.filter((key) => key !== question.key), dirty: true, sent: false }); }} /><span>{question.label}</span></label>)}</fieldset>}
+            <div className="qa-ops"><span>发送后写入完整会话和操作日志 · 自由交涉请先点“另写一条”</span><button className="qa-btn" type="button" onClick={() => { setStoredReplyDraft({ ...replyDraft, body: "", mode: "manual", selectedQuestionKeys: [], dirty: true, sent: false }); }}>另写一条</button><button className="qa-btn" type="button" onClick={() => { setStoredReplyDraft(freshOwnerReplyDraft(inquiry, workspace)); }}>恢复 AI 建议</button><button className="qa-btn" type="button" disabled={!reply.trim()} onClick={copyReply}>复制</button><button className="qa-btn qa-primary" type="button" aria-label="人工发送" disabled={!canSend} onClick={confirmAndSend}>发送</button></div>
+          </div>
+        </div>
+      </details>
 
       <details className="qa-trace"><summary>技术追溯（默认不加载 · OCR 原文 / 置信度 / 证据定位 / 模型日志）</summary><div className="qa-inner"><p>当前分析版本：{workspace.analysisId}</p>{Object.entries(workspace.technicalTrace.counts).map(([key, value]) => <div className="qa-conf" key={key}><span>{key}</span><span>{value}</span></div>)}</div></details>
     </div>
-    <div className={`qa-toast${error || notice || busy || sent ? " qa-show" : ""}`}>{error || notice || (busy ? "正在等待服务端处理…" : sent ? "已发送并记录操作日志" : "")}</div>
+    <div className={`qa-toast${error || notice || busy || replyDraft.sent ? " qa-show" : ""}`}>{error || notice || (busy ? "正在等待服务端处理…" : replyDraft.sent ? "已发送并记录操作日志" : "")}</div>
   </div>;
 }
 
@@ -416,6 +668,15 @@ function acceptsAll(item: StoredDrawingReviewItem) {
   return item.candidates.length > 1 && item.resolutionMode === "accept_candidates";
 }
 
+function hasConfidentDrawingRecommendation(item: StoredDrawingReviewItem) {
+  if (acceptsAll(item)) return true;
+  const bestConfidence = item.candidates.reduce<number | null>((current, candidate) => {
+    if (candidate.confidence === null) return current;
+    return current === null ? candidate.confidence : Math.max(current, candidate.confidence);
+  }, null);
+  return bestConfidence !== null && bestConfidence >= 0.9;
+}
+
 function acceptedCandidates(item: StoredDrawingReviewItem): DrawingReviewAcceptedCandidate[] {
   return item.candidates.map((candidate) => ({
     candidateId: candidate.id,
@@ -452,6 +713,8 @@ function reviewEntryText(entry: ReviewEntry) {
           ? "图纸提取结果需要确认"
           : "客户聊天提取结果需要确认",
       suggestion: `采用：${candidate.value}`,
+      suggestionLabel: "AI 建议",
+      confirmationLabel: "采纳",
       basis: fromDrawing
         ? "图纸证据"
         : candidate.confidence === null
@@ -468,10 +731,13 @@ function reviewEntryText(entry: ReviewEntry) {
       : `${item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求"} · ${drawingReviewDisplayCount(item)} 项`;
   const reasons = item.reasonCodes.map((reason) => REVIEW_REASON_LABELS[reason] ?? reason);
   const best = item.candidates.reduce<StoredDrawingReviewCandidate | null>((current, candidate) => !current || (candidate.confidence ?? 0) > (current.confidence ?? 0) ? candidate : current, null);
+  const recommendationReady = hasConfidentDrawingRecommendation(item);
   const suggestion = acceptsAll(item)
     ? `全部保留：${values.join("；")}`
     : best
-      ? `采用：${candidateDisplay(best, item.affectedField)}`
+      ? recommendationReady
+        ? `采用：${candidateDisplay(best, item.affectedField)}`
+        : candidateDisplay(best, item.affectedField)
       : "无法给出候选值：确认是误报就忽略，确认识别不了就人工兜底后继续核价";
   const evidence = best?.evidence[0];
   return {
@@ -479,6 +745,8 @@ function reviewEntryText(entry: ReviewEntry) {
     category: item.affectedField ? drawingFactLabel(item.affectedField) : "图纸要求",
     impact: reasons.join("；") || REVIEW_CODE_LABELS[item.code] || "识别结果需要核对",
     suggestion,
+    suggestionLabel: recommendationReady ? "AI 建议" : best ? "待核对候选" : "处理建议",
+    confirmationLabel: recommendationReady ? "采纳" : "确认此值",
     basis: `${REVIEW_CODE_LABELS[item.code] ?? "图纸识别结果"}${best?.confidence === null || best?.confidence === undefined ? "" : ` · 置信度 ${Math.round(best.confidence * 100)}%`}${evidence ? ` · 第 ${evidence.page} 页` : ""}`,
   };
 }
@@ -583,8 +851,8 @@ function ReviewRow({ entry, busy, showEvidence, adopt, modify, decideSpecial }: 
   return <div className="qa-row">
     <div className="qa-c1">{text.title}<span className="qa-cat">{text.category}</span></div>
     <div className="qa-c2">{text.impact}</div>
-    <div className="qa-c3">AI 建议：{text.suggestion}<span className="qa-ai">依据：{text.basis}</span></div>
-    <div className="qa-c4"><span className="qa-ops"><button type="button" className="qa-evi" onClick={showEvidence}>证据</button>{systemItem ? (<><button className="qa-btn qa-small" type="button" disabled={busy} onClick={() => decideSpecial("ignore")}>忽略误报</button><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy} onClick={() => decideSpecial("unable_to_determine")}>人工兜底报价</button></>) : (<><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy || !canAdopt} onClick={adopt}>采纳</button><button className="qa-btn qa-small" type="button" disabled={busy} onClick={modify}>修改</button></>)}</span></div>
+    <div className="qa-c3">{text.suggestionLabel}：{text.suggestion}<span className="qa-ai">依据：{text.basis}</span></div>
+    <div className="qa-c4"><span className="qa-ops"><button type="button" className="qa-evi" onClick={showEvidence}>证据</button>{systemItem ? (<><button className="qa-btn qa-small" type="button" disabled={busy} onClick={() => decideSpecial("ignore")}>忽略误报</button><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy} onClick={() => decideSpecial("unable_to_determine")}>人工兜底报价</button></>) : (<><button className={`qa-btn qa-small${entry.hot ? " qa-primary" : ""}`} type="button" disabled={busy || !canAdopt} onClick={adopt}>{text.confirmationLabel}</button><button className="qa-btn qa-small" type="button" disabled={busy} onClick={modify}>修改</button></>)}</span></div>
   </div>;
 }
 
@@ -729,6 +997,11 @@ export function QuoteReviewWorkbench({
   }, [inquiry]);
   const hot = entries.filter((entry) => entry.hot);
   const calm = entries.filter((entry) => !entry.hot);
+  const adoptableCalm = calm.filter((entry): entry is DrawingReviewEntry => (
+    entry.kind === "drawing"
+    && hasConfidentDrawingRecommendation(entry.item)
+    && drawingReviewDecision(entry.item) !== null
+  ));
   const summary = inquiry && workspace ? partSummaryFor(inquiry, workspace) : inquiry?.drawingAnalyses.find((analysis) => analysis.partSummary)?.partSummary ?? null;
   const material = summary?.sections.find((section) => section.key === "material")?.lines[0] ?? "材料待确认";
   const adopt = (entry: ReviewEntry) => {
@@ -760,9 +1033,9 @@ export function QuoteReviewWorkbench({
     else void decideDrawingReviews(submissions);
   };
   const adoptAll = () => {
-    const submissions = calm.flatMap((entry): QuoteReviewSubmission[] => {
-      if (entry.kind !== "drawing") return [];
+    const submissions = adoptableCalm.flatMap((entry): QuoteReviewSubmission[] => {
       return entry.members.flatMap(({ analysis, item }): QuoteReviewSubmission[] => {
+        if (!hasConfidentDrawingRecommendation(item)) return [];
         const decision = drawingReviewDecision(item);
         return decision ? [{ analysis, item, decision }] : [];
       });
@@ -794,7 +1067,7 @@ export function QuoteReviewWorkbench({
 
       <section className="qa-card qa-group"><div className="qa-g-title">影响报价 <span className="qa-tag qa-hot">逐项确认</span><span className="qa-note">这些项目会改变工艺路线、成本或报价条件，确认后才进入核价</span><span className="qa-spacer" />{adoptableCandidates.length > 0 && <button className="qa-btn qa-small" type="button" disabled={busy} onClick={adoptAllCandidates}>采纳全部候选（{adoptableCandidates.length} 项）</button>}</div>{hot.length === 0 ? <div className="qa-row qa-done-row">当前没有待确认的报价影响项</div> : hot.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} decideSpecial={(action) => decideSpecial(entry, action)} key={entry.key} />)}</section>
 
-      <section className="qa-card qa-group"><div className="qa-g-title">常规工艺项 <span className="qa-tag qa-calm">可批量采纳</span><span className="qa-note">AI 已给出候选值，扫一眼没问题就整组放行</span><span className="qa-spacer" /><button className="qa-btn qa-small" type="button" disabled={busy || calm.length === 0} onClick={adoptAll}>全部采纳（{calm.length} 项）</button></div>{calm.length === 0 ? <div className="qa-row qa-done-row">当前没有常规确认项</div> : calm.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} decideSpecial={(action) => decideSpecial(entry, action)} key={entry.key} />)}</section>
+      <section className="qa-card qa-group"><div className="qa-g-title">常规工艺项 <span className="qa-tag qa-calm">明确建议可批量采纳</span><span className="qa-note">高置信建议可整组放行；低置信候选仍需逐项核对</span><span className="qa-spacer" /><button className="qa-btn qa-small" type="button" disabled={busy || adoptableCalm.length === 0} onClick={adoptAll}>全部采纳（{adoptableCalm.length} 项）</button></div>{calm.length === 0 ? <div className="qa-row qa-done-row">当前没有常规确认项</div> : calm.map((entry) => <ReviewRow entry={entry} busy={busy} showEvidence={() => setEvidenceEntry(entry)} adopt={() => adopt(entry)} modify={() => modify(entry)} decideSpecial={(action) => decideSpecial(entry, action)} key={entry.key} />)}</section>
 
       <div className="qa-card qa-foot"><div className="qa-foot-txt">还需确认：影响报价 <b>{hot.length}</b> 项 · 常规 <b>{calm.length}</b> 项</div><div className="qa-spacer" /><button className="qa-btn" type="button" onClick={back}>返回工作台</button><button className="qa-btn qa-primary" type="button" disabled={busy || entries.length > 0} onClick={completeReview}>完成复核</button></div>
     </div>
@@ -810,15 +1083,16 @@ const QUOTE_ASSISTANT_CSS = String.raw`
 .qa-brand{display:flex;align-items:center;justify-content:space-between;padding:0 4px;gap:12px}.qa-name{font-weight:700;font-size:15px}.qa-brand-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;min-width:0}.qa-inquiry-switch{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--ink-3)}.qa-inquiry-switch select{max-width:280px;height:30px;border:1px solid var(--line);border-radius:8px;background:#fff;color:var(--ink);padding:0 30px 0 10px;font:inherit;font-size:12.5px;cursor:pointer}.qa-inquiry-switch select:focus{outline:2px solid #d8dee9}.qa-inquiry-switch select:disabled{color:var(--ink-3);background:#f4f5f7;cursor:wait}.qa-badge-demo{font:inherit;font-size:12px;color:var(--amber);background:var(--amber-bg);border:1px solid var(--amber-line);border-radius:999px;padding:2px 10px;cursor:pointer;white-space:nowrap}.qa-back{margin-right:12px;border:0;color:var(--blue);background:transparent;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
 .qa-rfq-head{padding:16px 20px}.qa-rfq-title{font-size:17px;font-weight:700;display:flex;align-items:center;gap:10px;flex-wrap:wrap}.qa-pn{color:var(--ink-2);font-weight:600}.qa-rfq-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}.qa-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:999px;padding:3px 12px;font-size:13px;color:var(--ink-2);background:#fafbfc}.qa-chip b{color:var(--ink);font-weight:600}.qa-chip.qa-need{border-color:var(--amber-line);background:var(--amber-bg);color:var(--amber)}.qa-chip input{width:72px;border:1px solid var(--amber-line);border-radius:6px;padding:1px 6px;font-size:13px;background:#fff;color:var(--ink)}.qa-chip input:focus{outline:none}.qa-chip input::placeholder{color:var(--ink-3)}
 .qa-quote-bar{padding:16px 20px}.qa-quote-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}.qa-qcell{border:1px solid var(--line-soft);border-radius:10px;padding:10px 14px;background:#fcfcfd}.qa-lab{font-size:12px;color:var(--ink-3);margin-bottom:2px}.qa-val{font-size:18px;font-weight:700}.qa-sub{font-size:12px;color:var(--ink-3)}.qa-qcell.qa-pending .qa-val{color:var(--amber);font-size:15px}.qa-qcell.qa-state-ok{border-color:#cbe7d3;background:var(--green-bg)}.qa-qcell.qa-state-ok .qa-val{color:var(--green);font-size:15px}.qa-qcell.qa-state-no{border-color:#f0d5d5;background:var(--red-bg)}.qa-qcell.qa-state-no .qa-val{color:var(--red);font-size:15px}.qa-quote-actions{display:flex;align-items:center;gap:10px;margin-top:14px;flex-wrap:wrap}
+.qa-manufacturing{padding:6px 20px 18px}.qa-route{display:flex;gap:12px;align-items:flex-start;padding:10px 12px;border:1px solid #dbe6f8;border-radius:9px;background:#f5f9ff}.qa-route span{flex:none;color:#58729a;font-size:12px}.qa-route b{font-size:13.5px;color:#263e62}.qa-manufacturing-grid{display:grid;grid-template-columns:.85fr 1.15fr 1.15fr;gap:12px;margin-top:12px}.qa-analysis-panel{border:1px solid var(--line-soft);border-radius:10px;padding:11px 12px;background:#fcfcfd}.qa-analysis-panel h3{font-size:12px;color:var(--ink-3);margin-bottom:7px}.qa-analysis-panel dl div{display:flex;justify-content:space-between;gap:10px;padding:4px 0;border-bottom:1px dashed var(--line-soft)}.qa-analysis-panel dl div:last-child{border-bottom:0}.qa-analysis-panel dt{flex:none;color:var(--ink-3);font-size:11.5px}.qa-analysis-panel dd{text-align:right;color:var(--ink);font-size:12.5px}.qa-analysis-panel ul{list-style:none;display:flex;flex-direction:column;gap:8px}.qa-analysis-panel li{display:grid;grid-template-columns:auto 1fr;gap:2px 7px;align-items:start}.qa-analysis-panel li b{font-size:12.5px}.qa-analysis-panel li small{grid-column:2;color:var(--ink-3);font-size:11.5px;line-height:1.45}.qa-impact-tag{display:inline-block;border:1px solid var(--line);border-radius:5px;padding:0 5px;font-size:10.5px;white-space:nowrap}.qa-impact-high,.qa-impact-critical,.qa-impact-blocker{color:var(--red);border-color:#f0d5d5;background:var(--red-bg)}.qa-impact-medium,.qa-impact-warning{color:var(--amber);border-color:var(--amber-line);background:var(--amber-bg)}.qa-impact-low{color:var(--green);border-color:#cbe7d3;background:var(--green-bg)}.qa-analysis-foot{display:grid;grid-template-columns:.8fr 1.2fr;gap:12px;margin-top:12px}.qa-analysis-foot div{border-left:3px solid var(--line);padding:2px 10px}.qa-analysis-foot span{display:block;color:var(--ink-3);font-size:11.5px}.qa-analysis-foot b{display:block;font-size:12.5px;font-weight:500}.qa-empty-analysis{color:var(--ink-3);font-size:12px}
 .qa-btn{border:1px solid var(--line);background:#fff;color:var(--ink);border-radius:8px;padding:7px 16px;font-size:13.5px;cursor:pointer;transition:.15s;font-family:inherit}.qa-btn:hover{border-color:#c9cdd4;background:#fafbfc}.qa-btn.qa-primary{background:var(--ink);color:#fff;border-color:var(--ink)}.qa-btn.qa-primary:hover{background:#333a45}.qa-btn:disabled{background:#d3d6db;border-color:#d3d6db;color:#8a8f98;cursor:not-allowed}.qa-btn.qa-small{padding:4px 12px;font-size:12.5px;border-radius:7px}.qa-btn.qa-warn{border-color:var(--amber-line);color:var(--amber);background:var(--amber-bg)}.qa-hint{font-size:12.5px;color:var(--ink-3)}
 .qa-todo{padding:6px 20px 14px}.qa-sec-title{font-size:14px;font-weight:700;padding:12px 0 4px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}.qa-count{font-size:12px;color:#fff;background:var(--red);border-radius:999px;padding:1px 9px;font-weight:600}.qa-count.qa-done{background:var(--green)}.qa-note{font-size:12px;color:var(--ink-3);font-weight:400}.qa-link{border:0;color:var(--blue);background:transparent;font:inherit;cursor:pointer}.qa-todo-item{display:flex;align-items:flex-start;gap:12px;padding:12px 4px;border-bottom:1px dashed var(--line-soft)}.qa-todo-item:last-child{border-bottom:none}.qa-idx{flex:none;width:22px;height:22px;border-radius:50%;background:var(--ink);color:#fff;font-size:12px;display:flex;align-items:center;justify-content:center;margin-top:2px}.qa-todo-item.qa-done .qa-idx{background:var(--green)}.qa-body{flex:1;min-width:0}.qa-txt{font-size:13.5px}.qa-tag-price{display:inline-block;font-size:11px;color:var(--amber);background:var(--amber-bg);border:1px solid var(--amber-line);border-radius:5px;padding:0 6px;margin-left:6px;vertical-align:1px}.qa-impact{font-size:12px;color:var(--ink-3);margin-top:2px}.qa-todo-item>.qa-ops{flex:none;display:flex;gap:8px;align-items:center}.qa-todo-item.qa-done .qa-txt{color:var(--ink-3);text-decoration:line-through}.qa-todo-item.qa-done .qa-impact,.qa-todo-item.qa-done>.qa-ops{display:none}.qa-done-mark{font-size:12.5px;color:var(--green);font-weight:600;display:none}.qa-todo-item.qa-done .qa-done-mark{display:block;text-decoration:none}
-.qa-facts{padding:6px 20px 16px}.qa-fact-group{padding:10px 0 2px}.qa-g-name{font-size:12px;color:var(--ink-3);margin-bottom:6px;letter-spacing:.5px}.qa-fact-rows{display:flex;flex-wrap:wrap;gap:8px}.qa-fact{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line-soft);border-radius:8px;padding:5px 11px;font:inherit;font-size:13px;background:#fcfcfd;color:var(--ink-2)}.qa-fact .qa-ok{color:var(--green);font-size:12px}.qa-fact.qa-pending{border-color:var(--amber-line);background:var(--amber-bg);color:var(--ink)}.qa-fact.qa-clickable{cursor:pointer}.qa-fact .qa-warn{color:var(--amber);font-size:12px}
-.qa-reply{padding:6px 20px 16px}.qa-reply textarea{width:100%;min-height:110px;border:1px solid var(--line);border-radius:10px;padding:12px 14px;font-size:13.5px;line-height:1.7;font-family:inherit;color:var(--ink);resize:vertical;background:#fcfcfd;margin-top:6px}.qa-reply textarea:focus{outline:2px solid #d8dee9}.qa-reply>.qa-ops{display:flex;gap:10px;margin-top:10px;justify-content:flex-end}.qa-trace{border:1px solid var(--line);border-radius:var(--radius);background:#fafbfc}.qa-trace>summary{cursor:pointer;padding:14px 20px;font-size:13.5px;color:var(--ink-2);list-style:none;user-select:none}.qa-trace>summary::before{content:"▸";margin-right:8px;color:var(--ink-3);display:inline-block;transition:.15s}.qa-trace[open]>summary::before{transform:rotate(90deg)}.qa-trace .qa-inner{padding:0 20px 18px;font-size:12.5px;color:var(--ink-2)}.qa-conf{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--line-soft)}
+.qa-facts{padding:6px 20px 16px}.qa-facts-collapsed{padding:0}.qa-facts-collapsed>summary{cursor:pointer;padding:14px 20px;font-size:13.5px;font-weight:700;list-style:none;user-select:none}.qa-facts-collapsed>summary::before{content:"▸";margin-right:8px;color:var(--ink-3);display:inline-block;transition:.15s}.qa-facts-collapsed[open]>summary::before{transform:rotate(90deg)}.qa-facts-collapsed>summary span{margin-left:8px;color:var(--ink-3);font-size:12px;font-weight:400}.qa-facts-collapsed[open]>summary{border-bottom:1px solid var(--line-soft)}.qa-facts-body{padding:0 20px 16px}.qa-fact-group{padding:10px 0 2px}.qa-g-name{font-size:12px;color:var(--ink-3);margin-bottom:6px;letter-spacing:.5px}.qa-fact-rows{display:flex;flex-wrap:wrap;gap:8px}.qa-fact{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line-soft);border-radius:8px;padding:5px 11px;font:inherit;font-size:13px;background:#fcfcfd;color:var(--ink-2)}.qa-fact .qa-ok{color:var(--green);font-size:12px}.qa-fact.qa-pending{border-color:var(--amber-line);background:var(--amber-bg);color:var(--ink)}.qa-fact.qa-clickable{cursor:pointer}.qa-fact .qa-warn{color:var(--amber);font-size:12px}
+.qa-conversation{overflow:hidden;background:#fafbfc;box-shadow:none}.qa-conversation>summary{min-height:46px;padding:11px 16px;display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;list-style:none;color:var(--ink-2);user-select:none}.qa-conversation>summary::-webkit-details-marker{display:none}.qa-conversation-summary{min-width:0;display:flex;align-items:center;gap:8px;font-size:13px;font-weight:600}.qa-conversation-summary>i{width:7px;height:7px;flex:none;border-radius:50%;background:#6fa88b;box-shadow:0 0 0 3px #e5f2eb}.qa-conversation-summary small{min-width:0;color:var(--ink-3);font-size:11.5px;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.qa-conversation-action{flex:none;color:var(--ink-3);font-size:11.5px}.qa-conversation-action::after{content:"▾";display:inline-block;margin-left:6px;transition:transform .15s}.qa-conversation[open] .qa-conversation-action::after{transform:rotate(180deg)}.qa-conversation[open] .qa-conversation-action{font-size:0}.qa-conversation[open] .qa-conversation-action::before{content:"收起";font-size:11.5px}.qa-conversation-body{border-top:1px solid var(--line-soft);background:#fff}.qa-conversation-head{padding:12px 16px 9px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px}.qa-conversation-head b,.qa-conversation-head small{display:block}.qa-conversation-head b{font-size:13.5px}.qa-conversation-head small{margin-top:2px;color:var(--ink-3);font-size:11px}.qa-conversation-head>span{padding:1px 7px;border:1px solid var(--line);border-radius:999px;color:var(--ink-3);background:#fafbfc;font-size:10.5px;white-space:nowrap}.qa-mini-chat{max-height:330px;min-height:130px;padding:8px 16px 16px;display:flex;flex-direction:column;gap:9px;overflow-y:auto;scrollbar-color:#ccd1d8 transparent}.qa-mini-message{align-self:flex-start;max-width:78%;padding:8px 10px;border:1px solid var(--line);border-radius:4px 11px 11px 11px;background:#f7f8fa}.qa-mini-message header{display:flex;align-items:center;justify-content:space-between;gap:14px}.qa-mini-message header b{font-size:10.5px;color:var(--ink-2)}.qa-mini-message time{font-size:10px;color:var(--ink-3)}.qa-mini-message p{margin-top:3px;font-size:12.5px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}.qa-mini-customer{align-self:flex-end;border-color:#d7e7df;border-radius:11px 4px 11px 11px;background:#edf6f1}.qa-mini-owner{align-self:flex-end;border-color:#dbe3f2;border-radius:11px 4px 11px 11px;background:#f1f5fb}.qa-mini-owner header b{color:#365f9b}.qa-mini-system{align-self:center;max-width:92%;border-style:dashed;border-radius:8px;color:var(--ink-3);background:#fff}.qa-conversation-empty{margin:auto;color:var(--ink-3);font-size:12px}.qa-manual-compose{padding:12px 16px 14px;border-top:1px solid var(--line-soft);background:#fafbfc}.qa-manual-compose>label{display:flex;align-items:baseline;gap:8px}.qa-manual-compose>label span{font-size:12.5px;font-weight:700}.qa-manual-compose>label small{color:var(--ink-3);font-size:11px}.qa-manual-compose textarea{width:100%;min-height:78px;margin-top:7px;padding:9px 11px;border:1px solid var(--line);border-radius:9px;color:var(--ink);background:#fff;font:inherit;font-size:13px;line-height:1.6;resize:vertical}.qa-manual-compose textarea:focus{outline:2px solid #d8dee9}.qa-question-links{margin-top:8px;padding:7px 9px 8px;border:1px solid var(--line);border-radius:8px;background:#fff}.qa-question-links legend{padding:0 4px;color:var(--ink-3);font-size:10.5px}.qa-question-links label{display:flex;align-items:flex-start;gap:7px;color:var(--ink-2);font-size:11.5px;line-height:1.45}.qa-question-links label+label{margin-top:5px}.qa-question-links input{margin-top:2px;accent-color:var(--green)}.qa-question-links span{font-weight:400}.qa-manual-compose>.qa-ops{margin-top:8px;display:flex;align-items:center;justify-content:flex-end;gap:8px;flex-wrap:wrap}.qa-manual-compose>.qa-ops>span{margin-right:auto;color:var(--ink-3);font-size:10.5px}.qa-trace{border:1px solid var(--line);border-radius:var(--radius);background:#fafbfc}.qa-trace>summary{cursor:pointer;padding:14px 20px;font-size:13.5px;color:var(--ink-2);list-style:none;user-select:none}.qa-trace>summary::before{content:"▸";margin-right:8px;color:var(--ink-3);display:inline-block;transition:.15s}.qa-trace[open]>summary::before{transform:rotate(90deg)}.qa-trace .qa-inner{padding:0 20px 18px;font-size:12.5px;color:var(--ink-2)}.qa-conf{display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--line-soft)}
 .qa-veil{position:relative}.qa-veil.qa-recomputing .qa-quote-grid,.qa-veil.qa-recomputing .qa-quote-actions{opacity:.35;pointer-events:none;filter:grayscale(.4)}.qa-veil-msg{display:none;position:absolute;inset:0;align-items:center;justify-content:center;font-size:13.5px;color:var(--ink-2);background:rgba(255,255,255,.55);border-radius:var(--radius);z-index:2}.qa-recomputing .qa-veil-msg{display:flex}.qa-toast{position:fixed;left:50%;bottom:32px;transform:translateX(-50%) translateY(20px);background:var(--ink);color:#fff;font-size:13.5px;padding:10px 18px;border-radius:10px;opacity:0;transition:.25s;pointer-events:none;z-index:99;max-width:80vw}.qa-toast.qa-show{opacity:1;transform:translateX(-50%) translateY(0)}
 .qa-review-page{padding-bottom:96px}.qa-head{padding:16px 20px}.qa-head h1{font-size:17px;margin-bottom:4px}.qa-head .qa-sub{font-size:13px;color:var(--ink-2)}.qa-head .qa-sub b{color:var(--ink)}.qa-principle{margin-top:12px;border:1px solid #dbe6f8;background:#f5f9ff;border-radius:10px;padding:10px 14px;font-size:12.5px;color:#3c5a86;line-height:1.7}.qa-progress{display:flex;gap:10px;margin-top:12px;flex-wrap:wrap}.qa-pchip{border:1px solid var(--line);border-radius:999px;padding:4px 14px;font-size:12.5px;color:var(--ink-2);background:#fafbfc}.qa-pchip b{color:var(--ink)}.qa-pchip.qa-ok{border-color:#cbe7d3;background:var(--green-bg);color:var(--green)}
 .qa-group{padding:6px 20px 16px}.qa-g-title{font-size:14px;font-weight:700;padding:12px 0 4px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}.qa-tag{font-size:11px;border-radius:5px;padding:1px 8px;font-weight:600}.qa-tag.qa-hot{color:var(--red);background:var(--red-bg);border:1px solid #f0d5d5}.qa-tag.qa-calm{color:var(--ink-2);background:#f4f5f7;border:1px solid var(--line)}.qa-spacer{flex:1}.qa-row{display:grid;grid-template-columns:minmax(180px,1.1fr) minmax(150px,.9fr) minmax(200px,1.2fr) auto;gap:12px;align-items:center;padding:12px 4px;border-bottom:1px dashed var(--line-soft)}.qa-row:last-child{border-bottom:none}.qa-c1{font-size:13.5px;font-weight:600}.qa-cat{display:block;font-size:11.5px;color:var(--ink-3);font-weight:400;margin-top:1px}.qa-c2{font-size:12.5px;color:var(--amber)}.qa-c3{font-size:13px;color:var(--ink-2)}.qa-ai{font-size:11px;color:var(--ink-3);display:block}.qa-c4{display:flex;gap:8px;align-items:center;justify-content:flex-end}.qa-c4 .qa-ops{display:flex;gap:8px}.qa-evi{border:0;color:var(--blue);background:transparent;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}.qa-done-row{display:block;color:var(--ink-3)}.qa-foot{position:sticky;bottom:16px;display:flex;align-items:center;gap:14px;padding:12px 18px;border-radius:var(--radius);box-shadow:0 4px 16px rgba(16,24,40,.12)}.qa-foot-txt{font-size:13px;color:var(--ink-2)}.qa-foot-txt b{color:var(--ink)}
 .qa-modal-mask{position:fixed;inset:0;background:rgba(16,24,40,.4);display:none;align-items:center;justify-content:center;z-index:50;padding:20px}.qa-modal-mask.qa-show{display:flex}.qa-modal{background:#fff;border-radius:14px;max-width:620px;width:100%;max-height:80vh;overflow:auto;padding:20px 22px;box-shadow:0 12px 40px rgba(0,0,0,.2)}.qa-modal h3{font-size:15px;margin-bottom:4px}.qa-m-sub{font-size:12px;color:var(--ink-3);margin-bottom:12px}.qa-modal pre{background:#fafbfc;border:1px solid var(--line-soft);border-radius:8px;padding:12px 14px;font-size:12.5px;line-height:1.8;white-space:pre-wrap;color:var(--ink-2)}.qa-edit-label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin-bottom:5px}.qa-edit-input{width:100%;min-height:96px;border:1px solid var(--line);border-radius:9px;padding:10px 12px;font:inherit;font-size:13.5px;line-height:1.65;color:var(--ink);background:#fcfcfd;resize:vertical}.qa-edit-input:focus{outline:2px solid #d8dee9;border-color:#c9cdd4}.qa-edit-input:disabled{background:#f4f5f7;color:var(--ink-3)}.qa-drawing{margin-top:10px;border:1px dashed var(--line);border-radius:8px;min-height:150px;display:flex;align-items:center;justify-content:center;color:var(--ink-3);font-size:12.5px;background:#fcfcfd;overflow:hidden}.qa-drawing img{display:block;max-width:100%;max-height:420px}.qa-m-ops{display:flex;justify-content:flex-end;gap:8px;margin-top:14px}
-@media(max-width:860px){.qa-row{grid-template-columns:1fr;gap:6px}.qa-c4{justify-content:flex-start}}@media(max-width:760px){.qa-brand{align-items:flex-start}.qa-brand-actions{align-items:flex-end;flex-direction:column}.qa-inquiry-switch span{display:none}.qa-inquiry-switch select{max-width:210px}.qa-quote-grid{grid-template-columns:repeat(2,1fr)}.qa-todo-item{flex-direction:column}.qa-todo-item>.qa-ops{align-self:flex-start}}
+@media(max-width:860px){.qa-manufacturing-grid,.qa-analysis-foot{grid-template-columns:1fr}.qa-row{grid-template-columns:1fr;gap:6px}.qa-c4{justify-content:flex-start}}@media(max-width:760px){.qa-brand{align-items:flex-start}.qa-brand-actions{align-items:flex-end;flex-direction:column}.qa-inquiry-switch span{display:none}.qa-inquiry-switch select{max-width:210px}.qa-quote-grid{grid-template-columns:repeat(2,1fr)}.qa-todo-item{flex-direction:column}.qa-todo-item>.qa-ops{align-self:flex-start}.qa-conversation-summary small{display:none}.qa-mini-message{max-width:90%}.qa-manual-compose label{display:block}.qa-manual-compose label small{margin-top:2px;display:block}.qa-manual-compose>.qa-ops>span{width:100%}}
 .qa-quote-form{display:grid;grid-template-columns:minmax(160px,.6fr) minmax(120px,.4fr) minmax(220px,1fr) auto;gap:10px;align-items:end;padding:8px 0 4px}.qa-quote-form label{display:flex;flex-direction:column;gap:4px;font-size:12.5px;font-weight:600;color:var(--ink-2)}.qa-quote-form input,.qa-quote-form textarea{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font:inherit;font-size:13px;color:var(--ink);background:#fcfcfd}.qa-quote-form input:focus,.qa-quote-form textarea:focus{outline:2px solid #d8dee9;border-color:#c9cdd4}.qa-quote-form textarea{resize:vertical;min-height:38px}@media(max-width:860px){.qa-quote-form{grid-template-columns:1fr}}
 .qa-alert{border:1px solid #cbe7d3;border-radius:10px;padding:10px 14px;font-size:12.5px;color:var(--green);background:var(--green-bg)}
 .qa-alert.error{border-color:#f0d5d5;color:var(--red);background:var(--red-bg)}

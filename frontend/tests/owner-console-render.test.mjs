@@ -305,9 +305,60 @@ test("老板后台以可读卡片展示图纸待复核候选和证据", async ()
   assert.doesNotMatch(html, /查看整页上下文/);
   assert.match(html, /置信度 74%/);
   assert.match(html, /尚无法确定这些值是否属于同一特征/);
-  assert.match(html, />采纳</);
+  assert.match(html, /待核对候选：M42/);
+  assert.match(html, />确认此值</);
+  assert.doesNotMatch(html, /AI 建议：采用：M42/);
   assert.match(html, />修改</);
   assert.doesNotMatch(html, /unresolved_annotation|dimension text cluster/);
+});
+
+test("低置信图纸候选不伪装成 AI 采用建议", async () => {
+  const TrialConsole = await loadOwnerConsole();
+  const sha = "8".repeat(64);
+  const snapshot = snapshotWithDrawingReviews([{
+    id: "review-low-confidence-roughness",
+    reviewType: "uncertain",
+    code: "drawing_fact_low_confidence",
+    severity: "warning",
+    affectedField: "surface_roughness",
+    candidates: [{
+      id: "candidate-roughness-08",
+      value: "0.8",
+      confidence: 0.75,
+      evidence: [{
+        reference: `drawing:${sha}:page:1:line:16`,
+        attachmentId: "attachment-review-resolution",
+        attachmentSha256: sha,
+        page: 1,
+        line: 16,
+        kind: "vision_region",
+        excerpt: "0.8",
+        normalizedBoundingBox: [0.48, 0.48, 0.08, 0.05],
+      }],
+    }],
+    evidenceRefs: [`drawing:${sha}:page:1:line:16`],
+    page: 1,
+    occurrenceCount: 1,
+    reasonCodes: ["critical_visual_recheck_inconclusive"],
+    state: "open",
+    affectsQuote: true,
+    blocksQuote: true,
+    currentDecision: null,
+    decisionHistory: [],
+  }]);
+
+  const html = renderToStaticMarkup(React.createElement(TrialConsole, {
+    gateway: trialGateway,
+    usageGateway,
+    initialView: "owner",
+    initialSession: { accessToken: "owner-secret", ownerName: "老板" },
+    initialSnapshot: snapshot,
+  }));
+
+  assert.match(html, /待核对候选：0\.8/);
+  assert.match(html, /置信度 75%/);
+  assert.match(html, />确认此值</);
+  assert.doesNotMatch(html, /AI 建议：采用：0\.8|>采纳</);
 });
 
 test("scope uncertain 多候选按非互斥事实展示并提供一次性全部保留动作", async () => {
@@ -661,17 +712,33 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
   assert.doesNotMatch(html, /生成报价草案/);
   assert.match(html, /Ocular Lens Casing/);
   assert.match(html, /客户聊天 · 1 张图纸/);
+  assert.match(html, /制造核价摘要/);
+  assert.match(html, /已将图纸尺寸归并为报价依据/);
+  assert.match(html, /建议工艺路线/);
+  assert.match(html, /下料 → CNC车削 → 表面处理 → 检验/);
+  assert.match(html, /核价基准/);
+  assert.match(html, /主要成本驱动/);
+  assert.match(html, /成本项 1/);
+  assert.doesNotMatch(html, /成本项 6/);
+  assert.match(html, /制造风险/);
+  assert.match(html, /制造风险 1/);
+  assert.doesNotMatch(html, /制造风险 4/);
+  assert.match(html, /交期影响/);
+  assert.match(html, /15天交期需确认机台与外协产能/);
+  assert.match(html, /核价判断/);
+  assert.match(html, /6061铝合金车削件/);
   assert.match(html, /待办清单/);
   assert.match(html, /集中复核工作台/);
   assert.match(html, /报价阻塞 1/);
+  assert.match(html, /<details class="qa-card qa-facts qa-facts-collapsed">/);
+  assert.match(html, /图纸识别明细（[^）]+ 项）/);
   assert.match(html, /零件事实卡/);
   assert.match(html, /约 46.8 × 46.5 mm/);
   assert.match(html, /M42，导程 4；螺距 1；公差 6g/);
   assert.match(html, /黑色硬质阳极氧化/);
-  assert.match(html, /预计毛坯/);
-  assert.match(html, /工艺路线/);
-  assert.match(html, /复杂特征/);
-  assert.match(html, /待人工评估/);
+  assert.doesNotMatch(html, /预计毛坯/);
+  assert.doesNotMatch(html, /复杂特征/);
+  assert.doesNotMatch(html, /待人工评估/);
   assert.doesNotMatch(html, /询盘关键数据|图纸已核验/);
   assert.match(html, /推荐客户回复/);
   assert.match(html, /确认已复核/);
@@ -682,7 +749,7 @@ test("询单确认使用 index.html 的报价助手布局和真实待办", async
   assert.match(html, /技术追溯/);
   assert.doesNotMatch(html, /询单老板后台|老板待办|运行记录 \/ 评价重放|Token 用量/);
   assert.equal((html.match(/M42，导程 4；螺距 1；公差 6g/g) ?? []).length, 1);
-  assert.doesNotMatch(html, /核心结论|主要成本驱动|主要制造风险|Agent 节点日志/);
+  assert.doesNotMatch(html, /Agent 节点日志/);
 });
 
 test("集中复核使用 review.html 的两级复核工作台结构", async () => {
@@ -975,8 +1042,9 @@ test("true conflict 多候选仍要求排他选择", async () => {
   }));
 
   assert.match(html, /同一特征出现不能同时成立的值/);
-  assert.match(html, /AI 建议：采用：M42/);
-  assert.match(html, />采纳</);
+  assert.match(html, /待核对候选：M42/);
+  assert.match(html, />确认此值</);
+  assert.doesNotMatch(html, /AI 建议：采用：M42/);
   assert.doesNotMatch(html, /全部保留/);
 });
 
@@ -1132,8 +1200,9 @@ test("legacy scope uncertain 的全局单值字段不会显示批量保留", asy
   }));
 
   assert.doesNotMatch(html, /三选一|全部保留/);
-  assert.match(html, /AI 建议：采用：6061-T6/);
-  assert.match(html, />采纳</);
+  assert.match(html, /待核对候选：6061-T6/);
+  assert.match(html, />确认此值</);
+  assert.doesNotMatch(html, /AI 建议：采用：6061-T6/);
 });
 
 test("相同不可变图纸证据只读取一次，清空会话缓存后才重新读取", async () => {
@@ -1699,7 +1768,117 @@ test("同类低置信图纸项聚合成一行，避免老板面对几十张卡�
 
   assert.match(html, /一般公差 · 8 项/);
   assert.match(html, /影响报价 <b>1<\/b> 项/);
-  assert.equal((html.match(/AI 建议：采用：±0\.08 mm/g) ?? []).length, 1);
+  assert.equal((html.match(/待核对候选：±0\.08 mm/g) ?? []).length, 1);
+  assert.doesNotMatch(html, /AI 建议：采用：±0\.08 mm/);
   assert.doesNotMatch(html, /tc-drawing-review-group|tc-drawing-review-secondary/);
   assert.doesNotMatch(html, /<details[^>]*tc-drawing-review-group[^>]*open/);
+});
+
+test("老板端把完整客户会话收进默认折叠的人工交涉台", async () => {
+  const { QuoteAssistantWorkspace } = await loadQuoteModule();
+  const inquiry = snapshotWithDrawingReviews([]).inquiry;
+  inquiry.messages = [{
+    id: "message-customer-quote",
+    sender: "customer",
+    body: "能做这个零件吗？",
+    sentAt: "2026-07-22T09:01:00+08:00",
+    agentRunId: null,
+    evaluation: null,
+  }, {
+    id: "message-agent-ack",
+    sender: "agent",
+    body: "图纸已经收到，我先核对技术要求。",
+    sentAt: "2026-07-22T09:02:00+08:00",
+    agentRunId: "run-agent-ack",
+    evaluation: null,
+  }, {
+    id: "message-owner-follow-up",
+    sender: "owner",
+    body: "可以做，我正在核价。",
+    sentAt: "2026-07-22T09:03:00+08:00",
+    agentRunId: null,
+    evaluation: null,
+  }];
+  const workspace = {
+    analysisId: "analysis-mini-conversation",
+    conversationId: inquiry.conversationId,
+    inquiryId: inquiry.id,
+    caseFingerprint: "c".repeat(64),
+    freshness: "fresh",
+    freshnessReason: null,
+    quoteStatus: "preliminary_ready",
+    quantity: 100,
+    requestedDelivery: "15天",
+    currency: "CNY",
+    suggestedUnitPrice: null,
+    suggestedTotalPrice: null,
+    targetMarginRate: null,
+    expectedMarginRate: null,
+    costDataCompleteness: "none",
+    partSummary: null,
+    processSummary: "等待制造分析",
+    deliveryImpact: "交期待确认",
+    coreConclusions: [],
+    missingInputs: [],
+    costDrivers: [],
+    risks: [],
+    quoteBlockers: [],
+    customerQuestions: [{
+      issueKey: "customer-question-step",
+      sourceKey: "manufacturing-question-step",
+      sourceKeys: ["manufacturing-question-step"],
+      title: "向客户确认",
+      detail: "请补充STEP模型。",
+      priority: 70,
+      evidenceRefs: [],
+      status: "pending_send",
+    }],
+    internalReviews: [],
+    nextActions: [],
+    recommendedReply: "图纸已分析，请补充STEP模型。",
+    recommendedReplyQuestionKeys: ["manufacturing-question-step"],
+    technicalTrace: { available: false, counts: {} },
+    canSendRecommendedReply: true,
+    canGenerateQuote: false,
+    canApproveQuote: false,
+  };
+
+  const html = renderToStaticMarkup(React.createElement(QuoteAssistantWorkspace, {
+    inquiry,
+    workspace,
+    busy: false,
+    error: "",
+    notice: "",
+    ownerName: "老板",
+    inquiries: [],
+    selectedConversationId: inquiry.conversationId,
+    selectInquiry: () => {},
+    openReview: () => {},
+    openQuote: () => {},
+    logout: () => {},
+    sendReply: async () => true,
+    resolveInternalWork: async () => true,
+  }));
+
+  assert.match(html, /<details class="qa-card qa-conversation">/);
+  assert.doesNotMatch(html, /<details class="qa-card qa-conversation" open/);
+  assert.match(html, /客户会话/);
+  assert.match(html, /3 条消息/);
+  assert.match(html, /完整交流记录/);
+  assert.match(html, /能做这个零件吗？/);
+  assert.match(html, /图纸已经收到，我先核对技术要求。/);
+  assert.match(html, /可以做，我正在核价。/);
+  assert.match(html, /客户<\/b>/);
+  assert.match(html, /AI 客服<\/b>/);
+  assert.match(html, /老板<\/b>/);
+  assert.match(html, /老板人工回复/);
+  assert.match(html, /推荐客户回复由 AI 填入/);
+  assert.match(html, /发送后同步为“已询问”/);
+  assert.match(html, /type="checkbox" checked=""/);
+  assert.match(html, /请补充STEP模型。/);
+  assert.match(html, /自由交涉请先点“另写一条”/);
+  assert.match(html, />另写一条<\/button>/);
+  assert.match(html, />恢复 AI 建议<\/button>/);
+  assert.match(html, /图纸已分析，请补充STEP模型/);
+  assert.match(html, /aria-label="人工发送"[^>]*>发送<\/button>/);
 });

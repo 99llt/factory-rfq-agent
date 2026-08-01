@@ -9,6 +9,8 @@ from factory_rfq.agent.contracts import (
     CandidateRequirement,
     ClarificationAttempt,
     ConversationAction,
+    ConversationBusinessContext,
+    ConversationContextStage,
     ConversationMessage,
     ConversationModel,
     ConversationModelCompletion,
@@ -26,6 +28,7 @@ from factory_rfq.agent.contracts import (
     ModelTokenUsage,
     ModelUnavailableError,
     NegotiationDetails,
+    PresentedQuoteContext,
     RequirementField,
     SendPolicyDisposition,
 )
@@ -88,6 +91,159 @@ def conversation_agent(model: ConversationModel) -> ConversationAgent:
 
 
 class ConversationAgentTests(unittest.TestCase):
+    def test_context_free_price_banter_preserves_model_voice(self) -> None:
+        natural_reply = (
+            "哈哈，夸我可以，价格得按具体零件和数量算。"
+            "把图纸发我，我直接帮你看看哪里能省。"
+        )
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "price_negotiation",
+                    "candidate_requirements": [],
+                    "negotiation": {{
+                        "target_budget": null,
+                        "quantity": null,
+                        "adjustable_conditions": []
+                    }},
+                    "questions": [],
+                    "draft_response": "{natural_reply}",
+                    "reason_codes": ["contextual_sales_banter"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["respond_in_context"]
+                }}"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-context-free-price-banter",
+                inquiry_id="inquiry-context-free-price-banter",
+                message_id="message-context-free-price-banter",
+                message_text="我夸你帅你就给我便宜点呗",
+                history=(
+                    ConversationMessage(
+                        message_id="message-greeting",
+                        role=ConversationRole.CUSTOMER,
+                        text="你好帅啊",
+                    ),
+                    ConversationMessage(
+                        message_id="message-greeting-reply",
+                        role=ConversationRole.ASSISTANT,
+                        text="哈哈，谢谢老板夸奖！",
+                    ),
+                    ConversationMessage(
+                        message_id="message-first-price-banter",
+                        role=ConversationRole.CUSTOMER,
+                        text="能不能便宜点",
+                    ),
+                ),
+                risk_signals=(ConversationRiskSignal.PRICE_NEGOTIATION,),
+                price_negotiation_attempts=1,
+            )
+        )
+
+        self.assertEqual(outcome.customer_intent, CustomerIntent.UNRELATED)
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(outcome.draft_response, natural_reply)
+        self.assertEqual(outcome.questions, ())
+        self.assertNotIn("price_negotiation_requires_owner", outcome.reason_codes)
+        self.assertEqual(
+            model.requests[0].business_context.stage,
+            ConversationContextStage.PRE_RFQ,
+        )
+        self.assertEqual(model.requests[0].business_context.recent_message_count, 3)
+        self.assertFalse(model.requests[0].business_context.has_rfq_context)
+
+    def test_first_turn_price_question_with_part_facts_starts_rfq_discovery(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "ask_information",
+                    "customer_intent": "price_negotiation",
+                    "candidate_requirements": [
+                        {"field": "quantity", "value": "100"}
+                    ],
+                    "negotiation": {
+                        "target_budget": null,
+                        "quantity": "100",
+                        "adjustable_conditions": []
+                    },
+                    "questions": ["有图纸的话发我，我先核一下结构和加工要求。"],
+                    "draft_response": "100件可以按批量核成本，有图纸的话发我，我先看看。",
+                    "reason_codes": ["new_rfq_price_question"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["collect_drawing"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-first-turn-rfq-price",
+                inquiry_id="inquiry-first-turn-rfq-price",
+                message_id="message-first-turn-rfq-price",
+                message_text="这个铝件做100件能便宜点吗？",
+                risk_signals=(ConversationRiskSignal.PRICE_NEGOTIATION,),
+            )
+        )
+
+        self.assertEqual(outcome.customer_intent, CustomerIntent.PRICE_NEGOTIATION)
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(len(outcome.questions), 1)
+        self.assertIn("new_rfq_price_discussion", outcome.reason_codes)
+        self.assertNotIn("price_negotiation_requires_owner", outcome.reason_codes)
+
+    def test_conversational_turn_preserves_model_voice_instead_of_injecting_rfq_template(
+        self,
+    ) -> None:
+        natural_reply = "在的，您把图纸或想做的零件发过来，我先帮您看看。"
+        natural_completion = completion(
+            f"""{{
+                    "action": "reply",
+                    "customer_intent": "unrelated",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{natural_reply}",
+                    "reason_codes": ["conversational_turn"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["respond_naturally"]
+                }}"""
+        )
+        model = StubConversationModel(natural_completion, natural_completion)
+        generic_question = "方便说一下零件名称或用途吗？"
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-conversational-turn",
+                inquiry_id="inquiry-conversational-turn",
+                message_id="message-conversational-turn",
+                message_text="老板在吗",
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-empty-inquiry",
+                    quote_status="formal_blocked",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("零件名称或用途",),
+                    customer_questions=(generic_question,),
+                    internal_reviews=(),
+                    recommended_reply=generic_question,
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.customer_intent, CustomerIntent.UNRELATED)
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.draft_response, natural_reply)
+        self.assertEqual(outcome.questions, ())
+        self.assertNotIn("图纸我已经看过了", outcome.draft_response or "")
+        self.assertNotIn("manufacturing_customer_question", outcome.reason_codes)
+
     def test_model_request_rejects_negative_drawing_fact_overflow_count(self) -> None:
         with self.assertRaisesRegex(
             ValueError,
@@ -348,18 +504,729 @@ class ConversationAgentTests(unittest.TestCase):
             {item.field for item in outcome.candidate_requirements},
         )
         self.assertEqual(outcome.conflicts, ())
-        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
-        self.assertEqual(
-            outcome.draft_response,
-            "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
-            "另外，报价前还需要您补充：零件名称或用途、材料。",
-        )
+        self.assertEqual(outcome.draft_response, "请补充数量。")
+        self.assertEqual(outcome.questions, ("请补充数量。",))
         self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
         self.assertIn(
             AgentNodeName.DRAWING_CONTEXT_VALIDATED,
             {event.node for event in observer.events},
         )
+
+    def test_drawing_review_stays_internal_when_model_answers_step_question(
+        self,
+    ) -> None:
+        natural_reply = (
+            "STEP 是常见的三维模型文件，通常由 SolidWorks、UG 等软件导出。"
+            "您这张图注明其他未标尺寸参考 3D；有 .step 或 .stp 文件的话发来即可，"
+            "暂时没有也没关系，我们先按现有图纸评估。"
+        )
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{natural_reply}",
+                    "reason_codes": ["customer_asks_about_step_file"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["answer_current_question"]
+                }}"""
+            )
+        )
+        step_question = ManufacturingCustomerQuestion(
+            key="customer-question:drawing-needs-3d-model",
+            text="麻烦提供一下与当前图纸版本一致的 STEP 文件。",
+            affected_field="drawing_3d_model",
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-answer-step-with-drawing-review",
+                inquiry_id="inquiry-answer-step-with-drawing-review",
+                message_id="message-answer-step-with-drawing-review",
+                message_text="STEP 文件是什么？",
+                history=(
+                    ConversationMessage(
+                        message_id="message-previous-step-request",
+                        role=ConversationRole.ASSISTANT,
+                        text=step_question.text,
+                    ),
+                ),
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-step-review",
+                        attachment_sha256="c" * 64,
+                        disposition="review_required",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="technical_note",
+                                value="其他未标尺寸参考 3D",
+                                requirement_field=None,
+                                confidence=0.98,
+                                evidence_ref=f"drawing:{'c' * 64}:page:1:line:2",
+                            ),
+                        ),
+                        blocker_codes=("drawing_technical_status_uncertain",),
+                        parser_version="vision-v1",
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-step-review",
+                    quote_status="manual_required",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("STEP模型",),
+                    customer_questions=(step_question.text,),
+                    internal_reviews=(),
+                    recommended_reply=step_question.text,
+                    customer_question_contexts=(step_question,),
+                ),
+                sent_manufacturing_question_keys=(step_question.key,),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(outcome.draft_response, natural_reply)
+        self.assertEqual(outcome.questions, ())
+        self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
+        self.assertIn("customer_asks_about_step_file", outcome.reason_codes)
+
+    def test_failed_drawing_keeps_safe_model_reply_and_partial_facts(self) -> None:
+        natural_reply = (
+            "这页图纸有一部分没读清，但已经识别到单位是 mm；"
+            "您可以继续问我已读出的内容。"
+        )
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{natural_reply}",
+                    "reason_codes": ["answer_with_partial_drawing_facts"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["answer_current_question"]
+                }}"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-answer-with-partial-drawing-facts",
+                inquiry_id="inquiry-answer-with-partial-drawing-facts",
+                message_id="message-answer-with-partial-drawing-facts",
+                message_text="图纸上的单位读出来了吗？",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-partial-failure",
+                        attachment_sha256="d" * 64,
+                        disposition="failed",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="drawing_unit",
+                                value="mm",
+                                requirement_field=RequirementField.DRAWING_UNIT,
+                                confidence=0.99,
+                                evidence_ref=f"drawing:{'d' * 64}:page:1:title-block",
+                            ),
+                        ),
+                        blocker_codes=("drawing_partial_read_failed",),
+                        parser_version="vision-v1",
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
+        self.assertEqual(outcome.draft_response, natural_reply)
+        self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
+
+    def test_drawing_review_does_not_replace_model_question_with_manufacturing_template(
+        self,
+    ) -> None:
+        model_question = "您说的 6001 是材料牌号，还是零件型号？"
+        manufacturing_question = "麻烦提供一下与当前图纸版本一致的 STEP 文件。"
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["{model_question}"],
+                    "draft_response": "{model_question}",
+                    "reason_codes": ["clarify_unmapped_customer_fragment"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["clarify_current_message"]
+                }}"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-keep-model-question",
+                inquiry_id="inquiry-keep-model-question",
+                message_id="message-keep-model-question",
+                message_text="一千件 6001 镀镍",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-review-with-question",
+                        attachment_sha256="e" * 64,
+                        disposition="review_required",
+                        facts=(),
+                        blocker_codes=("drawing_technical_status_uncertain",),
+                        parser_version="vision-v1",
+                    ),
+                ),
+                manufacturing_analysis=ManufacturingAnalysisContext(
+                    analysis_id="manufacturing-review-with-question",
+                    quote_status="manual_required",
+                    core_conclusions=(),
+                    process_route=(),
+                    cost_drivers=(),
+                    risks=(),
+                    missing_inputs=("STEP模型",),
+                    customer_questions=(manufacturing_question,),
+                    internal_reviews=(),
+                    recommended_reply=manufacturing_question,
+                ),
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.draft_response, model_question)
+        self.assertEqual(outcome.questions, (model_question,))
+        self.assertNotEqual(outcome.draft_response, manufacturing_question)
+        self.assertIn("drawing_requires_owner_review", outcome.reason_codes)
+
+    def test_duplicate_recent_agent_reply_gets_one_review(self) -> None:
+        duplicate = "资料已基本齐全，我们正在进行核价，完成后尽快回复您。"
+        corrected = (
+            "STEP 是零件的三维模型文件，常见后缀是 .step 或 .stp。"
+            "如果您手头有就发来；暂时没有的话，我们先按现有图纸评估。"
+        )
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{duplicate}",
+                    "reason_codes": ["generic_status_reply"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["respond"]
+                }}"""
+            ),
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{corrected}",
+                    "reason_codes": ["customer_asks_about_step_file"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["answer_current_question"]
+                }}"""
+            ),
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-review-duplicate-reply",
+                inquiry_id="inquiry-review-duplicate-reply",
+                message_id="message-review-duplicate-reply",
+                message_text="STEP 文件是什么？",
+                history=(
+                    ConversationMessage(
+                        message_id="message-duplicate-agent-reply",
+                        role=ConversationRole.ASSISTANT,
+                        text=duplicate,
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.draft_response, corrected)
+        self.assertEqual(outcome.model_call_count, 2)
+        self.assertTrue(outcome.thinking_review_used)
+        self.assertIn("duplicate_recent_response", outcome.reason_codes)
+
+    def test_structured_model_question_falls_back_to_customer_draft(self) -> None:
+        draft = "您是指 STEP 格式的三维文件吗？方便的话可以发我看看。"
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [{{
+                        "field": "part_name_or_use",
+                        "reason": "需要确认客户所指文件"
+                    }}],
+                    "draft_response": "{draft}",
+                    "reason_codes": ["ambiguous_step_reference"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["clarify_step_intent"]
+                }}"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-structured-question-fallback",
+                inquiry_id="inquiry-structured-question-fallback",
+                message_id="message-structured-question-fallback",
+                message_text="能发 STEP 文件吗？",
+            )
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.questions, (draft,))
+        self.assertEqual(outcome.draft_response, draft)
+        self.assertNotIn("model_format_invalid", outcome.reason_codes)
+
+    def test_terminology_question_keeps_model_explanation_and_drops_the_interrogation(
+        self,
+    ) -> None:
+        draft = (
+            "STEP 一般是 3D 文件格式，您是想发图纸过来吗？"
+            "还是指某个零件型号？"
+        )
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["您提到的 STEP 是 3D 文件，还是某个零件型号？"],
+                    "draft_response": "{draft}",
+                    "reason_codes": ["ambiguous_step_reference"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["clarify_step_intent"]
+                }}"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-answer-terminology-question",
+                inquiry_id="inquiry-answer-terminology-question",
+                message_id="message-answer-terminology-question",
+                message_text="STEP 文件是什么？",
+            )
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.questions, ())
+        self.assertEqual(outcome.draft_response, "STEP 一般是 3D 文件格式。")
+        self.assertIn("informational_question_answered", outcome.reason_codes)
+
+    def test_unanswered_terminology_question_gets_one_review(self) -> None:
+        first_question = "您是否有 STEP 文件。"
+        corrected = "STEP 是一种通用的三维模型交换格式，常见后缀是 .step 或 .stp。"
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["{first_question}"],
+                    "draft_response": "{first_question}",
+                    "reason_codes": ["ambiguous_step_reference"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["clarify_step_intent"]
+                }}"""
+            ),
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{corrected}",
+                    "reason_codes": ["terminology_explained"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["answer_current_question"]
+                }}"""
+            ),
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-review-unanswered-terminology",
+                inquiry_id="inquiry-review-unanswered-terminology",
+                message_id="message-review-unanswered-terminology",
+                message_text="STEP 文件是什么？",
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.questions, ())
+        self.assertEqual(outcome.draft_response, corrected)
+        self.assertIn("informational_question_not_answered", outcome.reason_codes)
+
+    def test_known_drawing_unit_question_gets_one_review(self) -> None:
+        stale_question = "图纸单位是 mm 还是 inch？"
+        corrected = "图纸标题栏已经标明单位为 mm，我会按这个单位继续核对尺寸。"
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "ask_information",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": ["{stale_question}"],
+                    "draft_response": "{stale_question}",
+                    "reason_codes": ["missing_drawing_unit"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["clarify_unit"]
+                }}"""
+            ),
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{corrected}",
+                    "reason_codes": ["drawing_unit_already_known"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["use_known_drawing_fact"]
+                }}"""
+            ),
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-review-known-drawing-unit",
+                inquiry_id="inquiry-review-known-drawing-unit",
+                message_id="message-review-known-drawing-unit",
+                message_text="按图报价",
+                drawing_analyses=(
+                    DrawingAnalysisContext(
+                        attachment_id="attachment-known-unit",
+                        attachment_sha256="f" * 64,
+                        disposition="analyzed",
+                        facts=(
+                            DrawingFactCandidate(
+                                kind="declared_unit",
+                                value="mm",
+                                requirement_field=RequirementField.DRAWING_UNIT,
+                                confidence=0.99,
+                                evidence_ref=f"drawing:{'f' * 64}:page:1:title-block",
+                                requires_owner_confirmation=False,
+                            ),
+                        ),
+                        blocker_codes=(),
+                        parser_version="vision-v1",
+                    ),
+                ),
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.draft_response, corrected)
+        self.assertNotIn(stale_question, outcome.questions)
+        self.assertIn("stale_known_fact_question", outcome.reason_codes)
+
+    def test_unmapped_customer_code_gets_one_review_and_cannot_be_silently_dropped(
+        self,
+    ) -> None:
+        ignored_code = completion(
+            """{
+                "action": "reply",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "quantity", "value": "1000"},
+                    {"field": "surface_treatment", "value": "镀镍"}
+                ],
+                "questions": [],
+                "draft_response": "收到，我先按这些要求评估。",
+                "reason_codes": ["requirements_received"],
+                "next_skills": ["response_composition"],
+                "plan_reason_codes": ["continue_rfq"]
+            }"""
+        )
+        model = StubConversationModel(ignored_code, ignored_code)
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-review-unmapped-code",
+                inquiry_id="inquiry-review-unmapped-code",
+                message_id="message-review-unmapped-code",
+                message_text="一千件 6001 镀镍",
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertTrue(any("6001" in question for question in outcome.questions))
+        self.assertIn("unmapped_customer_fragment:6001", outcome.reason_codes)
+
+    def test_unmapped_customer_code_is_not_hidden_by_an_unrelated_question(self) -> None:
+        ignored_code = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [
+                    {"field": "quantity", "value": "1000"},
+                    {"field": "surface_treatment", "value": "镀镍"}
+                ],
+                "questions": ["希望什么时候交货？"],
+                "draft_response": "希望什么时候交货？",
+                "reason_codes": ["missing_delivery"],
+                "next_skills": ["response_composition"],
+                "plan_reason_codes": ["collect_delivery"]
+            }"""
+        )
+        model = StubConversationModel(ignored_code, ignored_code)
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-review-unmapped-code-with-other-question",
+                inquiry_id="inquiry-review-unmapped-code-with-other-question",
+                message_id="message-review-unmapped-code-with-other-question",
+                message_text="一千件 6001 镀镍",
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertTrue(any("6001" in question for question in outcome.questions))
+        self.assertIn("unmapped_customer_fragment:6001", outcome.reason_codes)
+
+    def test_explicit_drawing_code_survives_an_unrelated_uncertain_material(self) -> None:
+        ignored_code = completion(
+            """{
+                "action": "ask_information",
+                "customer_intent": "inquiry_information",
+                "candidate_requirements": [],
+                "questions": ["请确认最终材料。"],
+                "draft_response": "请确认最终材料。",
+                "reason_codes": ["material_uncertain"],
+                "next_skills": ["response_composition"],
+                "plan_reason_codes": ["clarify_material"]
+            }"""
+        )
+        model = StubConversationModel(ignored_code, ignored_code)
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-review-code-after-uncertain-material",
+                inquiry_id="inquiry-review-code-after-uncertain-material",
+                message_id="message-review-code-after-uncertain-material",
+                message_text="材料不确定，图号6001",
+            )
+        )
+
+        self.assertEqual([request.thinking for request in model.requests], [False, True])
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertTrue(any("6001" in question for question in outcome.questions))
+        self.assertIn("unmapped_customer_fragment:6001", outcome.reason_codes)
+
+    def test_decimal_and_date_fragments_do_not_trigger_code_clarification(self) -> None:
+        natural_reply = "收到，我会结合图纸核对粗糙度和交货要求。"
+        model = StubConversationModel(
+            completion(
+                f"""{{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "{natural_reply}",
+                    "reason_codes": ["requirements_received"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["continue_rfq"]
+                }}"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-no-code-review-for-decimal-date",
+                inquiry_id="inquiry-no-code-review-for-decimal-date",
+                message_id="message-no-code-review-for-decimal-date",
+                message_text="粗糙度 0.8，9/15 前需要",
+            )
+        )
+
+        self.assertEqual(len(model.requests), 1)
+        self.assertEqual(outcome.action, ConversationAction.REPLY)
+        self.assertEqual(outcome.draft_response, natural_reply)
+
+    def test_unapproved_plain_price_and_delivery_claim_requires_owner(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "单价80块，9月15日能出货。",
+                    "reason_codes": ["quote_ready"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["send_quote"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-block-plain-commercial-commitment",
+                inquiry_id="inquiry-block-plain-commercial-commitment",
+                message_id="message-block-plain-commercial-commitment",
+                message_text="直接告诉我多少钱，什么时候能出货",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(
+            outcome.send_policy,
+            SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+        )
+        self.assertIsNone(outcome.draft_response)
+        self.assertIn(
+            "send_policy:unapproved_commercial_commitment",
+            outcome.reason_codes,
+        )
+
+    def test_unapproved_chinese_date_delivery_claim_requires_owner(self) -> None:
+        model = StubConversationModel(
+            completion(
+                """{
+                    "action": "reply",
+                    "customer_intent": "inquiry_information",
+                    "candidate_requirements": [],
+                    "questions": [],
+                    "draft_response": "九月十五交货。",
+                    "reason_codes": ["delivery_ready"],
+                    "next_skills": ["response_composition"],
+                    "plan_reason_codes": ["confirm_delivery"]
+                }"""
+            )
+        )
+
+        outcome = conversation_agent(model).handle(
+            ConversationTurn(
+                run_id="run-block-chinese-delivery-commitment",
+                inquiry_id="inquiry-block-chinese-delivery-commitment",
+                message_id="message-block-chinese-delivery-commitment",
+                message_text="什么时候能交货",
+            )
+        )
+
+        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(
+            outcome.send_policy,
+            SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+        )
+        self.assertIsNone(outcome.draft_response)
+        self.assertIn(
+            "send_policy:unapproved_commercial_commitment",
+            outcome.reason_codes,
+        )
+
+    def test_unapproved_reordered_price_claims_require_owner(self) -> None:
+        for index, draft in enumerate(
+            (
+                "100元可以做。",
+                "按100元做。",
+                "给你报100元。",
+                "100块给你加工。",
+                "100元一个。",
+                "是否接受？报价100元。",
+                "价格待确认，不过100元可以做。",
+            ),
+            start=1,
+        ):
+            with self.subTest(draft=draft):
+                model = StubConversationModel(
+                    completion(
+                        f"""{{
+                            "action": "reply",
+                            "customer_intent": "inquiry_information",
+                            "candidate_requirements": [],
+                            "questions": [],
+                            "draft_response": "{draft}",
+                            "reason_codes": ["quote_ready"],
+                            "next_skills": ["response_composition"],
+                            "plan_reason_codes": ["send_quote"]
+                        }}"""
+                    )
+                )
+
+                outcome = conversation_agent(model).handle(
+                    ConversationTurn(
+                        run_id=f"run-block-reordered-price-{index}",
+                        inquiry_id=f"inquiry-block-reordered-price-{index}",
+                        message_id=f"message-block-reordered-price-{index}",
+                        message_text="直接报价",
+                    )
+                )
+
+                self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+                self.assertEqual(
+                    outcome.send_policy,
+                    SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
+                )
+                self.assertIsNone(outcome.draft_response)
+
+    def test_delivery_requirement_restatement_is_not_treated_as_a_commitment(
+        self,
+    ) -> None:
+        for index, draft in enumerate(
+            (
+                "您希望三月交货，我记下了。",
+                "九月不能交货。",
+                "9月15日能否交货还需确认。",
+            ),
+            start=1,
+        ):
+            with self.subTest(draft=draft):
+                model = StubConversationModel(
+                    completion(
+                        f"""{{
+                            "action": "reply",
+                            "customer_intent": "inquiry_information",
+                            "candidate_requirements": [],
+                            "questions": [],
+                            "draft_response": "{draft}",
+                            "reason_codes": ["delivery_context"],
+                            "next_skills": ["response_composition"],
+                            "plan_reason_codes": ["respond_safely"]
+                        }}"""
+                    )
+                )
+
+                outcome = conversation_agent(model).handle(
+                    ConversationTurn(
+                        run_id=f"run-safe-delivery-context-{index}",
+                        inquiry_id=f"inquiry-safe-delivery-context-{index}",
+                        message_id=f"message-safe-delivery-context-{index}",
+                        message_text="确认一下交期",
+                    )
+                )
+
+                self.assertEqual(outcome.action, ConversationAction.REPLY)
+                self.assertEqual(
+                    outcome.send_policy,
+                    SendPolicyDisposition.AUTO_SEND,
+                )
+                self.assertEqual(outcome.draft_response, draft)
 
     def test_high_confidence_verified_drawing_candidate_does_not_force_owner_review(
         self,
@@ -813,7 +1680,7 @@ class ConversationAgentTests(unittest.TestCase):
             "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。",
         )
 
-    def test_failed_drawing_analysis_gets_retry_wording_without_follow_up_questions(
+    def test_failed_drawing_analysis_preserves_safe_follow_up_question(
         self,
     ) -> None:
         model = StubConversationModel(
@@ -848,15 +1715,15 @@ class ConversationAgentTests(unittest.TestCase):
             observer=RecordingObserver(),
         )
 
-        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
-        self.assertEqual(
-            outcome.draft_response,
-            "图纸分析未能完成，请重新上传图纸或稍后再试。",
-        )
+        self.assertEqual(outcome.draft_response, "请补充材料。")
+        self.assertEqual(outcome.questions, ("请补充材料。",))
         self.assertIn("drawing:drawing_analysis_failed", outcome.reason_codes)
 
-    def test_partially_failed_drawing_analysis_keeps_the_standard_notice(self) -> None:
+    def test_partially_failed_drawing_analysis_preserves_safe_follow_up_question(
+        self,
+    ) -> None:
         model = StubConversationModel(
             completion(
                 """{
@@ -897,12 +1764,10 @@ class ConversationAgentTests(unittest.TestCase):
             observer=RecordingObserver(),
         )
 
-        self.assertEqual(outcome.action, ConversationAction.HANDOFF)
-        self.assertTrue(
-            (outcome.draft_response or "").startswith(
-                "图纸分析已经完成，其中有技术要求需要进一步确认，确认后我会继续准备报价。"
-            )
-        )
+        self.assertEqual(outcome.action, ConversationAction.ASK_INFORMATION)
+        self.assertEqual(outcome.draft_response, "请补充材料。")
+        self.assertEqual(outcome.questions, ("请补充材料。",))
+        self.assertIn("drawing:drawing_analysis_failed", outcome.reason_codes)
 
     def test_agent_minimizes_customer_data_and_limits_the_model_context(self) -> None:
         model = StubConversationModel(
@@ -955,7 +1820,14 @@ class ConversationAgentTests(unittest.TestCase):
         request = model.requests[0]
         self.assertEqual(
             tuple(message.message_id for message in request.recent_messages),
-            ("history-3", "history-4", "history-5", "history-6"),
+            (
+                "history-1",
+                "history-2",
+                "history-3",
+                "history-4",
+                "history-5",
+                "history-6",
+            ),
         )
         serialized_request = repr(request)
         self.assertNotIn("zhang@example.com", serialized_request)
@@ -970,8 +1842,8 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(len(outcome.questions), 3)
         self.assertEqual(outcome.send_policy, SendPolicyDisposition.AUTO_SEND)
         self.assertEqual(outcome.model_id, "deepseek-v4-pro")
-        self.assertEqual(outcome.prompt_version, "conversation-intake-prompt-v3")
-        self.assertEqual(outcome.skill_version, "conversation-intake-v3")
+        self.assertEqual(outcome.prompt_version, "conversation-intake-prompt-v6")
+        self.assertEqual(outcome.skill_version, "conversation-intake-v5")
         self.assertEqual(outcome.policy_version, "conversation-send-policy-v1")
         self.assertEqual(outcome.token_usage.total_tokens, 150)
 
@@ -1692,7 +2564,7 @@ class ConversationAgentTests(unittest.TestCase):
 
         self.assertEqual(model.requests[0].missing_fields, ())
 
-    def test_model_context_keeps_four_customer_turns_with_their_agent_replies(self) -> None:
+    def test_model_context_keeps_six_customer_turns_with_their_agent_replies(self) -> None:
         model = StubConversationModel(
             completion(
                 """{
@@ -1736,7 +2608,7 @@ class ConversationAgentTests(unittest.TestCase):
             tuple(message.message_id for message in model.requests[0].recent_messages),
             tuple(
                 f"{role}-{turn}"
-                for turn in range(2, 6)
+                for turn in range(1, 6)
                 for role in ("customer", "assistant")
             ),
         )
@@ -1762,6 +2634,11 @@ class ConversationAgentTests(unittest.TestCase):
                 inquiry_id="inquiry-001",
                 message_id="message-acceptance",
                 message_text="这个报价可以，就按这个做。",
+                presented_quote=PresentedQuoteContext(
+                    quote_version=1,
+                    total_minor=50_000,
+                    currency="CNY",
+                ),
             )
         )
 
@@ -3116,6 +3993,11 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertIn("thinking_review_conflict_preserved", outcome.reason_codes)
 
     def test_price_negotiation_collects_only_conditions_then_hands_off(self) -> None:
+        presented_quote = PresentedQuoteContext(
+            quote_version=1,
+            total_minor=50_000,
+            currency="CNY",
+        )
         missing_conditions = completion(
             """{
                 "action": "ask_information",
@@ -3137,15 +4019,14 @@ class ConversationAgentTests(unittest.TestCase):
                 inquiry_id="inquiry-001",
                 message_id="message-negotiation-first",
                 message_text="这个价格太高，能不能便宜？",
+                presented_quote=presented_quote,
             )
         )
 
         self.assertEqual(first.customer_intent, CustomerIntent.PRICE_NEGOTIATION)
         self.assertEqual(first.action, ConversationAction.ASK_INFORMATION)
-        self.assertEqual(len(first.questions), 3)
+        self.assertEqual(len(first.questions), 1)
         self.assertTrue(any("目标预算" in question for question in first.questions))
-        self.assertTrue(any("数量" in question for question in first.questions))
-        self.assertTrue(any("调整" in question for question in first.questions))
 
         supplied_conditions = completion(
             """{
@@ -3170,6 +4051,7 @@ class ConversationAgentTests(unittest.TestCase):
                 message_text="预算80元一件，500件，交期和表面处理可以调整。",
                 price_negotiation_attempts=1,
                 negotiation_details=NegotiationDetails(),
+                presented_quote=presented_quote,
             )
         )
 
@@ -3213,6 +4095,11 @@ class ConversationAgentTests(unittest.TestCase):
                 message_text="再便宜一点。",
                 risk_signals=(ConversationRiskSignal.PRICE_NEGOTIATION,),
                 price_negotiation_attempts=1,
+                presented_quote=PresentedQuoteContext(
+                    quote_version=1,
+                    total_minor=50_000,
+                    currency="CNY",
+                ),
             )
         )
 
@@ -3288,7 +4175,12 @@ class ConversationAgentTests(unittest.TestCase):
                         }
                     }
                 ],
-                "usage": {"prompt_tokens": 40, "completion_tokens": 10},
+                "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 10,
+                    "prompt_cache_hit_tokens": 32,
+                    "prompt_cache_miss_tokens": 8,
+                },
             }
         )
         transport = StubHttpTransport(HttpResponse(status_code=200, body=response_body))
@@ -3327,11 +4219,19 @@ class ConversationAgentTests(unittest.TestCase):
                     internal_reviews=("确认M42特殊螺纹",),
                     recommended_reply="图纸分析已完成，请提供STEP模型。",
                 ),
+                business_context=ConversationBusinessContext(
+                    stage=ConversationContextStage.RFQ_DISCOVERY,
+                    known_requirement_count=0,
+                    drawing_fact_count=1,
+                    drawing_present=True,
+                ),
             )
         )
 
         self.assertEqual(result.content, '{"action":"no_reply"}')
         self.assertEqual(result.token_usage.total_tokens, 50)
+        self.assertEqual(result.token_usage.cache_hit_input_tokens, 32)
+        self.assertEqual(result.token_usage.cache_miss_input_tokens, 8)
         self.assertNotIn("hidden chain of thought", repr(result))
         self.assertNotIn("secret-api-key", repr(config))
         request = transport.requests[0]
@@ -3349,10 +4249,19 @@ class ConversationAgentTests(unittest.TestCase):
         )
         self.assertIn("value 必须是字符串", system_prompt)
         self.assertIn("drawing_requirements", system_prompt)
+        self.assertIn("措辞由你根据当前语境自然生成，不要套固定话术", system_prompt)
+        self.assertIn("先直接回答客户当前的问题", system_prompt)
+        self.assertIn("一般知识或术语解释", system_prompt)
+        self.assertIn("questions 必须是字符串数组，禁止对象", system_prompt)
+        self.assertIn("不得原样重复 recent_messages 中最近一条客服回复", system_prompt)
+        self.assertIn("不得静默丢弃", system_prompt)
+        self.assertIn("未归类的独立片段", system_prompt)
+        self.assertNotIn("对于“在吗”“你好”“忙吗”等寒暄", system_prompt)
+        self.assertIn("没有图纸上下文时", system_prompt)
         self.assertIn("missing_fields 只是基础提示", system_prompt)
         self.assertIn("不要在这一阶段生成工艺路线", system_prompt)
         self.assertIn("客服上一轮已明确提出对应问题", system_prompt)
-        self.assertNotIn("不是图纸事实全集", system_prompt)
+        self.assertIn("不是图纸事实全集", system_prompt)
         self.assertIn("这是结构修复重试", system_prompt)
         user_payload = json.loads(payload["messages"][1]["content"])
         self.assertEqual(
@@ -3375,6 +4284,19 @@ class ConversationAgentTests(unittest.TestCase):
             ["请提供STEP模型。"],
         )
         self.assertIn("不能直接照搬其中的问题", system_prompt)
+
+        self.assertTrue(user_payload["has_prior_rfq_context"])
+        self.assertEqual(
+            user_payload["conversation_context"]["stage"],
+            "rfq_discovery",
+        )
+        self.assertFalse(
+            user_payload["conversation_context"]["has_presented_quote"]
+        )
+        self.assertNotIn(
+            "recommended_reply",
+            user_payload["manufacturing_analysis"],
+        )
 
     def test_deepseek_adapter_marks_bounded_drawing_context_as_non_exhaustive(
         self,
@@ -3411,6 +4333,11 @@ class ConversationAgentTests(unittest.TestCase):
                     ),
                 ),
                 drawing_fact_overflow_count=7,
+                business_context=ConversationBusinessContext(
+                    stage=ConversationContextStage.RFQ_DISCOVERY,
+                    drawing_fact_count=1,
+                    drawing_present=True,
+                ),
             )
         )
 
@@ -3420,6 +4347,54 @@ class ConversationAgentTests(unittest.TestCase):
         self.assertEqual(user_payload["drawing_requirements_overflow_count"], 7)
         self.assertIn("不是图纸事实全集", system_prompt)
         self.assertIn("不得把未出现的图纸事实当作不存在", system_prompt)
+
+    def test_deepseek_adapter_keeps_six_short_customer_turns_with_replies(
+        self,
+    ) -> None:
+        response_body = json.dumps(
+            {
+                "model": "deepseek-v4-pro",
+                "choices": [{"message": {"content": '{"action":"no_reply"}'}}],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 10},
+            }
+        )
+        transport = StubHttpTransport(HttpResponse(status_code=200, body=response_body))
+        model = DeepSeekConversationModel(
+            config=DeepSeekConfig(api_key="secret-api-key"),
+            transport=transport,
+        )
+        history = tuple(
+            ConversationMessage(
+                message_id=f"history-{turn}-{role.value}",
+                role=role,
+                text=f"第{turn}轮{role.value}",
+            )
+            for turn in range(1, 7)
+            for role in (ConversationRole.CUSTOMER, ConversationRole.ASSISTANT)
+        )
+
+        model.complete(
+            ConversationModelRequest(
+                message_id="message-with-six-turns",
+                message_text="继续",
+                recent_messages=history,
+                candidates=(),
+                missing_fields=(),
+                clarification_attempts=(),
+                business_context=ConversationBusinessContext(
+                    stage=ConversationContextStage.RFQ_DISCOVERY,
+                    recent_message_count=len(history),
+                ),
+            )
+        )
+
+        payload = json.loads(transport.requests[0].body)
+        user_payload = json.loads(payload["messages"][1]["content"])
+        self.assertEqual(
+            [message["message_id"] for message in user_payload["recent_messages"]],
+            [message.message_id for message in history],
+        )
+        self.assertFalse(user_payload.get("context_compacted", False))
 
     def test_deepseek_adapter_distinguishes_truncated_thinking_output(self) -> None:
         response_body = json.dumps(

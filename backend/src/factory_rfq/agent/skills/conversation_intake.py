@@ -11,7 +11,10 @@ from typing import cast
 from factory_rfq.agent.contracts import (
     CandidateRequirement,
     ConversationAction,
+    ConversationContextStage,
+    ConversationMessage,
     ConversationModelRequest,
+    ConversationRole,
     ConversationSkillAttempt,
     ConversationSkillDecision,
     CustomerIntent,
@@ -28,8 +31,8 @@ from factory_rfq.agent.contracts import (
 class ConversationIntakeSkill:
     """Purely interprets one typed model attempt as an intake proposal."""
 
-    skill_id = "conversation-intake-v3"
-    prompt_version = "conversation-intake-prompt-v3"
+    skill_id = "conversation-intake-v5"
+    prompt_version = "conversation-intake-prompt-v6"
 
     def evaluate(self, attempt: ConversationSkillAttempt) -> ConversationSkillDecision:
         request = attempt.request
@@ -87,21 +90,40 @@ class ConversationIntakeSkill:
         negotiation_details = _negotiation(
             payload.get("negotiation"), request.negotiation_details
         )
-        questions = _strings(payload.get("questions"), label="questions")[:3]
-        original_questions = questions
-        questions = _remove_satisfied_field_questions(questions, source_fact_fields)
         draft_response = _optional_string(payload.get("draft_response"), "draft_response")
+        questions = _question_strings(
+            payload.get("questions"),
+            fallback=draft_response if action is ConversationAction.ASK_INFORMATION else None,
+        )[:3]
+        original_questions = questions
+        known_context_fields = _known_context_fields(request)
+        satisfied_question_fields = frozenset(
+            (*source_fact_fields, *known_context_fields)
+        )
+        context_question_fields = (
+            _question_fields(original_questions) & known_context_fields
+        )
+        questions = _remove_satisfied_field_questions(
+            questions,
+            satisfied_question_fields,
+        )
         reason_codes = _strings(payload.get("reason_codes"), label="reason_codes")
         if not reason_codes:
             reason_codes = ("model_decision",)
         if questions != original_questions:
             if action is ConversationAction.ASK_INFORMATION and not questions:
-                questions = ("请提供图纸，以便核对结构、尺寸和技术要求。",)
-            draft_response = " ".join(questions) if questions else draft_response
+                action = ConversationAction.REPLY
+                draft_response = _known_fact_acknowledgement(
+                    satisfied_question_fields
+                )
+            elif questions:
+                draft_response = " ".join(questions)
             reason_codes = _remove_stale_field_reason_codes(
                 reason_codes,
-                source_fact_fields,
+                satisfied_question_fields,
             )
+            if context_question_fields:
+                reason_codes = (*reason_codes, "stale_known_fact_question")
         reason_codes = (
             *reason_codes,
             *(f"source_fact_guardrail:{field.value}" for field in guarded_fields),
@@ -165,7 +187,41 @@ class ConversationIntakeSkill:
                 *reason_codes,
                 *(f"guided_clarification:{field.value}" for field in unknown_fields),
             )
-        if customer_intent is CustomerIntent.PRICE_NEGOTIATION:
+        if (
+            customer_intent is CustomerIntent.PRICE_NEGOTIATION
+            and request.business_context.stage is ConversationContextStage.PRE_RFQ
+        ):
+            if candidates:
+                if action is ConversationAction.HANDOFF:
+                    action = ConversationAction.REPLY
+                questions = questions[:1]
+                if action is ConversationAction.ASK_INFORMATION and not questions:
+                    action = ConversationAction.REPLY
+                draft_response = draft_response or (
+                    "我先按您这次提供的零件信息看看，有图纸的话也一起发我。"
+                )
+                reason_codes = (*reason_codes, "new_rfq_price_discussion")
+            else:
+                customer_intent = CustomerIntent.UNRELATED
+                action = ConversationAction.REPLY
+                questions = ()
+                draft_response = draft_response or (
+                    "把具体零件或图纸发我，我先帮您看看能从哪里优化成本。"
+                )
+                reason_codes = (*reason_codes, "pre_rfq_price_conversation")
+        elif (
+            customer_intent is CustomerIntent.PRICE_NEGOTIATION
+            and request.business_context.stage
+            is ConversationContextStage.RFQ_DISCOVERY
+        ):
+            if action is ConversationAction.HANDOFF:
+                action = ConversationAction.REPLY
+            questions = questions[:1]
+            draft_response = draft_response or (
+                "我先按现有零件信息看看材料、工艺和批量上有哪些降本空间。"
+            )
+            reason_codes = (*reason_codes, "pre_quote_cost_discussion")
+        elif customer_intent is CustomerIntent.PRICE_NEGOTIATION:
             negotiation_questions = _negotiation_questions(negotiation_details)
             if request.price_negotiation_attempts >= 1 or not negotiation_questions:
                 action = ConversationAction.HANDOFF
@@ -173,9 +229,47 @@ class ConversationIntakeSkill:
                 reason_codes = (*reason_codes, "price_negotiation_requires_owner")
             else:
                 action = ConversationAction.ASK_INFORMATION
-                questions = negotiation_questions[:3]
+                questions = negotiation_questions[:1]
                 draft_response = " ".join(questions)
                 reason_codes = (*reason_codes, "collect_negotiation_conditions")
+        if (
+            action is ConversationAction.ASK_INFORMATION
+            and draft_response
+            and _is_general_information_question(request.message_text)
+        ):
+            direct_answer = _direct_explanatory_sentence(draft_response)
+            if direct_answer is not None:
+                action = ConversationAction.REPLY
+                questions = ()
+                draft_response = direct_answer
+                reason_codes = (*reason_codes, "informational_question_answered")
+            else:
+                reason_codes = (*reason_codes, "informational_question_not_answered")
+        unmapped_fragments = _unmapped_customer_fragments(
+            request.message_text,
+            candidates,
+            questions,
+            draft_response,
+            non_asserted_fields=non_asserted_fields,
+        )
+        if unmapped_fragments:
+            reason_codes = (
+                *reason_codes,
+                *(f"unmapped_customer_fragment:{value}" for value in unmapped_fragments),
+            )
+            if request.thinking:
+                questions = tuple(
+                    f"您说的 {value} 具体指什么？"
+                    "是材料牌号、零件或图纸编号，还是其他要求？"
+                    for value in unmapped_fragments[:1]
+                )
+                action = ConversationAction.ASK_INFORMATION
+                draft_response = " ".join(questions)
+        if draft_response and _duplicates_recent_assistant_response(
+            draft_response,
+            request.recent_messages,
+        ):
+            reason_codes = (*reason_codes, "duplicate_recent_response")
         if action is ConversationAction.ASK_INFORMATION and not questions:
             raise ModelFormatError("An ask-information result must include a question.")
         planner_decision = _planner_decision(
@@ -227,6 +321,147 @@ class ConversationIntakeSkill:
             for candidate in decision.candidate_requirements
             if candidate.field in verified
         )
+
+
+def _duplicates_recent_assistant_response(
+    draft_response: str,
+    recent_messages: tuple[ConversationMessage, ...],
+) -> bool:
+    normalized_draft = " ".join(draft_response.casefold().split())
+    return any(
+        normalized_draft == " ".join(message.text.casefold().split())
+        for message in reversed(recent_messages)
+        if message.role is ConversationRole.ASSISTANT
+    )
+
+
+_GENERAL_INFORMATION_QUESTION = re.compile(
+    r"(?:是什么|什么意思|有什么用|做什么用|是干什么的|代表什么)"
+)
+_EXPLANATORY_TEXT = re.compile(r"(?:是|指|用于|格式|文件|代表|表示|一种)")
+_INTERROGATIVE_TEXT = re.compile(
+    r"(?:是否|有没有|能否|可否|要不要|是不是|什么|哪(?:个|种)?|如何|怎么)"
+)
+_FOLLOW_UP_CLAUSE = re.compile(
+    r"[，,](?=(?:您|你)(?:是|想|要|方便)|是否|方便)"
+)
+
+
+def _is_general_information_question(message_text: str) -> bool:
+    return bool(_GENERAL_INFORMATION_QUESTION.search(message_text))
+
+
+def _direct_explanatory_sentence(draft_response: str) -> str | None:
+    boundaries = [
+        position
+        for marker in ("。", "；", ";")
+        for position in (draft_response.find(marker),)
+        if position >= 0
+    ]
+    follow_up = _FOLLOW_UP_CLAUSE.search(draft_response)
+    if follow_up is not None:
+        boundaries.append(follow_up.start())
+    if not boundaries:
+        return None
+    first = draft_response[: min(boundaries)].strip(" ，,。；;")
+    if not first or "？" in first or "?" in first or first.endswith(("吗", "么", "呢")):
+        return None
+    if _INTERROGATIVE_TEXT.search(first):
+        return None
+    if not _EXPLANATORY_TEXT.search(first):
+        return None
+    return f"{first}。"
+
+
+_UNMAPPED_FRAGMENT = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(?=[A-Za-z0-9._/-]{3,16}(?![A-Za-z0-9]))"
+    r"(?=[A-Za-z0-9._/-]*\d)"
+    r"[A-Za-z0-9][A-Za-z0-9._/-]*"
+)
+_MEASURE_OR_COMMERCIAL_SUFFIX = re.compile(
+    r"^(?:件|个|套|只|台|元|块|人民币|毫米|厘米|米|公斤|千克|克|"
+    r"mm|cm|kg|g|年|月|日|号)",
+    re.IGNORECASE,
+)
+
+
+def _unmapped_customer_fragments(
+    message_text: str,
+    candidates: tuple[CandidateRequirement, ...],
+    questions: tuple[str, ...],
+    draft_response: str | None,
+    *,
+    non_asserted_fields: frozenset[RequirementField],
+) -> tuple[str, ...]:
+    mapped_text = " ".join(
+        (
+            *(candidate.value for candidate in candidates),
+            *questions,
+            draft_response or "",
+        )
+    ).casefold()
+    question_text = " ".join(questions)
+    code_clarification_present = any(
+        alias in question_text
+        for alias in ("牌号", "型号", "编号", "图号", "订单")
+    )
+    fragments: list[str] = []
+    for match in _UNMAPPED_FRAGMENT.finditer(message_text):
+        value = match.group()
+        if value.casefold() in mapped_text:
+            continue
+        if re.fullmatch(r"\d+(?:[./]\d+)+", value):
+            continue
+        if code_clarification_present:
+            continue
+        clause_start = max(
+            message_text.rfind(separator, 0, match.start())
+            for separator in ("，", ",", "。", "；", ";")
+        )
+        clause = message_text[clause_start + 1 : match.end()]
+        if non_asserted_fields and not any(
+            label in clause for label in ("图号", "型号", "编号", "订单")
+        ):
+            continue
+        suffix = message_text[match.end() :].lstrip()
+        if _MEASURE_OR_COMMERCIAL_SUFFIX.match(suffix):
+            continue
+        if value not in fragments:
+            fragments.append(value)
+    return tuple(fragments)
+
+
+def _known_context_fields(
+    request: ConversationModelRequest,
+) -> frozenset[RequirementField]:
+    values_by_field: dict[RequirementField, set[str]] = {}
+    unknown_values = {"unknown", "不知道", "不清楚", "未确定", "待定"}
+    for candidate in request.candidates:
+        normalized = candidate.value.strip().casefold()
+        if normalized in unknown_values:
+            values_by_field.setdefault(candidate.field, set()).add("__unknown__")
+        else:
+            values_by_field.setdefault(candidate.field, set()).add(normalized)
+    known_candidate_fields = {
+        field
+        for field, values in values_by_field.items()
+        if len(values) == 1 and "__unknown__" not in values
+    }
+    drawing_fields = {
+        fact.requirement_field
+        for fact in request.drawing_facts
+        if fact.requirement_field is not None
+    }
+    return frozenset((*known_candidate_fields, *drawing_fields))
+
+
+def _known_fact_acknowledgement(
+    fields: frozenset[RequirementField],
+) -> str:
+    if RequirementField.DRAWING_UNIT in fields:
+        return "图纸单位已经识别，我会按图纸标注继续处理。"
+    return "这项信息已经从图纸或前文读取到了，我会按现有资料继续处理。"
 
 
 def _merge_review_decisions(
@@ -984,6 +1219,15 @@ _STALE_FIELD_QUESTION_BOILERPLATE = re.compile(
 )
 
 
+def _question_fields(questions: tuple[str, ...]) -> frozenset[RequirementField]:
+    return frozenset(
+        field
+        for question in questions
+        for field, aliases in _QUESTION_FIELD_ALIASES.items()
+        if any(alias in question for alias in aliases)
+    )
+
+
 def _remove_satisfied_field_questions(
     questions: tuple[str, ...],
     satisfied_fields: frozenset[RequirementField],
@@ -997,6 +1241,11 @@ def _remove_satisfied_field_questions(
         }
         if not target_fields or not target_fields <= satisfied_fields:
             remaining.append(question)
+            continue
+        if target_fields <= {
+            RequirementField.DRAWING_UNIT,
+            RequirementField.WEIGHT_UNIT,
+        }:
             continue
         remainder = question
         for field in target_fields:
@@ -1165,6 +1414,31 @@ def _strings(value: object, *, label: str) -> tuple[str, ...]:
     if any(not item.strip() for item in values):
         raise ModelFormatError(f"Model response {label} cannot contain empty values.")
     return tuple(values)
+
+
+def _question_strings(
+    value: object,
+    *,
+    fallback: str | None,
+) -> tuple[str, ...]:
+    if value is None:
+        return (fallback,) if fallback else ()
+    if not isinstance(value, list):
+        raise ModelFormatError("Model response questions must be a list.")
+    result: list[str] = []
+    for item in value:
+        if isinstance(item, str) and item.strip():
+            result.append(item.strip())
+            continue
+        if isinstance(item, dict):
+            customer_text = item.get("text") or item.get("question")
+            if isinstance(customer_text, str) and customer_text.strip():
+                result.append(customer_text.strip())
+            continue
+        raise ModelFormatError("Model response questions must contain strings.")
+    if not result and fallback:
+        return (fallback,)
+    return tuple(result)
 
 
 def _optional_string(value: object, label: str) -> str | None:

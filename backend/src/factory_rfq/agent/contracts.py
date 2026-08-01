@@ -129,6 +129,7 @@ class ConversationRole(StrEnum):
 
 
 class ConversationAction(StrEnum):
+    REPLY = "reply"
     ASK_INFORMATION = "ask_information"
     HANDOFF = "handoff"
     NO_REPLY = "no_reply"
@@ -151,6 +152,12 @@ class CustomerIntent(StrEnum):
     QUOTE_REJECTION = "quote_rejection"
     UNRELATED = "unrelated"
     ABUSE = "abuse"
+
+
+class ConversationContextStage(StrEnum):
+    PRE_RFQ = "pre_rfq"
+    RFQ_DISCOVERY = "rfq_discovery"
+    QUOTE_PRESENTED = "quote_presented"
 
 
 class ModelMode(StrEnum):
@@ -399,9 +406,16 @@ class AgentTraceEvent:
 class ModelTokenUsage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_hit_input_tokens: int = 0
+    cache_miss_input_tokens: int = 0
 
     def __post_init__(self) -> None:
-        if self.input_tokens < 0 or self.output_tokens < 0:
+        if min(
+            self.input_tokens,
+            self.output_tokens,
+            self.cache_hit_input_tokens,
+            self.cache_miss_input_tokens,
+        ) < 0:
             raise ValueError("Model token counts must not be negative.")
 
     @property
@@ -588,6 +602,53 @@ class ManufacturingAnalysisContext:
 
 
 @dataclass(frozen=True, slots=True)
+class PresentedQuoteContext:
+    quote_version: int
+    total_minor: int
+    currency: str
+
+    def __post_init__(self) -> None:
+        if self.quote_version < 1:
+            raise ValueError("Presented quote version must be positive.")
+        if self.total_minor < 0:
+            raise ValueError("Presented quote total must not be negative.")
+        if not self.currency.strip():
+            raise ValueError("Presented quote currency must not be empty.")
+
+
+@dataclass(frozen=True, slots=True)
+class ConversationBusinessContext:
+    stage: ConversationContextStage = ConversationContextStage.PRE_RFQ
+    recent_message_count: int = 0
+    known_requirement_count: int = 0
+    drawing_fact_count: int = 0
+    drawing_present: bool = False
+    presented_quote: PresentedQuoteContext | None = None
+
+    def __post_init__(self) -> None:
+        if min(
+            self.recent_message_count,
+            self.known_requirement_count,
+            self.drawing_fact_count,
+        ) < 0:
+            raise ValueError("Conversation business-context counts must not be negative.")
+        if (
+            self.stage is ConversationContextStage.QUOTE_PRESENTED
+        ) != (self.presented_quote is not None):
+            raise ValueError(
+                "Quote-presented conversation context must match its quote snapshot."
+            )
+
+    @property
+    def has_rfq_context(self) -> bool:
+        return self.stage is not ConversationContextStage.PRE_RFQ
+
+    @property
+    def has_presented_quote(self) -> bool:
+        return self.presented_quote is not None
+
+
+@dataclass(frozen=True, slots=True)
 class ConversationTurn:
     """One untrusted customer turn presented at the Conversation Agent seam."""
 
@@ -606,6 +667,7 @@ class ConversationTurn:
     drawing_processing: bool = False
     manufacturing_analysis: ManufacturingAnalysisContext | None = None
     sent_manufacturing_question_keys: tuple[str, ...] = ()
+    presented_quote: PresentedQuoteContext | None = None
 
     def __post_init__(self) -> None:
         for label, value in (
@@ -627,6 +689,27 @@ class ConversationTurn:
             raise ValueError("Conversation drawing analyses must be unique per attachment.")
 
 
+def conversation_business_context(turn: ConversationTurn) -> ConversationBusinessContext:
+    """Classify business state without treating ordinary chat history as RFQ evidence."""
+
+    drawing_fact_count = sum(len(analysis.facts) for analysis in turn.drawing_analyses)
+    drawing_present = turn.drawing_processing or bool(turn.drawing_analyses)
+    if turn.presented_quote is not None:
+        stage = ConversationContextStage.QUOTE_PRESENTED
+    elif turn.candidates or drawing_present:
+        stage = ConversationContextStage.RFQ_DISCOVERY
+    else:
+        stage = ConversationContextStage.PRE_RFQ
+    return ConversationBusinessContext(
+        stage=stage,
+        recent_message_count=len(turn.history),
+        known_requirement_count=len(turn.candidates),
+        drawing_fact_count=drawing_fact_count,
+        drawing_present=drawing_present,
+        presented_quote=turn.presented_quote,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ConversationModelRequest:
     message_id: str
@@ -644,6 +727,7 @@ class ConversationModelRequest:
     drawing_facts: tuple[DrawingFactCandidate, ...] = ()
     drawing_fact_overflow_count: int = 0
     manufacturing_analysis: ManufacturingAnalysisContext | None = None
+    business_context: ConversationBusinessContext = ConversationBusinessContext()
 
     def __post_init__(self) -> None:
         if self.format_repair and self.thinking:

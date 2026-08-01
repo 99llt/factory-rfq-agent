@@ -27,6 +27,7 @@ from factory_rfq.agent.contracts import (
     AgentTriggerKind,
     CandidateRequirement,
     ConversationAction,
+    ConversationBusinessContext,
     ConversationMessage,
     ConversationModel,
     ConversationModelCompletion,
@@ -59,6 +60,7 @@ from factory_rfq.agent.contracts import (
     NegotiationDetails,
     RequirementField,
     SendPolicyDisposition,
+    conversation_business_context,
     factory_query_kind,
     factory_result_validation_error,
 )
@@ -473,6 +475,11 @@ class ConversationAgent:
                 ("recent_history_count", str(len(request.recent_messages))),
                 ("candidate_count", str(len(request.candidates))),
                 ("missing_fields", _joined_fields(request.missing_fields)),
+                ("conversation_stage", request.business_context.stage.value),
+                (
+                    "has_presented_quote",
+                    str(request.business_context.has_presented_quote).lower(),
+                ),
                 ("pii_minimized", "true"),
             ),
         )
@@ -607,7 +614,10 @@ class ConversationAgent:
                 trace=trace,
             )
 
-        action, disposition, draft_response, reason_codes = _apply_send_policy(decision)
+        action, disposition, draft_response, reason_codes = _apply_send_policy(
+            decision,
+            business_context=request.business_context,
+        )
         outcome_questions = decision.questions
         if turn.drawing_processing:
             drawing_response = self._drawing_handoff_response(request, decision, ())
@@ -646,24 +656,21 @@ class ConversationAgent:
                 if manufacturing is not None
                 else None
             )
-            action = (
-                ConversationAction.ASK_INFORMATION
-                if manufacturing_reply is not None
-                and manufacturing_reply[1]
-                else ConversationAction.HANDOFF
-            )
-            disposition = SendPolicyDisposition.AUTO_SEND
-            draft_response = (
-                manufacturing_reply[0]
-                if manufacturing_reply is not None
-                else self._drawing_handoff_response(
+            if (
+                disposition is not SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED
+                and action
+                not in {
+                    ConversationAction.REPLY,
+                    ConversationAction.ASK_INFORMATION,
+                }
+            ):
+                action = ConversationAction.HANDOFF
+                disposition = SendPolicyDisposition.AUTO_SEND
+                draft_response = self._drawing_handoff_response(
                     request,
                     decision,
                     turn.drawing_analyses,
                 ).text
-            )
-            if manufacturing_reply is not None:
-                outcome_questions = manufacturing_reply[1]
             reason_codes = (
                 *reason_codes,
                 "drawing_requires_owner_review",
@@ -692,6 +699,21 @@ class ConversationAgent:
             and turn.manufacturing_analysis is not None
             and turn.manufacturing_analysis.customer_questions
             and not any(analysis.facts for analysis in turn.drawing_analyses)
+            and decision.customer_intent is CustomerIntent.INQUIRY_INFORMATION
+            and (
+                decision.action is not ConversationAction.ASK_INFORMATION
+                or not decision.questions
+                or any(
+                    reason.startswith(
+                        (
+                            "conflicting_requirement:",
+                            "guided_clarification:",
+                            "source_fact_non_asserted:",
+                        )
+                    )
+                    for reason in decision.reason_codes
+                )
+            )
         ):
             manufacturing_reply = _manufacturing_reply_for(
                 turn.manufacturing_analysis,
@@ -1221,6 +1243,14 @@ class ConversationAgent:
                     ("degraded_mode", "false"),
                     ("input_tokens", str(failed_usage.input_tokens)),
                     ("output_tokens", str(failed_usage.output_tokens)),
+                    (
+                        "cache_hit_input_tokens",
+                        str(failed_usage.cache_hit_input_tokens),
+                    ),
+                    (
+                        "cache_miss_input_tokens",
+                        str(failed_usage.cache_miss_input_tokens),
+                    ),
                 ),
                 error_code=error_code,
             )
@@ -1240,6 +1270,14 @@ class ConversationAgent:
                 ("degraded_mode", str(completion.degraded_mode).lower()),
                 ("input_tokens", str(completion.token_usage.input_tokens)),
                 ("output_tokens", str(completion.token_usage.output_tokens)),
+                (
+                    "cache_hit_input_tokens",
+                    str(completion.token_usage.cache_hit_input_tokens),
+                ),
+                (
+                    "cache_miss_input_tokens",
+                    str(completion.token_usage.cache_miss_input_tokens),
+                ),
             ),
         )
         return _ModelCallResult(completion=completion)
@@ -1416,13 +1454,27 @@ def _add_usage(first: ModelTokenUsage, second: ModelTokenUsage) -> ModelTokenUsa
     return ModelTokenUsage(
         input_tokens=first.input_tokens + second.input_tokens,
         output_tokens=first.output_tokens + second.output_tokens,
+        cache_hit_input_tokens=(
+            first.cache_hit_input_tokens + second.cache_hit_input_tokens
+        ),
+        cache_miss_input_tokens=(
+            first.cache_miss_input_tokens + second.cache_miss_input_tokens
+        ),
     )
 
 
 def _needs_thinking_review(decision: ConversationSkillDecision) -> bool:
     return any(
-        reason in {"ambiguous_intent", "low_confidence"}
+        reason
+        in {
+            "ambiguous_intent",
+            "low_confidence",
+            "duplicate_recent_response",
+            "stale_known_fact_question",
+            "informational_question_not_answered",
+        }
         or reason.startswith("conflicting_requirement:")
+        or reason.startswith("unmapped_customer_fragment:")
         for reason in decision.reason_codes
     )
 
@@ -1489,10 +1541,66 @@ def _outcome_facts(outcome: AgentOutcome) -> tuple[tuple[str, str], ...]:
 _EMAIL = re.compile(r"(?i)(?<![A-Z0-9._%+-])[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}")
 _PHONE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 _CONTACT = re.compile(r"(联系人\s*[:：]?\s*)[\u4e00-\u9fff]{2,4}")
+_COMMERCIAL_AMOUNT = r"(?:\d+(?:\.\d+)?|[零〇一二三四五六七八九十百千万两]+)"
 _UNAPPROVED_COMMITMENT = re.compile(
-    r"(?:可以按|报价(?:为|是)|最低(?:价)?|降到|做到)\D{0,8}\d+(?:\.\d+)?\s*(?:元|人民币)"
-    r"|(?:保证|承诺|确定).{0,12}(?:交付|交期|质量|精度)"
+    rf"(?:可以按|报价(?:为|是)|最低(?:价)?|降到|做到)\D{{0,8}}"
+    rf"{_COMMERCIAL_AMOUNT}\s*(?:元|块|人民币)"
+    r"|(?:报价|单价|价格|总价|加工费|成交价)\s*(?:为|是|[:：])?\s*"
+    rf"{_COMMERCIAL_AMOUNT}\s*(?:元|块|人民币)"
+    rf"|(?:按|报|给你报|给您报)\s*{_COMMERCIAL_AMOUNT}\s*"
+    r"(?:元|块|人民币)(?:做|加工|成交)?"
+    rf"|{_COMMERCIAL_AMOUNT}\s*(?:元|块|人民币).{{0,6}}"
+    r"(?:可以做|能做|成交|给你做|给您做|给你加工|给您加工)"
+    rf"|{_COMMERCIAL_AMOUNT}\s*(?:元|块|人民币)\s*"
+    r"(?:一个|一件|每个|每件|/个|/件)"
+    r"|(?<![不未])(?:能(?!否)|可以).{0,12}(?:出货|交付|交货|完工)"
+    r"|(?<![不未法难待])(?:保证|承诺|确定|预计|计划|安排).{0,12}"
+    r"(?:交付|交期|交货|出货|完工|质量|精度)"
+    r"|(?:\d{1,4}|[零〇一二三四五六七八九十百两]{1,8})"
+    r"(?:月|天|周|星期).{0,8}(?:交货|交付|出货|完工)"
 )
+_SAFE_NON_COMMITMENT_CONTEXT = re.compile(
+    r"(?:不能|无法|不可以|未能|能否|是否|还需确认|待确认|不确定)"
+)
+_CUSTOMER_REQUIREMENT_CONTEXT = re.compile(
+    r"(?:您|客户).{0,8}(?:希望|要求|期望|预算|目标)"
+)
+_ACKNOWLEDGEMENT_CONTEXT = re.compile(
+    r"(?:我)?(?:已|已经)?(?:记录|记下|收到|了解)"
+)
+_CLAUSE_BOUNDARIES = frozenset("。！？?!；;，,\n")
+
+
+def _containing_clause(text: str, *, start: int, end: int) -> str:
+    clause_start = max(text.rfind(boundary, 0, start) for boundary in _CLAUSE_BOUNDARIES)
+    following = tuple(
+        position
+        for boundary in _CLAUSE_BOUNDARIES
+        for position in (text.find(boundary, end),)
+        if position >= 0
+    )
+    clause_end = min(following, default=len(text))
+    return text[clause_start + 1 : clause_end]
+
+
+def _contains_unapproved_commitment(text: str) -> bool:
+    for match in _UNAPPROVED_COMMITMENT.finditer(text):
+        clause = _containing_clause(
+            text,
+            start=match.start(),
+            end=match.end(),
+        )
+        window = text[max(0, match.start() - 16) : min(len(text), match.end() + 16)]
+        if _SAFE_NON_COMMITMENT_CONTEXT.search(clause):
+            continue
+        if _CUSTOMER_REQUIREMENT_CONTEXT.search(
+            clause
+        ) and _ACKNOWLEDGEMENT_CONTEXT.search(window):
+            continue
+        return True
+    return False
+
+
 _MODEL_DRAWING_FACT_LIMIT = 24
 _QUOTE_CRITICAL_DRAWING_KINDS = frozenset(
     {
@@ -1519,13 +1627,14 @@ def _minimized_model_request(
     *,
     contextual_candidates: tuple[CandidateRequirement, ...] = (),
 ) -> ConversationModelRequest:
+    business_context = conversation_business_context(turn)
     recent_messages = tuple(
         ConversationMessage(
             message_id=message.message_id,
             role=message.role,
             text=_minimize_text(message.text),
         )
-        for message in _recent_four_turn_messages(turn.history)
+        for message in _recent_six_turn_messages(turn.history)
     )
     message_candidates = tuple(
         CandidateRequirement(
@@ -1562,12 +1671,14 @@ def _minimized_model_request(
         required_intent=(
             CustomerIntent.PRICE_NEGOTIATION
             if ConversationRiskSignal.PRICE_NEGOTIATION in turn.risk_signals
+            and business_context.has_presented_quote
             else None
         ),
         thinking=False,
         drawing_facts=drawing_facts,
         drawing_fact_overflow_count=drawing_fact_overflow_count,
         manufacturing_analysis=turn.manufacturing_analysis,
+        business_context=business_context,
     )
 
 
@@ -1657,7 +1768,7 @@ def _unique_candidates(
     return tuple(unique.values())
 
 
-def _recent_four_turn_messages(
+def _recent_six_turn_messages(
     history: tuple[ConversationMessage, ...],
 ) -> tuple[ConversationMessage, ...]:
     first_index = 0
@@ -1666,7 +1777,7 @@ def _recent_four_turn_messages(
         if history[index].role is not ConversationRole.CUSTOMER:
             continue
         customer_turns += 1
-        if customer_turns == 4:
+        if customer_turns == 6:
             first_index = index
             break
     return history[first_index:]
@@ -1939,8 +2050,12 @@ def _manufacturing_reply_for(
 
 def _apply_send_policy(
     decision: ConversationSkillDecision,
+    *,
+    business_context: ConversationBusinessContext,
 ) -> tuple[ConversationAction, SendPolicyDisposition, str | None, tuple[str, ...]]:
-    if decision.draft_response and _UNAPPROVED_COMMITMENT.search(decision.draft_response):
+    if decision.draft_response and _contains_unapproved_commitment(
+        decision.draft_response
+    ):
         return (
             ConversationAction.HANDOFF,
             SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
@@ -1956,7 +2071,10 @@ def _apply_send_policy(
                 ),
             ),
         )
-    if decision.customer_intent.value == "quote_acceptance":
+    if (
+        decision.customer_intent.value == "quote_acceptance"
+        and business_context.has_presented_quote
+    ):
         return (
             ConversationAction.HANDOFF,
             SendPolicyDisposition.HUMAN_APPROVAL_REQUIRED,
@@ -1977,7 +2095,10 @@ def _apply_send_policy(
     if decision.customer_intent in {
         CustomerIntent.PRICE_NEGOTIATION,
         CustomerIntent.QUOTE_REJECTION,
-    } and decision.action is not ConversationAction.ASK_INFORMATION:
+    } and (
+        business_context.has_presented_quote
+        and decision.action is not ConversationAction.ASK_INFORMATION
+    ):
         reason = (
             "price_negotiation_requires_owner"
             if decision.customer_intent is CustomerIntent.PRICE_NEGOTIATION
@@ -1994,7 +2115,10 @@ def _apply_send_policy(
             decision.draft_response,
             reasons,
         )
-    if decision.action is ConversationAction.ASK_INFORMATION:
+    if decision.action in {
+        ConversationAction.REPLY,
+        ConversationAction.ASK_INFORMATION,
+    }:
         disposition = SendPolicyDisposition.AUTO_SEND
     elif decision.action is ConversationAction.NO_REPLY:
         disposition = SendPolicyDisposition.SUPPRESSED
